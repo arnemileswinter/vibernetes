@@ -299,7 +299,9 @@ impl Registry {
                 "deletecollection",
             ));
         }
-        let listed = self.list(scope, selection)?;
+        // What a list at this version shows: a field of the version asked for need not
+        // exist in the version objects are stored in.
+        let listed = self.list_served(scope, selection).await?;
         let mut deleted = Vec::with_capacity(listed.items.len());
         for key in &listed.keys {
             let relative = String::from_utf8_lossy(info.relative(key));

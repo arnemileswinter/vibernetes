@@ -1614,6 +1614,53 @@ async fn fields_of_the_served_version_select_among_converted_objects() {
 }
 
 #[tokio::test]
+async fn a_collection_delete_selects_on_the_served_version() {
+    let mut f = fixture().await;
+    let renaming = Arc::new(Renaming {
+        calls: Mutex::default(),
+    });
+    f.extensions = CustomResources::new(f.registry.clone())
+        .with_converters(Arc::new(Fixed(Arc::clone(&renaming))));
+    let mut definition = two_versions(&json!({"strategy": "Webhook", "webhook": {
+        "clientConfig": {"url": "https://example.com/convert"},
+        "conversionReviewVersions": ["v1"],
+    }}));
+    definition["spec"]["versions"][0]["selectableFields"] = json!([{"jsonPath": ".spec.v1"}]);
+    definition["spec"]["versions"][1]["selectableFields"] = json!([{"jsonPath": ".spec.v2"}]);
+    f.define(&definition).await;
+    for (name, value) in [("a", "x"), ("b", "y"), ("c", "x")] {
+        let body = json!({
+            "apiVersion": "example.com/v2",
+            "kind": "Gear",
+            "metadata": {"name": name},
+            "spec": {"v2": value},
+        });
+        f.create(&gears("v2"), &body).await.unwrap();
+    }
+
+    let selection = ListOptions {
+        field_selector: Some("spec.v2=x".to_owned()),
+        ..ListOptions::default()
+    };
+    let deleted = f
+        .registry
+        .delete_collection(&f.user, &gears("v2"), &selection, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 2);
+    let left = f
+        .registry
+        .list(&gears("v2"), &ListOptions::default())
+        .unwrap();
+    let names: Vec<_> = left
+        .items
+        .iter()
+        .map(|item| parse(item)["metadata"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["b"]);
+}
+
+#[tokio::test]
 async fn webhook_conversion_fails_closed_without_a_way_to_call_it() {
     let f = fixture().await;
     f.define(&two_versions(&json!({"strategy": "Webhook", "webhook": {

@@ -1,0 +1,491 @@
+#!/bin/sh
+# The agent's network on real kernels, without a cluster: pod network, mesh,
+# host ports, network policies and the service proxy, alone and together. Runs
+# the network module's kernel test and the service proxy on both machines of
+# the VM cluster (`nix/tests/vm up`) and sends traffic between pods that
+# containerd creates from the CNI configuration the agent wrote.
+#
+#   network-check <test binary of v8s-node> <proxy-check example of v8s-proxy>
+#
+# `nix/tests/vm network-check` finds both where cargo builds them.
+set -eu
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+state=${V8S_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vibernetes-vm}
+vm=$repo/nix/tests/vm
+[ $# -eq 2 ] && [ -x "$1" ] && [ -x "$2" ] || { sed -n '2,10p' "$0" >&2; exit 2; }
+
+cluster_cidr=10.142.0.0/16
+ip_server=192.168.1.2
+ip_agent=192.168.1.1
+cidr_server=10.142.2.0/24
+cidr_agent=10.142.1.0/24
+port=51820
+secret=pod-network-test-secret-of-32-bytes-or-more
+busybox=registry.k8s.io/e2e-test-images/busybox:1.38.0-1
+bin=/run/vibernetes-dev/pod-network-test
+proxy=/run/vibernetes-dev/proxy-check
+work=/run/pod-network-test
+service_cidr=10.96.0.0/16
+gateway_server=10.142.2.1
+gateway_agent=10.142.1.1
+
+cp "$1" "$state/bin/pod-network-test.new"
+mv "$state/bin/pod-network-test.new" "$state/bin/pod-network-test"
+cp "$2" "$state/bin/proxy-check.new"
+mv "$state/bin/proxy-check.new" "$state/bin/proxy-check"
+tcpdump=$(nix build --no-link --print-out-paths --inputs-from "$repo" nixpkgs#tcpdump)/bin/tcpdump
+socat=$(nix build --no-link --print-out-paths --inputs-from "$repo" nixpkgs#socat)/bin/socat
+
+on() { "$vm" ssh "$@"; }
+step() { printf '\n== %s\n' "$*"; }
+other() { [ "$1" = server ] && echo agent || echo server; }
+ip_of() { eval "echo \$ip_$1"; }
+cidr_of() { eval "echo \$cidr_$1"; }
+
+# node <name> [environment...]: one pass of the network module on that machine.
+node() {
+  name=$1
+  shift
+  on "$name" env "V8S_VM_NODE=$name" "V8S_VM_NODE_IP=$(ip_of "$name")" \
+    "V8S_VM_CLUSTER_CIDR=$cluster_cidr" "V8S_VM_POD_CIDR=$(cidr_of "$name")" \
+    "V8S_VM_DIR=$work" "V8S_VM_SECRET=$secret" "$@" \
+    "$bin" --ignored --exact network::vm::node --nocapture
+}
+
+# mesh <name> [environment...]: the same with the other machine as its peer.
+mesh() {
+  peer=$(other "$1")
+  eval "peer_key=\$key_$peer"
+  node "$@" "V8S_VM_PEER_KEY=$peer_key" "V8S_VM_PEER_ENDPOINT=$(ip_of "$peer"):$port" \
+    "V8S_VM_PEER_POD_CIDR=$(cidr_of "$peer")"
+}
+
+cleanup() {
+  for name in server agent; do
+    on "$name" sh -s <<SH || true
+pkill -x socat
+pkill -x proxy-check
+pkill -f "tail -f $work/proxy.in"
+nft delete table ip v8s-proxy 2>/dev/null
+[ -s $work/modprobe ] && cat $work/modprobe >/proc/sys/kernel/modprobe
+modprobe wireguard
+nft delete table inet v8s-policy 2>/dev/null
+for pod in \$(crictl pods -q --namespace pod-network-test); do
+  crictl stopp "\$pod" >/dev/null 2>&1; crictl rmp "\$pod" >/dev/null 2>&1
+done
+rm -f /var/lib/vibernetes/cni/net.d/10-vibernetes.conflist
+nft delete table ip v8s-node 2>/dev/null
+ip link del v8s-wg 2>/dev/null
+rm -rf $work
+SH
+  done
+}
+trap cleanup EXIT
+cleanup
+
+step "the service proxy alone, in network namespaces of its own"
+on server sh -s $proxy <"$repo/nix/tests/proxy-check.sh" | tail -n 3
+
+step "single node: network without a peer needs no tunnel"
+for name in server agent; do
+  out=$(node "$name")
+  echo "$out" | grep -oE 'public-key=.*|test result.*'
+  eval "key_$name=$(echo "$out" | sed -n 's/.*public-key=//p')"
+  on "$name" "! ip link show v8s-wg 2>/dev/null"
+  on "$name" "jq -e '.plugins[0].mtu == 1440 and .plugins[0].ipMasq == false' /var/lib/vibernetes/cni/net.d/10-vibernetes.conflist" >/dev/null
+done
+
+step "mesh: each node learns the other's key"
+for name in server agent; do
+  mesh "$name" | grep -oE 'peer=.*|test result.*'
+  on "$name" "ip -d link show v8s-wg | grep -q 'mtu 1440' && ip route show dev v8s-wg"
+done
+
+step "pods from the written CNI configuration"
+for name in server agent; do
+  on "$name" sh -s <<SH
+set -eu
+until crictl info | jq -e '.status.conditions[] | select(.type == "NetworkReady") | .status' >/dev/null; do sleep 1; done
+crictl pull $busybox >/dev/null
+mkdir -p $work
+cat >$work/pod.json <<JSON
+{ "metadata": { "name": "net", "namespace": "pod-network-test", "uid": "net-$name", "attempt": 1 },
+  "log_directory": "$work", "linux": { "cgroup_parent": "podnetworktest.slice" } }
+JSON
+cat >$work/container.json <<JSON
+{ "metadata": { "name": "web" }, "image": { "image": "$busybox" },
+  "command": ["sh", "-c", "echo hello-from-$name >/tmp/index.html; exec httpd -f -p 8080 -h /tmp"],
+  "log_path": "web.log", "linux": {} }
+JSON
+pod=\$(crictl -t 60s runp $work/pod.json)
+container=\$(crictl create "\$pod" $work/container.json $work/pod.json)
+crictl start "\$container" >/dev/null
+echo "\$pod" >$work/pod
+cat >$work/fetch <<'FETCH'
+#!/usr/bin/env bash
+exec 3<>"/dev/tcp/\$1/\$2" || exit 1
+printf 'GET /index.html HTTP/1.0\r\n\r\n' >&3
+timeout 5 cat <&3 | tail -n 1
+FETCH
+chmod +x $work/fetch
+echo "\$container" >$work/container
+crictl inspectp "\$pod" | jq -r .status.network.ip >$work/pod-ip
+crictl inspectp "\$pod" | jq -r '.info.runtimeSpec.linux.namespaces[] | select(.type == "network") | .path' >$work/net.netns
+cat >$work/probe <<'PROBE'
+#!/bin/sh
+# probe <pod|host> <TCP|UDP|SCTP> <port> <address>...: per address, 1 when it answers.
+from=\$1 protocol=\$2 port=\$3
+shift 3
+enter() { if [ "\$from" = host ]; then "\$@"; else nsenter --net="\$(cat $work/\$from.netns)" "\$@"; fi; }
+[ "\$protocol" = UDP ] && options= || options=,connect-timeout=1
+for address; do
+  if echo x | enter timeout 4 $socat -t1 - "\$protocol:\$address:\$port\$options" 2>/dev/null | grep -q ok
+  then printf 1; else printf 0; fi
+done
+echo
+PROBE
+chmod +x $work/probe
+cat >$work/serve <<'SERVE'
+#!/bin/sh
+# serve <pod|host> <listening address of socat>...: answers "ok" on each.
+from=\$1
+shift
+for address; do
+  if [ "\$from" = host ]; then
+    nohup $socat "\$address" SYSTEM:"echo ok" >/dev/null 2>&1 &
+  else
+    nohup nsenter --net="\$(cat $work/\$from.netns)" $socat "\$address" SYSTEM:"echo ok" >/dev/null 2>&1 &
+  fi
+done
+sleep 1
+SERVE
+chmod +x $work/serve
+cat >$work/who <<'WHO'
+#!/bin/sh
+# who <pod> <port>: answers TCP with "ok <pod> <address it sees the client at>".
+nohup nsenter --net="\$(cat $work/\$1.netns)" $socat "TCP-LISTEN:\$2,fork,reuseaddr" \\
+  SYSTEM:"echo ok \$1 \\\$SOCAT_PEERADDR" >/dev/null 2>&1 &
+WHO
+cat >$work/ask <<'ASK'
+#!/bin/sh
+# ask <pod|host> <address> <port>: what answers there over TCP, if anything.
+from=\$1
+enter() { if [ "\$from" = host ]; then "\$@"; else nsenter --net="\$(cat $work/\$from.netns)" "\$@"; fi; }
+echo x | enter timeout 4 $socat -t1 - "TCP:\$2:\$3,connect-timeout=2" 2>/dev/null || true
+ASK
+chmod +x $work/who $work/ask
+SH
+  eval "pod_$name=$(on "$name" cat $work/pod)"
+  eval "pod_ip_$name=$(on "$name" cat $work/pod-ip)"
+  eval "echo \"$name: pod \$pod_ip_$name\""
+done
+in_pod() { name=$1; shift; on "$name" crictl exec "$(on "$name" cat $work/container)" "$@"; }
+# shellcheck disable=SC2154
+case $pod_ip_server in 10.142.2.*) ;; *) echo "pod address outside the node's range" >&2; exit 1 ;; esac
+in_pod server ip link show eth0 | grep -q 'mtu 1440'
+
+step "pod to pod across nodes, with the underlay watched"
+on server "rm -f $work/underlay; nohup $tcpdump -ni eth1 -c 4000 -w $work/underlay 'ip and not arp' >/dev/null 2>&1 & echo \$! >$work/tcpdump.pid; sleep 1"
+in_pod server ping -c 3 -W 2 "$pod_ip_agent" | tail -n 2
+in_pod agent ping -c 3 -W 2 "$pod_ip_server" | tail -n 2
+[ "$(in_pod server wget -q -T 5 -O - "http://$pod_ip_agent:8080/index.html")" = hello-from-agent ]
+[ "$(in_pod agent wget -q -T 5 -O - "http://$pod_ip_server:8080/index.html")" = hello-from-server ]
+echo "TCP both ways ok"
+in_pod server ping -c 1 -W 2 -s 1412 "$pod_ip_agent" >/dev/null
+in_pod server ping -c 1 -W 2 -s 4000 "$pod_ip_agent" >/dev/null
+echo "full-size and fragmented packets ok"
+
+step "a changed mesh secret keeps an open tunnel, and new tunnels use it"
+in_pod server ping -c 12 -W 1 "$pod_ip_agent" >"$state/tmp/secret-ping.txt" 2>&1 &
+ping_pid=$!
+sleep 2
+secret=pod-network-test-second-secret-of-32-bytes
+mesh server | grep -o 'test result.*'
+sleep 4
+mesh agent | grep -o 'test result.*'
+wait $ping_pid
+tail -n 2 "$state/tmp/secret-ping.txt"
+grep -q ' 0% packet loss' "$state/tmp/secret-ping.txt"
+# Taking the tunnel down forgets its session: the next packet needs a new handshake.
+on server "ip link set v8s-wg down; ip link set v8s-wg up"
+mesh server | grep -o 'test result.*'
+in_pod server ping -c 2 -W 2 "$pod_ip_agent" | tail -n 2 | head -n 1
+
+step "node to pod on the other node"
+on server "ping -c 2 -W 2 $pod_ip_agent" | tail -n 2
+on server "ip route get $pod_ip_agent" | grep -q "dev v8s-wg src 10.142.2.1"
+
+on server "sleep 1; kill \$(cat $work/tcpdump.pid); sleep 1; $tcpdump -nr $work/underlay 2>/dev/null >$work/underlay.txt; wc -l <$work/underlay.txt"
+total=$(on server "wc -l <$work/underlay.txt")
+foreign=$(on server "grep -vcE '^[0-9:.]+ IP 192\\.168\\.1\\.[12]\\.$port > 192\\.168\\.1\\.[12]\\.$port: UDP' $work/underlay.txt || true")
+echo "underlay: $total packets, $foreign that are not WireGuard"
+[ "$total" -gt 20 ] && [ "$foreign" -eq 0 ]
+
+step "handshake state"
+for name in server agent; do
+  out=$(mesh "$name")
+  echo "$out" | grep -o 'peer=.*'
+  echo "$out" | grep -qE 'peer=peer .* handshake=[1-9][0-9]* received=[1-9][0-9]* sent=[1-9]'
+done
+
+step "host ports on the agent"
+host_ports="$pod_agent,$pod_ip_agent,tcp,,18080,8080;$pod_agent,$pod_ip_agent,tcp,127.0.0.1,18081,8080;$pod_agent,$pod_ip_agent,tcp,$ip_agent,18082,8080"
+host_ports="$host_ports;$pod_agent,$pod_ip_agent,udp,,18053,5353;$pod_agent,$pod_ip_agent,sctp,,18054,5354"
+mesh agent "V8S_VM_HOST_PORTS='$host_ports'" | grep -o 'test result.*'
+on agent nft list chain ip v8s-node host-ports
+expect() {
+  what=$1
+  shift
+  got=$("$@")
+  [ "$got" = hello-from-agent ] || { echo "$what: got '$got'" >&2; exit 1; }
+  echo "$what ok"
+}
+expect "other node to node address" on server $work/fetch $ip_agent 18080
+expect "pod on the other node to node address" in_pod server wget -q -T 5 -O - "http://$ip_agent:18080/index.html"
+expect "the node itself to its address" on agent $work/fetch $ip_agent 18080
+expect "the node itself to the port bound to its address" on agent $work/fetch $ip_agent 18082
+expect "the node itself to loopback" on agent $work/fetch 127.0.0.1 18081
+expect "the pod to itself through the host port" in_pod agent wget -q -T 5 -O - "http://$ip_agent:18080/index.html"
+if on server $work/fetch $ip_agent 18081 2>/dev/null | grep -q hello; then
+  echo "host port bound to loopback is reachable from outside" >&2
+  exit 1
+fi
+echo "port bound to loopback is closed from outside"
+on agent "modprobe sctp; $work/serve net UDP-RECVFROM:5353,fork SCTP-LISTEN:5354,fork,reuseaddr"
+on server modprobe sctp
+[ "$(on server $work/probe host UDP 18053 $ip_agent)" = 1 ]
+echo "UDP from the other node ok"
+[ "$(on server $work/probe host SCTP 18054 $ip_agent)" = 1 ]
+echo "SCTP from the other node ok"
+[ "$(on server $work/probe net UDP 18053 $ip_agent)" = 1 ]
+echo "UDP from a pod on the other node ok"
+
+step "a UDP flow ends with its host port"
+flow() { on server "echo x | timeout 4 $socat -t1 - UDP:$ip_agent:18053,sourceport=5555 2>/dev/null || true"; }
+mesh agent "V8S_VM_HOST_PORTS='$pod_agent,$pod_ip_agent,udp,,18053,5353'" V8S_VM_RELEASE_AFTER=4 >"$state/tmp/release.txt" 2>&1 &
+release_pid=$!
+i=0
+until [ "$(flow)" = ok ]; do
+  i=$((i + 1))
+  [ $i -lt 20 ] || { echo "the UDP host port never answered" >&2; exit 1; }
+  sleep 0.3
+done
+echo "flow open"
+wait $release_pid
+grep -q released "$state/tmp/release.txt"
+[ -z "$(flow)" ] || { echo "the flow still reaches the pod" >&2; exit 1; }
+echo "flow ended"
+
+step "pod to the outside world is masqueraded"
+in_pod agent nc -z -w 10 registry.k8s.io 443
+in_pod server nc -z -w 10 registry.k8s.io 443
+on agent "nft list chain ip v8s-node postrouting | grep masquerade"
+
+step "host port rules of sandboxes that are gone at start are removed"
+mesh agent | grep -o 'test result.*'
+[ -z "$(on agent nft -a list chain ip v8s-node host-ports | grep dnat || true)" ]
+echo "no host port rules left"
+
+step "network policies: four pods in two namespaces on two nodes"
+pods="xa xb xc ya"
+machine_of() { case $1 in xa | xc) echo server ;; *) echo agent ;; esac; }
+for pod in $pods; do
+  name=$(machine_of "$pod")
+  on "$name" sh -s <<SH
+set -eu
+cat >$work/$pod.json <<JSON
+{ "metadata": { "name": "$pod", "namespace": "pod-network-test", "uid": "$pod-$name", "attempt": 1 },
+  "log_directory": "$work", "linux": { "cgroup_parent": "podnetworktest.slice" } }
+JSON
+sandbox=\$(crictl -t 60s runp $work/$pod.json)
+crictl inspectp "\$sandbox" | jq -r .status.network.ip >$work/$pod.ip
+crictl inspectp "\$sandbox" | jq -r '.info.runtimeSpec.linux.namespaces[] | select(.type == "network") | .path' >$work/$pod.netns
+$work/serve $pod TCP-LISTEN:80,fork,reuseaddr TCP-LISTEN:81,fork,reuseaddr UDP-RECVFROM:53,fork
+SH
+  eval "ip_$pod=$(on "$name" cat $work/$pod.ip)"
+  eval "echo \"$pod on $name: \$ip_$pod\""
+done
+for name in server agent; do on "$name" $work/serve host TCP-LISTEN:18090,fork,reuseaddr; done
+
+namespace_object() {
+  printf '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s","labels":{"ns":"%s"}}}' "$1" "$1"
+}
+# pod_object <namespace> <name> <node> <address>
+pod_object() {
+  printf '{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"%s","name":"%s","labels":{"pod":"%s"}},"spec":{"nodeName":"%s","containers":[{"name":"c","image":"i","ports":[{"name":"web","containerPort":80}]}]},"status":{"podIPs":[{"ip":"%s"}]}}' \
+    "$1" "$2" "$2" "$3" "$4"
+}
+# policy <namespace> <name> <spec>
+policy() {
+  printf ',{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"namespace":"%s","name":"%s"},"spec":%s}' \
+    "$1" "$2" "$3"
+}
+# enforce <policies>: both nodes start with these policies in the cluster.
+# shellcheck disable=SC2154
+enforce() {
+  objects="[$(namespace_object x),$(namespace_object y),$(pod_object x a server "$ip_xa"),$(pod_object x b agent "$ip_xb"),$(pod_object x c server "$ip_xc"),$(pod_object y a agent "$ip_ya")$1]"
+  for name in server agent; do
+    printf '%s' "$objects" | on "$name" "cat >$work/objects.json"
+    mesh "$name" "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
+  done
+}
+# matrix <protocol> <port>: a row per sender, a digit per receiver, in the order of $pods.
+matrix() {
+  for pod in $pods; do
+    on "$(machine_of "$pod")" $work/probe "$pod" "$1" "$2" "$ip_xa" "$ip_xb" "$ip_xc" "$ip_ya"
+  done | tr '\n' ' ' | sed 's/ $//'
+}
+expect_matrix() {
+  got=$(matrix "$2" "$3")
+  [ "$got" = "$4" ] || { echo "$1: got '$got', want '$4'" >&2; exit 1; }
+  echo "$1: $got"
+}
+expect_probe() {
+  what=$1 want=$2
+  shift 2
+  got=$("$@")
+  [ "$got" = "$want" ] || { echo "$what: got '$got', want '$want'" >&2; exit 1; }
+  echo "$what: $got"
+}
+
+enforce ""
+expect_matrix "no policy, TCP 80" TCP 80 "1111 1111 1111 1111"
+expect_matrix "no policy, UDP 53" UDP 53 "1111 1111 1111 1111"
+expect_probe "pod to its node without policy" 1 on agent $work/probe ya TCP 18090 $ip_agent
+
+step "network policies: default deny in x, a allows b"
+enforce "$(policy x deny '{"podSelector":{},"policyTypes":["Ingress"]}')$(policy x a-from-b \
+  '{"podSelector":{"matchLabels":{"pod":"a"}},"ingress":[{"from":[{"podSelector":{"matchLabels":{"pod":"b"}}}]}]}')"
+expect_matrix "TCP 80" TCP 80 "1001 1101 0011 0001"
+expect_probe "a pod's own node reaches it whatever the policy" 1 on server $work/probe host TCP 80 "$ip_xa"
+expect_probe "another node does not" 0 on agent $work/probe host TCP 80 "$ip_xa"
+
+step "network policies: nothing leaks while the agent starts again"
+on server "for i in \$(seq 12); do $work/probe xc TCP 80 $ip_xa; done | tr -d '\n' >$work/leak" &
+leak_pid=$!
+sleep 1
+mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
+on server "nft list table inet v8s-policy >/dev/null"
+wait $leak_pid
+expect_probe "refused connections let through during the restart" 000000000000 on server cat $work/leak
+expect_matrix "TCP 80 after the restart" TCP 80 "1001 1101 0011 0001"
+
+step "network policies: UDP from a namespace"
+enforce "$(policy x b-dns '{"podSelector":{"matchLabels":{"pod":"b"}},"ingress":[{"from":[{"namespaceSelector":{"matchLabels":{"ns":"y"}}}],"ports":[{"protocol":"UDP","port":53}]}]}')"
+expect_matrix "UDP 53" UDP 53 "1011 1111 1011 1111"
+expect_matrix "TCP 80" TCP 80 "1011 1111 1011 1011"
+
+step "network policies: a named port"
+enforce "$(policy x c-web '{"podSelector":{"matchLabels":{"pod":"c"}},"ingress":[{"ports":[{"port":"web"}]}]}')"
+expect_matrix "TCP 80" TCP 80 "1111 1111 1111 1111"
+expect_matrix "TCP 81" TCP 81 "1101 1101 1111 1101"
+
+step "network policies: egress to an address block with an exception, and to the node"
+enforce "$(policy x a-out "{\"podSelector\":{\"matchLabels\":{\"pod\":\"a\"}},\"policyTypes\":[\"Egress\"],\"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$cluster_cidr\",\"except\":[\"$ip_xb/32\"]}}]}]}")$(policy y a-none \
+  '{"podSelector":{"matchLabels":{"pod":"a"}},"policyTypes":["Egress"]}')"
+expect_matrix "TCP 80" TCP 80 "1011 1111 1111 0001"
+expect_probe "pod without egress to its node" 0 on agent $work/probe ya TCP 18090 $ip_agent
+expect_probe "pod with egress to pods only to its node" 0 on server $work/probe xa TCP 18090 $ip_server
+expect_probe "unrestricted pod to its node" 1 on agent $work/probe xb TCP 18090 $ip_agent
+expect_probe "node to the pod without egress" 1 on agent $work/probe host TCP 80 "$ip_ya"
+
+step "services: the proxy's table beside the agent's"
+enforce ""
+for pod in $pods; do on "$(machine_of "$pod")" "$work/who $pod 8080"; done
+service() {
+  printf '{"apiVersion":"v1","kind":"Service","metadata":{"namespace":"x","name":"%s"},"spec":%s}\n' "$1" "$2"
+}
+# slice <service> <pod>...
+slice() {
+  name=$1
+  shift
+  endpoints=
+  for pod; do
+    eval "address=\$ip_$pod"
+    endpoints="$endpoints${endpoints:+,}{\"addresses\":[\"$address\"],\"nodeName\":\"$(machine_of "$pod")\"}"
+  done
+  printf '{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":"x","name":"%s-1","labels":{"kubernetes.io/service-name":"%s"}},"addressType":"IPv4","endpoints":[%s],"ports":[{"protocol":"TCP","port":8080}]}\n' \
+    "$name" "$name" "$endpoints"
+}
+services() {
+  printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s"]}}\n' $service_cidr
+  service web '{"type":"NodePort","clusterIP":"10.96.0.10","ports":[{"protocol":"TCP","port":80,"nodePort":30080}]}'
+  slice web xb
+  service self '{"clusterIP":"10.96.0.11","ports":[{"protocol":"TCP","port":80}]}'
+  slice self xa
+  service sticky '{"clusterIP":"10.96.0.12","sessionAffinity":"ClientIP","ports":[{"protocol":"TCP","port":80}]}'
+  slice sticky xb ya
+}
+# start_proxy <machine>: a proxy that knows the services, synced.
+start_proxy() {
+  {
+    printf '{"apiVersion":"v1","kind":"Node","metadata":{"name":"%s"},"spec":{"podCIDRs":["%s"]}}\n' "$1" "$(cidr_of "$1")"
+    services
+    echo wait
+  } | on "$1" "cat >$work/proxy.in"
+  on "$1" "rm -f $work/proxy.out; nohup sh -c 'tail -f -n +1 $work/proxy.in | $proxy proxy $1 $(ip_of "$1")' >$work/proxy.out 2>$work/proxy.err &
+    i=0; until grep -q synced $work/proxy.out 2>/dev/null; do i=\$((i + 1)); [ \$i -lt 100 ] || { cat $work/proxy.err >&2; exit 1; }; sleep 0.2; done"
+}
+stop_proxy() {
+  on "$1" "pkill -x proxy-check; pkill -f 'tail -f -n +1 $work/proxy.in'; sleep 0.5"
+}
+for name in server agent; do start_proxy $name; done
+on agent "nft list tables" | grep -E 'v8s-(node|proxy|policy)' | tr '\n' ' '
+echo
+ask() { on "$(if [ "$1" = host ]; then echo "$4"; else machine_of "$1"; fi)" $work/ask "$1" "$2" "$3"; }
+# shellcheck disable=SC2154
+{
+  expect_probe "pod to cluster IP to a pod on the other node" "ok xb $ip_xa" ask xa 10.96.0.10 80
+  expect_probe "node to cluster IP to a pod on the other node" "ok xb $gateway_server" ask host 10.96.0.10 80 server
+  expect_probe "node to cluster IP to its own pod" "ok xb $gateway_agent" ask host 10.96.0.10 80 agent
+  expect_probe "node port of the other node, back to a pod here" "ok xb $gateway_server" ask host $ip_server 30080 agent
+  expect_probe "node port from a pod on the other node" "ok xb $gateway_agent" ask xa $ip_agent 30080
+  expect_probe "node port from a pod on the pod's node" "ok xb $ip_ya" ask ya $ip_agent 30080
+  expect_probe "a pod reaches itself through its service" "ok xa $gateway_server" ask xa 10.96.0.11 80
+  expect_probe "pods still reach each other directly" "1111 1111 1111 1111" matrix TCP 80
+}
+
+step "services: a restarted proxy keeps the clients its affinity remembers"
+first=$(ask xa 10.96.0.12 80)
+for _ in 1 2 3 4 5; do expect_probe "same pod again" "$first" ask xa 10.96.0.12 80; done >/dev/null
+echo "pinned to: $first"
+stop_proxy server
+expect_probe "the rules outlive the proxy" "$first" ask xa 10.96.0.12 80
+start_proxy server
+# shellcheck disable=SC2154
+on server "nft list table ip v8s-proxy" | grep -q "$ip_xa .*expires" || { echo "the affinity set lost its client" >&2; exit 1; }
+for _ in 1 2 3 4 5; do expect_probe "same pod after the restart" "$first" ask xa 10.96.0.12 80; done | tail -n 1
+
+step "services: network policy on a pod behind a service"
+enforce "$(policy x b-from-a '{"podSelector":{"matchLabels":{"pod":"b"}},"ingress":[{"from":[{"podSelector":{"matchLabels":{"pod":"a"}}}]}]}')"
+# shellcheck disable=SC2154
+{
+  expect_probe "allowed pod through the cluster IP" "ok xb $ip_xa" ask xa 10.96.0.10 80
+  expect_probe "pod that is not allowed, other node" "" ask xc 10.96.0.10 80
+  expect_probe "pod that is not allowed, same node" "" ask ya 10.96.0.10 80
+  expect_probe "the pod's node through its node port" "ok xb $gateway_agent" ask host $ip_agent 30080 agent
+  expect_probe "node port of another node: its address is no allowed peer" "" ask host $ip_server 30080 server
+}
+enforce ""
+
+step "services: a host port and a node port with the same number"
+mesh agent "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_HOST_PORTS='$pod_agent,$pod_ip_agent,tcp,,30080,8080'" | grep -o 'test result.*'
+expect "the host port wins on its node" on server $work/fetch $ip_agent 30080
+expect_probe "the node port on the other node" "ok xb $gateway_server" ask host $ip_server 30080 agent
+mesh agent "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
+expect_probe "the node port once the host port is gone" "ok xb $gateway_agent" ask host $ip_agent 30080 server
+for name in server agent; do stop_proxy $name; on $name "nft delete table ip v8s-proxy"; done
+
+step "peer leaves"
+node server | grep -o 'test result.*'
+[ -z "$(on server ip route show dev v8s-wg)" ]
+! in_pod server ping -c 1 -W 1 "$pod_ip_agent" >/dev/null 2>&1
+echo "no route and no tunnel to the node that left"
+
+step "a kernel without WireGuard: the node says why it is not ready"
+on agent "ip link del v8s-wg; modprobe -r wireguard; cat /proc/sys/kernel/modprobe >$work/modprobe; echo /run/current-system/sw/bin/false >/proc/sys/kernel/modprobe"
+mesh agent "V8S_VM_EXPECT_NOT_READY=WireGuard" | grep -o 'not-ready=.*'
+on agent "cat $work/modprobe >/proc/sys/kernel/modprobe; rm $work/modprobe; modprobe wireguard"
+
+printf '\nnetwork-check ok\n'

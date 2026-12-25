@@ -2,8 +2,8 @@
 #
 #   sh proxy-check.sh <path of the proxy-check example binary>
 #
-# (`cargo build -p v8s-proxy --example proxy-check`; in the dev VMs, feed the script to
-# `vm ssh <node> sh -s <binary>`.) Builds a node, two pods and an external client out of
+# (`cargo build -p v8s-proxy --example proxy-check`; `nix/tests/network-check` runs it in
+# the dev VMs.) Builds a node, two pods and an external client out of
 # network namespaces, runs the proxy in the node and sends traffic through cluster IPs
 # and node ports. Touches nothing outside its own namespaces.
 set -eu

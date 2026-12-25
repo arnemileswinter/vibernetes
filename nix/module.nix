@@ -66,8 +66,25 @@ in
       default = false;
       description = ''
         Open what a node needs in the NixOS firewall: the WireGuard port, the
-        kubelet API, on a server the Kubernetes API, and traffic from and to
-        pods. NodePorts are not opened.
+        kubelet API, on a server the Kubernetes API, traffic from and to pods,
+        and the node ports.
+      '';
+    };
+
+    nodePortRange = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          from = lib.mkOption { type = lib.types.port; };
+          to = lib.mkOption { type = lib.types.port; };
+        };
+      };
+      default = {
+        from = 30000;
+        to = 32767;
+      };
+      description = ''
+        The ports the API server gives to NodePort services and to their
+        health checks. Opened with openFirewall.
       '';
     };
 
@@ -103,6 +120,11 @@ in
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedUDPPorts = [ cfg.wireguardPort ];
       allowedTCPPorts = [ 10250 ] ++ lib.optional (cfg.role == "server") 6443;
+      # A node port with endpoints is forwarded and never meets the input rules;
+      # these admit the health check ports, which the agent itself listens on, and
+      # let a node port without endpoints be refused instead of dropped.
+      allowedTCPPortRanges = [ cfg.nodePortRange ];
+      allowedUDPPortRanges = [ cfg.nodePortRange ];
       # Pods reach the node (DNS, the API, host ports) through their veth, and
       # pods of other nodes through the mesh interface.
       trustedInterfaces = podInterfaces;

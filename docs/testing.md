@@ -74,16 +74,33 @@ What the rig expects of the binary:
 directory, runs a pod through CRI on each machine and checks that crun started
 it and that the pod reaches the internet.
 
-## Pod network
+## Network
 
-`nix/tests/pod-network <test binary of v8s-node>` proves the agent's pod
-network on the kernels of the running VM pair, without `vibernetes` itself: it
-runs the ignored test `network::vm::node` as root on both machines and sends
-traffic between pods that containerd creates through `crictl`. It covers the
-CNI configuration, the WireGuard mesh (nothing but WireGuard on the underlay),
-masquerading and host ports. The binary is the one
-`cargo test -p v8s-node --no-run` builds. It removes what it built when it
-ends.
+`nix/tests/vm network-check` proves the agent's network on the kernels of the
+running VM pair, without `vibernetes` itself. It needs the test binary of
+`v8s-node` and the `proxy-check` example of `v8s-proxy`
+(`cargo test -p v8s-node --no-run`, `cargo build -p v8s-proxy --example
+proxy-check`), finds both in the cargo target directory and copies them in;
+`nix/tests/network-check <test binary> <example>` takes other paths. It removes
+what it built when it ends.
+
+It runs the ignored test `network::vm::node` as root on both machines and the
+service proxy beside it, and sends traffic between pods that containerd creates
+through `crictl`:
+
+- the service proxy alone in network namespaces (`nix/tests/proxy-check.sh`):
+  cluster IPs, node ports, traffic policy, affinity, UDP flows of endpoints
+  that left;
+- the CNI configuration, the WireGuard mesh (nothing but WireGuard on the
+  underlay), a changed mesh secret, masquerading, host ports over TCP, UDP and
+  SCTP, a kernel without WireGuard;
+- NetworkPolicy as reachability matrices between four pods in two namespaces
+  on two nodes: default deny, pod and namespace selectors, UDP, a named port,
+  `ipBlock` with an exception, egress, and no packet let through while the
+  agent restarts;
+- both tables together: cluster IP and node port to a pod on the other node,
+  hairpin, affinity kept across a proxy restart, a policy on a pod behind a
+  service, a host port and a node port with the same number.
 
 ## Memory
 

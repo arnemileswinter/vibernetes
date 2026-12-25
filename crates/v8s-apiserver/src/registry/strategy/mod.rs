@@ -336,6 +336,11 @@ pub trait Strategy: Send + Sync + 'static {
         self.validate(ctx, object)
     }
 
+    /// What to tell the writer of a valid object. `old` is `None` for a create.
+    fn warnings(&self, _ctx: &Context<'_>, _object: &Value, _old: Option<&Value>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A check that fails the write with its own status instead of a validation error,
     /// run after validation. `old` is `None` for a create.
     fn admit(

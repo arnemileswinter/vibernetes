@@ -430,6 +430,7 @@ impl Registry {
             };
             return Err(Status::invalid(&info.group_kind(), name, &errors));
         }
+        warnings.append(&mut strategy.warnings(&ctx, &object, None));
         strategy.admit(&ctx, &object, None)?;
         strategy.canonicalize(&mut object);
         if !managed {
@@ -878,6 +879,7 @@ impl Registry {
                 return Err(Status::invalid(&info.group_kind(), name, &errors));
             }
             if !amend {
+                warnings.append(&mut strategy.warnings(&ctx, &object, Some(&old)));
                 strategy.admit(&ctx, &object, Some(&old))?;
                 strategy.canonicalize(&mut object);
             }

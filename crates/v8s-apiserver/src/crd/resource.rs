@@ -18,6 +18,7 @@ use super::cel_schema::Place;
 use super::jsonpath::{JsonPath, print};
 use super::rules::Rules;
 use super::types::{Column, Definition, Scale, Version};
+use super::warnings;
 use crate::registry::strategy::{Context, CustomColumn, Strategy};
 use crate::registry::{Conversion, ConvertFuture, Target};
 
@@ -682,6 +683,13 @@ impl Strategy for CustomResource {
         errors.append(self.validate_scale(object, false));
         self.check_rules(&mut errors, object, None);
         errors
+    }
+
+    fn warnings(&self, ctx: &Context<'_>, object: &Value, old: Option<&Value>) -> Vec<String> {
+        match ctx.subresource {
+            None => warnings::of_instance(object, old),
+            Some(_) => Vec::new(),
+        }
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {

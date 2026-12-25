@@ -7,7 +7,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 
 use super::rules::CelRules;
 use super::types::{CLEANUP_FINALIZER, Definition};
-use super::{conditions, validation};
+use super::{conditions, validation, warnings};
 use crate::registry::strategy::{Context, Strategy};
 
 pub struct CustomResourceDefinition;
@@ -122,6 +122,13 @@ impl Strategy for CustomResourceDefinition {
             validation::validate_status_update(&crd)
         } else {
             validation::validate_update(&crd, object, &old, Some(&CelRules))
+        }
+    }
+
+    fn warnings(&self, ctx: &Context<'_>, object: &Value, old: Option<&Value>) -> Vec<String> {
+        match ctx.subresource {
+            None => warnings::of_definition(object, old),
+            Some(_) => Vec::new(),
         }
     }
 

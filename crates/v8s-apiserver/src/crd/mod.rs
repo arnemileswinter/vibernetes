@@ -16,6 +16,7 @@ mod structural;
 mod tests;
 mod types;
 mod validation;
+mod warnings;
 pub mod webhook;
 
 use std::collections::HashMap;

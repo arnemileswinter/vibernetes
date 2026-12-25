@@ -139,8 +139,7 @@ struct ListOptions {
 impl ListOptions {
     fn read(query: &str) -> Self {
         let first = |key| query::values(query, key).next();
-        let watch = first("watch")
-            .is_some_and(|value| !matches!(&*value.to_ascii_lowercase(), "false" | "0"));
+        let watch = query::flag(query, "watch").unwrap_or(false);
 
         // The name is only taken from options that decode as a whole.
         let integers_ok = ["timeoutSeconds", "limit"]

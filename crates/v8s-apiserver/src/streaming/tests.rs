@@ -41,6 +41,8 @@ const POD_IP: &str = "10.42.0.7";
 struct Fake {
     objects: HashMap<(&'static str, String, String), Value>,
     slices: Vec<Value>,
+    /// What admission makes of the options; without it they stay as they are.
+    admission: Option<fn(Value) -> Result<Value, Status>>,
 }
 
 impl Fake {
@@ -90,7 +92,11 @@ impl Objects for Fake {
         _: &'a str,
         options: Value,
     ) -> BoxFuture<'a, Result<Value, Status>> {
-        Box::pin(async { Ok(options) })
+        let admitted = match self.admission {
+            Some(admission) => admission(options),
+            None => Ok(options),
+        };
+        Box::pin(std::future::ready(admitted))
     }
 }
 
@@ -977,34 +983,47 @@ fn requests_the_module_answers() {
     }
 }
 
+/// The options a GET of `path` with `query` asks for.
+fn asked(path: &str, query: &str) -> Result<Value, Status> {
+    let info = RequestInfo::resolve(&Method::GET, path, Some(query)).unwrap();
+    connect_options(&info, query).map(|(kind, mut options)| {
+        assert_eq!(options["kind"], kind);
+        assert_eq!(options["apiVersion"], "v1");
+        let fields = options.as_object_mut().unwrap();
+        fields.remove("kind");
+        fields.remove("apiVersion");
+        options
+    })
+}
+
 #[test]
 fn paths_of_proxy_requests() {
     let p = "/api/v1/namespaces/default/pods/web/proxy";
     let table = [
-        (String::from(p), 7, p, ""),
-        (format!("{p}/"), 7, p, "/"),
-        (format!("{p}/a/b"), 7, p, "/a/b"),
-        (format!("{p}/a/b/"), 7, p, "/a/b/"),
-        (format!("{p}/a%20b/c%2Fd"), 7, p, "/a%20b/c%2Fd"),
-        (format!("{p}//a/./b"), 7, p, "/a/b"),
-        (format!("{p}/a/../../../etc/passwd"), 7, p, "/etc/passwd"),
-        (format!("{p}/%2e%2e/%2E%2e/x"), 7, p, "/x"),
-        (format!("{p}/.%2e/x/"), 7, p, "/x/"),
-        (format!("{p}/../"), 7, p, "/"),
-        (
-            String::from("/api/v1/nodes/n1/proxy/stats/summary"),
-            5,
-            "/api/v1/nodes/n1/proxy",
-            "/stats/summary",
-        ),
+        ("", None, ""),
+        ("/", Some("/"), "/"),
+        ("/a/b", Some("/a/b"), "/a/b"),
+        ("/a/b/", Some("/a/b/"), "/a/b/"),
+        ("/a%20b/c%2Fd", Some("/a b/c/d"), "/a%20b/c/d"),
+        ("/a%3Fb%25", Some("/a?b%"), "/a%3Fb%25"),
+        ("//a/./b", Some("/a/b"), "/a/b"),
+        ("/a/../../../etc/passwd", Some("/etc/passwd"), "/etc/passwd"),
+        ("/%2e%2e/%2E%2e/x", Some("/x"), "/x"),
+        ("/a%2F..%2Fx", Some("/x"), "/x"),
+        ("/.%2e/x/", Some("/x/"), "/x/"),
+        ("/../", Some("/"), "/"),
     ];
-    for (path, segments, prefix, backend) in table {
-        assert_eq!(
-            proxy_path(&path, segments),
-            (prefix, backend.to_owned()),
-            "{path}"
-        );
+    for (below, shown, sent) in table {
+        let path = format!("{p}{below}");
+        let options = asked(&path, "path=/other").unwrap();
+        let expected = shown.map_or_else(|| json!({}), |shown| json!({"path": shown}));
+        assert_eq!(options, expected, "{below}");
+        assert_eq!(escaped(text(&options, "path")), sent, "{below}");
+        assert_eq!(proxy_prefix(&path, 7), p, "{below}");
     }
+    let node = "/api/v1/nodes/n1/proxy/stats/summary";
+    assert_eq!(asked(node, "").unwrap(), json!({"path": "/stats/summary"}));
+    assert_eq!(proxy_prefix(node, 5), "/api/v1/nodes/n1/proxy");
 }
 
 #[test]
@@ -1072,21 +1091,47 @@ fn log_requests() {
 
 #[test]
 fn session_requests() {
-    assert_eq!(
-        stream_query(
+    let table = [
+        (
+            "exec",
             "container=app&command=sh&command=-c&command=echo+a%26b%3Dc&stdin=true&stdout=1&stderr=false&tty=true",
-            true
+            json!({
+                "container": "app",
+                "command": ["sh", "-c", "echo a&b=c"],
+                "stdin": true,
+                "stdout": true,
+                "tty": true,
+            }),
+            "input=1&output=1&tty=1&command=sh&command=-c&command=echo+a%26b%3Dc",
         ),
-        "input=1&output=1&tty=1&command=sh&command=-c&command=echo+a%26b%3Dc"
-    );
-    assert_eq!(
-        stream_query("stdout=true&stderr=true&command=ls", false),
-        "output=1&error=1"
-    );
-    assert_eq!(stream_query("", true), "");
-    assert_eq!(port_query("ports=80&ports=8443").unwrap(), "port=80%2C8443");
-    assert_eq!(port_query("").unwrap(), "");
-    assert_eq!(port_query("ports=http").unwrap_err().code, 400);
+        (
+            "attach",
+            "stdout=yes&stderr=TRUE&stdin=0&tty=False&command=ls",
+            json!({"stdout": true, "stderr": true}),
+            "output=1&error=1",
+        ),
+        ("attach", "container=&tty", json!({"tty": true}), "tty=1"),
+        ("exec", "", json!({"command": []}), ""),
+        (
+            "portforward",
+            "ports=80&ports=8443,81&tty=1",
+            json!({"ports": [80, 8443, 81]}),
+            "port=80%2C8443%2C81",
+        ),
+        ("portforward", "", json!({}), ""),
+    ];
+    for (subresource, query, expected, sent) in table {
+        let options = asked(&format!("{PODS}/web/{subresource}"), query).unwrap();
+        assert_eq!(options, expected, "{subresource}?{query}");
+        assert_eq!(session_query(&options), sent, "{subresource}?{query}");
+    }
+    for ports in ["http", "", "80,", "+80", "-1", "65536"] {
+        let refused = asked(
+            &format!("{PODS}/web/portforward"),
+            &format!("ports={ports}"),
+        );
+        assert_eq!(refused.unwrap_err().code, 400, "{ports}");
+    }
 }
 
 // ---- end to end ----
@@ -1347,6 +1392,107 @@ async fn a_session_needs_create_whatever_the_method() {
 }
 
 #[tokio::test]
+async fn admission_judges_the_session_that_is_opened() {
+    fn no_shell(options: Value) -> Result<Value, Status> {
+        if options["stdin"] == true || options["tty"] == true {
+            let resource = GroupResource::new("", "pods");
+            return Err(Status::forbidden(&resource, "web", "no shell"));
+        }
+        Ok(options)
+    }
+    let (pki, _dir) = pki();
+    let kubelet = Backend::kubelet(&pki, |_| SWITCH.to_vec()).await;
+    let mut objects = cluster(kubelet.port, 80);
+    objects.admission = Some(no_shell);
+    let rig = rig(&pki, objects, &["get", "create"]).await;
+    for subresource in ["exec?command=sh&", "attach?"] {
+        for flag in [
+            "stdin=yes",
+            "tty=TRUE",
+            "tty",
+            "tty=",
+            "tty=on",
+            "stdin=1&stdin=0",
+            "%74ty=1",
+        ] {
+            let target = format!("{PODS}/web/{subresource}{flag}");
+            let (_, status, _) = upgrade(&rig, "POST", &target).await;
+            assert_eq!(status, "HTTP/1.1 403 Forbidden", "{target}");
+        }
+    }
+    assert!(kubelet.seen.lock().unwrap().is_empty());
+    let target = format!("{PODS}/web/exec?command=ls&stdout=on&tty=False&stdin=0&tty=1");
+    let (_, status, _) = upgrade(&rig, "POST", &target).await;
+    assert_eq!(status, "HTTP/1.1 101 Switching Protocols");
+    assert_eq!(
+        kubelet.last().line,
+        "POST /exec/default/web/app?output=1&command=ls HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn connections_are_made_as_admission_settled_them() {
+    fn settle(mut options: Value) -> Result<Value, Status> {
+        let settled = match options["kind"].as_str().unwrap() {
+            "PodExecOptions" => json!({
+                "container": "sidecar", "stdout": true, "command": ["ls", "-l /"],
+            }),
+            "PodPortForwardOptions" => json!({"ports": [81]}),
+            _ => json!({"path": "/a b/../c?d"}),
+        };
+        options.as_object_mut().unwrap().clear();
+        options
+            .as_object_mut()
+            .unwrap()
+            .extend(settled.as_object().unwrap().clone());
+        Ok(options)
+    }
+    let (pki, _dir) = pki();
+    let kubelet = Backend::kubelet(&pki, |_| SWITCH.to_vec()).await;
+    let backend = Backend::plain(|_| ok("text/plain", "ok")).await;
+    let mut objects = cluster(kubelet.port, backend.port);
+    objects.admission = Some(settle);
+    let rig = rig(&pki, objects, &["get", "create"]).await;
+    for (target, line) in [
+        (
+            "pair/exec?container=app&command=sh&stdin=true&tty=1",
+            "POST /exec/default/pair/sidecar?output=1&command=ls&command=-l+%2F HTTP/1.1",
+        ),
+        (
+            "pair/portforward?ports=22",
+            "POST /portForward/default/pair?port=81 HTTP/1.1",
+        ),
+    ] {
+        let (_, status, _) = upgrade(&rig, "POST", &format!("{PODS}/{target}")).await;
+        assert_eq!(status, "HTTP/1.1 101 Switching Protocols", "{target}");
+        assert_eq!(kubelet.last().line, line);
+    }
+    let reply = get(&rig, &format!("{PODS}/web/proxy/admin?x=1")).await;
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(backend.last().line, "GET /c%3Fd?x=1 HTTP/1.1");
+}
+
+#[tokio::test]
+async fn a_session_through_a_node_needs_create_however_it_is_spelled() {
+    let (pki, _dir) = pki();
+    let kubelet = Backend::kubelet(&pki, |_| SWITCH.to_vec()).await;
+    let rig = rig(&pki, cluster(kubelet.port, 80), &["get"]).await;
+    for path in [
+        "exec/default/web/app",
+        "/exec/default/web/app",
+        "pods/../exec/default/web/app",
+        "./exec/default/web/app",
+        "%2e%2e/%65xec/default/web/app",
+        "x%2F..%2Fexec/default/web/app",
+    ] {
+        let target = format!("/api/v1/nodes/n1/proxy/{path}?command=id");
+        let (_, status, _) = upgrade(&rig, "GET", &target).await;
+        assert_eq!(status, "HTTP/1.1 403 Forbidden", "{path}");
+    }
+    assert!(kubelet.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn the_pod_proxy_passes_requests_and_rewrites_links() {
     let backend = Backend::plain(|seen| {
         let path = seen.line.split(' ').nth(1).unwrap();
@@ -1586,13 +1732,4 @@ async fn a_websocket_stream_without_a_source_opens_and_closes() {
     client.read_to_end(&mut received).await.unwrap();
     assert_eq!(received, [0x82, 0, 0x88, 2, 3, 232]);
     serving.await.unwrap();
-}
-
-#[test]
-fn a_session_runs_what_admission_settled_on() {
-    let options = json!({"container": "side", "stdout": true, "command": ["ls", "-l /"]});
-    assert_eq!(
-        super::admitted_query("container=main&command=sh&stdin=true&timeout=5", &options),
-        "timeout=5&container=side&stdout=true&command=ls&command=-l+%2F"
-    );
 }

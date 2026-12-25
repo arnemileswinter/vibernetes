@@ -39,7 +39,7 @@ use v8s_crypto::tls::{
     renewable_client_config,
 };
 
-use self::location::{Backend, Objects};
+use self::location::Objects;
 use self::proxy::{Forward, Transport};
 use crate::audit::Audited;
 use crate::authn::UserInfo;
@@ -199,8 +199,18 @@ struct Caller<'a> {
     remote: IpAddr,
 }
 
-/// The options object admission sees for a connect request, and its kind.
-fn connect_options(info: &RequestInfo, query: &str) -> (&'static str, Value) {
+/// The options of a session that are flags, and what the kubelet calls them.
+const STREAMS: [(&str, &str); 4] = [
+    ("stdin", "input"),
+    ("stdout", "output"),
+    ("stderr", "error"),
+    ("tty", "tty"),
+];
+
+/// What a connect request asks for, as the options object admission sees, and its kind.
+/// The connection is made from the object admission answers with and from no other word
+/// of the request but the query a proxy passes on.
+fn connect_options(info: &RequestInfo, query: &str) -> Result<(&'static str, Value), Status> {
     let kind = match (info.resource.as_str(), info.subresource.as_str()) {
         ("pods", "exec") => "PodExecOptions",
         ("pods", "attach") => "PodAttachOptions",
@@ -210,44 +220,113 @@ fn connect_options(info: &RequestInfo, query: &str) -> (&'static str, Value) {
         _ => "NodeProxyOptions",
     };
     let mut options = json!({"apiVersion": "v1", "kind": kind});
-    if matches!(kind, "PodExecOptions" | "PodAttachOptions") {
-        if let Some(container) = query::values(query, "container").next() {
-            options["container"] = container.into();
+    match kind {
+        "PodExecOptions" | "PodAttachOptions" => {
+            let container = query::values(query, "container").next();
+            if let Some(container) = container.filter(|container| !container.is_empty()) {
+                options["container"] = container.into();
+            }
+            for (stream, _) in STREAMS {
+                if query::flag(query, stream) == Some(true) {
+                    options[stream] = true.into();
+                }
+            }
+            if kind == "PodExecOptions" {
+                options["command"] = query::values(query, "command").collect();
+            }
         }
-        for stream in ["stdin", "stdout", "stderr", "tty"] {
-            if query::values(query, stream).any(|value| value == "true" || value == "1") {
-                options[stream] = true.into();
+        "PodPortForwardOptions" => {
+            let ports = ports(query)?;
+            if !ports.is_empty() {
+                options["ports"] = ports.into();
+            }
+        }
+        _ => {
+            let path = proxied_path(info);
+            if !path.is_empty() {
+                options["path"] = path.into();
             }
         }
     }
-    if kind == "PodExecOptions" {
-        options["command"] = query::values(query, "command").collect();
-    }
-    (kind, options)
+    Ok((kind, options))
 }
 
-/// The client's query with the session options of `options` in place of its own.
-fn admitted_query(query: &str, options: &Value) -> String {
-    const SETTLED: [&str; 6] = ["container", "stdin", "stdout", "stderr", "tty", "command"];
-    let mut admitted = String::new();
-    for (key, value) in query::pairs(query) {
-        if !SETTLED.contains(&&*key) {
-            add(&mut admitted, &key, &value);
+/// The ports of a port forward request: each value of `ports` may hold several.
+fn ports(query: &str) -> Result<Vec<u16>, Status> {
+    let mut ports = Vec::new();
+    for value in query::values(query, "ports") {
+        for port in value.split(',') {
+            let refused = |reason: &str| {
+                Status::bad_request(format!(
+                    "cannot convert to []int32: strconv.ParseUint: parsing {port:?}: {reason}"
+                ))
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(refused("invalid syntax"));
+            }
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| refused("value out of range"))?;
+            ports.push(port);
         }
     }
-    if let Some(container) = options.get("container").and_then(Value::as_str) {
-        add(&mut admitted, "container", container);
+    Ok(ports)
+}
+
+/// What a proxy request asks of its backend, decoded and without `.` and `..` segments,
+/// so that what is judged is what the backend gets. Empty for the bare proxy.
+fn proxied_path(info: &RequestInfo) -> String {
+    let below = info.parts.get(3..).unwrap_or_default().join("/");
+    if below.is_empty() && !info.path.ends_with('/') {
+        return below;
     }
-    for stream in ["stdin", "stdout", "stderr", "tty"] {
-        if options.get(stream).and_then(Value::as_bool) == Some(true) {
-            add(&mut admitted, stream, "true");
+    clean_path(&below, info.path.ends_with('/'))
+}
+
+fn clean_path(path: &str, is_directory: bool) -> String {
+    let mut path = rewrite::clean(path);
+    if is_directory && !path.ends_with('/') {
+        path.push('/');
+    }
+    path
+}
+
+/// Escapes a path as Go's `net/url` does.
+fn escaped(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&byte) {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
         }
     }
-    let command = options.get("command").and_then(Value::as_array);
-    for argument in command.into_iter().flatten().filter_map(Value::as_str) {
-        add(&mut admitted, "command", argument);
+    escaped
+}
+
+/// The kubelet's query for the session `options` describe.
+fn session_query(options: &Value) -> String {
+    let mut kubelet = String::new();
+    for (option, parameter) in STREAMS {
+        if options.get(option).and_then(Value::as_bool) == Some(true) {
+            add(&mut kubelet, parameter, "1");
+        }
     }
-    admitted
+    let list = |key: &str| {
+        options
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    for argument in list("command").filter_map(Value::as_str) {
+        add(&mut kubelet, "command", argument);
+    }
+    let ports: Vec<String> = list("ports").map(Value::to_string).collect();
+    if !ports.is_empty() {
+        add(&mut kubelet, "port", &ports.join(","));
+    }
+    kubelet
 }
 
 pub struct Streaming {
@@ -263,12 +342,6 @@ struct LogOptions {
     container: String,
     /// The query for the kubelet.
     query: String,
-}
-
-fn flag(query: &str, key: &str) -> bool {
-    query::values(query, key)
-        .next()
-        .is_some_and(|value| !matches!(&*value.to_ascii_lowercase(), "false" | "0"))
 }
 
 fn integer(query: &str, key: &str) -> Result<Option<i64>, Status> {
@@ -353,7 +426,7 @@ fn log_options(query: &str, pod: &str) -> Result<LogOptions, Status> {
 
     let mut kubelet = String::new();
     for key in ["follow", "previous", "timestamps"] {
-        if flag(query, key) {
+        if query::flag(query, key) == Some(true) {
             add(&mut kubelet, key, "true");
         }
     }
@@ -378,76 +451,11 @@ fn log_options(query: &str, pod: &str) -> Result<LogOptions, Status> {
     })
 }
 
-/// The kubelet's query for an exec or attach request.
-fn stream_query(query: &str, with_command: bool) -> String {
-    let mut kubelet = String::new();
-    let streams = [
-        ("stdin", "input"),
-        ("stdout", "output"),
-        ("stderr", "error"),
-        ("tty", "tty"),
-    ];
-    for (option, parameter) in streams {
-        if flag(query, option) {
-            add(&mut kubelet, parameter, "1");
-        }
-    }
-    if with_command {
-        for argument in query::values(query, "command") {
-            add(&mut kubelet, "command", &argument);
-        }
-    }
-    kubelet
-}
-
-/// The kubelet's query for a port forward request.
-fn port_query(query: &str) -> Result<String, Status> {
-    let mut ports = Vec::new();
-    for port in query::values(query, "ports") {
-        let port: i32 = port.parse().map_err(|_| {
-            Status::bad_request(format!(
-                "strconv.ParseInt: parsing {port:?}: invalid syntax"
-            ))
-        })?;
-        ports.push(port.to_string());
-    }
-    let mut kubelet = String::new();
-    if !ports.is_empty() {
-        add(&mut kubelet, "port", &ports.join(","));
-    }
-    Ok(kubelet)
-}
-
-/// Splits the path of a proxy request after its first `segments` segments: what
-/// addresses the proxy, and what is the backend's. The backend's part comes back
-/// without `.` and `..` segments, however they are spelled, so that it cannot leave
-/// the root it is appended to.
-fn proxy_path(path: &str, segments: usize) -> (&str, String) {
-    let end = path
-        .match_indices('/')
-        .nth(segments)
-        .map_or(path.len(), |(at, _)| at);
-    let (prefix, rest) = path.split_at(end);
-    let mut kept: Vec<&str> = Vec::new();
-    for segment in rest.split('/') {
-        let plain = segment.to_ascii_lowercase().replace("%2e", ".");
-        match plain.as_str() {
-            "" | "." => {}
-            ".." => {
-                kept.pop();
-            }
-            _ => kept.push(segment),
-        }
-    }
-    let mut backend = String::with_capacity(rest.len());
-    for segment in &kept {
-        backend.push('/');
-        backend.push_str(segment);
-    }
-    if rest.ends_with('/') && (kept.is_empty() || rest.len() > 1) {
-        backend.push('/');
-    }
-    (prefix, backend)
+/// The path of a proxy request up to its first `segments` segments: what addresses the
+/// proxy, as the client spelled it.
+fn proxy_prefix(path: &str, segments: usize) -> &str {
+    let end = path.match_indices('/').nth(segments);
+    &path[..end.map_or(path.len(), |(at, _)| at)]
 }
 
 fn method_not_supported(info: &RequestInfo) -> Status {
@@ -535,113 +543,94 @@ impl Streaming {
             remote,
         } = *caller;
         let query = parts.uri.query().unwrap_or_default();
-        let mut forward = match (info.resource.as_str(), info.subresource.as_str()) {
-            ("pods", "log") => {
-                if parts.method != Method::GET {
-                    return Err(method_not_supported(info));
-                }
-                return self.log(parts, info, query, hold).await;
+        if info.resource == "pods" && info.subresource == "log" {
+            if parts.method != Method::GET {
+                return Err(method_not_supported(info));
             }
-            ("pods", "proxy") => self.proxy(parts, 7, |objects| {
-                location::pod_proxy(objects, &info.namespace, &info.name)
-            })?,
-            ("services", "proxy") => self.proxy(parts, 7, |objects| {
-                let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
-                location::service_proxy(objects, &info.namespace, &info.name, rotation)
-            })?,
-            ("nodes", "proxy") => {
-                // Through the node's API a session into a container opens with a GET
-                // too; it is a `create` here as it is on the pod.
-                if kubelet_session(&info.parts) {
-                    let attributes = Attributes {
-                        verb: "create",
-                        ..Attributes::new(user, info)
-                    };
-                    let authorization = settled(|| authorizer.authorize(&attributes)).await?;
-                    if !authorization.is_allowed() {
-                        return Err(Status::forbidden(
-                            &GroupResource::new("", "nodes"),
-                            &info.name,
-                            forbidden_message(&attributes, &authorization.explanation()),
-                        ));
-                    }
-                }
-                let backend = location::node_proxy(&*self.objects, &info.name).await?;
-                self.proxy(parts, 5, |_| Ok(backend))?
+            return self.log(parts, info, query, hold).await;
+        }
+        let is_proxy = info.subresource == "proxy";
+        if !is_proxy && !matches!(parts.method, Method::GET | Method::POST) {
+            return Err(method_not_supported(info));
+        }
+        let (kind, options) = connect_options(info, query)?;
+        // Opening a session changes what runs in a pod, whatever the method that asks for
+        // it: a WebSocket client can only send GET. Through the node's API it is the same.
+        let path = text(&options, "path");
+        if !is_proxy || (info.resource == "nodes" && kubelet_session(path)) {
+            let attributes = Attributes {
+                verb: "create",
+                ..Attributes::new(user, info)
+            };
+            let authorization = settled(|| authorizer.authorize(&attributes)).await?;
+            if !authorization.is_allowed() {
+                return Err(Status::forbidden(
+                    &GroupResource::new("", info.resource.as_str()),
+                    &info.name,
+                    forbidden_message(&attributes, &authorization.explanation()),
+                ));
             }
-            _ => {
-                if !matches!(parts.method, Method::GET | Method::POST) {
-                    return Err(method_not_supported(info));
-                }
-                // Opening a session changes what runs in a pod, whatever the method
-                // that asks for it: a WebSocket client can only send GET.
-                let attributes = Attributes {
-                    verb: "create",
-                    ..Attributes::new(user, info)
-                };
-                let authorization = settled(|| authorizer.authorize(&attributes)).await?;
-                if !authorization.is_allowed() {
-                    return Err(Status::forbidden(
-                        &GroupResource::new("", "pods"),
-                        &info.name,
-                        forbidden_message(&attributes, &authorization.explanation()),
-                    ));
-                }
-                self.session(info, query)?
-            }
-        };
-        let (kind, options) = connect_options(info, query);
+        }
         let admitted = self
             .objects
-            .admit_connect(user, info, kind, options.clone())
+            .admit_connect(user, info, kind, options)
             .await?;
-        // Admission may change what a session runs or attaches to: the session is the
-        // one it settled on.
-        if admitted != options && matches!(kind, "PodExecOptions" | "PodAttachOptions") {
-            forward = self.session(info, &admitted_query(query, &admitted))?;
-        }
+        let forward = if is_proxy {
+            self.proxy(parts, info, &admitted).await?
+        } else {
+            self.session(info, &admitted)?
+        };
         self.transport
             .forward(forward, parts, body, remote, hold)
             .await
     }
 
-    fn proxy<'a>(
+    async fn proxy<'a>(
         &self,
         parts: &'a Parts,
-        segments: usize,
-        backend: impl FnOnce(&dyn Objects) -> Result<Backend, Status>,
+        info: &RequestInfo,
+        options: &Value,
     ) -> Result<Forward<'a>, Status> {
-        let (prefix, path) = proxy_path(parts.uri.path(), segments);
+        let (namespace, name) = (&info.namespace, &info.name);
+        let (backend, segments) = match info.resource.as_str() {
+            "pods" => (location::pod_proxy(&*self.objects, namespace, name)?, 7),
+            "services" => {
+                let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
+                let objects = &*self.objects;
+                let backend = location::service_proxy(objects, namespace, name, rotation)?;
+                (backend, 7)
+            }
+            _ => (location::node_proxy(&*self.objects, name).await?, 5),
+        };
+        // Admission may have written another path, which stays below the root as well.
+        let path = text(options, "path");
+        let path = if path.is_empty() {
+            String::new()
+        } else {
+            escaped(&clean_path(path, path.ends_with('/')))
+        };
         Ok(Forward {
-            backend: backend(&*self.objects)?,
+            backend,
             path,
             query: parts.uri.query().map(Into::into),
-            rewrite: Some(prefix),
+            rewrite: Some(proxy_prefix(parts.uri.path(), segments)),
             upgrade_required: false,
             response_timeout: PROXY_TIMEOUT,
         })
     }
 
     /// Where an exec, attach or port forward request continues at the kubelet.
-    fn session(&self, info: &RequestInfo, query: &str) -> Result<Forward<'static>, Status> {
+    fn session(&self, info: &RequestInfo, options: &Value) -> Result<Forward<'static>, Status> {
         let pod = self
             .objects
             .get("pods", Some(&info.namespace), &info.name)?;
         let (namespace, name) = (&info.namespace, &info.name);
-        let (path, kubelet_query) = if info.subresource == "portforward" {
-            (
-                format!("/portForward/{namespace}/{name}"),
-                port_query(query)?,
-            )
+        let path = if info.subresource == "portforward" {
+            format!("/portForward/{namespace}/{name}")
         } else {
-            let requested = query::values(query, "container").next().unwrap_or_default();
-            let container = location::container(&pod, &requested)?;
-            let exec = info.subresource == "exec";
-            let action = if exec { "exec" } else { "attach" };
-            (
-                format!("/{action}/{namespace}/{name}/{container}"),
-                stream_query(query, exec),
-            )
+            let container = location::container(&pod, text(options, "container"))?;
+            let action = &info.subresource;
+            format!("/{action}/{namespace}/{name}/{container}")
         };
         let backend = location::kubelet_of(&*self.objects, &pod)?.ok_or_else(|| {
             Status::bad_request(format!("pod {name} does not have a host assigned"))
@@ -649,7 +638,7 @@ impl Streaming {
         Ok(Forward {
             backend,
             path,
-            query: Some(kubelet_query.into()),
+            query: Some(session_query(options).into()),
             rewrite: None,
             upgrade_required: true,
             response_timeout: SESSION_TIMEOUT,
@@ -727,10 +716,14 @@ impl Streaming {
     }
 }
 
-/// Whether the path behind a node's `proxy` subresource (`[nodes, name, proxy, ...]`)
-/// starts a command in a container or opens streams into one.
-fn kubelet_session(parts: &[String]) -> bool {
-    let first = parts.iter().skip(3).find(|segment| !segment.is_empty());
+fn text<'a>(options: &'a Value, key: &str) -> &'a str {
+    options.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether the path behind a node's `proxy` subresource starts a command in a container
+/// or opens streams into one.
+fn kubelet_session(path: &str) -> bool {
+    let first = path.split('/').find(|segment| !segment.is_empty());
     first.is_some_and(|segment| {
         ["exec", "attach", "portforward", "run", "cri"]
             .iter()
@@ -744,25 +737,16 @@ mod kubelet_session_tests {
 
     #[test]
     fn sessions_behind_the_node_proxy_are_recognised() {
-        let parts = |path: &str| -> Vec<String> {
-            let rest = path.split('/').map(str::to_owned);
-            ["nodes", "n", "proxy"]
-                .map(str::to_owned)
-                .into_iter()
-                .chain(rest)
-                .collect()
-        };
         for path in [
-            "exec/ns/pod/c",
-            "attach/ns/pod/c",
-            "portForward/ns/pod",
-            "run/ns/pod/c",
+            "/exec/ns/pod/c",
+            "/attach/ns/pod/c",
+            "/portForward/ns/pod",
+            "/run/ns/pod/c",
         ] {
-            assert!(kubelet_session(&parts(path)), "{path}");
+            assert!(kubelet_session(path), "{path}");
         }
-        assert!(kubelet_session(&parts("/exec/ns/pod/c")));
-        for path in ["pods", "metrics", "logs/exec", "stats/summary", ""] {
-            assert!(!kubelet_session(&parts(path)), "{path}");
+        for path in ["/pods", "/metrics", "/logs/exec", "/stats/summary", "/", ""] {
+            assert!(!kubelet_session(path), "{path}");
         }
     }
 }

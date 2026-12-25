@@ -34,10 +34,8 @@ impl<'a> Query<'a> {
             .filter(|v| !v.is_empty())
     }
 
-    /// A flag as upstream converts it: present means true unless it says otherwise.
     pub fn flag(self, key: &'a str) -> Option<bool> {
-        self.first(key)
-            .map(|value| !matches!(&*value.to_ascii_lowercase(), "false" | "0"))
+        query::flag(self.0, key)
     }
 
     fn integer(self, key: &'a str) -> Result<Option<i64>, Status> {

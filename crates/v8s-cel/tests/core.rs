@@ -446,3 +446,46 @@ fn an_unknown_time_zone_is_an_error() {
         Err("unknown time zone Mars/Olympus".to_owned())
     );
 }
+
+#[test]
+fn the_worst_case_cost_follows_the_declared_bounds() {
+    let schema = |tags: serde_json::Value| {
+        v8s_api::schema::OwnedSchema::from_openapi(&json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "maxLength": 10},
+                "tags": tags,
+            },
+        }))
+        .expect("schema")
+    };
+    let bounded = schema(json!({
+        "type": "array",
+        "maxItems": 5,
+        "items": {"type": "string", "maxLength": 4},
+    }));
+    let cost = |owned: &v8s_api::schema::OwnedSchema, source: &str| {
+        Env::new()
+            .variable("self", Type::Schema(owned.root()))
+            .compile(source)
+            .expect("compiles")
+            .max_cost()
+    };
+    // Two steps to the field, and three characters compared.
+    assert_eq!(cost(&bounded, "self.name == 'abc'"), 3);
+    assert_eq!(cost(&bounded, "'a' + 'b'"), 1);
+    let pairwise = "self.tags.all(a, self.tags.exists(b, a == b))";
+    assert!(
+        cost(&bounded, pairwise) < 1_000,
+        "{}",
+        cost(&bounded, pairwise)
+    );
+    let unbounded = schema(json!({"type": "array", "items": {"type": "string"}}));
+    assert!(cost(&unbounded, pairwise) > 100_000_000_000);
+    assert!(cost(&unbounded, "self.tags.all(a, a.size() < 9)") < 10_000_000);
+
+    assert_eq!(
+        v8s_cel::max_cardinality(bounded.root()),
+        3 * 1024 * 1024 / 3
+    );
+}

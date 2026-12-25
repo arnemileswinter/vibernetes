@@ -25,15 +25,16 @@ impl RuleChecker for CelRules {
     fn check(&self, schema: &Value, rule: &str, is_message: bool) -> Result<RuleInfo, String> {
         let owned = OwnedSchema::from_openapi(schema).map_err(|e| e.to_string())?;
         let kind = Type::Schema(owned.root());
-        if !is_message && env(kind, false).compile(rule).is_ok() {
-            return Ok(RuleInfo {
-                uses_old_self: false,
-            });
+        let info = |program: &Program, uses_old_self: bool| RuleInfo {
+            uses_old_self,
+            max_cost: program.max_cost(),
+            max_cardinality: v8s_cel::max_cardinality(owned.root()),
+        };
+        if !is_message && let Ok(program) = env(kind, false).compile(rule) {
+            return Ok(info(&program, false));
         }
         match env(kind, true).compile(rule) {
-            Ok(_) => Ok(RuleInfo {
-                uses_old_self: !is_message,
-            }),
+            Ok(program) => Ok(info(&program, !is_message)),
             Err(error) => Err(format!("compilation failed: {}", error.message)),
         }
     }

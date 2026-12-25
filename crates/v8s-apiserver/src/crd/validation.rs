@@ -59,11 +59,41 @@ pub trait RuleChecker: Send + Sync {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuleInfo {
     pub uses_old_self: bool,
+    /// The most one evaluation costs, estimated from the bounds the schema declares.
+    pub max_cost: u64,
+    /// How often the schema node can occur in one object when nothing above it bounds
+    /// that.
+    pub max_cardinality: u64,
+}
+
+/// The most the estimated cost of one rule over all its occurrences may be.
+const RULE_COST_LIMIT: u64 = 10_000_000;
+/// The most the estimated costs of all rules of one schema may add up to.
+const SCHEMA_COST_LIMIT: u64 = 100_000_000;
+/// Rules named as the expensive ones when a schema is over its limit.
+const MOST_EXPENSIVE: usize = 4;
+
+fn over_budget(what: &str, cost: u64, limit: u64) -> String {
+    let factor = cost as f64 / limit as f64;
+    let factor = if factor > 100.0 {
+        "more than 100x".to_owned()
+    } else if factor < 1.5 {
+        format!("{factor:.6}x")
+    } else {
+        format!("{factor:.1}x")
+    };
+    format!(
+        "{what} exceeds budget by factor of {factor} (try simplifying the rule, or adding \
+         maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)"
+    )
 }
 
 struct Options<'a> {
     rules: Option<&'a dyn RuleChecker>,
     allow_invalid_ca_bundle: bool,
+    /// Versions whose schema an update leaves as it was: their rules are not held to
+    /// the limit for one rule again.
+    unchanged: Vec<&'a str>,
 }
 
 /// What all versions agree on is validated once, where the internal type holds it.
@@ -107,6 +137,7 @@ pub fn validate_create(
     let options = Options {
         rules,
         allow_invalid_ca_bundle: true,
+        unchanged: Vec::new(),
     };
     let mut errors = validate_name(crd);
     errors.append(validate_spec(crd, raw, &options));
@@ -123,9 +154,14 @@ pub fn validate_update(
     old: &Definition,
     rules: Option<&dyn RuleChecker>,
 ) -> ErrorList {
+    let unchanged = crd.spec.versions.iter().filter(|version| {
+        let before = old.spec.versions.iter().find(|v| v.name == version.name);
+        before.is_some_and(|before| before.schema == version.schema)
+    });
     let options = Options {
         rules,
         allow_invalid_ca_bundle: allow_invalid_ca_bundle(old),
+        unchanged: unchanged.map(|version| version.name.as_str()).collect(),
     };
     let spec = Path::new("spec");
     let mut errors = validate_spec(crd, raw, &options);
@@ -469,6 +505,7 @@ fn validate_spec(crd: &Definition, raw: &Value, options: &Options<'_>) -> ErrorL
                 any_status,
                 &path.child("validation"),
                 options,
+                options.unchanged.contains(&first.name.as_str()),
             ));
         }
         if shared.subresources {
@@ -537,6 +574,7 @@ fn validate_version(
             status_enabled,
             &path.child("schema"),
             options,
+            options.unchanged.contains(&version.name.as_str()),
         ));
     }
     if !shared.subresources {
@@ -1149,6 +1187,7 @@ fn validate_schema_root(
     status_enabled: bool,
     path: &Path,
     options: &Options<'_>,
+    unchanged: bool,
 ) -> ErrorList {
     let schema_path = path.child("openAPIV3Schema");
     let mut errors = ErrorList::new();
@@ -1206,17 +1245,36 @@ fn validate_schema_root(
     let walk = Walk {
         options,
         check_rules: rules_usable,
+        limit_each_rule: !unchanged,
     };
     let state = State {
         allow_defaults: true,
         no_defaults_reason: "",
         inside_meta: false,
         uncorrelatable: None,
+        cardinality: Some(1),
     };
     let mut found = Found::default();
     walk.schema(schema, raw, &schema_path, &state, true, true, &mut found);
     errors.0.append(&mut found.schema);
     errors.0.append(&mut found.rules);
+    if found.total_cost > SCHEMA_COST_LIMIT {
+        for (path, _) in &found.most_expensive {
+            errors.push(Error::forbidden(
+                path,
+                "contributed to estimated rule cost total exceeding cost limit for entire \
+                 OpenAPIv3 schema",
+            ));
+        }
+        errors.push(Error::forbidden(
+            &schema_path,
+            over_budget(
+                "x-kubernetes-validations estimated rule cost total for entire OpenAPIv3 schema",
+                found.total_cost,
+                SCHEMA_COST_LIMIT,
+            ),
+        ));
+    }
 
     if errors.is_empty()
         && let Some(error) = init_error
@@ -1295,9 +1353,29 @@ struct State {
     inside_meta: bool,
     /// The schema below which `oldSelf` has nothing to be correlated with.
     uncorrelatable: Option<Path>,
+    /// How often this schema node can occur in one object; `None` when a list or map
+    /// above it declares no bound.
+    cardinality: Option<u64>,
 }
 
 impl State {
+    /// The state of what `s` holds.
+    fn below(&self, s: &Props) -> Self {
+        let bound = |declared: Option<i64>| declared.map(|max| u64::try_from(max).unwrap_or(0));
+        let elements = match s.kind.as_str() {
+            "object" if s.additional_properties.is_some() => bound(s.max_properties),
+            "array" => bound(s.max_items),
+            _ => Some(1),
+        };
+        Self {
+            cardinality: self
+                .cardinality
+                .zip(elements)
+                .map(|(above, elements)| above.saturating_mul(elements)),
+            ..self.clone()
+        }
+    }
+
     fn forbid_defaults(&self, reason: &'static str) -> Self {
         Self {
             allow_defaults: false,
@@ -1318,11 +1396,29 @@ impl State {
 struct Found {
     schema: Vec<Error>,
     rules: Vec<Error>,
+    /// The estimated costs of all rules together.
+    total_cost: u64,
+    /// The rules that weigh at least a hundredth of the limit, the heaviest first.
+    most_expensive: Vec<(Path, u64)>,
+}
+
+impl Found {
+    fn observe(&mut self, path: Path, cost: u64) {
+        self.total_cost = self.total_cost.saturating_add(cost);
+        if cost < SCHEMA_COST_LIMIT / 100 {
+            return;
+        }
+        self.most_expensive.push((path, cost));
+        self.most_expensive
+            .sort_by_key(|(_, cost)| std::cmp::Reverse(*cost));
+        self.most_expensive.truncate(MOST_EXPENSIVE);
+    }
 }
 
 struct Walk<'a> {
     options: &'a Options<'a>,
     check_rules: bool,
+    limit_each_rule: bool,
 }
 
 impl Walk<'_> {
@@ -1400,6 +1496,8 @@ impl Walk<'_> {
         let before = found.schema.len();
         let errors = &mut found.schema;
         Self::standard(s, path, state, errors);
+        let own = state;
+        let state = &own.below(s);
         if s.unique_items {
             errors.push(Error::forbidden(
                 &path.child("uniqueItems"),
@@ -1525,7 +1623,7 @@ impl Walk<'_> {
 
         Self::extensions(s, path, &mut found.schema);
         Self::map_list_keys(s, path, &mut found.schema);
-        self.rules(s, raw, path, state, rules_context, before, found);
+        self.rules(s, raw, path, own, rules_context, before, found);
     }
 
     fn extensions(s: &Props, path: &Path, errors: &mut Vec<Error>) {
@@ -1811,7 +1909,19 @@ impl Walk<'_> {
                         .unwrap_or(Value::Null),
                 )
             };
-            match checker.check(raw, &rule.rule, false) {
+            let checked = checker.check(raw, &rule.rule, false);
+            if let Ok(info) = &checked {
+                let occurrences = state.cardinality.unwrap_or(info.max_cardinality);
+                let cost = info.max_cost.saturating_mul(occurrences);
+                if self.limit_each_rule && cost > RULE_COST_LIMIT {
+                    found.rules.push(Error::forbidden(
+                        &path.child("rule"),
+                        over_budget("estimated rule cost", cost, RULE_COST_LIMIT),
+                    ));
+                }
+                found.observe(path.child("rule"), cost);
+            }
+            match checked {
                 Err(problem) => {
                     found
                         .rules
@@ -1839,14 +1949,25 @@ impl Walk<'_> {
                     }
                 }
             }
-            if !rule.message_expression.is_empty()
-                && let Err(problem) = checker.check(raw, &rule.message_expression, true)
-            {
-                found.rules.push(Error::invalid(
-                    &path.child("messageExpression"),
-                    shown(),
-                    problem,
-                ));
+            if rule.message_expression.is_empty() {
+                continue;
+            }
+            let path = path.child("messageExpression");
+            match checker.check(raw, &rule.message_expression, true) {
+                Err(problem) => found.rules.push(Error::invalid(&path, shown(), problem)),
+                Ok(info) => {
+                    if self.limit_each_rule && info.max_cost > RULE_COST_LIMIT {
+                        found.rules.push(Error::forbidden(
+                            &path,
+                            over_budget(
+                                "estimated messageExpression cost",
+                                info.max_cost,
+                                RULE_COST_LIMIT,
+                            ),
+                        ));
+                    }
+                    found.observe(path, info.max_cost);
+                }
             }
         }
     }

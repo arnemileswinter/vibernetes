@@ -1772,7 +1772,7 @@ fn ruled_crd() -> Value {
         {"rule": "!has(self.color) || self.size < 10", "message": "colored widgets are small"},
         {"rule": "self.size >= oldSelf.size", "reason": "FieldValueForbidden",
             "fieldPath": ".size",
-            "messageExpression": "'size may not shrink below ' + string(oldSelf.size)"},
+            "messageExpression": "'size may not shrink below %d'.format([oldSelf.size])"},
     ]);
     schema["properties"]["spec"]["properties"]["parts"] = json!({
         "type": "array",
@@ -2138,4 +2138,43 @@ async fn served_definitions_are_published_in_discovery_and_openapi() {
             .respond("/openapi/v3/apis/example.com/v1", None, &plain)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_rule_too_expensive_for_its_schema_is_refused() {
+    let f = fixture().await;
+    let pairwise = |names: Value| {
+        let mut crd = widgets_crd();
+        let spec =
+            &mut crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        spec["properties"]["names"] = names;
+        spec["x-kubernetes-validations"] =
+            json!([{"rule": "self.names.all(a, self.names.exists(b, a == b))"}]);
+        crd
+    };
+    let unbounded = pairwise(json!({"type": "array", "items": {"type": "string"}}));
+    let refused = f
+        .create(&ResourceScope::all(definitions()), &unbounded)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 422);
+    let rule = "spec.validation.openAPIV3Schema.properties[spec].x-kubernetes-validations[0].rule";
+    for expected in [
+        format!(
+            "{rule}: Forbidden: estimated rule cost exceeds budget by factor of more than 100x"
+        ),
+        format!("{rule}: Forbidden: contributed to estimated rule cost total exceeding cost limit"),
+        "spec.validation.openAPIV3Schema: Forbidden: x-kubernetes-validations estimated rule \
+         cost total for entire OpenAPIv3 schema exceeds budget by factor of more than 100x"
+            .to_owned(),
+    ] {
+        assert!(refused.message.contains(&expected), "{}", refused.message);
+    }
+
+    f.define(&pairwise(json!({
+        "type": "array",
+        "maxItems": 10,
+        "items": {"type": "string", "maxLength": 20},
+    })))
+    .await;
 }

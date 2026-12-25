@@ -8,6 +8,7 @@ mod cost;
 pub mod device;
 mod engine;
 mod error;
+mod estimate;
 mod functions;
 mod interp;
 mod time;
@@ -178,9 +179,11 @@ impl<'s> Env<'s> {
                 .join("\n");
             return Err(CompileError { message });
         }
+        let max_cost = estimate::Estimator::new(&self.variables).max_cost(&parsed.root);
         Ok(Program {
             root: parsed.root,
             libraries: self.libraries,
+            max_cost,
         })
     }
 }
@@ -190,9 +193,24 @@ impl<'s> Env<'s> {
 pub struct Program {
     root: Node,
     libraries: Libraries,
+    max_cost: u64,
+}
+
+/// How often a value of the schema fits into one request: what the cost of a rule on
+/// it is multiplied by when nothing bounds the lists and maps it sits in.
+#[must_use]
+pub fn max_cardinality(schema: Schema<'_>) -> u64 {
+    estimate::max_cardinality(schema)
 }
 
 impl Program {
+    /// The most an evaluation costs, estimated from the bounds the schemas of the
+    /// variables declare, as cel-go's checker does it.
+    #[must_use]
+    pub const fn max_cost(&self) -> u64 {
+        self.max_cost
+    }
+
     /// Evaluates against the bindings, spending from the budget. Runs on the caller's
     /// stack and gives up once it has used 256 KiB of it.
     ///

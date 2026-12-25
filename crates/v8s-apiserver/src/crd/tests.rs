@@ -1216,6 +1216,81 @@ async fn deleting_a_definition_deletes_its_instances() {
 }
 
 #[tokio::test]
+async fn a_definition_waits_for_instances_that_finalizers_hold() {
+    let f = fixture().await;
+    f.define(&widgets_crd()).await;
+    let held = json!({"metadata": {"name": "w", "finalizers": ["example.com/hold"]}});
+    f.create(&widgets(), &held).await.unwrap();
+    let name = "widgets.example.com";
+    let target = Fixture::definition(name);
+    f.registry
+        .delete(&f.user, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    f.extensions.sync().await.unwrap();
+    let waiting = f.get(&target);
+    let terminating = condition(&waiting, "Terminating");
+    assert_eq!(terminating["status"], "True");
+    assert_eq!(terminating["reason"], "InstanceDeletionInProgress");
+    let revision = waiting["metadata"]["resourceVersion"].as_str().unwrap();
+    assert!(f.extensions.retries().waits(name, revision));
+
+    // Looking again writes nothing.
+    let look_again = |after| f.extensions.retries().look_again(name, revision, after);
+    let before = f.registry.revision();
+    look_again(Duration::ZERO);
+    f.extensions.sync().await.unwrap();
+    assert!(f.extensions.retries().waits(name, revision));
+    assert_eq!(f.registry.revision(), before);
+
+    // No event of the definition tells that its last instance is gone.
+    let instance = widgets().object("w");
+    let mut released = f.get(&instance);
+    released["metadata"]["finalizers"] = json!([]);
+    f.update(&instance, &released).await.unwrap();
+    f.extensions.sync().await.unwrap();
+    assert!(f.registry.get(&target).is_ok());
+    look_again(Duration::from_millis(100));
+    let gone = async {
+        while f.registry.get(&target).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        () = f.extensions.run() => unreachable!(),
+        gone = tokio::time::timeout(Duration::from_secs(4), gone) => gone.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn instances_of_a_definition_that_serves_no_version_are_deleted_with_it() {
+    let f = fixture().await;
+    f.define(&widgets_crd()).await;
+    f.create(&widgets(), &json!({"metadata": {"name": "w"}}))
+        .await
+        .unwrap();
+    let target = Fixture::definition("widgets.example.com");
+    let mut unserved = f.get(&target);
+    for version in unserved["spec"]["versions"].as_array_mut().unwrap() {
+        version["served"] = false.into();
+    }
+    f.update(&target, &unserved).await.unwrap();
+    f.extensions.sync().await.unwrap();
+    assert!(f.registry.resource(&widgets().gvr).is_err());
+    f.registry
+        .delete(&f.user, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    f.extensions.sync().await.unwrap();
+    assert_eq!(f.registry.get(&target).unwrap_err().code, 404);
+    f.extensions.sync().await.unwrap();
+
+    f.define(&widgets_crd()).await;
+    let left = f.registry.list(&widgets(), &ListOptions::default());
+    assert!(left.unwrap().items.is_empty());
+}
+
+#[tokio::test]
 async fn deleted_definitions_leave_nothing_behind() {
     const COUNT: usize = 12;
     let f = fixture().await;

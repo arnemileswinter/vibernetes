@@ -7,6 +7,7 @@ mod definition;
 mod jsonpath;
 mod publish;
 mod resource;
+mod retry;
 mod rules;
 mod structural;
 #[cfg(test)]
@@ -17,7 +18,8 @@ pub mod webhook;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -25,6 +27,7 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{GroupResource, GroupVersionKind, GroupVersionResource, ResourceScope};
 use v8s_api::schema::OwnedSchema;
 use v8s_api::status::Status;
+use v8s_api::time::Time;
 
 pub use self::definition::CustomResourceDefinition;
 pub use self::publish::{
@@ -35,7 +38,8 @@ pub use self::validation::{RuleChecker, RuleInfo};
 
 use self::conditions::NamesInUse;
 use self::resource::{CustomResource, Versions};
-use self::types::{CLEANUP_FINALIZER, Definition, GROUP, Outline};
+use self::retry::{ALL, Retries};
+use self::types::{CLEANUP_FINALIZER, Condition, Definition, GROUP, Outline};
 use crate::health::StartHook;
 use crate::registry::{
     ConvertFuture, ListOptions, Registry, ResourceInfo, UserInfo, WatchEvent, WriteOptions, now,
@@ -54,8 +58,33 @@ const VERBS: [&str; 8] = [
 ];
 const USER: &str = "system:apiextensions-apiserver";
 
+/// How often the instances of a definition that is being deleted are looked for.
+const INSTANCE_POLL: Duration = Duration::from_secs(5);
+/// After this many seconds the definition says that its instances do not go away.
+const INSTANCES_OVERDUE: i64 = 60;
+
 fn definitions() -> GroupVersionResource {
     GroupVersionResource::new(GROUP, "v1", "customresourcedefinitions")
+}
+
+/// What became of the instances of a definition that is being deleted.
+enum Instances {
+    Gone,
+    /// Finalizers keep some of them.
+    Held,
+    /// They are those of a built-in resource, which stay.
+    BuiltIn,
+}
+
+fn terminating(status: &str, reason: &str, message: &str) -> Condition {
+    conditions::condition("Terminating", status, reason, message)
+}
+
+async fn until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What is registered in the catalog for one definition.
@@ -70,6 +99,7 @@ pub struct CustomResources {
     registry: Registry,
     user: UserInfo,
     served: Mutex<HashMap<String, Served>>,
+    retries: Mutex<Retries>,
     converters: Option<Arc<dyn Converters>>,
     published: RwLock<Arc<Published>>,
     served_changed: Option<Box<dyn Fn() + Send + Sync>>,
@@ -137,6 +167,7 @@ impl CustomResources {
             registry,
             user: system_user(USER),
             served: Mutex::default(),
+            retries: Mutex::default(),
             converters: None,
             published: RwLock::default(),
             served_changed: None,
@@ -214,42 +245,53 @@ impl CustomResources {
         self
     }
 
-    /// Follows the definitions until the registry goes away.
+    fn retries(&self) -> MutexGuard<'_, Retries> {
+        self.retries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Follows the definitions until the registry goes away. What fails is tried again,
+    /// less and less often, without holding up the other definitions.
     pub async fn run(&self) {
         loop {
             let scope = ResourceScope::all(definitions());
             // Read before the pass: what changes meanwhile is an event after it.
             let revision = self.registry.revision();
-            if let Err(status) = self.sync().await {
-                tracing::warn!(error = %status.message, "custom resource definitions: sync failed");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-            self.loaded.finish();
             let options = ListOptions {
                 resource_version: Some(revision.to_string()),
                 ..ListOptions::default()
             };
+            self.logged_pass().await;
             let Ok(mut watch) = self.registry.watch(&scope, &options) else {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };
             // A pass covers every definition, so one pass answers any number of events,
             // including those its own status writes cause.
-            while let Some(event) = watch.next().await {
-                match event {
-                    WatchEvent::Bookmark { .. } => {}
-                    WatchEvent::Error(_) => break,
-                    _ => {
-                        if let Err(status) = self.sync().await {
-                            tracing::warn!(
-                                error = %status.message,
-                                "custom resource definitions: sync failed"
-                            );
-                        }
+            loop {
+                let due = self.retries().next();
+                let event = tokio::select! {
+                    event = watch.next() => event,
+                    () = until(due) => {
+                        self.logged_pass().await;
+                        continue;
                     }
+                };
+                match event {
+                    None | Some(WatchEvent::Error(_)) => break,
+                    Some(WatchEvent::Bookmark { .. }) => {}
+                    Some(_) => self.logged_pass().await,
                 }
             }
+        }
+    }
+
+    async fn logged_pass(&self) {
+        for (definition, status) in self.pass().await {
+            tracing::warn!(
+                %definition,
+                error = %status.message,
+                "custom resource definitions: sync failed"
+            );
         }
     }
 
@@ -259,13 +301,28 @@ impl CustomResources {
     /// # Errors
     /// The first failure reading or writing a definition; the pass is safe to repeat.
     pub async fn sync(&self) -> Result<(), Status> {
+        match self.pass().await.into_iter().next() {
+            Some((_, status)) => Err(status),
+            None => Ok(()),
+        }
+    }
+
+    fn load(&self) -> Result<Vec<Loaded>, Status> {
         let scope = ResourceScope::all(definitions());
         let listed = self.registry.list(&scope, &ListOptions::default())?;
-        let mut loaded = listed
-            .items
-            .iter()
-            .map(Loaded::parse)
-            .collect::<Result<Vec<_>, _>>()?;
+        listed.items.iter().map(Loaded::parse).collect()
+    }
+
+    /// A pass; returns the definitions that failed and why.
+    async fn pass(&self) -> Vec<(String, Status)> {
+        let mut loaded = match self.load() {
+            Ok(loaded) => loaded,
+            Err(status) => {
+                self.retries().failed(ALL, "");
+                return vec![(ALL.to_owned(), status)];
+            }
+        };
+        self.retries().settled(ALL);
         loaded.sort_by(|a, b| {
             let key = |item: &'_ Loaded| {
                 (
@@ -285,8 +342,14 @@ impl CustomResources {
 
         let mut present = Vec::with_capacity(loaded.len());
         let mut kept = Vec::with_capacity(loaded.len());
+        let mut failed = Vec::new();
         for mut item in loaded {
+            let name = item.crd.metadata.name.clone();
+            present.push(name.clone());
             let deleting = item.crd.metadata.deletion_timestamp.is_some();
+            let waits = self
+                .retries()
+                .waits(&name, &item.crd.metadata.resource_version);
             if deleting
                 && item
                     .crd
@@ -296,21 +359,42 @@ impl CustomResources {
                     .any(|f| f == CLEANUP_FINALIZER)
             {
                 self.register(&item);
-                present.push(item.crd.metadata.name.clone());
-                self.finalize(item).await?;
+                if waits {
+                    continue;
+                }
+                let done = self.finalize(&mut item).await;
+                let revision = &item.crd.metadata.resource_version;
+                match done {
+                    Ok(true) => self.retries().settled(&name),
+                    Ok(false) => self.retries().look_again(&name, revision, INSTANCE_POLL),
+                    Err(status) => {
+                        self.retries().failed(&name, revision);
+                        failed.push((name, status));
+                    }
+                }
                 continue;
             }
-            if !deleting {
+            if deleting {
+                self.retries().settled(&name);
+            } else if !waits {
                 let names = used.entry(item.crd.spec.group.clone()).or_default();
-                if let Some(updated) = self.update_status(&item, names).await? {
-                    item = updated;
+                match self.update_status(&item, names).await {
+                    Ok(updated) => {
+                        self.retries().settled(&name);
+                        item = updated.unwrap_or(item);
+                    }
+                    Err(status) => {
+                        self.retries()
+                            .failed(&name, &item.crd.metadata.resource_version);
+                        failed.push((name, status));
+                    }
                 }
             }
             self.register(&item);
-            present.push(item.crd.metadata.name.clone());
             kept.push(item);
         }
         self.retain(&present);
+        self.retries().retain(&present);
 
         let mut publisher = publish::Publisher::default();
         for item in kept.iter().filter(|item| publishes(&item.crd)) {
@@ -330,7 +414,9 @@ impl CustomResources {
         {
             listener();
         }
-        Ok(())
+        // One that failed is served as it is stored: it holds up nobody's start.
+        self.loaded.finish();
+        failed
     }
 
     /// Writes the status the definition should have, if it differs from what it has.
@@ -399,92 +485,118 @@ impl CustomResources {
         }
     }
 
-    /// Deletes the instances of a definition that is being deleted, then lets it go.
-    async fn finalize(&self, item: Loaded) -> Result<(), Status> {
-        let now = now().to_string();
-        let name = item.crd.metadata.name.clone();
+    /// Sets a condition of a definition and reads it again. False when the definition
+    /// changed or vanished meanwhile.
+    async fn set_condition(&self, item: &mut Loaded, new: &Condition) -> Result<bool, Status> {
+        if !conditions::differs(&item.crd, new) {
+            return Ok(true);
+        }
         let mut raw = item.raw()?;
-        conditions::set(
-            &mut raw,
-            &conditions::condition(
-                "Terminating",
-                "True",
-                "InstanceDeletionInProgress",
-                "CustomResource deletion is in progress",
-            ),
-            &now,
-        );
-        let Some(current) = self.write_status(&name, &raw).await? else {
-            return Ok(());
-        };
-        let mut raw = current.raw()?;
-        let crd = current.crd;
-
-        let outcome = if crd.condition_is_true("Established") {
-            match self.delete_instances(&crd).await {
-                Ok(true) => conditions::condition(
-                    "Terminating",
-                    "False",
-                    "InstanceDeletionCompleted",
-                    "removed all instances",
-                ),
-                // Instances held by finalizers: the definition waits for them.
-                Ok(false) => return Ok(()),
-                Err(status) => {
-                    let failed = conditions::condition(
-                        "Terminating",
-                        "True",
-                        "InstanceDeletionFailed",
-                        &format!("could not issue all deletes: {}", status.message),
-                    );
-                    conditions::set(&mut raw, &failed, &now);
-                    self.write_status(&name, &raw).await?;
-                    return Err(status);
-                }
+        conditions::set(&mut raw, new, &now().to_string());
+        let written = self.write_status(&item.crd.metadata.name, &raw).await?;
+        Ok(match written {
+            Some(current) => {
+                *item = current;
+                true
             }
-        } else {
-            conditions::condition(
-                "Terminating",
+            None => false,
+        })
+    }
+
+    /// Deletes the instances of a definition that is being deleted, then lets it go.
+    /// False while there are instances left. A failure stays in the condition until it
+    /// is overcome, so that trying again writes nothing.
+    async fn finalize(&self, item: &mut Loaded) -> Result<bool, Status> {
+        let started = item.crd.condition("Terminating").is_some_and(|c| {
+            matches!(
+                c.reason.as_str(),
+                "InstanceDeletionFailed" | "InstanceDeletionCheck"
+            )
+        });
+        let progress = terminating(
+            "True",
+            "InstanceDeletionInProgress",
+            "CustomResource deletion is in progress",
+        );
+        if !started && !self.set_condition(item, &progress).await? {
+            return Ok(true);
+        }
+
+        let outcome = match self.delete_instances(&item.crd).await {
+            Ok(Instances::BuiltIn) => terminating(
+                "False",
+                "OverlappingBuiltInResource",
+                "instances overlap with built-in resources in storage",
+            ),
+            Ok(Instances::Gone) if item.crd.condition_is_true("Established") => terminating(
+                "False",
+                "InstanceDeletionCompleted",
+                "removed all instances",
+            ),
+            Ok(Instances::Gone) => terminating(
                 "False",
                 "NeverEstablished",
                 "resource was never established",
-            )
+            ),
+            Ok(Instances::Held) => {
+                let since = item.crd.metadata.deletion_timestamp.as_deref();
+                let since = since.and_then(|text| text.parse::<Time>().ok());
+                if since.is_some_and(|since| now().unix() - since.unix() >= INSTANCES_OVERDUE) {
+                    let overdue = terminating(
+                        "True",
+                        "InstanceDeletionCheck",
+                        "could not confirm zero CustomResources remaining: context deadline \
+                         exceeded",
+                    );
+                    self.set_condition(item, &overdue).await?;
+                }
+                return Ok(false);
+            }
+            Err(status) => {
+                let message = format!("could not issue all deletes: {}", status.message);
+                let failure = terminating("True", "InstanceDeletionFailed", &message);
+                self.set_condition(item, &failure).await?;
+                return Err(status);
+            }
         };
-        conditions::set(&mut raw, &outcome, &now);
+        let mut raw = item.raw()?;
+        conditions::set(&mut raw, &outcome, &now().to_string());
         if let Some(finalizers) = raw
             .pointer_mut("/metadata/finalizers")
             .and_then(Value::as_array_mut)
         {
             finalizers.retain(|f| f != CLEANUP_FINALIZER);
         }
-        self.write_status(&name, &raw).await?;
-        Ok(())
+        self.write_status(&item.crd.metadata.name, &raw).await?;
+        Ok(true)
     }
 
-    /// Whether no instance is left.
-    async fn delete_instances(&self, crd: &Outline) -> Result<bool, Status> {
-        let Some(version) = crd.storage_version() else {
-            return Ok(true);
+    async fn delete_instances(&self, crd: &Outline) -> Result<Instances, Status> {
+        let (group, plural) = (crd.spec.group.as_str(), crd.spec.names.plural.as_str());
+        let found = crd.spec.versions.iter().find_map(|version| {
+            let gvr = GroupVersionResource::new(group, version.name.as_str(), plural);
+            let info = self.registry.resource(&gvr).ok()?;
+            Some((ResourceScope::all(gvr), info))
+        });
+        let Some((scope, info)) = found else {
+            return Ok(Instances::Gone);
         };
-        let gvr = GroupVersionResource::new(
-            crd.spec.group.as_str(),
-            version.name.as_str(),
-            crd.status.accepted_names.plural.as_str(),
-        );
-        let scope = ResourceScope::all(gvr);
-        if self.registry.resource(&scope.gvr).is_err() {
-            return Ok(true);
+        if !info.is_custom() {
+            return Ok(Instances::BuiltIn);
         }
+        if !crd.condition_is_true("Established") {
+            return Ok(Instances::Gone);
+        }
+        let everything = ListOptions::default();
         self.registry
-            .delete_collection(
-                &self.user,
-                &scope,
-                &ListOptions::default(),
-                &DeleteOptions::default(),
-            )
+            .delete_collection(&self.user, &scope, &everything, &DeleteOptions::default())
             .await?;
-        let left = self.registry.list(&scope, &ListOptions::default())?;
-        Ok(left.items.is_empty())
+        let left = self.registry.list(&scope, &everything)?;
+        Ok(if left.items.is_empty() {
+            Instances::Gone
+        } else {
+            Instances::Held
+        })
     }
 
     fn register(&self, item: &Loaded) {
@@ -586,9 +698,17 @@ fn versions(
         );
         return Vec::new();
     };
+    // The instances of a definition that serves no version go with it all the same.
+    let cleaning_up =
+        crd.metadata.deletion_timestamp.is_some() && !crd.spec.versions.iter().any(|v| v.served);
+    let verbs: &[&'static str] = if cleaning_up {
+        &["delete", "deletecollection"]
+    } else {
+        &VERBS
+    };
     let mut infos = Vec::new();
     for (version, (raw_schema, schema)) in crd.spec.versions.iter().zip(&schemas) {
-        if !version.served {
+        if !(version.served || cleaning_up && version.storage) {
             continue;
         }
         let Some(schema) = schema.clone() else {
@@ -621,7 +741,7 @@ fn versions(
             schema,
             Arc::new(strategy),
             &subresources,
-            &VERBS,
+            verbs,
         );
         infos.push(Arc::new(info.with_list_kind(&names.list_kind)));
     }

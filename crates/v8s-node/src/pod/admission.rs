@@ -110,6 +110,82 @@ fn pod_requests(pod: &Pod) -> Requests {
     steady.plus(Requests::of(spec.overhead.as_ref()))
 }
 
+const HUGEPAGES_PREFIX: &str = "hugepages-";
+
+fn amount(list: Option<&BTreeMap<String, ApiQuantity>>, name: &str) -> i64 {
+    list.and_then(|l| l.get(name))
+        .and_then(|q| q.0.parse::<Quantity>().ok())
+        .map_or(0, |q| q.value())
+}
+
+/// The huge page resources the pod names, each a `hugepages-<size>`.
+fn hugepage_names(spec: &PodSpec) -> Vec<&str> {
+    let pod_level = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
+    let mut names: Vec<&str> = spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten())
+        .filter_map(|c| c.resources.as_ref()?.requests.as_ref())
+        .chain(pod_level)
+        .flat_map(BTreeMap::keys)
+        .map(String::as_str)
+        .filter(|name| name.starts_with(HUGEPAGES_PREFIX))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// What the pod asks of the node in bytes of the huge pages `name`, by the rule of
+/// [`pod_requests`].
+fn hugepage_request(spec: &PodSpec, name: &str) -> i64 {
+    let own = |c: &Container| amount(c.resources.as_ref().and_then(|r| r.requests.as_ref()), name);
+    let pod_level = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
+    if pod_level.is_some_and(|l| l.contains_key(name)) {
+        return amount(pod_level, name);
+    }
+    let (mut sidecars, mut peak) = (0i64, 0i64);
+    for container in spec.init_containers.iter().flatten() {
+        if is_restartable_init(container) {
+            sidecars = sidecars.saturating_add(own(container));
+            peak = peak.max(sidecars);
+        } else {
+            peak = peak.max(sidecars.saturating_add(own(container)));
+        }
+    }
+    spec.containers
+        .iter()
+        .map(own)
+        .fold(sidecars, i64::saturating_add)
+        .max(peak)
+}
+
+/// Whether the node has the huge pages the pod asks for, next to those of `others`.
+/// The node offers what its status says is allocatable; a size it does not list is
+/// one it has none of.
+fn fits_hugepages(pod: &Pod, others: &[&Pod], node: &Node) -> Result<(), Rejection> {
+    let Some(spec) = pod.spec.as_ref() else {
+        return Ok(());
+    };
+    let allocatable = node.status.as_ref().and_then(|s| s.allocatable.as_ref());
+    for name in hugepage_names(spec) {
+        let requested = hugepage_request(spec, name);
+        if requested <= 0 {
+            continue;
+        }
+        let used = others
+            .iter()
+            .filter_map(|other| other.spec.as_ref())
+            .map(|other| hugepage_request(other, name))
+            .fold(0, i64::saturating_add);
+        let capacity = amount(allocatable, name);
+        if requested > capacity.saturating_sub(used) {
+            return Err(out_of(name, requested, used, capacity));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `pod` requests more CPU or memory than `granted`, the same pod as it runs.
 pub(crate) fn asks_for_more(pod: &Pod, granted: &Pod) -> bool {
     let (wanted, held) = (pod_requests(pod), pod_requests(granted));
@@ -325,6 +401,7 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
         });
     }
     fits_resources(pod, others, facts.allocatable)?;
+    fits_hugepages(pod, others, facts.node)?;
     if !matches_node(spec, facts.node) {
         return Err(Rejection::predicate(
             "NodeAffinity",
@@ -398,6 +475,34 @@ mod tests {
         pod(
             json!({"containers": [{"name": "a", "resources": {"requests": {"cpu": cpu, "memory": memory}}}]}),
         )
+    }
+
+    #[test]
+    fn huge_pages_must_fit() {
+        let asking = |amount: &str| {
+            pod(json!({"containers": [{"name": "a", "resources": {
+                "requests": {"hugepages-2Mi": amount}, "limits": {"hugepages-2Mi": amount}}}]}))
+        };
+        let mut with_pages = node(json!({}), json!([]));
+        with_pages.status = Some(
+            serde_json::from_value(json!({"allocatable": {"hugepages-2Mi": "32Mi"}})).unwrap(),
+        );
+        let held = asking("24Mi");
+        assert_eq!(check(&held, &[], &with_pages), Ok(()));
+        assert_eq!(check(&asking("8Mi"), &[&held], &with_pages), Ok(()));
+        let rejection = check(&asking("16Mi"), &[&held], &with_pages).unwrap_err();
+        assert_eq!(rejection.reason, "OutOfhugepages-2Mi");
+        assert_eq!(
+            rejection.message,
+            "Node didn't have enough resource: hugepages-2Mi, requested: 16777216, used: \
+             25165824, capacity: 33554432"
+        );
+        // A node that lists none of that size has none.
+        let without = node(json!({}), json!([]));
+        assert_eq!(
+            check(&asking("2Mi"), &[], &without).unwrap_err().reason,
+            "OutOfhugepages-2Mi"
+        );
     }
 
     #[test]

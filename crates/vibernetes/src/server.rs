@@ -635,11 +635,22 @@ fn listed(ranges: &[Cidr]) -> String {
     ranges.join(",")
 }
 
-/// The key Secrets are sealed with at rest, created on first start.
-fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
+/// The key Secrets are sealed with at rest. It is made where there is no store yet: a new
+/// one opens nothing that is stored, and would hide that the right one is gone.
+fn sealing_key(dir: &Path) -> Result<SealingKey, Error> {
+    let path = &dir.join("sealing.key");
     let secret = match std::fs::read(path) {
         Ok(secret) => secret,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let store = dir.join("store.redb");
+            if store.try_exists()? {
+                return Err(exit::unusable(format!(
+                    "{} is missing, and the Secrets in {} are sealed with it: put the key back \
+                     from the backup or from another server of the control plane",
+                    path.display(),
+                    store.display()
+                )));
+            }
             let secret = v8s_crypto::random::bytes::<32>()?;
             write_private(path, &secret)?;
             secret.to_vec()
@@ -904,7 +915,7 @@ pub(crate) async fn store_config(
     dir: &Path,
     file: Option<&Path>,
 ) -> Result<(Config, Option<Encryption>), Error> {
-    let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
+    let keyring = Keyring::new(sealing_key(dir)?);
     let (config, encryption) = store_config_with(keyring, file)?;
     if let Some(encryption) = &encryption {
         encryption.ready().await?;
@@ -1083,15 +1094,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
         pki.front_proxy_ca().trust(),
     )?);
 
+    // Before there is a store, whose presence says that the key was made.
+    let (config, encryption) =
+        store_config(dir, options.encryption_provider_config.as_deref()).await?;
+    let encryption = encryption.map(Arc::new);
     let backend: Box<dyn Backend> = if options.ephemeral_store {
         warn!("all state is kept in memory and lost on exit");
         Box::new(Memory::new())
     } else {
         Box::new(Redb::open(&dir.join("store.redb"))?)
     };
-    let (config, encryption) =
-        store_config(dir, options.encryption_provider_config.as_deref()).await?;
-    let encryption = encryption.map(Arc::new);
     let (member, store) = match (prepared, &membership) {
         (Some(prepared), Some(settings)) => {
             let member = Member::start(prepared, settings, backend, config, now).await?;
@@ -1634,6 +1646,27 @@ mod tests {
         for bad in ["", "30000", "0-10", "9-8", "1-70000", "a-b"] {
             assert!(bad.parse::<NodePorts>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_sealing_key_is_made_only_where_nothing_is_stored() {
+        let dir = std::env::temp_dir().join(format!("v8s-sealing-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (key, store) = (dir.join("sealing.key"), dir.join("store.redb"));
+        // What a new member of a control plane has before its store.
+        std::fs::write(dir.join("consensus.redb"), b"x").unwrap();
+        sealing_key(&dir).unwrap();
+        let made = std::fs::read(&key).unwrap();
+        std::fs::write(&store, b"x").unwrap();
+        sealing_key(&dir).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), made);
+
+        std::fs::remove_file(&key).unwrap();
+        let refused = sealing_key(&dir).err().unwrap().to_string();
+        assert!(refused.contains("sealing.key is missing"), "{refused}");
+        assert!(!key.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn parse(args: &[&str]) -> Result<Options, FlagError> {

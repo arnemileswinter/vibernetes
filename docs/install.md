@@ -309,7 +309,8 @@ vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
 `--data-dir` defaults to `/var/lib/vibernetes` on every command. The server
 creates the directory with mode 0700 and closes one that is open to others. It
 does not start when `sealing.key`, a `pki/*.key` or a `peer/*.key` is accessible
-to group or others, and names the file.
+to group or others, and names the file. It makes `sealing.key` where there is no
+store yet; a directory with a `store.redb` and without the key is refused.
 
 ### Node address
 

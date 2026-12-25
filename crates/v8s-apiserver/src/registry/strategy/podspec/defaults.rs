@@ -3,7 +3,7 @@
 use v8s_api::value::Value;
 
 use super::super::access::{
-    child_mut, default_to, existing_mut, int, is_true, list, list_mut, set, string,
+    child_mut, default_to, existing_mut, int, is_true, list, list_mut, remove, set, string,
 };
 use super::super::features;
 use super::super::resources::quantity;
@@ -63,9 +63,20 @@ pub(crate) fn set_defaults(spec: &mut Value) {
     }
 }
 
+/// Removes from a pod spec what a feature gate that is off keeps out of it, unless the
+/// stored spec holds it already.
+pub(crate) fn drop_disabled_fields(spec: &mut Value, old_spec: Option<&Value>) {
+    let in_use =
+        old_spec.is_some_and(|old| old.get("schedulingGroup").is_some_and(|g| !g.is_null()));
+    if !features::GENERIC_WORKLOAD && !in_use {
+        remove(spec, "schedulingGroup");
+    }
+}
+
 /// Fills in the defaults of a `PodTemplateSpec`.
 pub(crate) fn set_template_defaults(template: &mut Value) {
     if let Some(spec) = template.get_mut("spec") {
+        drop_disabled_fields(spec, None);
         set_defaults(spec);
     }
 }

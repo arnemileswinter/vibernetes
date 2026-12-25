@@ -4,7 +4,7 @@ use serde_json::json;
 use v8s_api::status::field::{ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::defaults::set_defaults;
+use super::defaults::{drop_disabled_fields, set_defaults};
 use super::scheduling::{
     validate_scheduling_gates, validate_tolerations, validate_topology_spread_constraints,
 };
@@ -2516,4 +2516,21 @@ fn host_network_port_defaults() {
         template["spec"]["containers"][0]["ports"][0].get("hostPort"),
         None
     );
+}
+
+#[test]
+fn a_scheduling_group_is_kept_only_where_one_is_stored() {
+    let group = json!({"podGroupName": "workers"});
+    let mut new = json!({"schedulingGroup": group});
+    drop_disabled_fields(&mut new, None);
+    assert_eq!(new, json!({}));
+
+    let mut changed = json!({"schedulingGroup": group});
+    drop_disabled_fields(&mut changed, Some(&json!({})));
+    assert_eq!(changed, json!({}));
+
+    let stored = json!({"schedulingGroup": group});
+    let mut kept = stored.clone();
+    drop_disabled_fields(&mut kept, Some(&stored));
+    assert_eq!(kept, stored);
 }

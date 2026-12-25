@@ -5,6 +5,7 @@ pub(super) const CONTAINER_RESTART_RULES: bool = true;
 pub(super) const CROSS_NAMESPACE_VOLUME_DATA_SOURCE: bool = false;
 pub(super) const CSI_VOLUME_HEALTH: bool = false;
 pub(super) const ENV_FILES: bool = true;
+pub(super) const GENERIC_WORKLOAD: bool = false;
 pub(super) const H2C_CONTAINER_PROBE: bool = true;
 pub(super) const MATCH_LABEL_KEYS_IN_POD_TOPOLOGY_SPREAD: bool = true;
 pub(super) const MATCH_LABEL_KEYS_IN_POD_TOPOLOGY_SPREAD_SELECTOR_MERGE: bool = true;

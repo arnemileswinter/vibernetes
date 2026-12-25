@@ -48,15 +48,6 @@ struct PodSpec {
     node_name: Option<String>,
     #[serde(default)]
     resource_claims: Option<Vec<PodClaim>>,
-    #[serde(default)]
-    scheduling_group: Option<SchedulingGroup>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SchedulingGroup {
-    #[serde(default)]
-    pod_group_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -148,14 +139,6 @@ impl Pod {
 
     fn is_terminal(&self) -> bool {
         matches!(self.status.phase.as_deref(), Some("Succeeded" | "Failed"))
-    }
-
-    fn pod_group(&self) -> Option<&str> {
-        self.spec
-            .scheduling_group
-            .as_ref()?
-            .pod_group_name
-            .as_deref()
     }
 
     pub(crate) fn claim_name<'a>(&'a self, claim: &'a PodClaim) -> ClaimName<'a> {
@@ -571,10 +554,6 @@ impl ResourceClaimController {
         let pod: Pod = object.decode()?;
         // A terminal pod must not reserve a claim again after its reservation was removed.
         if object.meta.is_deleting() || pod.is_terminal() {
-            return Ok(());
-        }
-        if let Some(group) = pod.pod_group() {
-            tracing::warn!(pod = %key, group, "pod groups are not supported, not retrying");
             return Ok(());
         }
 

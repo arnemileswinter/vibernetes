@@ -27,7 +27,7 @@ use super::apimachinery::{
 };
 use super::resources::{self, RequirementOptions, resource_list};
 
-pub(crate) use self::defaults::{set_pod_defaults, set_template_defaults};
+pub(crate) use self::defaults::{drop_disabled_fields, set_pod_defaults, set_template_defaults};
 pub(crate) use self::options::node_selector_has_invalid_label_value;
 pub(crate) use self::scheduling::{
     validate_affinity, validate_node_selector, validate_only_added_tolerations,

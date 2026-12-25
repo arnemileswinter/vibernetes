@@ -515,6 +515,9 @@ impl Strategy for Pod {
     }
 
     fn prepare_for_create(&self, ctx: &Context<'_>, object: &mut Value) {
+        if let Some(spec) = existing_mut(object, "spec") {
+            podspec::drop_disabled_fields(spec, None);
+        }
         podspec::set_pod_defaults(object);
         set(object, "status", json!({"phase": "Pending"}));
         if !list(spec(object), "schedulingGates").is_empty() {
@@ -538,6 +541,9 @@ impl Strategy for Pod {
     }
 
     fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, old: &Value) {
+        if let Some(spec) = existing_mut(object, "spec") {
+            podspec::drop_disabled_fields(spec, old.get("spec"));
+        }
         podspec::set_pod_defaults(object);
         match ctx.subresource {
             Some("status") => {

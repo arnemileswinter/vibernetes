@@ -13,7 +13,7 @@ impl Strategy for PodCertificateRequest {
     }
 
     fn selectable_fields(&self) -> &'static [&'static str] {
-        &["spec.signerName", "spec.nodeName"]
+        &["spec.signerName", "spec.podName", "spec.nodeName"]
     }
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {

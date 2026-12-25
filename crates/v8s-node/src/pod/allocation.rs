@@ -264,6 +264,14 @@ impl Allocations {
         })
     }
 
+    /// The cgroup that was set is gone with its sandbox.
+    pub(crate) fn forget_cgroup(&self, pod_uid: &str) -> io::Result<()> {
+        self.change(|state| {
+            let entry = state.pods.get_mut(pod_uid);
+            entry.is_some_and(|entry| entry.cgroup.take().is_some())
+        })
+    }
+
     pub(crate) fn pending(&self, pod_uid: &str) -> Option<Pending> {
         self.lock().pending.get(pod_uid).cloned()
     }

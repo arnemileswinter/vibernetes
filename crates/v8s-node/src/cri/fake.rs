@@ -2,6 +2,7 @@
 //! does, for tests of everything above the [`Runtime`] seam.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -90,6 +91,7 @@ struct State {
     runtime_handlers: Vec<v1::RuntimeHandler>,
     runtime_features: Option<v1::RuntimeFeatures>,
     cni_plugins: Option<CniPlugins>,
+    cgroup_root: Option<PathBuf>,
 }
 
 pub struct FakeRuntime {
@@ -104,6 +106,15 @@ fn not_found(what: &str, id: &str) -> RuntimeError {
 
 fn matches_labels(have: &HashMap<String, String>, want: &HashMap<String, String>) -> bool {
     want.iter().all(|(k, v)| have.get(k) == Some(v))
+}
+
+/// Where systemd puts the slice `name`: below one slice per dash-separated prefix.
+fn slice_path(root: &Path, name: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for (end, _) in name.match_indices('-') {
+        path.push(format!("{}.slice", &name[..end]));
+    }
+    path.join(name)
 }
 
 impl State {
@@ -301,6 +312,11 @@ impl FakeRuntime {
     /// Where the runtime looks for CNI plugins; it does not tell until this is called.
     pub fn set_cni_plugins(&self, plugins: CniPlugins) {
         self.state().cni_plugins = Some(plugins);
+    }
+
+    /// Makes the cgroup directories of sandboxes below `root`; none until this is called.
+    pub fn set_cgroup_root(&self, root: Option<PathBuf>) {
+        self.state().cgroup_root = root;
     }
 
     pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
@@ -519,6 +535,11 @@ impl Runtime for FakeRuntime {
         } else {
             format!("10.88.0.{}", state.next_id)
         };
+        let parent = config.linux.as_ref().map(|linux| &*linux.cgroup_parent);
+        if let (Some(root), Some(parent)) = (&state.cgroup_root, parent) {
+            std::fs::create_dir_all(slice_path(root, parent))
+                .map_err(|error| RuntimeError::new(ErrorKind::Other, error.to_string()))?;
+        }
         state.sandboxes.insert(
             id.clone(),
             Sandbox {

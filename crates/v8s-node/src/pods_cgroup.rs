@@ -30,6 +30,11 @@ pub enum CgroupSetupError {
     )]
     NotUnified(PathBuf),
     #[error(
+        "the kernel does not offer the cgroup controllers this node needs to limit its pods: \
+         {0} (is one turned off on the kernel command line?)"
+    )]
+    MissingControllers(String),
+    #[error(
         "the container runtime uses the cgroupfs cgroup driver; this agent places pods in \
          systemd slices, so the runtime must use the systemd cgroup driver"
     )]
@@ -40,12 +45,20 @@ pub enum CgroupSetupError {
     Runtime(String),
 }
 
-/// Whether the machine has the unified cgroup hierarchy at `cgroup_root`.
+/// Whether the machine has the unified cgroup hierarchy at `cgroup_root`, with the
+/// controllers pods are limited by.
 fn check_hierarchy(cgroup_root: &Path) -> Result<(), CgroupSetupError> {
-    if cgroup_root.join("cgroup.controllers").is_file() {
+    let Ok(offered) = std::fs::read_to_string(cgroup_root.join("cgroup.controllers")) else {
+        return Err(CgroupSetupError::NotUnified(cgroup_root.to_path_buf()));
+    };
+    let missing: Vec<&str> = ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|needed| !offered.split_whitespace().any(|one| one == *needed))
+        .collect();
+    if missing.is_empty() {
         Ok(())
     } else {
-        Err(CgroupSetupError::NotUnified(cgroup_root.to_path_buf()))
+        Err(CgroupSetupError::MissingControllers(missing.join(", ")))
     }
 }
 
@@ -213,6 +226,11 @@ mod tests {
         assert_eq!(
             check_setup(&*runtime, &root).await,
             Err(CgroupSetupError::NotUnified(root.clone()))
+        );
+        std::fs::write(root.join("cgroup.controllers"), "cpuset cpu pids\n").unwrap();
+        assert_eq!(
+            check_setup(&*runtime, &root).await,
+            Err(CgroupSetupError::MissingControllers("memory".to_owned()))
         );
         std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
         assert_eq!(check_setup(&*runtime, &root).await, Ok(()));

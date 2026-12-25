@@ -197,6 +197,7 @@ impl Cluster {
         let runtime = FakeRuntime::new(clock);
         runtime.add_local_image("busybox:1");
         runtime.add_local_image("busybox:2");
+        runtime.set_cgroup_root(Some(config.cgroup_root.clone()));
         let mut cluster = Self {
             api: Arc::new(Api::new(clock)),
             runtime,
@@ -1661,6 +1662,36 @@ fn sized(name: &str, cpu: (&str, &str), memory: (&str, &str)) -> Value {
     json!({"name": name, "image": "busybox:1", "resources": {
         "requests": {"cpu": cpu.0, "memory": memory.0},
         "limits": {"cpu": cpu.1, "memory": memory.1}}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
+    let cluster = Cluster::start();
+    cluster.runtime.set_cgroup_root(None);
+    // The sandbox outlives the attempt to stop it: the limits still come first.
+    cluster.runtime.fail_next(
+        "StopPodSandbox",
+        RuntimeError::new(ErrorKind::Unavailable, "not now"),
+    );
+    let limited = json!({"containers": [sized("a", ("100m", "200m"), ("64Mi", "128Mi"))]});
+    let created = cluster.create_pod("web", limited).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+    assert_eq!(cluster.calls_of("StopPodSandbox").len(), 1);
+    assert!(cluster.calls_of("CreateContainer").is_empty());
+    let events = cluster.events().await;
+    assert!(
+        events
+            .iter()
+            .any(|(reason, message)| reason == "FailedCreatePodContainer"
+                && message.starts_with("unable to ensure pod container exists: ")),
+        "{events:?}"
+    );
+
+    let cgroup = pod_cgroup_dir(&cluster, &created, 0);
+    cluster.wait_for("web", "ready", is_ready).await;
+    let memory = std::fs::read_to_string(cgroup.join("memory.max")).unwrap();
+    assert_eq!(memory, "134217728");
 }
 
 #[tokio::test(start_paused = true)]

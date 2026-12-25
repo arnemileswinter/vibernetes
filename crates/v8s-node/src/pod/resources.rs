@@ -199,11 +199,14 @@ impl PodCgroup {
     }
 
     pub(crate) fn write_cpu_max(&self, cgroup: &Path) -> io::Result<()> {
+        let file = cgroup.join("cpu.max");
         let cpu_max = match self.cpu_max {
             Some((quota, period)) => format!("{quota} {period}"),
+            // A kernel without CPU bandwidth control has nothing to lift.
+            None if cgroup.is_dir() && !file.exists() => return Ok(()),
             None => "max".to_owned(),
         };
-        std::fs::write(cgroup.join("cpu.max"), cpu_max)
+        std::fs::write(file, cpu_max)
     }
 
     pub(crate) fn write_memory_max(&self, cgroup: &Path) -> io::Result<()> {

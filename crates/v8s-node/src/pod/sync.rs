@@ -673,6 +673,30 @@ impl<R: Runtime> Syncer<R> {
         .map_err(|e| SyncError(e.to_string()))
     }
 
+    /// Puts the pod's limits on its cgroup, which the runtime made with the sandbox.
+    /// Nothing may be started in a pod for which this fails.
+    fn limit_pod(&self, pod: &Pod) -> Result<(), SyncError> {
+        let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
+        let limits = pod_cgroup(pod, self.config.pod_pids_limit);
+        limits.apply(&cgroup).map_err(|error| {
+            let reason = format!("setting the limits of {}: {error}", cgroup.display());
+            self.events.record(
+                &pod_reference(pod, None),
+                WARNING,
+                "FailedCreatePodContainer",
+                format!("unable to ensure pod container exists: {reason}"),
+            );
+            SyncError(format!(
+                "failed to ensure that the pod: {} cgroups exist and are correctly applied: {reason}",
+                uid(pod)
+            ))
+        })?;
+        if let Err(error) = self.allocations.set_cgroup(uid(pod), limits) {
+            tracing::warn!(pod = %describe(pod), %error, "pod cgroup limits not recorded");
+        }
+        Ok(())
+    }
+
     async fn create_sandbox(&self, pod: &Pod, attempt: u32) -> Result<Sandbox, SyncError> {
         if !is_host_network(pod)
             && let Some(error) = self.health.network_error()
@@ -706,18 +730,19 @@ impl<R: Runtime> Syncer<R> {
             userns::apply_to_sandbox(&mut config, user_namespace);
         }
         std::fs::create_dir_all(&config.log_directory).map_err(|e| failed(e.to_string()))?;
+        self.allocations
+            .forget_cgroup(uid(pod))
+            .map_err(|e| failed(format!("recording the pod's cgroup: {e}")))?;
         let id = self
             .runtime
             .run_pod_sandbox(config.clone(), handler)
             .await
             .map_err(|e| failed(e.message))?;
-        let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
-        let limits = pod_cgroup(pod, self.config.pod_pids_limit);
-        if let Err(error) = limits.apply(&cgroup) {
-            tracing::debug!(pod = %describe(pod), %error, "pod cgroup limits not applied");
-        }
-        if let Err(error) = self.allocations.set_cgroup(uid(pod), limits) {
-            tracing::warn!(pod = %describe(pod), %error, "pod cgroup limits not recorded");
+        if let Err(error) = self.limit_pod(pod) {
+            if let Err(error) = self.runtime.stop_pod_sandbox(&id).await {
+                tracing::warn!(sandbox = %id, error = %error.message, "sandbox not stopped");
+            }
+            return Err(error);
         }
         let status = self
             .runtime
@@ -1353,6 +1378,10 @@ impl<R: Runtime> Syncer<R> {
         let mut sandbox = if plan.create_sandbox {
             self.create_sandbox(pod, plan.attempt).await?
         } else {
+            // The agent went down, or failed to stop the sandbox, before its limits were set.
+            if self.allocations.cgroup(uid(pod)).is_none() {
+                self.limit_pod(pod)?;
+            }
             Sandbox {
                 id: plan.sandbox_id.clone(),
                 config: self.sandbox_config(pod, plan.attempt)?,

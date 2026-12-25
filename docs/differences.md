@@ -79,8 +79,8 @@ meets that is not as in a kubeadm cluster:
 - `hostUsers: false` is accepted and the node does not apply it: the pod runs
   in the host's user namespace. Pod Security still relaxes its checks for such
   a pod as upstream does.
-- cgroup v2 with the systemd cgroup driver is required and not checked: on
-  another setup resource limits of pods are silently not applied.
+- cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
+  cgroup driver are required: on another setup the node does not start.
 - Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
 - CronJob `spec.timeZone` reads the zone from the server's host
   (`$TZDIR`, `$ZONEINFO`, `/usr/share/zoneinfo`); without tzdata there, named

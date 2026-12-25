@@ -2714,10 +2714,7 @@ async fn service_account_tokens_are_issued_and_accepted() {
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
     for (metadata, code) in [
         (json!({"name": "another"}), StatusCode::UNPROCESSABLE_ENTITY),
-        (
-            json!({"namespace": "kube-system"}),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
+        (json!({"namespace": "kube-system"}), StatusCode::BAD_REQUEST),
         (
             json!({"uid": "11111111-2222-3333-4444-555555555555"}),
             StatusCode::CONFLICT,

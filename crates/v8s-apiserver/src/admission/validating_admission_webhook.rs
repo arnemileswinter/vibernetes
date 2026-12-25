@@ -86,11 +86,10 @@ impl ValidatingAdmissionWebhook {
             .iter()
             .map(|(hook, view)| async move {
                 match view {
-                    None => hook.call(client, request, request, object, false).await,
+                    None => hook.call(client, request, object, false).await,
                     Some(view) => {
                         let asked = view.request(request);
-                        hook.call(client, &asked, request, &view.object, false)
-                            .await
+                        hook.call(client, &asked, &view.object, false).await
                     }
                 }
             })

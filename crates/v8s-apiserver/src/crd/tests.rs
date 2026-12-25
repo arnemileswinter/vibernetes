@@ -6,6 +6,7 @@ use v8s_store::{Config, Memory, Store};
 
 use super::types::Definition;
 use super::*;
+use crate::admission::{Chain, Outcome, Plugin, Request, Step};
 use crate::registry::{Registry, WriteOptions};
 use crate::{deprecation, remarks};
 
@@ -1448,6 +1449,61 @@ async fn scale_reads_and_writes_the_paths_of_the_definition() {
         "{}",
         refused.message
     );
+}
+
+/// Refuses updates, and says as what it was asked about them.
+struct Refusing;
+
+impl Plugin for Refusing {
+    fn name(&self) -> &'static str {
+        "Refusing"
+    }
+
+    fn validate(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        _outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        let replicas = |object: &Value| object["spec"]["replicas"].clone();
+        let cause = format!(
+            "{} {} {} to {}",
+            request.kind.kind,
+            object["kind"],
+            request.old_object.map_or(Value::Null, replicas),
+            replicas(object)
+        );
+        Err(request.forbidden(object, cause))
+    }
+}
+
+#[tokio::test]
+async fn admission_is_asked_about_the_scale_whatever_the_body_claims_to_be() {
+    let f = fixture().await;
+    f.define(&gears_crd()).await;
+    f.create(&gears("v1"), &gear("g", 2, "many")).await.unwrap();
+    let chain = Chain::new(vec![Step::sync(Refusing)]);
+    f.registry.set_admission(Arc::new(chain));
+    let target = gears("v1").object("g").subresource("scale");
+    let mut scale = json!({"metadata": {"name": "g"}, "spec": {"replicas": 5}});
+    let refused = f.update(&target, &scale).await.unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert!(
+        refused.message.ends_with(r#"Scale "Scale" 2 to 5"#),
+        "{}",
+        refused.message
+    );
+    for (api_version, kind) in [
+        (
+            "admissionregistration.k8s.io/v1",
+            "ValidatingAdmissionPolicy",
+        ),
+        ("example.com/v1", "Gear"),
+    ] {
+        scale["apiVersion"] = api_version.into();
+        scale["kind"] = kind.into();
+        assert_eq!(f.update(&target, &scale).await.unwrap_err().code, 400);
+    }
 }
 
 #[tokio::test]

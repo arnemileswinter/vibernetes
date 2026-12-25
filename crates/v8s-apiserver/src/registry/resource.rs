@@ -48,6 +48,33 @@ impl Deref for StrategyRef {
     }
 }
 
+/// What a request to a resource or to one of its subresources holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Form<'a> {
+    pub kind: &'a GroupVersionKind,
+    pub schema: Option<Schema<'a>>,
+    /// Whether the schema comes from a definition: see [`ResourceInfo::is_custom`].
+    pub custom: bool,
+}
+
+/// The form of a subresource that is a kind of its own.
+struct Foreign {
+    subresource: &'static str,
+    kind: GroupVersionKind,
+    schema: Option<Schema<'static>>,
+}
+
+impl Foreign {
+    /// The `scale` of a resource that is not built in.
+    fn scale() -> Self {
+        Self {
+            subresource: "scale",
+            kind: GroupVersionKind::from_static("autoscaling", "v1", "Scale"),
+            schema: Tables::builtin().kind("autoscaling", "v1", "Scale"),
+        }
+    }
+}
+
 /// One served resource: its identity, schema, behaviour and storage.
 pub struct ResourceInfo {
     pub gvr: GroupVersionResource,
@@ -57,6 +84,7 @@ pub struct ResourceInfo {
     pub strategy: StrategyRef,
     /// Subresource names from the schema tables (`status`, `scale`, ...).
     pub subresources: Box<[&'static str]>,
+    foreign: Box<[Foreign]>,
     pub verbs: Box<[&'static str]>,
     prefix: Box<str>,
     list_kind: Option<Box<str>>,
@@ -84,6 +112,11 @@ impl ResourceInfo {
             schema: SchemaSource::Owned(schema),
             strategy: StrategyRef::Shared(strategy),
             subresources: subresources.into(),
+            foreign: subresources
+                .contains(&"scale")
+                .then(Foreign::scale)
+                .into_iter()
+                .collect(),
             verbs: verbs.into(),
             prefix,
             list_kind: None,
@@ -104,6 +137,26 @@ impl ResourceInfo {
     #[must_use]
     pub fn is_custom(&self) -> bool {
         matches!(self.schema, SchemaSource::Owned(_))
+    }
+
+    /// What a request to `subresource`, or without one to the resource itself, holds. It
+    /// is the server that knows: what a body calls itself is only compared with it.
+    #[must_use]
+    pub(crate) fn form(&self, subresource: Option<&str>) -> Form<'_> {
+        let foreign =
+            subresource.and_then(|name| self.foreign.iter().find(|form| form.subresource == name));
+        match foreign {
+            Some(foreign) => Form {
+                kind: &foreign.kind,
+                schema: foreign.schema,
+                custom: false,
+            },
+            None => Form {
+                kind: &self.gvk,
+                schema: self.schema(),
+                custom: self.is_custom(),
+            },
+        }
     }
 
     #[must_use]
@@ -239,6 +292,18 @@ impl Catalog {
                         .subresources()
                         .filter_map(|s| s.name().split_once('/').map(|(_, sub)| sub))
                         .collect(),
+                    foreign: resource
+                        .subresources()
+                        .filter(|s| s.kind() != resource.kind())
+                        .filter_map(|s| {
+                            let (group, version, kind) = s.kind();
+                            Some(Foreign {
+                                subresource: s.name().split_once('/')?.1,
+                                kind: GroupVersionKind::new(group, version, kind),
+                                schema: s.schema(),
+                            })
+                        })
+                        .collect(),
                     verbs: resource.verbs().collect(),
                     prefix: prefix_of(group.name(), resource.name()),
                     list_kind: None,
@@ -373,5 +438,73 @@ impl Catalog {
             .filter(|info| info.strategy.storage_class() == class)
             .map(|info| Bytes::copy_from_slice(info.prefix.as_bytes()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strategy_and_the_tables_agree_which_subresources_are_a_kind_of_their_own() {
+        for info in Catalog::builtin().iter() {
+            for subresource in info.strategy.foreign_subresources() {
+                let form = info.form(Some(subresource));
+                assert_eq!(
+                    form.kind.kind, "Scale",
+                    "{} {subresource}",
+                    info.gvr.resource
+                );
+                assert!(form.schema.is_some(), "{} {subresource}", info.gvr.resource);
+            }
+        }
+        let catalog = Catalog::builtin();
+        for (group, resource, subresource, kind) in [
+            ("", "pods", "binding", ("", "v1", "Binding")),
+            ("", "pods", "eviction", ("policy", "v1", "Eviction")),
+            (
+                "",
+                "serviceaccounts",
+                "token",
+                ("authentication.k8s.io", "v1", "TokenRequest"),
+            ),
+            (
+                "",
+                "replicationcontrollers",
+                "scale",
+                ("autoscaling", "v1", "Scale"),
+            ),
+            (
+                "apps",
+                "deployments",
+                "scale",
+                ("autoscaling", "v1", "Scale"),
+            ),
+            (
+                "apps",
+                "replicasets",
+                "scale",
+                ("autoscaling", "v1", "Scale"),
+            ),
+            (
+                "apps",
+                "statefulsets",
+                "scale",
+                ("autoscaling", "v1", "Scale"),
+            ),
+            ("", "pods", "status", ("", "v1", "Pod")),
+            ("", "pods", "resize", ("", "v1", "Pod")),
+            ("", "pods", "ephemeralcontainers", ("", "v1", "Pod")),
+            ("", "namespaces", "finalize", ("", "v1", "Namespace")),
+        ] {
+            let info = catalog.served(group, resource).unwrap();
+            assert!(
+                info.subresources.contains(&subresource),
+                "{resource}/{subresource}"
+            );
+            let form = info.form(Some(subresource));
+            assert_eq!(*form.kind, GroupVersionKind::new(kind.0, kind.1, kind.2));
+            assert!(form.schema.is_some(), "{resource}/{subresource}");
+        }
     }
 }

@@ -2,19 +2,17 @@
 //! `managedFields`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use v8s_api::apply::{FieldManager, PathElement, Set, builtin_zero_object};
-use v8s_api::ident::{
-    GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
-    parse_api_version,
-};
+use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_store::{Expect, Op, TxnError};
 
-use super::decode::{Decoded, decode};
+use super::decode::{Decoded, decode, decode_form};
 use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, metadata, set_meta};
 use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
@@ -165,13 +163,23 @@ pub(super) fn encode(object: &Value) -> Result<StoreEncoding, Status> {
     StoreEncoding::new(object).map_err(Status::internal_error)
 }
 
-/// A request body for a subresource that is a kind of its own.
-fn parse_foreign(body: &[u8]) -> Result<Value, Status> {
-    serde_json::from_slice(body)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| Status::bad_request("the request body is not a JSON object"))
+/// What admission made of the body of a subresource, as the kind the subresource takes.
+fn redecode(
+    info: &ResourceInfo,
+    subresource: Option<&str>,
+    object: &Value,
+    namespace: Option<&str>,
+) -> Result<Value, Status> {
+    let body = to_canonical_bytes(object);
+    let form = info.form(subresource);
+    let Decoded { mut object, .. } = decode_form(&form, &body, FieldValidation::Ignore)?;
+    set_namespace(info, &mut object, namespace)?;
+    Ok(object)
 }
+
+/// The subresources whose bodies name by their metadata the object they are about, as
+/// a precondition. Any other body that is created loses what only the system sets.
+const NAMING_SUBRESOURCES: [(&str, &str); 2] = [("pods", "binding"), ("serviceaccounts", "token")];
 
 fn is_foreign(strategy: &dyn Strategy, subresource: Option<&str>) -> bool {
     subresource.is_some_and(|s| strategy.foreign_subresources().contains(&s))
@@ -312,13 +320,13 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
+        let info = self.resource(&scope.gvr)?;
         if let Some(alias) = self.aliased(&scope.gvr) {
             let options = options.through(&scope.gvr);
-            let (scope, body) = (alias.scope(scope), alias.inward(body));
+            let (scope, body) = (alias.scope(scope), alias.inward(body, &info.gvk)?);
             let written = Box::pin(self.create(user, &scope, &body, &options)).await?;
             return Ok(alias.written(written));
         }
-        let info = self.resource(&scope.gvr)?;
         if !info.has_verb("create") {
             return Err(Status::method_not_supported(
                 &info.group_resource(),
@@ -414,12 +422,15 @@ impl Registry {
         prepare(&mut object)?;
 
         let requested_name = meta_str(&object, "name").to_owned();
+        let addressed = self.addressed(options)?;
+        let addressed = addressed.as_deref().unwrap_or(info);
         let request = Request {
             registry: self,
             operation: Operation::Create,
             user,
             resource: &info.gvr,
             kind: &info.gvk,
+            requested: (&addressed.gvk, &addressed.gvr),
             subresource: "",
             namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
             name: &requested_name,
@@ -574,28 +585,31 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
+        let info = self.resource(&target.gvr)?;
         if let Some(alias) = self.aliased(&target.gvr) {
             let options = options.through(&target.gvr);
-            let (target, body) = (alias.target(target), alias.inward(body));
+            let (target, body) = (alias.target(target), alias.inward(body, &info.gvk)?);
             let written = Box::pin(self.update(user, &target, &body, &options)).await?;
             return Ok(alias.written(written));
         }
-        let info = self.resource(&target.gvr)?;
         let subresource = target.subresource.as_deref();
-        let Decoded { object, warnings } = if is_foreign(&*info.strategy, subresource) {
-            Decoded {
-                object: parse_foreign(body)?,
-                warnings: Vec::new(),
-            }
-        } else {
-            decode(&info, body, options.field_validation)?
-        };
+        let form = info.form(subresource);
+        let Decoded { object, warnings } = decode_form(&form, body, options.field_validation)?;
         let mut written = self
             .write(&info, user, target, Source::Replace(object), options)
             .await?;
         written.warnings.extend(warnings);
         let written = served(&*info.strategy, written).await?;
         foreign_view(&*info.strategy, subresource, written)
+    }
+
+    /// The resource the request names, when its objects are those of another one.
+    fn addressed(&self, options: &WriteOptions) -> Result<Option<Arc<ResourceInfo>>, Status> {
+        options
+            .alias
+            .as_ref()
+            .map(|gvr| self.resource(gvr))
+            .transpose()
     }
 
     /// Creates a subresource of an existing object (`binding`, `eviction`) and returns
@@ -611,44 +625,61 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
+        let subresource = target
+            .subresource
+            .as_deref()
+            .filter(|subresource| info.subresources.contains(subresource))
+            .ok_or_else(not_served)?;
+        let namespace = target.namespace.as_deref();
         let ctx = Context {
             registry: self,
             info: &info,
             user,
             verb: "create",
             alias: options.alias.as_ref(),
-            subresource: target.subresource.as_deref(),
+            subresource: Some(subresource),
             now: now(),
         };
-        let mut body = parse_foreign(body)?;
+        let form = info.form(Some(subresource));
+        let Decoded {
+            object: mut body,
+            mut warnings,
+        } = decode_form(&form, body, options.field_validation)?;
+        if !NAMING_SUBRESOURCES.contains(&(info.gvr.resource.as_str(), subresource)) {
+            for key in [
+                "uid",
+                "creationTimestamp",
+                "deletionTimestamp",
+                "deletionGracePeriodSeconds",
+                "selfLink",
+            ] {
+                set_meta(&mut body, key, None);
+            }
+        }
+        set_namespace(&info, &mut body, namespace)?;
         let mut outcome = Outcome::default();
         if let Some(chain) = self.admission() {
-            // The body is a kind of its own (Binding, Eviction) and says which.
-            let kind = match (
-                body.get("apiVersion").and_then(Value::as_str),
-                body.get("kind").and_then(Value::as_str),
-            ) {
-                (Some(api_version), Some(kind)) => parse_api_version(api_version)
-                    .map(|(group, version)| GroupVersionKind::new(group, version, kind))
-                    .unwrap_or_else(|_| info.gvk.clone()),
-                _ => info.gvk.clone(),
-            };
             let request = Request {
                 registry: self,
                 operation: Operation::Create,
                 user,
                 resource: &info.gvr,
-                kind: &kind,
-                subresource: target.subresource.as_deref().unwrap_or_default(),
-                namespace: target.namespace.as_deref().unwrap_or_default(),
+                kind: form.kind,
+                requested: (form.kind, &info.gvr),
+                subresource,
+                namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
                 name: &target.name,
                 old_object: None,
                 options: options.admission(),
                 dry_run: options.dry_run,
             };
             chain.admit(&request, &mut body, &mut outcome).await?;
+            if outcome.mutated_externally {
+                body = redecode(&info, Some(subresource), &body, namespace)?;
+            }
             chain.validate(&request, &body, &mut outcome).await?;
         }
+        warnings.append(&mut outcome.warnings);
         let created = info
             .strategy
             .create_subresource(&ctx, target, body, options)
@@ -657,7 +688,7 @@ impl Registry {
         Ok(Written {
             object: to_canonical_bytes(&created),
             created: true,
-            warnings: outcome.warnings,
+            warnings,
             audit_annotations: outcome.audit_annotations,
         })
     }
@@ -745,7 +776,17 @@ impl Registry {
         let amend = matches!(source, Source::Amend(_));
         let subresource = target.subresource.as_deref().filter(|_| !amend);
         let key = info.key(namespace, name);
-        let named = options.alias.as_ref().unwrap_or(&info.gvr);
+        let addressed = self.addressed(options)?;
+        let addressed = addressed.as_deref().unwrap_or(info);
+        let foreign = subresource.filter(|_| is_foreign(strategy, subresource));
+        let form = info.form(subresource);
+        // The object as the subresource shows it, if that is a kind of its own.
+        let shown = |object: &Value| -> Result<Option<Value>, Status> {
+            let view = |name| strategy.subresource_view(name, object);
+            foreign
+                .map(|name| view(name).ok_or_else(not_served))
+                .transpose()
+        };
         let ctx = Context {
             registry: self,
             info,
@@ -769,7 +810,8 @@ impl Registry {
                         if meta_str(&object, "name") != name {
                             return Err(name_mismatch(&object, name));
                         }
-                        self.may_create(named, user, namespace, name).await?;
+                        self.may_create(&addressed.gvr, user, namespace, name)
+                            .await?;
                         let decoded = Decoded {
                             object,
                             warnings: Vec::new(),
@@ -782,7 +824,8 @@ impl Registry {
                     // A patch that makes an object out of nothing is an apply.
                     Source::Transform(transform) if subresource.is_none() => {
                         let created = transform(None)?;
-                        self.may_create(named, user, namespace, name).await?;
+                        self.may_create(&addressed.gvr, user, namespace, name)
+                            .await?;
                         if meta_str(&created.object, "name") != name {
                             return Err(name_mismatch(&created.object, name));
                         }
@@ -806,19 +849,14 @@ impl Registry {
                     let version = meta_str(object, "resourceVersion");
                     (object.clone(), !version.is_empty() && version != "0")
                 }
-                Source::Transform(transform) if is_foreign(strategy, subresource) => {
-                    let view = subresource
-                        .and_then(|s| strategy.subresource_view(s, &old))
-                        .ok_or_else(not_served)?;
-                    (transform(Some(&view))?.object, false)
-                }
                 Source::Amend(amendment) => (amendment(&old)?, false),
                 Source::Transform(transform) => {
-                    let patched = transform(Some(&old))?;
-                    managed = patched.managed;
+                    let view = shown(&old)?;
+                    let patched = transform(Some(view.as_ref().unwrap_or(&old)))?;
+                    managed = patched.managed && foreign.is_none();
                     let body =
                         serde_json::to_vec(&patched.object).map_err(Status::internal_error)?;
-                    let decoded = decode(info, &body, options.field_validation)?;
+                    let decoded = decode_form(&form, &body, options.field_validation)?;
                     warnings = decoded.warnings;
                     (decoded.object, false)
                 }
@@ -895,18 +933,28 @@ impl Registry {
                 set_meta(&mut object, "selfLink", None);
                 Ok(object)
             };
-            let mut object = prepare(object)?;
+            let old_view = shown(&old)?;
+            // Admission is asked about the body: what a subresource that is a kind of its
+            // own makes of the object follows from what admission makes of the body.
+            if foreign.is_none() {
+                object = prepare(object)?;
+            }
 
             let request = Request {
                 registry: self,
                 operation: Operation::Update,
                 user,
                 resource: &info.gvr,
-                kind: &info.gvk,
+                kind: form.kind,
+                requested: if foreign.is_some() {
+                    (form.kind, &info.gvr)
+                } else {
+                    (&addressed.gvk, &addressed.gvr)
+                },
                 subresource: subresource.unwrap_or_default(),
                 namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
                 name,
-                old_object: Some(&old),
+                old_object: Some(old_view.as_ref().unwrap_or(&old)),
                 options: options.admission(),
                 dry_run: options.dry_run,
             };
@@ -914,12 +962,18 @@ impl Registry {
             if let Some(chain) = self.admission() {
                 chain.admit(&request, &mut object, &mut outcome).await?;
                 if outcome.mutated_externally {
-                    object = prepare(object)?;
+                    object = match foreign {
+                        Some(_) => redecode(info, foreign, &object, namespace)?,
+                        None => prepare(object)?,
+                    };
                 }
+            }
+            if foreign.is_some() {
+                object = prepare(object)?;
             }
             if strategy.generation() == Generation::Spec
                 && !amend
-                && (subresource.is_none() || is_foreign(strategy, subresource))
+                && (subresource.is_none() || foreign.is_some())
                 && spec_differs(&object, &old)
             {
                 let generation = metadata(&old)
@@ -950,7 +1004,9 @@ impl Registry {
                 strategy.canonicalize(&mut object);
             }
             if let Some(chain) = self.admission() {
-                chain.validate(&request, &object, &mut outcome).await?;
+                let view = shown(&object)?;
+                let judged = view.as_ref().unwrap_or(&object);
+                chain.validate(&request, judged, &mut outcome).await?;
             }
             warnings.append(&mut outcome.warnings);
             let audit_annotations = outcome.audit_annotations;

@@ -149,14 +149,10 @@ impl MutatingAdmissionWebhook {
             ),
         };
         let verdict = match &view {
-            None => {
-                hook.call(&self.client, request, request, object, true)
-                    .await?
-            }
+            None => hook.call(&self.client, request, object, true).await?,
             Some(view) => {
                 let asked = view.request(request);
-                hook.call(&self.client, &asked, request, &view.object, true)
-                    .await?
+                hook.call(&self.client, &asked, &view.object, true).await?
             }
         };
         for (key, value) in verdict.audit_annotations {

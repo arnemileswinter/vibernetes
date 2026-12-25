@@ -934,7 +934,7 @@ async fn owner_references_need_delete_and_finalizer_rights() {
     put("nobody", &relabel).await.unwrap();
 }
 
-fn csr(name: &str, signer: &str, organizations: &[&str], common_name: &str) -> Value {
+pub(super) fn csr(name: &str, signer: &str, organizations: &[&str], common_name: &str) -> Value {
     json!({
         "metadata": {"name": name},
         "spec": {
@@ -1613,6 +1613,7 @@ async fn a_pull_policy_other_than_always_is_refused() {
         user: &f.user,
         resource: &PODS,
         kind: &POD,
+        requested: (&POD, &PODS),
         subresource,
         namespace: "test",
         name: "123",

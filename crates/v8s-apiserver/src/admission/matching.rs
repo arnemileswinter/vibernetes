@@ -15,20 +15,20 @@ use crate::registry::ResourceInfo;
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
 const CONFIGURATION_GROUP: &str = "admissionregistration.k8s.io";
-const CONFIGURATION_KINDS: [&str; 6] = [
-    "ValidatingWebhookConfiguration",
-    "MutatingWebhookConfiguration",
-    "ValidatingAdmissionPolicy",
-    "ValidatingAdmissionPolicyBinding",
-    "MutatingAdmissionPolicy",
-    "MutatingAdmissionPolicyBinding",
+const CONFIGURATION_RESOURCES: [&str; 6] = [
+    "validatingwebhookconfigurations",
+    "mutatingwebhookconfigurations",
+    "validatingadmissionpolicies",
+    "validatingadmissionpolicybindings",
+    "mutatingadmissionpolicies",
+    "mutatingadmissionpolicybindings",
 ];
 
 /// Whether the request is about admission configuration itself. Webhooks and policies
 /// never see these, so that a broken one can always be repaired.
 pub(super) fn is_admission_configuration(request: &Request<'_>) -> bool {
-    request.kind.group == CONFIGURATION_GROUP
-        && CONFIGURATION_KINDS.contains(&request.kind.kind.as_str())
+    request.resource.group == CONFIGURATION_GROUP
+        && CONFIGURATION_RESOURCES.contains(&request.resource.resource.as_str())
 }
 
 fn strings(value: &Value, field: &str) -> Vec<String> {
@@ -94,13 +94,23 @@ impl Rule {
 /// The form of the request's resource that rules selected.
 #[derive(Clone)]
 pub(super) enum Matched {
-    /// The one the request is addressed to.
+    /// The one the request holds its objects in.
     Requested,
     /// Another one: what matched sees the request converted to it.
     Equivalent(Arc<ResourceInfo>),
 }
 
 impl Matched {
+    /// The form the client addressed, which for an alias is not the one of the objects.
+    fn addressed(request: &Request<'_>) -> Self {
+        let (_, addressed) = request.requested;
+        if addressed == request.resource {
+            return Self::Requested;
+        }
+        let info = request.registry.catalog().get(addressed);
+        info.map_or(Self::Requested, Self::Equivalent)
+    }
+
     /// Whether both name the same form.
     pub(super) fn is(&self, version: Option<&Arc<ResourceInfo>>) -> bool {
         match (self, version) {
@@ -181,25 +191,31 @@ impl Criteria {
         }
     }
 
-    /// The form of the request's resource the rules select, the requested one before
+    /// The form of the request's resource the rules select, the addressed one before
     /// any other. `open` is for policies and bindings, where no rule selects every
     /// request that is not excluded.
     fn select(&self, request: &Request<'_>, open: bool) -> Option<Matched> {
         let named = |rules: &[Rule], resource: &GroupVersionResource| {
             rules.iter().any(|rule| rule.matches(request, resource))
         };
-        if named(&self.excluded, request.resource) {
+        let (_, addressed) = request.requested;
+        if named(&self.excluded, addressed) {
             return None;
         }
-        let exact = (open && self.rules.is_empty()) || named(&self.rules, request.resource);
+        let exact = (open && self.rules.is_empty()) || named(&self.rules, addressed);
         if !self.equivalent || (exact && self.excluded.is_empty()) {
-            return exact.then_some(Matched::Requested);
+            return exact.then(|| Matched::addressed(request));
         }
         let others = request.registry.catalog().equivalents(request.resource);
-        if others.iter().any(|other| named(&self.excluded, &other.gvr)) {
+        if named(&self.excluded, request.resource)
+            || others.iter().any(|other| named(&self.excluded, &other.gvr))
+        {
             return None;
         }
         if exact {
+            return Some(Matched::addressed(request));
+        }
+        if named(&self.rules, request.resource) {
             return Some(Matched::Requested);
         }
         others

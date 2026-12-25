@@ -71,11 +71,18 @@ impl Registry {
         options: &DeleteOptions,
     ) -> Result<Deleted, Status> {
         if let Some(alias) = self.aliased(&target.gvr) {
-            let deleted = Box::pin(self.delete(user, &alias.target(target), options)).await?;
+            let addressed = self.resource(&target.gvr)?;
+            let target = alias.target(target);
+            let info = self.resource(&target.gvr)?;
+            let deleted = self
+                .delete_stored(&info, &addressed, user, &target, options)
+                .await?;
             return Ok(alias.deleted(deleted));
         }
         let info = self.resource(&target.gvr)?;
-        let mut deleted = self.delete_stored(&info, user, target, options).await?;
+        let mut deleted = self
+            .delete_stored(&info, &info, user, target, options)
+            .await?;
         if info.strategy.conversion().is_some() {
             deleted.object = convert::finish_one(&*info.strategy, deleted.object).await?;
         }
@@ -83,9 +90,11 @@ impl Registry {
     }
 
     /// Deletes in the stored version: nothing a delete changes differs between versions.
+    /// `addressed` is the resource the request names, `info` or an alias of it.
     async fn delete_stored(
         &self,
         info: &ResourceInfo,
+        addressed: &ResourceInfo,
         user: &UserInfo,
         target: &ResourceRef,
         options: &DeleteOptions,
@@ -156,6 +165,7 @@ impl Registry {
                     user,
                     resource: &info.gvr,
                     kind: &info.gvk,
+                    requested: (&addressed.gvk, &addressed.gvr),
                     subresource: "",
                     namespace: target
                         .namespace
@@ -364,12 +374,9 @@ impl Registry {
         selection: &ListOptions,
         options: &DeleteOptions,
     ) -> Result<Vec<Bytes>, Status> {
-        if let Some(alias) = self.aliased(&scope.gvr) {
-            let scope = alias.scope(scope);
-            let deleted = Box::pin(self.delete_collection(user, &scope, selection, options));
-            return Ok(deleted.await?.iter().map(|o| alias.outward(o)).collect());
-        }
-        let info = self.resource(&scope.gvr)?;
+        let stored = self.aliased(&scope.gvr).map(|alias| alias.scope(scope));
+        let stored = stored.as_ref().unwrap_or(scope);
+        let info = self.resource(&stored.gvr)?;
         if !info.has_verb("deletecollection") {
             return Err(Status::method_not_supported(
                 &info.group_resource(),
@@ -378,7 +385,7 @@ impl Registry {
         }
         // What a list at this version shows: a field of the version asked for need not
         // exist in the version objects are stored in.
-        let listed = self.list_served(scope, selection).await?;
+        let listed = self.list_served(stored, selection).await?;
         let mut deleted = Vec::with_capacity(listed.items.len());
         for key in &listed.keys {
             let relative = String::from_utf8_lossy(info.relative(key));

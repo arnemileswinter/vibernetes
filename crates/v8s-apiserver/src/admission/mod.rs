@@ -48,6 +48,8 @@ mod runtime_class;
 mod service_account;
 mod standard;
 mod storage_object_in_use_protection;
+#[cfg(test)]
+mod subresource_tests;
 mod taint_nodes_by_condition;
 #[cfg(test)]
 mod tests;
@@ -170,7 +172,11 @@ pub struct Request<'a> {
     pub operation: Operation,
     pub user: &'a UserInfo,
     pub resource: &'a GroupVersionResource,
+    /// The kind of the objects, by what the server serves under the request's path.
     pub kind: &'a GroupVersionKind,
+    /// The kind and resource the client addressed. They differ from the two above when
+    /// the objects are shown in another form than that.
+    pub requested: (&'a GroupVersionKind, &'a GroupVersionResource),
     /// Empty for the resource itself.
     pub subresource: &'a str,
     /// Empty for cluster-scoped resources.
@@ -208,20 +214,20 @@ impl Request<'_> {
             && matches!(self.subresource, "" | "dynamic")
     }
 
-    /// Drops from `object` what the schema of its resource does not declare, as decoding
+    /// Drops from `object` what the schema of its kind does not declare, as decoding
     /// a request does: a webhook or a policy cannot add such fields either.
     pub(super) fn prune(&self, object: &mut Value) {
         let Ok(info) = self.registry.resource(self.resource) else {
             return;
         };
-        // The body of a subresource may be of another kind than the resource.
-        if *self.kind != info.gvk {
+        let form = info.form(Some(self.subresource));
+        // The options of a connect request are of no form.
+        if self.kind != form.kind {
             return;
         }
-        if let Some(schema) = info.schema() {
-            let custom = info.is_custom();
-            drop(prune(object, schema, custom));
-            if custom {
+        if let Some(schema) = form.schema {
+            drop(prune(object, schema, form.custom));
+            if form.custom {
                 drop(prune_metadata(object, schema, true));
             }
         }

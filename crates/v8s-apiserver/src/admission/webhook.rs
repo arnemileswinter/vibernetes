@@ -315,8 +315,7 @@ fn resource_json(resource: &GroupVersionResource) -> Value {
 
 /// The `request` of an AdmissionReview, also what policies see as `request`.
 pub(super) fn admission_request(request: &Request<'_>, object: &Value, uid: &str) -> Value {
-    let kind = kind_json(request.kind);
-    let resource = resource_json(request.resource);
+    let (requested_kind, requested_resource) = request.requested;
     let mut user = json!({"username": request.user.name});
     if !request.user.uid.is_empty() {
         user["uid"] = request.user.uid.as_str().into();
@@ -329,10 +328,10 @@ pub(super) fn admission_request(request: &Request<'_>, object: &Value, uid: &str
     }
     let mut review = json!({
         "uid": uid,
-        "kind": kind,
-        "resource": resource,
-        "requestKind": kind,
-        "requestResource": resource,
+        "kind": kind_json(request.kind),
+        "resource": resource_json(request.resource),
+        "requestKind": kind_json(requested_kind),
+        "requestResource": resource_json(requested_resource),
         "operation": request.operation.as_str(),
         "userInfo": user,
         "object": object,
@@ -468,13 +467,11 @@ impl Hook {
         }
     }
 
-    /// Asks the webhook about `request`, which is `original` or the form of it the
-    /// webhook's rules named.
+    /// Asks the webhook about `request`, in the form the webhook's rules named.
     pub(super) async fn call(
         &self,
         client: &Client,
         request: &Request<'_>,
-        original: &Request<'_>,
         object: &Value,
         mutating: bool,
     ) -> Result<Verdict, Failure> {
@@ -505,13 +502,10 @@ impl Hook {
             .as_ref()
             .map_err(|e| calling(format!("could not get REST client: {e}")))?;
         let uid = new_uid().map_err(Failure::Rejected)?;
-        let mut asked = admission_request(request, object, &uid);
-        asked["requestKind"] = kind_json(original.kind);
-        asked["requestResource"] = resource_json(original.resource);
         let review = json!({
             "apiVersion": REVIEW_API_VERSION,
             "kind": REVIEW_KIND,
-            "request": asked,
+            "request": admission_request(request, object, &uid),
         });
         let answer = client
             .post(endpoint, review.to_string().into(), self.timeout)

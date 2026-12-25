@@ -103,6 +103,7 @@ exception for objects already stored.
 | ServiceAccount annotation `kubernetes.io/enforce-mountable-secrets` | refused; the list `secrets` has no effect |
 | IP addresses and CIDRs with leading zeros | refused, also in an update of an object that has one |
 | Signer `kubernetes.io/legacy-unknown` | refused |
+| Evictions that call themselves `policy/v1beta1` | refused |
 | Deletes with `orphanDependents: true` | refused; `false` is accepted |
 | Node labels `beta.kubernetes.io/{os,arch,instance-type}`, `failure-domain.beta.kubernetes.io/{zone,region}`, `node-role.kubernetes.io/master` | not set; a pod or template that selects by one gets a warning |
 | Annotations `deprecated.deployment.rollback.to`, `deprecated.daemonset.template.generation`, `scheduler.alpha.kubernetes.io/*`, `pod.{alpha,beta}.kubernetes.io/init-container*`, `flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares` | no effect |

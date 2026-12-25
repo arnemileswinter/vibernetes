@@ -81,7 +81,7 @@ impl Registry {
             }
             Ok(Transformed {
                 object: match alias {
-                    Some(alias) => alias.as_stored(outcome.object),
+                    Some(alias) => alias.as_stored(outcome.object, &info.gvk)?,
                     None => outcome.object,
                 },
                 managed: content_type == APPLY_PATCH_YAML,

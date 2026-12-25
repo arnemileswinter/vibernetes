@@ -3,9 +3,11 @@
 //! its requests are answered from the other one, converted on the way in and out.
 
 use bytes::Bytes;
-use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::ident::{GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::status::Status;
 use v8s_api::value::{Value, to_canonical_bytes};
 
+use super::decode::check_type;
 use super::strategy::Alias;
 use super::{Deleted, List, Registry, Written};
 
@@ -34,8 +36,15 @@ impl Aliased {
         }
     }
 
-    pub fn as_stored(self, object: Value) -> Value {
-        self.0.as_target(object)
+    /// An object of the alias, whose kind is `kind`, in the shape it is stored in.
+    ///
+    /// # Errors
+    /// 400 when it says it is of another kind.
+    pub fn as_stored(self, object: Value, kind: &GroupVersionKind) -> Result<Value, Status> {
+        if let Some(fields) = object.as_object() {
+            check_type(fields, kind)?;
+        }
+        Ok(self.0.as_target(object))
     }
 
     pub fn as_alias(self, object: Value) -> Value {
@@ -44,10 +53,13 @@ impl Aliased {
 
     /// A request body in the shape it is stored in. A body that is not JSON is left for
     /// the decoder to refuse.
-    pub fn inward(self, body: &[u8]) -> Bytes {
+    ///
+    /// # Errors
+    /// 400 when it says it is of another kind than `kind`, that of the alias.
+    pub fn inward(self, body: &[u8], kind: &GroupVersionKind) -> Result<Bytes, Status> {
         match serde_json::from_slice::<Value>(body) {
-            Ok(object @ Value::Object(_)) => to_canonical_bytes(&self.0.as_target(object)),
-            _ => Bytes::copy_from_slice(body),
+            Ok(object @ Value::Object(_)) => Ok(to_canonical_bytes(&self.as_stored(object, kind)?)),
+            _ => Ok(Bytes::copy_from_slice(body)),
         }
     }
 

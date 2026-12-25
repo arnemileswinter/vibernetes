@@ -34,6 +34,7 @@ impl Registry {
             user,
             resource: &info.gvr,
             kind: &kind,
+            requested: (&kind, &info.gvr),
             subresource: target.subresource.as_deref().unwrap_or_default(),
             namespace: target.namespace.as_deref().unwrap_or_default(),
             name: &target.name,

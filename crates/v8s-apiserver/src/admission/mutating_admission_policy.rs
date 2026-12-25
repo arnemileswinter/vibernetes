@@ -179,8 +179,9 @@ impl MutatingAdmissionPolicy {
                         .registry
                         .resource(request.resource)
                         .map_err(|status| status.message)?;
-                    // The options of a connect request are not of the resource's kind.
-                    let schema = info.schema().filter(|_| *request.kind == info.gvk);
+                    let form = info.form(Some(request.subresource));
+                    // The options of a connect request are of no form.
+                    let schema = form.schema.filter(|_| request.kind == form.kind);
                     let managed = current.pointer("/metadata/managedFields").cloned();
                     let mut merged =
                         FieldManager::new(schema, &api_version, request.kind.kind.as_str())

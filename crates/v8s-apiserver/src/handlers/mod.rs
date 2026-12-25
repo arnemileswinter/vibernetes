@@ -669,8 +669,9 @@ impl Api {
             deprecation::remark(&resource, &info.subresource);
         }
         let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
-        let api_version = resource.gvk.api_version();
-        let kind = (api_version.as_str(), &*resource.gvk.kind);
+        let form = resource.form(Some(info.subresource.as_str()));
+        let api_version = form.kind.api_version();
+        let kind = (api_version.as_str(), &*form.kind.kind);
         let delete_options = ("v1", "DeleteOptions");
         let network_view = |selector: Option<&str>| pod_network_view::applies(user, &gvr, selector);
         let rendering = Rendering {

@@ -101,6 +101,7 @@ impl View {
             } else {
                 original.kind
             },
+            requested: original.requested,
             subresource: original.subresource,
             namespace: original.namespace,
             name: original.name,

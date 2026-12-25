@@ -148,14 +148,14 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
         "The node's name. The count is always 1.",
         Kind::Gauge,
     );
-    out.sample("", &[("node", node_name)], 1.0);
+    out.sample(&[("node", node_name)], 1.0);
     if let Some(counts) = counts {
         out.family(
             "kubelet_running_pods",
             "Number of pods that have a running pod sandbox",
             Kind::Gauge,
         );
-        out.sample("", &[], counts.running_pods as f64);
+        out.sample(&[], counts.running_pods as f64);
         out.family(
             "kubelet_running_containers",
             "Number of containers currently running",
@@ -167,7 +167,7 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
             ("running", counts.running),
             ("unknown", counts.unknown),
         ] {
-            out.sample("", &[("container_state", state)], count as f64);
+            out.sample(&[("container_state", state)], count as f64);
         }
     }
     out.collect(&POD_WORKER_DURATION);
@@ -188,7 +188,6 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
         Kind::Gauge,
     );
     out.sample(
-        "",
         &[
             ("build_date", ""),
             ("compiler", "rustc"),
@@ -271,7 +270,6 @@ pub(super) fn write_volumes(summary: &Summary, pods: &[Pod], out: &mut Encoder) 
         for (namespace, claim, fs) in &claims {
             if let Some(value) = value(fs) {
                 out.sample(
-                    "",
                     &[("namespace", *namespace), ("persistentvolumeclaim", *claim)],
                     float(value),
                 );

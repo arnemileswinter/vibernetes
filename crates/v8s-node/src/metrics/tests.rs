@@ -304,7 +304,7 @@ async fn kubelet_metrics() {
             "From another component.",
             v8s_metrics::Kind::Gauge,
         );
-        out.sample("", &[], 1.0);
+        out.sample(&[], 1.0);
     });
     let text = text(&endpoints, "/metrics").await;
     let samples = samples(&text);

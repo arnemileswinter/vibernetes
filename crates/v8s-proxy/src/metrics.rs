@@ -13,7 +13,7 @@ fn duration(out: &mut Encoder, name: &str, help: &str, count: u64, sum: f64) {
 
 fn single(out: &mut Encoder, name: &str, help: &str, kind: Kind, value: u64) {
     out.family(name, help, kind);
-    out.sample("", &[], value as f64);
+    out.sample(&[], value as f64);
 }
 
 impl Collect for Status {
@@ -45,13 +45,13 @@ impl Collect for Status {
             "The last time proxy rules were successfully synced",
             Kind::Gauge,
         );
-        out.sample("", &[], m.sync_proxy_rules_last_timestamp_seconds);
+        out.sample(&[], m.sync_proxy_rules_last_timestamp_seconds);
         out.family(
             "kubeproxy_sync_proxy_rules_last_queued_timestamp_seconds",
             "The last time a sync of proxy rules was queued",
             Kind::Gauge,
         );
-        out.sample("", &[], m.sync_proxy_rules_last_queued_timestamp_seconds);
+        out.sample(&[], m.sync_proxy_rules_last_queued_timestamp_seconds);
         single(
             out,
             "kubeproxy_sync_proxy_rules_service_changes_total",
@@ -89,7 +89,7 @@ impl Collect for Status {
             ("external", m.sync_proxy_rules_no_local_endpoints_external),
             ("internal", m.sync_proxy_rules_no_local_endpoints_internal),
         ] {
-            out.sample("", &[("traffic_policy", policy)], count as f64);
+            out.sample(&[("traffic_policy", policy)], count as f64);
         }
         single(
             out,

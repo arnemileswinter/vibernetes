@@ -41,7 +41,7 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 |---|---|---|
 | `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, certificate issuance and trust bundles, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
-| `v8s-metrics` | Metric families with a fixed number of series, the Prometheus text formats | Depend on another crate of the tree |
+| `v8s-metrics` | Metric families of `prometheus-client` with a fixed number of series, a reader of the text format | Depend on another crate of the tree |
 | `v8s-consensus` | Raft over the store's log: core, driver, transport, log store | Depend on a crate of the tree other than `v8s-crypto` |
 | `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
 | `v8s-cel` | CEL: parsing, checking, cost, evaluation | Depend on a crate of the tree other than `v8s-api` |
@@ -208,7 +208,7 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 
 ## Observability
 
-- A metric is a `static` family in `v8s-metrics`: found without a lock, limited to a fixed number of series, written as Prometheus text 0.0.4 or OpenMetrics as the scraper asks. Names and labels are upstream's wherever upstream has the metric, and checked against the families kube-prometheus queries; what has no upstream counterpart is named `vibernetes_*`. etcd metrics are not imitated.
+- A metric is a `static` family in `v8s-metrics`, which wraps `prometheus-client` and is the only crate that names it: the wrapper limits a family to a fixed number of series, the client writes Prometheus text 0.0.4, or OpenMetrics when the scraper asks. Names and labels are upstream's wherever upstream has the metric, and checked against the families kube-prometheus queries; what has no upstream counterpart is named `vibernetes_*`. etcd metrics are not imitated.
 - API server, `/metrics` and `/metrics/slis`, authorized as those non-resource URLs: `apiserver_*`, authentication, authorization and admission, `vibernetes_store_*`, `process_*`, `kubernetes_build_info`, and from the control loops of the same process `workqueue_*`, `scheduler_*` and `leader_election_master_status`.
 - Kubelet API, authorized as `nodes/metrics` and `nodes/stats`: `/metrics` (`kubelet_*`, `kubeproxy_*`), `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and `/stats/summary`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself, so `kubectl top` and the HorizontalPodAutoscaler need no metrics-server. Every server reads each kubelet's `/metrics/resource` every 15 s, keeps the last two readings of each container and states rates as metrics-server does. Servers scrape independently: the readings are small, any server answers, and a new leader's autoscaler has rates at once.

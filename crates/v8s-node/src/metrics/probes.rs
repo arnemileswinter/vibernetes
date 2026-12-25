@@ -64,6 +64,6 @@ pub(super) fn write(out: &mut Encoder) {
             ("probe_type", key.probe_type),
             ("result", key.result),
         ];
-        out.sample("", &labels, *count as f64);
+        out.sample(&labels, *count as f64);
     }
 }

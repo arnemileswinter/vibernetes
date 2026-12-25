@@ -11,7 +11,7 @@ fn cpu(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Option<
     out.family(name, help, Kind::Counter);
     for (labels, cpu) in series {
         if let Some((cpu, nanos)) = cpu.and_then(|cpu| Some((cpu, cpu.usage_core_nano_seconds?))) {
-            out.sample_at("", labels, seconds(nanos), cpu.time);
+            out.sample_at(labels, seconds(nanos), cpu.time);
         }
     }
 }
@@ -22,7 +22,7 @@ fn memory(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Opti
         if let Some((memory, bytes)) =
             memory.and_then(|memory| Some((memory, memory.working_set_bytes?)))
         {
-            out.sample_at("", labels, float(bytes), memory.time);
+            out.sample_at(labels, float(bytes), memory.time);
         }
     }
 }
@@ -37,7 +37,7 @@ fn swap(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Option
     out.family(name, help, Kind::Gauge);
     for (labels, swap) in series {
         if let Some((swap, bytes)) = swap.and_then(|swap| Some((swap, swap.swap_usage_bytes?))) {
-            out.sample_at("", labels, float(bytes), swap.time);
+            out.sample_at(labels, float(bytes), swap.time);
         }
     }
 }
@@ -85,7 +85,7 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
         );
         for (labels, container) in &rows {
             if container.start_time > 0 {
-                out.sample("", labels, container.start_time as f64 / 1000.0);
+                out.sample(labels, container.start_time as f64 / 1000.0);
             }
         }
         swap(
@@ -150,6 +150,6 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
             "1 if there was an error while getting container metrics, 0 otherwise",
             Kind::Gauge,
         );
-        out.sample("", &[], failed);
+        out.sample(&[], failed);
     }
 }

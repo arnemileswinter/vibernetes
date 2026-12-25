@@ -335,7 +335,7 @@ async fn every_family_the_dashboards_query_is_exposed_with_upstream_labels() {
     let mut endpoint = Endpoint::new(registry.clone(), None);
     endpoint.add(|out: &mut Encoder| {
         out.family("added_total", "Added.", Kind::Counter);
-        out.sample("", &[], 7.0);
+        out.sample(&[], 7.0);
     });
 
     for (method, uri, code) in [

@@ -27,7 +27,7 @@ impl Collect for Process {
                 "Total user and system CPU time spent in seconds.",
                 Kind::Counter,
             );
-            out.sample("", &[], (user + system) / TICKS_PER_SECOND);
+            out.sample(&[], (user + system) / TICKS_PER_SECOND);
         }
         if let Ok(entries) = fs::read_dir("/proc/self/fd") {
             out.family(
@@ -35,7 +35,7 @@ impl Collect for Process {
                 "Number of open file descriptors.",
                 Kind::Gauge,
             );
-            out.sample("", &[], entries.count() as f64);
+            out.sample(&[], entries.count() as f64);
         }
         let limits = fs::read_to_string("/proc/self/limits").unwrap_or_default();
         let max_fds = limits
@@ -48,7 +48,7 @@ impl Collect for Process {
                 "Maximum number of open file descriptors.",
                 Kind::Gauge,
             );
-            out.sample("", &[], max_fds);
+            out.sample(&[], max_fds);
         }
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
         let kilobytes = |key: &str| {
@@ -63,7 +63,7 @@ impl Collect for Process {
                 "Virtual memory size in bytes.",
                 Kind::Gauge,
             );
-            out.sample("", &[], size * 1024.0);
+            out.sample(&[], size * 1024.0);
         }
         if let Some(resident) = kilobytes("VmRSS:") {
             out.family(
@@ -71,7 +71,7 @@ impl Collect for Process {
                 "Resident memory size in bytes.",
                 Kind::Gauge,
             );
-            out.sample("", &[], resident * 1024.0);
+            out.sample(&[], resident * 1024.0);
         }
         let boot = fs::read_to_string("/proc/stat").unwrap_or_default();
         let boot = boot
@@ -84,13 +84,13 @@ impl Collect for Process {
                 "Start time of the process since unix epoch in seconds.",
                 Kind::Gauge,
             );
-            out.sample("", &[], boot + start / TICKS_PER_SECOND);
+            out.sample(&[], boot + start / TICKS_PER_SECOND);
         }
         out.family(
             "vibernetes_metrics_dropped_series_total",
             "Observations dropped because their metric family already had all its series.",
             Kind::Counter,
         );
-        out.sample("", &[], dropped_series() as f64);
+        out.sample(&[], dropped_series() as f64);
     }
 }

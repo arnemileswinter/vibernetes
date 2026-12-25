@@ -1,12 +1,13 @@
 [package]
 name = "v8s-metrics"
-description = "Counters, gauges and histograms with bounded label sets, and the Prometheus text formats"
+description = "Metric families of prometheus-client with bounded label sets, and a reader of the Prometheus text format"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+prometheus-client.workspace = true
 thiserror.workspace = true
 
 [lints]

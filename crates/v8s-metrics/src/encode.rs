@@ -1,5 +1,12 @@
 use std::fmt::Write as _;
 
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{
+    DescriptorEncoder, EncodeMetric, NoLabelSet, prometheus_text, text,
+};
+use prometheus_client::metrics::MetricType;
+use prometheus_client::registry::Registry;
+
 use crate::family::Collect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,21 +65,47 @@ pub fn render(format: Format, collectors: &[&dyn Collect]) -> String {
     out.finish()
 }
 
-/// Writes families one after the other: [`Encoder::family`], then its samples.
+/// Takes families one after the other, [`Encoder::family`] and then its samples, and has
+/// `prometheus-client` write them in [`Encoder::finish`].
 pub struct Encoder {
-    out: String,
     format: Format,
-    name: String,
-    kind: Kind,
+    families: Vec<Recorded>,
+}
+
+enum Recorded {
+    Samples {
+        name: String,
+        help: String,
+        kind: Kind,
+        samples: Vec<Sample>,
+    },
+    Metric {
+        name: &'static str,
+        help: &'static str,
+        metric: Box<dyn EncodeMetric + Send + Sync>,
+    },
+}
+
+struct Sample {
+    labels: Vec<(String, String)>,
+    value: Value,
+    timestamp_ms: Option<i64>,
+}
+
+enum Value {
+    Number(f64),
+    Histogram {
+        sum: f64,
+        count: u64,
+        buckets: Vec<(f64, u64)>,
+    },
 }
 
 impl Encoder {
     pub fn new(format: Format) -> Self {
         Self {
-            out: String::new(),
             format,
-            name: String::new(),
-            kind: Kind::Untyped,
+            families: Vec::new(),
         }
     }
 
@@ -84,196 +117,242 @@ impl Encoder {
         collector.collect(self);
     }
 
-    /// Starts a family. OpenMetrics names a counter family without its `_total`, which
-    /// its samples carry.
+    /// Starts a family. A counter is typed as one only under a name that ends in
+    /// `_total`, the one name both formats allow it.
     pub fn family(&mut self, name: &str, help: &str, kind: Kind) {
-        self.name.clear();
-        self.name.push_str(name);
-        self.kind = kind;
-        let open_metrics = self.format == Format::OpenMetrics;
-        if open_metrics
-            && kind == Kind::Counter
-            && let Some(base) = name.strip_suffix("_total")
-        {
-            self.name.truncate(base.len());
-        }
-        let _ = write!(self.out, "# HELP {} ", self.name);
-        for c in help.chars() {
-            match c {
-                '\\' => self.out.push_str("\\\\"),
-                '\n' => self.out.push_str("\\n"),
-                '"' if open_metrics => self.out.push_str("\\\""),
-                c => self.out.push(c),
-            }
-        }
-        let kind = match kind {
-            Kind::Counter => "counter",
-            Kind::Gauge => "gauge",
-            Kind::Histogram => "histogram",
-            Kind::Untyped if open_metrics => "unknown",
-            Kind::Untyped => "untyped",
-        };
-        let _ = writeln!(self.out, "\n# TYPE {} {kind}", self.name);
+        self.families.push(Recorded::Samples {
+            name: name.to_owned(),
+            help: help.to_owned(),
+            kind,
+            samples: Vec::new(),
+        });
     }
 
-    /// A sample of the current family; `suffix` is appended to the family's name.
-    pub fn sample(&mut self, suffix: &str, labels: &[(&str, &str)], value: f64) {
-        self.line(suffix, labels, None, value, None);
+    /// A sample of the current family.
+    pub fn sample(&mut self, labels: &[(&str, &str)], value: f64) {
+        self.push(labels, Value::Number(value), None);
     }
 
     /// A sample taken at `timestamp_ms`, in milliseconds since the Unix epoch.
-    pub fn sample_at(
-        &mut self,
-        suffix: &str,
-        labels: &[(&str, &str)],
-        value: f64,
-        timestamp_ms: i64,
-    ) {
-        self.line(suffix, labels, None, value, Some(timestamp_ms));
+    pub fn sample_at(&mut self, labels: &[(&str, &str)], value: f64, timestamp_ms: i64) {
+        self.push(labels, Value::Number(value), Some(timestamp_ms));
     }
 
     /// `counts` are per bucket, not cumulative, with one more entry than `bounds` for the
     /// observations above the last bound.
-    #[expect(clippy::cast_precision_loss, reason = "the formats carry floats")]
     pub fn histogram(&mut self, labels: &[(&str, &str)], bounds: &[f64], counts: &[u64], sum: f64) {
-        let mut cumulative = 0;
-        for (index, count) in counts.iter().enumerate() {
-            cumulative += count;
-            let bound = bounds.get(index).copied().unwrap_or(f64::INFINITY);
-            self.line("_bucket", labels, Some(bound), cumulative as f64, None);
-        }
-        self.line("_sum", labels, None, sum, None);
-        self.line("_count", labels, None, cumulative as f64, None);
+        let bounds = bounds.iter().copied().chain([f64::INFINITY]);
+        let value = Value::Histogram {
+            sum,
+            count: counts.iter().sum(),
+            buckets: bounds.zip(counts.iter().copied()).collect(),
+        };
+        self.push(labels, value, None);
     }
 
-    pub fn finish(mut self) -> String {
-        if self.format == Format::OpenMetrics {
-            self.out.push_str("# EOF\n");
-        }
-        self.out
+    /// A metric of `prometheus-client` as a family of its own.
+    pub(crate) fn metric(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+        metric: impl EncodeMetric + Send + Sync + 'static,
+    ) {
+        self.families.push(Recorded::Metric {
+            name,
+            help,
+            metric: Box::new(metric),
+        });
     }
 
+    pub fn finish(self) -> String {
+        let format = self.format;
+        // The encoders of prometheus-client have no place for a sample's own time.
+        let (timed, untimed): (Vec<Recorded>, Vec<Recorded>) =
+            self.families.into_iter().partition(Recorded::is_timed);
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(Document(untimed)));
+        let mut out = String::new();
+        let written = match format {
+            Format::Text => prometheus_text::encode(&mut out, &registry),
+            Format::OpenMetrics => text::encode_registry(&mut out, &registry),
+        };
+        if written.is_err() {
+            out.clear();
+        }
+        for family in &timed {
+            family.write_timed(format, &mut out);
+        }
+        if format == Format::OpenMetrics {
+            out.push_str("# EOF\n");
+        }
+        out
+    }
+
+    fn push(&mut self, labels: &[(&str, &str)], value: Value, timestamp_ms: Option<i64>) {
+        if let Some(Recorded::Samples { samples, .. }) = self.families.last_mut() {
+            samples.push(Sample {
+                labels: labels
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                value,
+                timestamp_ms,
+            });
+        }
+    }
+}
+
+/// The name a family is described under and its type: a counter without its `_total`,
+/// which the encoders append.
+fn described(name: &str, kind: Kind) -> (&str, MetricType) {
+    match kind {
+        Kind::Counter => match name.strip_suffix("_total") {
+            Some(base) => (base, MetricType::Counter),
+            None => (name, MetricType::Unknown),
+        },
+        Kind::Gauge => (name, MetricType::Gauge),
+        Kind::Histogram => (name, MetricType::Histogram),
+        Kind::Untyped => (name, MetricType::Unknown),
+    }
+}
+
+impl Recorded {
+    fn is_timed(&self) -> bool {
+        match self {
+            Self::Samples { samples, .. } => samples.iter().any(|s| s.timestamp_ms.is_some()),
+            Self::Metric { .. } => false,
+        }
+    }
+
+    fn encode(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        match self {
+            Self::Metric { name, help, metric } => {
+                let kind = match metric.metric_type() {
+                    MetricType::Counter => Kind::Counter,
+                    MetricType::Gauge | MetricType::Info => Kind::Gauge,
+                    MetricType::Histogram => Kind::Histogram,
+                    MetricType::Unknown => Kind::Untyped,
+                };
+                let (name, metric_type) = described(name, kind);
+                metric.encode(encoder.encode_descriptor(name, help, None, metric_type)?)
+            }
+            Self::Samples {
+                name,
+                help,
+                kind,
+                samples,
+            } => {
+                let (name, metric_type) = described(name, *kind);
+                let mut family = encoder.encode_descriptor(name, help, None, metric_type)?;
+                for sample in samples {
+                    let mut one = family.encode_family(&sample.labels)?;
+                    match &sample.value {
+                        Value::Number(value) if metric_type == MetricType::Counter => {
+                            one.encode_counter::<NoLabelSet, f64, f64>(value, None)?;
+                        }
+                        Value::Number(value) => one.encode_gauge(value)?,
+                        Value::Histogram {
+                            sum,
+                            count,
+                            buckets,
+                        } => one.encode_histogram::<NoLabelSet>(*sum, *count, buckets, None)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // What prometheus-client lacks: a family whose samples carry their own time, as the
+    // kubelet's resource metrics do.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a timestamp in seconds is a float"
     )]
-    fn line(
-        &mut self,
-        suffix: &str,
-        labels: &[(&str, &str)],
-        le: Option<f64>,
-        value: f64,
-        timestamp_ms: Option<i64>,
-    ) {
-        let open_metrics = self.format == Format::OpenMetrics;
-        self.out.push_str(&self.name);
-        self.out.push_str(suffix);
-        if open_metrics && self.kind == Kind::Counter && suffix.is_empty() {
-            self.out.push_str("_total");
-        }
-        let mut separator = '{';
-        for (name, value) in labels {
-            self.out.push(separator);
-            separator = ',';
-            self.out.push_str(name);
-            self.out.push_str("=\"");
-            for c in value.chars() {
-                match c {
-                    '\\' => self.out.push_str("\\\\"),
-                    '\n' => self.out.push_str("\\n"),
-                    '"' => self.out.push_str("\\\""),
-                    c => self.out.push(c),
-                }
+    fn write_timed(&self, format: Format, out: &mut String) {
+        let Self::Samples {
+            name,
+            help,
+            kind,
+            samples,
+        } = self
+        else {
+            return;
+        };
+        let open_metrics = format == Format::OpenMetrics;
+        let (base, metric_type) = described(name, *kind);
+        let (family, suffix) = if open_metrics && metric_type == MetricType::Counter {
+            (base, "_total")
+        } else {
+            (&**name, "")
+        };
+        let kind = match metric_type {
+            MetricType::Counter => "counter",
+            MetricType::Gauge | MetricType::Info => "gauge",
+            MetricType::Histogram => "histogram",
+            MetricType::Unknown if open_metrics => "unknown",
+            MetricType::Unknown => "untyped",
+        };
+        let help = help.replace('\\', "\\\\").replace('\n', "\\n");
+        let _ = writeln!(out, "# HELP {family} {help}\n# TYPE {family} {kind}");
+        for sample in samples {
+            let Value::Number(value) = sample.value else {
+                continue;
+            };
+            out.push_str(family);
+            out.push_str(suffix);
+            let mut separator = '{';
+            for (label, text) in &sample.labels {
+                let text = text
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('"', "\\\"");
+                let _ = write!(out, "{separator}{label}=\"{text}\"");
+                separator = ',';
             }
-            self.out.push('"');
-        }
-        if let Some(le) = le {
-            self.out.push(separator);
-            separator = ',';
-            self.out.push_str("le=\"");
-            float(&mut self.out, le, open_metrics);
-            self.out.push('"');
-        }
-        if separator == ',' {
-            self.out.push('}');
-        }
-        self.out.push(' ');
-        float(&mut self.out, value, open_metrics);
-        if let Some(timestamp) = timestamp_ms {
-            self.out.push(' ');
-            if open_metrics {
-                let _ = write!(self.out, "{}", timestamp as f64 / 1000.0);
+            if separator == ',' {
+                out.push('}');
+            }
+            if value.is_finite() {
+                let _ = write!(out, " {value}");
+            } else if value.is_nan() {
+                out.push_str(" NaN");
             } else {
-                let _ = write!(self.out, "{timestamp}");
+                out.push_str(if value > 0.0 { " +Inf" } else { " -Inf" });
+            }
+            match sample.timestamp_ms {
+                Some(at) if open_metrics => {
+                    let _ = writeln!(out, " {}", at as f64 / 1000.0);
+                }
+                Some(at) => {
+                    let _ = writeln!(out, " {at}");
+                }
+                None => out.push('\n'),
             }
         }
-        self.out.push('\n');
     }
 }
 
-// The shortest decimal that reads back as the same number, in scientific notation below
-// 1e-4 and from 1e6 up: the spelling scrapers and queries see from other exporters
-// (`le="1e+06"`). OpenMetrics requires a float to look like one.
-fn float(out: &mut String, value: f64, open_metrics: bool) {
-    if value.is_nan() {
-        out.push_str("NaN");
-    } else if value == f64::INFINITY {
-        out.push_str("+Inf");
-    } else if value == f64::NEG_INFINITY {
-        out.push_str("-Inf");
-    } else {
-        let scientific = format!("{value:e}");
-        let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        if value != 0.0 && !(-4..6).contains(&exponent) {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            let _ = write!(out, "{mantissa}e{sign}{:02}", exponent.abs());
-        } else {
-            let start = out.len();
-            let _ = write!(out, "{value}");
-            if open_metrics && !out[start..].contains('.') {
-                out.push_str(".0");
-            }
+struct Document(Vec<Recorded>);
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document").finish_non_exhaustive()
+    }
+}
+
+impl Collector for Document {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        for family in &self.0 {
+            family.encode(&mut encoder)?;
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn spelled(value: f64, open_metrics: bool) -> String {
-        let mut out = String::new();
-        float(&mut out, value, open_metrics);
-        out
-    }
-
-    #[test]
-    fn floats_are_spelled_as_other_exporters_spell_them() {
-        for (value, text) in [
-            (0.0, "0"),
-            (1.0, "1"),
-            (0.005, "0.005"),
-            (0.0001, "0.0001"),
-            (0.00001, "1e-05"),
-            (100_000.0, "100000"),
-            (1_000_000.0, "1e+06"),
-            (1_234_567.0, "1.234567e+06"),
-            (1e9, "1e+09"),
-            (2.5e-7, "2.5e-07"),
-            (1e100, "1e+100"),
-            (-3.5, "-3.5"),
-            (f64::INFINITY, "+Inf"),
-            (f64::NEG_INFINITY, "-Inf"),
-            (f64::NAN, "NaN"),
-        ] {
-            assert_eq!(spelled(value, false), text);
-        }
-        assert_eq!(spelled(1.0, true), "1.0");
-        assert_eq!(spelled(0.5, true), "0.5");
-        assert_eq!(spelled(1e6, true), "1e+06");
-        assert_eq!(spelled(f64::INFINITY, true), "+Inf");
-    }
 
     #[test]
     fn open_metrics_wins_only_when_ranked_first() {

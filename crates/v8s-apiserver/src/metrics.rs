@@ -355,7 +355,7 @@ impl Endpoint {
             Kind::Gauge,
         );
         for (resource, count) in &counts {
-            out.sample("", &[("resource", resource)], *count as f64);
+            out.sample(&[("resource", resource)], *count as f64);
         }
         let stats = self.registry.store_stats();
         let gauges: [(&str, &str, f64); 5] = [
@@ -387,7 +387,7 @@ impl Endpoint {
         ];
         for (name, help, value) in gauges {
             out.family(name, help, Kind::Gauge);
-            out.sample("", &[], value);
+            out.sample(&[], value);
         }
         let size = self
             .database
@@ -399,7 +399,7 @@ impl Endpoint {
                 "Size of the store's file on disk.",
                 Kind::Gauge,
             );
-            out.sample("", &[], size.len() as f64);
+            out.sample(&[], size.len() as f64);
         }
     }
 }
@@ -413,7 +413,6 @@ fn build_info(out: &mut Encoder) {
         Kind::Gauge,
     );
     out.sample(
-        "",
         &[
             ("major", field("major")),
             ("minor", field("minor")),
@@ -438,7 +437,6 @@ fn slis(health: &HealthChecks, out: &mut Encoder) {
     );
     for (name, endpoint, healthy) in results {
         out.sample(
-            "",
             &[("name", name), ("type", endpoint)],
             f64::from(u8::from(healthy)),
         );

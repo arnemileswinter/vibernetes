@@ -84,7 +84,7 @@ fn gauge(
     for row in rows {
         if let Some((memory, bytes)) = row.memory.and_then(|memory| Some((memory, value(memory)?)))
         {
-            out.sample_at("", &row.labels(), float(bytes), memory.time);
+            out.sample_at(&row.labels(), float(bytes), memory.time);
         }
     }
 }
@@ -149,7 +149,7 @@ pub(super) fn write(summary: &Summary, pods: &[Pod], out: &mut Encoder) {
         {
             let [container, id, image, name, namespace, pod] = row.labels();
             let labels = [container, ("cpu", "total"), id, image, name, namespace, pod];
-            out.sample_at("", &labels, seconds(nanos), cpu.time);
+            out.sample_at(&labels, seconds(nanos), cpu.time);
         }
     }
     gauge(
@@ -210,7 +210,7 @@ pub(super) fn write(summary: &Summary, pods: &[Pod], out: &mut Encoder) {
                         ("namespace", *namespace),
                         ("pod", *pod),
                     ];
-                    out.sample_at("", &labels, float(count), *time);
+                    out.sample_at(&labels, float(count), *time);
                 }
             }
         }
@@ -223,7 +223,7 @@ pub(super) fn write(summary: &Summary, pods: &[Pod], out: &mut Encoder) {
     );
     for row in &rows {
         if row.start_time > 0 {
-            out.sample("", &row.labels(), (row.start_time / 1000) as f64);
+            out.sample(&row.labels(), (row.start_time / 1000) as f64);
         }
     }
 }

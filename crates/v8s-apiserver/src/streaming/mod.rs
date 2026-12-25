@@ -113,7 +113,11 @@ impl Objects for Registry {
     ) -> BoxFuture<'a, Result<(), Status>> {
         Box::pin(async move {
             let target = ResourceRef {
-                gvr: GroupVersionResource::new(&info.api_group, &info.api_version, &info.resource),
+                gvr: GroupVersionResource::new(
+                    info.api_group.as_str(),
+                    info.api_version.as_str(),
+                    info.resource.as_str(),
+                ),
                 namespace: Some(info.namespace.as_str())
                     .filter(|namespace| !namespace.is_empty())
                     .map(Into::into),

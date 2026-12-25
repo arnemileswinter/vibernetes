@@ -3,10 +3,10 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::TestServer;
+use common::{Fault, TestServer};
 use serde_json::json;
 use v8s_api::client::{
     Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions,
@@ -127,4 +127,116 @@ async fn requests_and_watches_go_on_with_the_next_server() {
     assert!(servers.set(vec![address(&second)]));
     assert!(!servers.set(Vec::new()));
     assert_eq!(listed(&client).await, 4);
+}
+
+/// A client of `servers` in this order that gives each a second to begin an answer.
+fn impatient(first: &TestServer, servers: Vec<Server>) -> HttpClient {
+    let mut config = first.config(Credentials::Anonymous);
+    config.servers = Some(Servers::new(servers));
+    config.response_deadline = Some(Duration::from_secs(1));
+    HttpClient::new(config).unwrap()
+}
+
+/// A machine that takes connections and says nothing on them, not even a handshake.
+async fn mute() -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = Server::at(listener.local_addr().unwrap()).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            held.push(connection);
+        }
+    });
+    server
+}
+
+#[tokio::test]
+async fn a_server_that_stops_answering_without_closing_costs_one_deadline() {
+    let first = TestServer::start().await;
+    let second = first.replica().await;
+    let servers = vec![address(&first), mute().await, address(&second)];
+
+    // A read is repeated on the next server that answers, past the one that does not.
+    let client = impatient(&first, servers.clone());
+    create(&client, "a").await;
+    assert_eq!(first.api.seen().len(), 1);
+    first.api.fault(Fault::Hang);
+    let begun = Instant::now();
+    assert_eq!(listed(&client).await, 1);
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert_eq!(second.api.seen().len(), 1);
+
+    // A write is not repeated: it fails after the deadline, and the next one goes on.
+    let client = impatient(&first, servers);
+    create(&client, "b").await;
+    first.api.fault(Fault::Hang);
+    let begun = Instant::now();
+    let body = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}});
+    let lost = client
+        .create(
+            &config_maps(),
+            Bytes::from(body.to_string()),
+            &WriteOptions::default(),
+        )
+        .await;
+    assert!(lost.is_err());
+    let before = second.api.seen().len();
+    create(&client, "c").await;
+    let took = begun.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert_eq!(second.api.seen().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_start_does_not_wait_for_a_server_that_is_gone() {
+    let first = TestServer::start().await;
+    let client = impatient(&first, vec![mute().await, address(&first)]);
+    let begun = Instant::now();
+    create(&client, "a").await;
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_server_that_only_answers_unavailable_is_left_for_the_next() {
+    let first = TestServer::start().await;
+    let mut second = first.replica().await;
+    let client = impatient(&first, vec![address(&first), address(&second)]);
+    create(&client, "a").await;
+    let refused = |server: &TestServer| {
+        server.api.fault(Fault::status(503, &[]));
+        let client = client.clone();
+        async move {
+            let status = client
+                .list(&config_maps(), &ListOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(status.code, 503, "{status:?}");
+        }
+    };
+
+    // One such answer between good ones moves nothing.
+    refused(&first).await;
+    assert_eq!(listed(&client).await, 1);
+    refused(&first).await;
+    refused(&first).await;
+    assert_eq!(listed(&client).await, 1);
+    assert!(second.api.seen().is_empty());
+
+    // Three in a row do.
+    for _ in 0..3 {
+        refused(&first).await;
+    }
+    let before = first.api.seen().len();
+    assert_eq!(listed(&client).await, 1);
+    create(&client, "b").await;
+    assert_eq!(first.api.seen().len(), before);
+    assert_eq!(second.api.seen().len(), 2);
+
+    // It is still the last resort while it is avoided.
+    second.stop().await;
+    assert_eq!(listed(&client).await, 2);
+    assert_eq!(first.api.seen().len(), before + 1);
 }

@@ -28,6 +28,9 @@ use crate::servers;
 
 const AUTHORITY_FILE: &str = "ca.crt";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a node waits for a server to begin an answer before it turns to the next:
+/// the period of its lease renewal, so that one lost server costs one renewal.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum JoinError {
@@ -265,6 +268,7 @@ impl Join {
         let known = Servers::new(servers::known(&self.dir, &named));
         let mut config = Config::new(first.clone(), trust.clone(), credentials);
         config.servers = Some(known.clone());
+        config.response_deadline = Some(RESPONSE_DEADLINE);
         let client = HttpClient::new(config)?;
         let current = match stored {
             Some(stored) => stored,
@@ -289,6 +293,7 @@ impl Join {
         };
         let mut config = Config::new(first, trust, network_current.credentials());
         config.servers = Some(known.clone());
+        config.response_deadline = Some(RESPONSE_DEADLINE);
         let network = HttpClient::new(config)?;
         Ok(Joined {
             network_client: network.clone(),

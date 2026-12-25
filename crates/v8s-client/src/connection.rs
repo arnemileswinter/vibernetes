@@ -17,6 +17,11 @@ pub(crate) type Sender = http2::SendRequest<Full<Bytes>>;
 
 /// Time allowed for name resolution, TCP, TLS and the HTTP/2 preface together.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for a server turned to because another one failed: the node's lease does
+/// not wait for a server that may be gone as well.
+const FAILOVER_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// The head start each server has over the next one in the list.
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
 
 /// Response bytes the server may send on one stream before the consumer has read them.
 const STREAM_WINDOW: u32 = 256 * 1024;
@@ -41,13 +46,56 @@ pub(crate) enum DialError {
     Connect(String, std::io::Error),
     #[error("connecting to {0}: timed out")]
     Timeout(String),
+    #[error("no API server is known")]
+    NoServer,
     #[error("server {0} does not speak HTTP/2")]
     NoHttp2(String),
     #[error("HTTP/2 handshake with {0}: {1}")]
     Handshake(String, hyper::Error),
 }
 
-pub(crate) async fn dial(server: &Server, tls: Arc<ClientConfig>) -> Result<Sender, DialError> {
+/// Connects to the first of `servers` that completes the handshake. They are tried at
+/// once, each a moment after the one before it, so that one that does not answer costs
+/// the others nothing. `patient` gives the first the full time to answer.
+pub(crate) async fn dial_any(
+    servers: Vec<Server>,
+    tls: &Arc<ClientConfig>,
+    patient: bool,
+) -> Result<(Sender, Server), DialError> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for (place, server) in servers.into_iter().enumerate() {
+        let tls = tls.clone();
+        let within = if place == 0 && patient {
+            DIAL_TIMEOUT
+        } else {
+            FAILOVER_DIAL_TIMEOUT
+        };
+        let head_start = DIAL_STAGGER.saturating_mul(u32::try_from(place).unwrap_or(u32::MAX));
+        attempts.spawn(async move {
+            tokio::time::sleep(head_start).await;
+            let dialed = dial(&server, tls, within).await;
+            (server, dialed)
+        });
+    }
+    let mut failed = DialError::NoServer;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok((server, Ok(sender))) => return Ok((sender, server)),
+            Ok((_, Err(error))) => {
+                tracing::debug!(%error, "API server not reached");
+                failed = error;
+            }
+            Err(_) => {}
+        }
+    }
+    Err(failed)
+}
+
+async fn dial(
+    server: &Server,
+    tls: Arc<ClientConfig>,
+    within: Duration,
+) -> Result<Sender, DialError> {
     let authority = || server.authority.clone();
     let open = async {
         let tcp = TcpStream::connect((server.host.as_str(), server.port))
@@ -83,7 +131,7 @@ pub(crate) async fn dial(server: &Server, tls: Arc<ClientConfig>) -> Result<Send
         });
         Ok(sender)
     };
-    match tokio::time::timeout(DIAL_TIMEOUT, open).await {
+    match tokio::time::timeout(within, open).await {
         Ok(result) => result,
         Err(_) => Err(DialError::Timeout(authority())),
     }

@@ -7,7 +7,7 @@
 //! time.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -31,7 +31,7 @@ use crate::config::{
     Config, Credentials, Error, Server, Servers, WarningHook, certificates_from_pem,
     private_key_from_pem, read, read_token,
 };
-use crate::connection::{Sender, backoff, dial, jitter};
+use crate::connection::{Sender, backoff, dial_any, jitter};
 use crate::request::{self, Target};
 use crate::watch::Events;
 
@@ -43,6 +43,10 @@ const MAX_RETRY_AFTER: u32 = 10;
 const MAX_RETRY_AFTER_WAIT: Duration = Duration::from_secs(60);
 /// Attempts after a connection broke under a request that is safe to repeat.
 const MAX_TRANSPORT_RETRIES: u32 = 2;
+/// Answers of 503 in a row after which a server is left for the next one, and for how
+/// long it is then tried last.
+const UNAVAILABLE_ANSWERS: u32 = 3;
+const UNAVAILABLE_PAUSE: Duration = Duration::from_secs(30);
 /// How often file-based credentials are looked at again.
 const CREDENTIAL_REFRESH: Duration = Duration::from_secs(60);
 /// The server ends a watch after a duration drawn from this range, which spreads the
@@ -128,9 +132,18 @@ struct State {
     /// The server of the last connection, and whether that connection failed.
     server: Option<Server>,
     failed: bool,
+    /// A server that kept answering that it is unavailable, tried last until then.
+    avoid: Option<(Server, Instant)>,
     next_id: u64,
     failures: u32,
     not_before: Option<Instant>,
+}
+
+/// Why a connection is given up.
+enum Broken {
+    Transport(hyper::Error),
+    /// The server did not begin its answer in this time.
+    Silent(Duration),
 }
 
 struct Connection {
@@ -144,6 +157,9 @@ struct Connection {
 struct Inner {
     server: Server,
     servers: Servers,
+    response_deadline: Option<Duration>,
+    /// Answers of 503 in a row on the current connection.
+    unavailable: AtomicU32,
     trust: TrustBundle,
     request_timeout: Duration,
     user_agent: HeaderValue,
@@ -428,6 +444,14 @@ impl Inner {
             let first = (last + usize::from(state.failed)) % servers.len();
             servers.rotate_left(first);
         }
+        if let Some((avoided, until)) = &state.avoid
+            && *until > Instant::now()
+            && servers.len() > 1
+            && let Some(place) = servers.iter().position(|server| server == avoided)
+        {
+            let avoided = servers.remove(place);
+            servers.push(avoided);
+        }
         servers
     }
 
@@ -452,22 +476,15 @@ impl Inner {
             tokio::time::sleep_until(not_before.into()).await;
         }
         let candidates = self.candidates(&state);
+        // After a failure no server is waited for longer than the others.
+        let patient = !state.failed;
         let opened = async {
             let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
             let bearer = Self::bearer(&credentials).map_err(unavailable)?;
-            // A server that completes the handshake is taken for healthy; one that does
-            // not is passed over until the others have been tried.
-            let mut refused = unavailable("no API server is known");
-            for server in candidates {
-                match dial(&server, tls.clone()).await {
-                    Ok(sender) => return Ok((sender, bearer, stamp, server)),
-                    Err(error) => {
-                        tracing::debug!(%error, "API server not reached; trying the next");
-                        refused = unavailable(error);
-                    }
-                }
-            }
-            Err(refused)
+            let (sender, server) = dial_any(candidates, &tls, patient)
+                .await
+                .map_err(unavailable)?;
+            Ok((sender, bearer, stamp, server))
         };
         match opened.await {
             Ok((sender, bearer, stamp, server)) => {
@@ -477,6 +494,7 @@ impl Inner {
                 let authority: Arc<str> = server.authority.as_str().into();
                 state.server = Some(server);
                 state.failed = false;
+                self.unavailable.store(0, Ordering::Relaxed);
                 state.failures = 0;
                 state.next_id += 1;
                 let id = state.next_id;
@@ -501,6 +519,28 @@ impl Inner {
                 state.not_before = Some(Instant::now() + backoff(state.failures));
                 Err(status)
             }
+        }
+    }
+
+    /// Counts the answers of 503 in a row. A server that gives nothing else is left for
+    /// the next one and tried last for a while: it accepts connections, and does not serve.
+    async fn observe(&self, id: u64, status: StatusCode) {
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            self.unavailable.store(0, Ordering::Relaxed);
+            return;
+        }
+        if self.unavailable.fetch_add(1, Ordering::Relaxed) + 1 < UNAVAILABLE_ANSWERS
+            || self.servers.list().len() < 2
+        {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if state.live.as_ref().is_some_and(|live| live.id == id) {
+            state.live = None;
+            state.failed = true;
+            let until = Instant::now() + UNAVAILABLE_PAUSE;
+            state.avoid = state.server.clone().map(|server| (server, until));
+            self.unavailable.store(0, Ordering::Relaxed);
         }
     }
 
@@ -552,7 +592,7 @@ impl Inner {
         &self,
         call: &Call,
         connection: Connection,
-    ) -> Result<(Reply, HeaderMap), Result<Status, (hyper::Error, u64)>> {
+    ) -> Result<(Reply, HeaderMap), Result<Status, (Broken, u64)>> {
         let Connection {
             id,
             mut sender,
@@ -560,11 +600,18 @@ impl Inner {
             authority,
         } = connection;
         let request = self.request(call, bearer, &authority).map_err(Ok)?;
-        sender.ready().await.map_err(|e| Err((e, id)))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| Err((e, id)))?;
+        let answered = async {
+            sender.ready().await?;
+            sender.send_request(request).await
+        };
+        let response = match self.response_deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, answered).await {
+                Ok(answered) => answered,
+                Err(_) => return Err(Err((Broken::Silent(deadline), id))),
+            },
+            None => answered.await,
+        }
+        .map_err(|e| Err((Broken::Transport(e), id)))?;
         let (parts, body) = response.into_parts();
         let payload = if call.streaming && parts.status.is_success() {
             Payload::Stream(body)
@@ -586,23 +633,30 @@ impl Inner {
         loop {
             let connection = self.connection().await?;
             let authority = connection.authority.clone();
+            let connection_id = connection.id;
             let attempt =
                 tokio::time::timeout(self.request_timeout, self.attempt(call, connection));
             let (reply, headers) = match attempt.await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(Ok(status))) => return Err(status),
-                Ok(Err(Err((error, id)))) => {
+                Ok(Err(Err((broken, id)))) => {
                     self.discard(id).await;
                     // A cancelled request never left; anything else may have been acted on.
-                    let repeatable = call.method == Method::GET || error.is_canceled();
+                    let repeatable = call.method == Method::GET
+                        || matches!(&broken, Broken::Transport(error) if error.is_canceled());
                     if repeatable && transport_retries < MAX_TRANSPORT_RETRIES {
                         transport_retries += 1;
                         continue;
                     }
-                    return Err(unavailable(format_args!(
-                        "{} {authority}: {error}",
-                        call.method
-                    )));
+                    return Err(match broken {
+                        Broken::Transport(error) => {
+                            unavailable(format_args!("{} {authority}: {error}", call.method))
+                        }
+                        Broken::Silent(deadline) => Status::timeout(
+                            &format!("no answer from {authority} within {deadline:?}"),
+                            0,
+                        ),
+                    });
                 }
                 Err(_) => {
                     return Err(Status::timeout(
@@ -615,6 +669,7 @@ impl Inner {
                 }
             };
             self.warn(&headers);
+            self.observe(connection_id, reply.status).await;
             if let Some(wait) = retry_after(reply.status, &headers)
                 && retries_after < MAX_RETRY_AFTER
             {
@@ -748,6 +803,8 @@ impl HttpClient {
         Ok(Self {
             inner: Arc::new(Inner {
                 servers: config.servers.unwrap_or_default(),
+                response_deadline: config.response_deadline,
+                unavailable: AtomicU32::new(0),
                 server: config.server,
                 trust: config.trust,
                 request_timeout: config.request_timeout,

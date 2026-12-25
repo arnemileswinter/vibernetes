@@ -604,11 +604,16 @@ impl TestServer {
         server
     }
 
-    /// Another server of the same cluster: its state and authority, a port of its own.
+    /// Another server of the same cluster: its state and authority, a port of its own,
+    /// and its own record of requests and faults.
     pub async fn replica(&self) -> Self {
+        let api = Api {
+            fake: self.api.fake.clone(),
+            ..Api::default()
+        };
         let mut server = Self {
             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            api: self.api.clone(),
+            api: Arc::new(api),
             pki: pki(&self.dir),
             tls: self.tls.clone(),
             dir: TempDir::new(),

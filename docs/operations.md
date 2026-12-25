@@ -298,8 +298,11 @@ kubectl top nodes
 Kubernetes v1.38.0`. `/version` reports `gitVersion` `v1.38.0`, the Kubernetes
 release implemented, and the same commit in `gitCommit`; `kubectl version`
 shows it for a running server. The commit is what the build was given in
-`V8S_COMMIT`: the flake's packages carry the flake's revision, a plain
-`cargo build` says `unknown`.
+`V8S_COMMIT`, or else what that variable holds when the binary starts. The
+flake's static package is built with its revision. The flake's default package
+is a launcher that sets the variable and starts a binary built without it, so
+that a commit which leaves the Rust sources alone does not build the binary
+again. A plain `cargo build` says `unknown`.
 
 ## Disk and clock
 

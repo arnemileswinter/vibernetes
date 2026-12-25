@@ -21,8 +21,10 @@
           ./vendor
         ];
       };
+      commit = self.shortRev or self.dirtyShortRev or "unknown";
+      # `stamped` puts the commit into the binary, so every commit builds anew.
       mkPackage =
-        pkgs:
+        pkgs: stamped:
         pkgs.rustPlatform.buildRustPackage {
           nativeBuildInputs = [ pkgs.protobuf ];
           pname = "vibernetes";
@@ -35,8 +37,8 @@
           postConfigure = "export AWS_LC_SYS_USE_SYSTEM=0";
           env = {
             V8S_VERSION = version;
-            V8S_COMMIT = self.shortRev or self.dirtyShortRev or "unknown";
-          };
+          }
+          // lib.optionalAttrs stamped { V8S_COMMIT = commit; };
           # Tests run in checks.package, not on every install.
           doCheck = false;
           meta = {
@@ -46,14 +48,31 @@
             platforms = lib.platforms.linux;
           };
         };
+      # Names the commit to a binary built without it, which a commit that
+      # leaves the Rust sources alone therefore does not rebuild.
+      withCommit =
+        pkgs: unstamped:
+        pkgs.runCommand "vibernetes-${version}"
+          {
+            pname = "vibernetes";
+            inherit version;
+            inherit (unstamped) meta;
+            nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+            passthru = { inherit unstamped; };
+          }
+          ''
+            makeBinaryWrapper ${unstamped}/bin/vibernetes $out/bin/vibernetes \
+              --inherit-argv0 --set V8S_COMMIT ${commit}
+          '';
     in
     {
       packages = forAllSystems (
         pkgs:
         rec {
-          vibernetes = mkPackage pkgs;
-          # Linked statically against musl; this is what a release ships.
-          vibernetes-static = mkPackage pkgs.pkgsStatic;
+          vibernetes = withCommit pkgs (mkPackage pkgs false);
+          # Linked statically against musl; this is what a release ships: one
+          # file, the commit in it.
+          vibernetes-static = mkPackage pkgs.pkgsStatic true;
           default = vibernetes;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
@@ -65,7 +84,7 @@
       checks = forAllSystems (
         pkgs:
         let
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.vibernetes;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.vibernetes.unstamped;
         in
         {
           # Builds the release binary and runs the tests in its checkPhase.

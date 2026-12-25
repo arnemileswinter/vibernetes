@@ -10,7 +10,7 @@ use super::set::Set;
 use super::typed;
 use super::types::TypeRef;
 use super::update::{
-    Conflict, ConvertError, Converter, Managers, Typed, UpdateError, Updater, VersionedSet,
+    Conflict, ConvertError, Converter, Held, Managers, Typed, UpdateError, Updater, VersionedSet,
 };
 use crate::gofmt::{self, quote};
 use crate::schema::Schema;
@@ -429,8 +429,8 @@ pub fn builtin_zero_object(schema: Schema<'_>) -> Value {
 
 struct Versions<'m, 'a>(&'m FieldManager<'a>);
 
-impl<'a> Converter<'a> for Versions<'_, 'a> {
-    fn convert(&self, object: &Typed<'a>, version: &str) -> Result<Typed<'a>, ConvertError> {
+impl<'a: 'v, 'v> Converter<'v> for Versions<'_, 'a> {
+    fn convert(&self, object: &Typed<'v>, version: &str) -> Result<Typed<'v>, ConvertError> {
         if text(&object.value, &["apiVersion"]) == version {
             return Ok(object.clone());
         }
@@ -439,7 +439,7 @@ impl<'a> Converter<'a> for Versions<'_, 'a> {
         };
         match converter.convert(&object.value, version) {
             Ok(converted) => Ok(Typed {
-                value: converted.object,
+                value: converted.object.into(),
                 ty: converted.schema.map_or(TypeRef::Deduced, TypeRef::object),
             }),
             Err(ConversionError::UnknownVersion) => Err(ConvertError::MissingVersion),
@@ -497,13 +497,14 @@ impl<'a> FieldManager<'a> {
         self
     }
 
-    fn updater<'u>(
+    fn updater<'u, 'v>(
         &self,
         converter: &'u Versions<'u, 'a>,
         none: &'u BTreeMap<String, Set>,
-    ) -> Updater<'u, 'a>
+    ) -> Updater<'u, 'v>
     where
-        'a: 'u,
+        'a: 'v,
+        'v: 'u,
     {
         Updater {
             converter,
@@ -512,9 +513,12 @@ impl<'a> FieldManager<'a> {
         }
     }
 
-    fn typed(&self, object: &Value) -> Typed<'a> {
+    fn typed<'v>(&self, object: &'v Value) -> Typed<'v>
+    where
+        'a: 'v,
+    {
         Typed {
-            value: object.clone(),
+            value: Held::Borrowed(object),
             ty: self.ty,
         }
     }
@@ -599,16 +603,13 @@ impl<'a> FieldManager<'a> {
         };
         let id = identifier(manager, "Update", self.api_version, self.subresource);
 
-        let new_typed = self.typed(new);
         typed::validate(self.ty, new, true).map_err(|e| {
             format!(
                 "failed to convert new object ({}) to smd typed: {e}",
                 described(new)
             )
         })?;
-        let mut live_typed = self.typed(live);
-        set_managed_fields(&mut live_typed.value, None);
-        typed::validate(self.ty, &live_typed.value, true).map_err(|e| {
+        typed::validate(self.ty, live, true).map_err(|e| {
             format!(
                 "failed to convert live object ({}) to smd typed: {e}",
                 described(live)
@@ -618,7 +619,13 @@ impl<'a> FieldManager<'a> {
         let fields = std::mem::take(&mut managed.fields);
         managed.fields = self
             .updater(&converter, &none)
-            .updated(&live_typed, &new_typed, self.api_version, fields, CURRENT)
+            .updated(
+                &self.typed(live),
+                &self.typed(new),
+                self.api_version,
+                fields,
+                CURRENT,
+            )
             .map_err(|e| {
                 let reason = match e {
                     UpdateError::Failed(reason) => reason,
@@ -859,7 +866,7 @@ impl<'a> FieldManager<'a> {
         let object = match applied {
             Some(applied) if applied.value.is_object() => {
                 managed.times.insert(id, Some(now.to_string()));
-                applied.value
+                applied.value.into_value()
             }
             Some(applied) => {
                 return Err(ApplyError::Failed(format!(

@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use super::set::Set;
 use super::typed;
 use super::types::{TypeRef, test};
-use super::update::{ConvertError, Converter, Managers, Typed, UpdateError, Updater, VersionedSet};
+use super::update::{
+    ConvertError, Converter, Held, Managers, Typed, UpdateError, Updater, VersionedSet,
+};
 use crate::schema::Tables;
 use crate::status::field::NOT_LISTED;
 
@@ -118,7 +120,7 @@ struct Schemas(BTreeMap<String, test::Schema>);
 impl Schemas {
     fn typed<'a>(&'a self, value: &'a TypedValue) -> Typed<'a> {
         Typed {
-            value: value.value.clone(),
+            value: Held::Borrowed(&value.value),
             ty: TypeRef::Test(&self.0[&value.schema], &value.ty),
         }
     }
@@ -139,12 +141,12 @@ impl<'a> Converter<'a> for Replay<'a> {
             .calls
             .iter()
             .find(|call| {
-                call.version == version && call.input.ty == *ty && call.input.value == object.value
+                call.version == version && call.input.ty == *ty && call.input.value == *object.value
             })
             .ok_or_else(|| {
                 ConvertError::Failed(format!(
                     "unexpected conversion of {} to {version}",
-                    object.value
+                    *object.value
                 ))
             })?;
         match (&call.out, &call.error) {
@@ -304,7 +306,7 @@ fn change(schemas: &Schemas, case: &Change) -> (String, String) {
     let got = match result {
         Ok((object, managers)) => format!(
             "object {}\n{}",
-            object.map_or(Value::Null, |object| object.value),
+            object.map_or(Value::Null, |object| object.value.into_value()),
             show_managers(&managers)
         ),
         Err(UpdateError::Conflicts(conflicts)) => {

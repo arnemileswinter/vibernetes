@@ -1,6 +1,8 @@
 //! Who owns which fields after an apply or an update.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -9,10 +11,44 @@ use super::set::Set;
 use super::typed::{self, Comparison};
 use super::types::TypeRef;
 
+/// A value that is read where it is, or was made here. A clone is the same value: walks
+/// convert an object once for each of its managers, mostly to the version it has.
+#[derive(Clone)]
+pub(crate) enum Held<'a> {
+    Borrowed(&'a Value),
+    Made(Arc<Value>),
+}
+
+impl Held<'_> {
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Self::Borrowed(value) => value.clone(),
+            Self::Made(value) => Arc::unwrap_or_clone(value),
+        }
+    }
+}
+
+impl From<Value> for Held<'_> {
+    fn from(value: Value) -> Self {
+        Self::Made(Arc::new(value))
+    }
+}
+
+impl Deref for Held<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Made(value) => value,
+        }
+    }
+}
+
 /// A value with its type.
 #[derive(Clone)]
 pub(crate) struct Typed<'a> {
-    pub value: Value,
+    pub value: Held<'a>,
     pub ty: TypeRef<'a>,
 }
 
@@ -94,6 +130,9 @@ impl<'a> Updater<'_, 'a> {
     fn compare(&self, old: &Typed<'a>, new: &Typed<'a>, version: &str) -> Result<Comparison> {
         let mut comparison = typed::compare(old.ty, &old.value, &new.value)
             .map_err(failed("failed to compare objects"))?;
+        // Nobody owns the record of who owns what, and a new object comes without it.
+        let record = ["metadata", "managedFields"].map(PathElement::field);
+        comparison.removed.remove(&record);
         comparison.exclude(self.ignored.get(version));
         Ok(comparison)
     }
@@ -229,7 +268,8 @@ impl<'a> Updater<'_, 'a> {
         let mut managers = self.reconciled(live, managers)?;
         let merged = Typed {
             value: typed::merge(live.ty, &live.value, &config.value)
-                .map_err(failed("failed to merge config"))?,
+                .map_err(failed("failed to merge config"))?
+                .into(),
             ty: live.ty,
         };
         let set = typed::field_set(config.ty, &config.value)
@@ -280,7 +320,8 @@ impl<'a> Updater<'_, 'a> {
                 ty,
                 &converted.value,
                 &typed::with_named_fields(&last.set, ty),
-            ),
+            )
+            .into(),
             ty,
         };
         let pruned = self
@@ -328,7 +369,7 @@ impl<'a> Updater<'_, 'a> {
             let named = |set: &Set| typed::with_named_fields(set, m.ty);
             let gone = named(&merged_set).difference(&named(&pruned_set).union(&named(&owned)));
             pruned = Typed {
-                value: typed::remove(m.ty, &m.value, &gone),
+                value: typed::remove(m.ty, &m.value, &gone).into(),
                 ty: m.ty,
             };
             merged = m;
@@ -360,7 +401,7 @@ impl<'a> Updater<'_, 'a> {
             .difference(&named(&pruned_set))
             .intersection(&named(&last.set));
         Ok(Typed {
-            value: typed::remove(merged.ty, &merged.value, &gone),
+            value: typed::remove(merged.ty, &merged.value, &gone).into(),
             ty: merged.ty,
         })
     }

@@ -52,6 +52,25 @@ impl Set {
         }
     }
 
+    /// Takes `path` and all paths below it out of the set.
+    pub(crate) fn remove(&mut self, path: &[PathElement]) {
+        match path {
+            [] => {}
+            [last] => {
+                self.members.remove(last);
+                self.children.remove(last);
+            }
+            [first, rest @ ..] => {
+                if let Some(child) = self.children.get_mut(first) {
+                    child.remove(rest);
+                    if child.is_empty() {
+                        self.children.remove(first);
+                    }
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn has(&self, path: &[PathElement]) -> bool {
         match path {

@@ -139,22 +139,47 @@ impl Ownership {
     }
 }
 
-/// `object` without what differs between two writes of the same content: its revision
-/// and the times in `managedFields`.
-fn timeless(object: &Value) -> Value {
-    let mut object = object.clone();
-    set_meta(&mut object, "resourceVersion", None);
-    let managed = object.pointer_mut("/metadata/managedFields");
-    for entry in managed.and_then(Value::as_array_mut).into_iter().flatten() {
-        if let Value::Object(entry) = entry {
-            entry.remove("time");
-        }
-    }
+/// The members of an object without those called one of `skipped`.
+fn members<'v>(
+    object: Option<&'v Value>,
+    skipped: &[&str],
+) -> impl Iterator<Item = (&'v String, &'v Value)> {
     object
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(move |(key, _)| !skipped.contains(&key.as_str()))
+}
+
+/// Whether two objects differ in nothing but what two writes of the same content differ
+/// in: the revision and the times in `managedFields`.
+fn same_content(a: &Value, b: &Value) -> bool {
+    fn entries(object: &Value) -> &[Value] {
+        object
+            .pointer("/metadata/managedFields")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    }
+    let (a_entries, b_entries) = (entries(a), entries(b));
+    members(Some(a), &["metadata"]).eq(members(Some(b), &["metadata"]))
+        && members(a.get("metadata"), &["resourceVersion", "managedFields"]).eq(members(
+            b.get("metadata"),
+            &["resourceVersion", "managedFields"],
+        ))
+        && a_entries.len() == b_entries.len()
+        && a_entries
+            .iter()
+            .zip(b_entries)
+            .all(|(a, b)| members(Some(a), &["time"]).eq(members(Some(b), &["time"])))
 }
 
 enum Source<'a> {
-    Replace(Value),
+    Replace {
+        /// The object of the request until the first attempt takes it.
+        object: Option<Value>,
+        /// Reads it again, for an attempt after that.
+        again: &'a (dyn Fn() -> Result<Value, Status> + Send + Sync),
+    },
     Transform(Transform<'a>),
     /// A change the server itself makes to a stored object: the strategy is not asked.
     Amend(Amendment<'a>),
@@ -254,15 +279,7 @@ fn set_namespace(
 /// Whether anything but type, metadata and status differs.
 fn spec_differs(a: &Value, b: &Value) -> bool {
     const SKIP: [&str; 4] = ["apiVersion", "kind", "metadata", "status"];
-    let fields = |v: &Value| {
-        v.as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(key, _)| !SKIP.contains(&key.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>()
-    };
-    fields(a) != fields(b)
+    members(Some(a), &SKIP).ne(members(Some(b), &SKIP))
 }
 
 /// Replaces every top-level field of `object` except the listed ones with that of `old`.
@@ -596,10 +613,13 @@ impl Registry {
         }
         let subresource = target.subresource.as_deref();
         let form = info.form(subresource);
-        let Decoded { object, warnings } = decode_form(&form, body, options.field_validation)?;
-        let mut written = self
-            .write(&info, user, target, Source::Replace(object), options)
-            .await?;
+        let read = || decode_form(&form, body, options.field_validation);
+        let Decoded { object, warnings } = read()?;
+        let source = Source::Replace {
+            object: Some(object),
+            again: &|| read().map(|decoded| decoded.object),
+        };
+        let mut written = self.write(&info, user, target, source, options).await?;
         written.warnings.extend(warnings);
         let written = served(&*info.strategy, written).await?;
         foreign_view(&*info.strategy, subresource, written)
@@ -769,7 +789,7 @@ impl Registry {
         info: &ResourceInfo,
         user: &UserInfo,
         target: &ResourceRef,
-        source: Source<'_>,
+        mut source: Source<'_>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let strategy = &*info.strategy;
@@ -807,9 +827,10 @@ impl Registry {
         for _ in 0..UPDATE_ATTEMPTS {
             let Some(current) = self.store().get(&key) else {
                 return match source {
-                    Source::Replace(object)
+                    Source::Replace { object, again }
                         if strategy.allow_create_on_update() && subresource.is_none() =>
                     {
+                        let object = object.map_or_else(again, Ok)?;
                         if meta_str(&object, "name") != name {
                             return Err(name_mismatch(&object, name));
                         }
@@ -834,8 +855,9 @@ impl Registry {
                         }
                         let body =
                             serde_json::to_vec(&created.object).map_err(Status::internal_error)?;
-                        let decoded = decode(info, &body, options.field_validation)?;
                         let managed = created.managed;
+                        drop(created);
+                        let decoded = decode(info, &body, options.field_validation)?;
                         Box::pin(
                             self.create_decoded(info, user, namespace, decoded, managed, options),
                         )
@@ -847,10 +869,12 @@ impl Registry {
             let old = convert::served(strategy, &current.bytes).await?;
             let mut warnings = Vec::new();
             let mut managed = false;
-            let (mut object, conditional) = match &source {
-                Source::Replace(object) => {
-                    let version = meta_str(object, "resourceVersion");
-                    (object.clone(), !version.is_empty() && version != "0")
+            let (mut object, conditional) = match &mut source {
+                Source::Replace { object, again } => {
+                    let object = object.take().map_or_else(*again, Ok)?;
+                    let version = meta_str(&object, "resourceVersion");
+                    let conditional = !version.is_empty() && version != "0";
+                    (object, conditional)
                 }
                 Source::Amend(amendment) => (amendment(&old)?, false),
                 Source::Transform(transform) => {
@@ -859,6 +883,7 @@ impl Registry {
                     managed = patched.managed && foreign.is_none();
                     let body =
                         serde_json::to_vec(&patched.object).map_err(Status::internal_error)?;
+                    drop(patched);
                     let decoded = decode_form(&form, &body, options.field_validation)?;
                     warnings = decoded.warnings;
                     (decoded.object, false)
@@ -1039,7 +1064,7 @@ impl Registry {
             // A write that changes nothing is not one: the revision stays. Unless what is
             // stored is sealed with a former key: then the write is there to replace it.
             let stale = !options.dry_run && self.inner.store.is_stale(&key);
-            if !stale && timeless(&object) == timeless(&old) {
+            if !stale && same_content(&object, &old) {
                 return Ok(Written {
                     object: current.bytes,
                     created: false,

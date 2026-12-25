@@ -17,7 +17,9 @@ use crate::config::{
 };
 
 fn parse_document(text: &str) -> Result<Value, Error> {
-    v8s_api::patch::yaml::to_value(text.as_bytes()).map_err(|e| Error::Kubeconfig(e.to_string()))
+    // The document holds secrets, and an error of the parser can quote it.
+    v8s_api::patch::yaml::to_value(text.as_bytes())
+        .map_err(|_| Error::Kubeconfig("not valid YAML".to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -170,7 +172,7 @@ fn credentials(user: User, dir: &Path) -> Result<Credentials, Error> {
 
 fn config(text: &str, dir: &Path, context: Option<&str>) -> Result<Config, Error> {
     let file: File = serde_json::from_value(parse_document(text)?)
-        .map_err(|e| Error::Kubeconfig(e.to_string()))?;
+        .map_err(|_| Error::Kubeconfig("a field has the wrong type or is missing".to_owned()))?;
     let context_name = context
         .or(file.current_context.as_deref())
         .filter(|name| !name.is_empty())
@@ -359,5 +361,17 @@ flag: true
 
         let loaded = config(&kubeconfig(""), dir, None).unwrap();
         assert!(matches!(loaded.credentials, Credentials::Anonymous));
+    }
+
+    #[test]
+    fn errors_quote_nothing() {
+        for text in [
+            "users: `secret",
+            "users: secret",
+            "users: [{name: u, user: secret}]",
+        ] {
+            let error = error(text);
+            assert!(!error.contains('`') && !error.contains("secret"), "{error}");
+        }
     }
 }

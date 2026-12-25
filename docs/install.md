@@ -356,11 +356,15 @@ jwt:
   is discovered, which is tried until it succeeds; until then a changed one
   works as before. An authorization file that names a kubeconfig which cannot
   be used is likewise tried again until it can be.
+- Replace these files in one step: write the new content beside the file and
+  rename it over the old one (`mv`). A file written in place can be read half
+  written, and half a list of issuers can be a valid one.
 - `anonymous.enabled: true` and `egressSelectorType` are refused in the
   authentication file; for the former there is `--anonymous-health-checks`.
 - The kubeconfig of a webhook names an `https` server and a token, token file
-  or client certificate. `insecure-skip-tls-verify`, `proxy-url`, `exec` and
-  basic authentication are refused.
+  or client certificate. `insecure-skip-tls-verify`, `proxy-url`, `exec`,
+  basic authentication, impersonation (`as` and what goes with it) and fields
+  that are not known are refused.
 - What tokens and webhooks can and cannot grant is in
   [security.md](security.md#users-and-permissions-from-other-systems).
 

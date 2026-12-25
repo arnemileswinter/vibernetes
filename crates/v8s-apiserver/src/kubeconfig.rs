@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use v8s_api::patch::yaml;
 use v8s_crypto::cert::TrustBundle;
@@ -16,7 +17,11 @@ use v8s_crypto::key::PrivateKey;
 use crate::config_file::{ConfigError, read};
 use crate::remote::{Bearer, Remote, bearer};
 
+/// What any client may have noted here, and what means nothing for a webhook.
+type Ignored = Option<IgnoredAny>;
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Named<T> {
     name: String,
     #[serde(alias = "cluster", alias = "user", alias = "context")]
@@ -24,7 +29,7 @@ struct Named<T> {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct Cluster {
     #[serde(default)]
     server: String,
@@ -33,10 +38,16 @@ struct Cluster {
     tls_server_name: Option<String>,
     insecure_skip_tls_verify: Option<bool>,
     proxy_url: Option<String>,
+    #[serde(rename = "disable-compression")]
+    _disable_compression: Ignored,
+    #[serde(rename = "min-connection-pool-size")]
+    _min_connection_pool_size: Ignored,
+    #[serde(rename = "extensions")]
+    _extensions: Ignored,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct User {
     client_certificate: Option<String>,
     client_certificate_data: Option<String>,
@@ -46,24 +57,43 @@ struct User {
     #[serde(rename = "tokenFile")]
     token_file: Option<String>,
     #[serde(rename = "as")]
-    impersonate: Option<String>,
+    impersonate: Option<Value>,
+    as_uid: Option<Value>,
+    as_groups: Option<Value>,
+    as_user_extra: Option<Value>,
     exec: Option<Value>,
     auth_provider: Option<Value>,
     username: Option<String>,
     password: Option<String>,
+    #[serde(rename = "extensions")]
+    _extensions: Ignored,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Context {
     #[serde(default)]
     cluster: String,
     #[serde(default)]
     user: String,
+    #[serde(rename = "namespace")]
+    _namespace: Ignored,
+    #[serde(rename = "extensions")]
+    _extensions: Ignored,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct File {
+    #[serde(rename = "apiVersion")]
+    _api_version: Ignored,
+    #[serde(rename = "kind")]
+    _kind: Ignored,
+    #[serde(rename = "preferences")]
+    _preferences: Ignored,
+    #[serde(rename = "extensions")]
+    _extensions: Ignored,
+
     clusters: Option<Vec<Named<Cluster>>>,
     users: Option<Vec<Named<User>>>,
     contexts: Option<Vec<Named<Context>>>,
@@ -113,7 +143,17 @@ fn refuse_unsupported(cluster: &Cluster, user: &User) -> Result<(), String> {
             "insecure-skip-tls-verify",
         ),
         (cluster.proxy_url.is_some(), "proxy-url"),
-        (user.impersonate.is_some(), "impersonation"),
+        (
+            [
+                &user.impersonate,
+                &user.as_uid,
+                &user.as_groups,
+                &user.as_user_extra,
+            ]
+            .into_iter()
+            .any(Option::is_some),
+            "impersonation",
+        ),
         (
             user.exec.is_some() || user.auth_provider.is_some(),
             "credential plugins",
@@ -132,9 +172,11 @@ fn refuse_unsupported(cluster: &Cluster, user: &User) -> Result<(), String> {
 }
 
 fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
-    // The document holds secrets: errors about it do not quote it.
-    let document = yaml::to_value(text).map_err(|e| e.to_string())?;
-    let file = File::deserialize(document).map_err(|_| "not a kubeconfig".to_owned())?;
+    // The document holds secrets: errors about it quote nothing of it, not even the name
+    // of an unknown field, which can be a value that lost its indentation.
+    let document = yaml::to_value(text).map_err(|_| "not valid YAML".to_owned())?;
+    let file = File::deserialize(document)
+        .map_err(|_| "not a kubeconfig, or it has fields that are not known".to_owned())?;
     let current = file.current_context.unwrap_or_default();
     let context = find(file.contexts, "context", &current)?;
     let cluster = find(file.clusters, "cluster", &context.cluster)?;
@@ -265,6 +307,7 @@ mod tests {
             json!({"proxy-url": "http://proxy"}),
             json!({"server": "http://hook.example"}),
             json!({"certificate-authority-data": "QQ=="}),
+            json!({"tls-servername": "hook"}),
         ] {
             assert!(
                 load(&cluster(extra.clone()), &json!({})).is_err(),
@@ -275,8 +318,45 @@ mod tests {
             json!({"exec": {"command": "x"}}),
             json!({"username": "a", "password": "b"}),
             json!({"as": "admin"}),
+            json!({"as-uid": "1"}),
+            json!({"as-groups": ["a"]}),
+            json!({"as-user-extra": {"a": ["b"]}}),
+            json!({"Token": "secret"}),
         ] {
             assert!(load(&cluster(json!({})), &user).is_err(), "{user}");
+        }
+    }
+
+    #[test]
+    fn what_every_client_may_write_is_accepted() {
+        let extensions = json!([{"name": "tool", "extension": {"a": 1}}]);
+        let file = json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "preferences": {"colors": true},
+            "extensions": extensions,
+            "current-context": "webhook",
+            "contexts": [{"name": "webhook", "context": {
+                "cluster": "it", "user": "me", "namespace": "a", "extensions": extensions,
+            }}],
+            "clusters": [{"name": "it", "cluster": {
+                "server": "https://hook.example",
+                "certificate-authority-data": authority(),
+                "disable-compression": true,
+                "extensions": extensions,
+            }}],
+            "users": [{"name": "me", "user": {"extensions": extensions}}],
+        });
+        assert!(remote(file.to_string().as_bytes(), Path::new("/nowhere")).is_ok());
+    }
+
+    #[test]
+    fn errors_quote_nothing() {
+        for text in ["token: `secret", "token: \"secret", "users:\nsecret: x\n"] {
+            let error = remote(text.as_bytes(), Path::new("/nowhere"))
+                .err()
+                .unwrap();
+            assert!(!error.contains('`') && !error.contains("secret"), "{error}");
         }
     }
 }

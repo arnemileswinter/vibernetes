@@ -14,6 +14,7 @@ use v8s_apiserver::pki::Pki;
 use v8s_apiserver::registry::Registry;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
+use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
 use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, Verbs};
 use v8s_controllers::disruption::BuiltinScaleTargets;
 use v8s_controllers::endpoints::EndpointsController;
@@ -26,6 +27,7 @@ use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
 use v8s_controllers::podgc::{PodGcConfig, PodGcController};
+use v8s_controllers::resourceclaim::ResourceClaimController;
 use v8s_controllers::resourcequota::ResourceQuotaController;
 use v8s_controllers::root_ca_publisher::RootCaPublisher;
 use v8s_controllers::serviceaccount::ServiceAccountController;
@@ -121,7 +123,13 @@ fn start(
     };
     let quota = ResourceQuotaController::new(&ctx, discovery.clone());
     let root_ca_publisher = RootCaPublisher::new(&ctx, root_ca.subscribe());
+    let resource_claims = ResourceClaimController::new(&ctx);
+    let device_taints = DeviceTaintEvictionController::new(&ctx);
     let queued: Vec<Arc<dyn Reconciler>> = vec![
+        resource_claims.claims(),
+        resource_claims,
+        device_taints.rules(),
+        device_taints,
         ClusterRoleAggregationController::new(&ctx),
         EndpointSliceController::new(&ctx, selectors.clone(), vec![address_type]),
         EndpointSliceMirroringController::new(&ctx),

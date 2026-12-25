@@ -14,6 +14,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+miniz_oxide.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -25,6 +26,10 @@ tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-crypto = { path = "../v8s-crypto" }
 v8s-store = { path = "../v8s-store" }
+
+[build-dependencies]
+miniz_oxide.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["client"] }

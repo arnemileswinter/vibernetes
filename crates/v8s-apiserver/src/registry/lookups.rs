@@ -6,9 +6,14 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use serde_json::Value;
 
+use v8s_api::ident::GroupResource;
+use v8s_api::status::Status;
+
 use super::{Registry, stored_meta};
-use crate::authn::ServiceAccountLookup;
-use crate::authn::{BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError};
+use crate::authn::{
+    Binding, BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError, ObjectRef,
+    ServiceAccountLookup, TokenSpec,
+};
 
 const BOOTSTRAP_NAMESPACE: &str = "kube-system";
 const BOOTSTRAP_NAME_PREFIX: &str = "bootstrap-token-";
@@ -28,6 +33,42 @@ impl Registry {
         self.store()
             .get(&info.key(namespace, name))
             .map(|value| value.bytes)
+    }
+
+    /// A token of a service account for a token Secret: without expiry, accepted while
+    /// the account and the Secret exist.
+    ///
+    /// # Errors
+    /// 404 when the Secret is not there; 500 when the server has no signing key.
+    pub fn secret_token(
+        &self,
+        namespace: &str,
+        account: &str,
+        account_uid: &str,
+        secret: &str,
+    ) -> Result<String, Status> {
+        let tokens = self
+            .tokens()
+            .ok_or_else(|| Status::internal_error("the server does not issue tokens"))?;
+        let stored = self
+            .stored("", "secrets", namespace, secret)
+            .ok_or_else(|| Status::not_found(&GroupResource::new("", "secrets"), secret))?;
+        let reference = |name: &str, uid: &str| ObjectRef {
+            name: name.to_owned(),
+            uid: uid.to_owned(),
+        };
+        let spec = TokenSpec {
+            namespace,
+            service_account: &reference(account, account_uid),
+            binding: &Binding::Secret(reference(secret, &stored_meta(&stored)?.uid)),
+            audiences: &[],
+            expiration_seconds: 0,
+            warn_after_seconds: 0,
+        };
+        tokens
+            .issuer
+            .issue_unexpiring(&spec, std::time::SystemTime::now())
+            .map_err(Status::internal_error)
     }
 }
 

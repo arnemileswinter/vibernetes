@@ -215,15 +215,44 @@ impl TokenIssuer {
     pub fn issue(&self, spec: &TokenSpec<'_>, now: SystemTime) -> Result<IssuedToken, TokenError> {
         let now = unix(now);
         let expires_at = now.saturating_add(spec.expiration_seconds);
+        let claims = self.claims(spec, now, Some(expires_at))?;
+        Ok(IssuedToken {
+            token: self.sign(&claims)?,
+            credential_id: format!("JTI={}", claims.jti),
+            expires_at,
+        })
+    }
+
+    /// A token that does not expire, as kept in a token Secret: it counts for as long as
+    /// what it is bound to exists. `expiration_seconds` is not looked at.
+    pub fn issue_unexpiring(
+        &self,
+        spec: &TokenSpec<'_>,
+        now: SystemTime,
+    ) -> Result<String, TokenError> {
+        self.sign(&self.claims(spec, unix(now), None)?)
+    }
+
+    fn sign(&self, claims: &Claims) -> Result<String, TokenError> {
+        let payload = serde_json::to_vec(claims).map_err(|_| TokenError::Malformed)?;
+        Ok(jwt::sign(&self.key, &payload)?)
+    }
+
+    fn claims(
+        &self,
+        spec: &TokenSpec<'_>,
+        now: i64,
+        expires_at: Option<i64>,
+    ) -> Result<Claims, TokenError> {
         let (pod, secret, node) = match spec.binding {
             Binding::None => (None, None, None),
             Binding::Pod { pod, node } => (Some(pod.clone()), None, node.clone()),
             Binding::Secret(secret) => (None, Some(secret.clone()), None),
             Binding::Node(node) => (None, None, Some(node.clone())),
         };
-        let claims = Claims {
+        Ok(Claims {
             aud: spec.audiences.to_vec(),
-            exp: Some(expires_at),
+            exp: expires_at,
             iat: Some(now),
             iss: self.issuer.clone(),
             jti: v8s_crypto::random::uuid().map_err(|_| TokenError::Random)?,
@@ -240,12 +269,6 @@ impl TokenIssuer {
             },
             nbf: Some(now),
             sub: username(spec.namespace, &spec.service_account.name),
-        };
-        let payload = serde_json::to_vec(&claims).map_err(|_| TokenError::Malformed)?;
-        Ok(IssuedToken {
-            token: jwt::sign(&self.key, &payload)?,
-            credential_id: format!("JTI={}", claims.jti),
-            expires_at,
         })
     }
 }

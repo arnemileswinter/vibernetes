@@ -1,6 +1,7 @@
 use k8s_openapi::api::discovery::v1::ForNode;
 use serde_json::{Value, json};
 use v8s_api::client::Object;
+use v8s_api::client::cache::ObjectKey;
 
 use super::topology::{
     Allocation, CpuRatios, ZoneCounts, cpu_ratios, exchange, is_overloaded, redistribute,

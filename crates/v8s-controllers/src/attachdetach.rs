@@ -161,6 +161,8 @@ struct AttachmentStatus {
     attached: bool,
     #[serde(default)]
     attach_error: Option<AttachError>,
+    #[serde(default)]
+    detach_error: Option<AttachError>,
 }
 
 #[derive(Deserialize, Default)]
@@ -781,6 +783,7 @@ impl AttachDetachController {
         let mut attached = Vec::new();
         let mut detach = Vec::new();
         let mut present = BTreeSet::new();
+        let mut detach_errors = Vec::new();
         for (object, attachment) in all.iter().filter(|(_, a)| a.spec.node_name == name) {
             present.insert(object.meta.name.to_string());
             if let Some(wanted) = wanted.get(&*object.meta.name) {
@@ -814,6 +817,12 @@ impl AttachDetachController {
                 continue;
             }
             if object.meta.is_deleting() {
+                if let Some(error) = &attachment.status.detach_error {
+                    detach_errors.push(format!(
+                        "detaching volume {} from node {name} failed: {}",
+                        attachment.spec.source.persistent_volume_name, error.message
+                    ));
+                }
                 continue;
             }
             let unique_name = self
@@ -925,6 +934,7 @@ impl AttachDetachController {
             Some(volume) => Err(Error::Invalid(format!(
                 "volume {volume} is still in use by node {name}"
             ))),
+            None if !detach_errors.is_empty() => Err(Error::Invalid(detach_errors.join(", "))),
             None => Ok(()),
         }
     }

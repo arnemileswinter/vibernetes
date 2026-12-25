@@ -434,6 +434,42 @@ async fn an_attach_error_is_passed_on_to_the_pod() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_detach_error_is_reported_until_the_volume_is_detached() {
+    let mut harness = Harness::new();
+    let controller = AttachDetachController::new(&harness.ctx, fake_sha256);
+    harness.start(controller.clone());
+    node(&harness, "n1", true).await;
+    volume(&harness, "pv", &["ReadWriteOnce"]).await;
+    pod(&harness, "p1", "n1", "pv").await;
+    harness.settle().await;
+    let name = name_on("n1", "pv");
+    let held = json!({"metadata": {"finalizers": ["external-attacher/example-com-csi"]}});
+    harness.patch(&VOLUME_ATTACHMENTS, "", &name, &held).await;
+    mark_attached(&harness, &name).await;
+    harness.delete(&PODS, "default", "p1").await;
+    harness.settle().await;
+    controller.sync_node("n1").await.unwrap();
+
+    let failed = json!({"status": {"detachError": {"message": "disk is busy"}}});
+    harness.patch(&VOLUME_ATTACHMENTS, "", &name, &failed).await;
+    harness.settle().await;
+    let error = controller.sync_node("n1").await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "detaching volume pv from node n1 failed: disk is busy"
+    );
+
+    let released = json!({"metadata": {"finalizers": null}});
+    harness
+        .patch(&VOLUME_ATTACHMENTS, "", &name, &released)
+        .await;
+    harness.settle().await;
+    assert!(attachments(&harness).await.is_empty());
+    controller.sync_node("n1").await.unwrap();
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn attachments_of_others_are_left_alone() {
     let harness = start().await;
     node(&harness, "n1", true).await;

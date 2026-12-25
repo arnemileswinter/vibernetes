@@ -385,9 +385,15 @@ impl EndpointsController {
     }
 
     fn on_endpoints_change(&self, change: &Change<ObjectKey>) {
-        if let Change::Deleted { key, .. } = change {
-            self.tracker.observe(key, &key.name, None);
-            self.queue.add(key.clone());
+        match change {
+            Change::Added { key, new } | Change::Updated { key, new, .. } => {
+                let shown = &*new.meta.resource_version;
+                self.tracker.observe(key, &key.name, Some(shown));
+            }
+            Change::Deleted { key, .. } => {
+                self.tracker.observe(key, &key.name, None);
+                self.queue.add(key.clone());
+            }
         }
     }
 

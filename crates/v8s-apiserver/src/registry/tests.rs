@@ -1357,3 +1357,14 @@ async fn a_resource_registered_at_run_time_is_served_like_a_built_in_one() {
         404
     );
 }
+
+#[tokio::test]
+async fn bootstrap_creates_the_objects_strategies_name() {
+    let f = fixture().await;
+    let classes = GroupVersionResource::from_static("scheduling.k8s.io", "v1", "priorityclasses");
+    let class = f
+        .get(&ResourceScope::all(classes).object("system-node-critical"))
+        .unwrap();
+    assert_eq!(class["value"], 2_000_001_000_i64);
+    f.registry.bootstrap().await.unwrap();
+}

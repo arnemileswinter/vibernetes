@@ -363,6 +363,18 @@ pub trait Strategy: Send + Sync + 'static {
     }
 }
 
+/// An object every cluster has from the start.
+pub struct BootstrapObject {
+    pub gvr: GroupVersionResource,
+    pub namespace: Option<&'static str>,
+    pub object: Value,
+}
+
+/// The objects the strategies want to exist, created at each start if missing.
+pub(super) fn bootstrap_objects() -> Vec<BootstrapObject> {
+    priorityclass::bootstrap_objects()
+}
+
 /// The strategy of resources without special behaviour.
 pub struct Plain;
 

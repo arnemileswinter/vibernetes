@@ -11,7 +11,7 @@ use crate::authz::bootstrap_policy::{
 };
 use crate::authz::rbac::API_GROUP as GROUP;
 
-use super::{Registry, UserInfo, WriteOptions, system_user};
+use super::{Registry, UserInfo, WriteOptions, strategy, system_user};
 
 /// Set to `false` on an RBAC object, it keeps the object as its administrator left it.
 const AUTOUPDATE: &str = "/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate";
@@ -26,8 +26,9 @@ pub struct BootstrapError {
 }
 
 impl Registry {
-    /// Creates what is missing of the default namespaces and of the default RBAC policy, and
-    /// completes the policy objects that lost rules or subjects.
+    /// Creates what is missing of the default namespaces, of the default RBAC policy and of
+    /// the objects the strategies name, and completes the policy objects that lost rules or
+    /// subjects.
     ///
     /// # Errors
     /// When an object cannot be written.
@@ -90,6 +91,26 @@ impl Registry {
                         status,
                     })?;
             }
+        }
+        for wanted in strategy::bootstrap_objects() {
+            let scope = ResourceScope {
+                gvr: wanted.gvr,
+                namespace: wanted.namespace.map(Into::into),
+            };
+            self.ensure(&user, &scope, &wanted.object)
+                .await
+                .map_err(|status| BootstrapError {
+                    what: format!(
+                        "{} {}",
+                        scope.gvr.resource,
+                        wanted
+                            .object
+                            .pointer("/metadata/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    ),
+                    status,
+                })?;
         }
         Ok(())
     }

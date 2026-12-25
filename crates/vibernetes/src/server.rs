@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tracing::{info, warn};
+use v8s_api::time::Time;
 use v8s_apiserver::admission::DefaultTolerationSeconds;
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
@@ -29,7 +30,7 @@ use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{
-    FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, published, write_private,
+    FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, published, supplied, write_private,
 };
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
@@ -54,6 +55,7 @@ use vibernetes::panics::critical;
 use vibernetes::supervise;
 
 use crate::address::PerFamily;
+use crate::agent_token::AgentTokenFile;
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
@@ -139,6 +141,17 @@ usage: vibernetes server [flags]
                                     credentials, for a load balancer
   --token-file=<file>               file holding a token nodes can join with for a day
                                     after the first start that sees it: <id>.<secret>
+  --agent-token-file=<file>         file holding standing tokens nodes can join with for
+                                    as long as they are in it, each <id>.<secret>, as
+                                    `vibernetes token generate` prints it; read again when
+                                    it changes. The same on every server. A token of this
+                                    file lets nobody join as a server
+  --agent-token-expires=<time>      when these tokens end, as 2030-01-31T00:00:00Z
+                                    (default: never)
+  --server-ca-file=<file>           certificate and key of the certificate authority a
+                                    new cluster is to have, as `vibernetes certificate
+                                    create-ca` makes it, so that nodes can be told its
+                                    hash beforehand (default: the first start makes one)
   --service-cluster-ip-range=<cidr>[,<cidr>]
                                     addresses of Services, one range or one of each IP
                                     family; the first is the primary family (default
@@ -200,6 +213,9 @@ struct Options {
     advertise_address: Option<IpAddr>,
     tls_sans: Vec<String>,
     token_file: Option<PathBuf>,
+    agent_token_file: Option<PathBuf>,
+    agent_token_expires: Option<Time>,
+    server_ca_file: Option<PathBuf>,
     node_name: Option<String>,
     cri_socket: PathBuf,
     fail_swap_on: bool,
@@ -258,6 +274,9 @@ impl Options {
             advertise_address: None,
             tls_sans: Vec::new(),
             token_file: None,
+            agent_token_file: None,
+            agent_token_expires: None,
+            server_ca_file: None,
             node_name: None,
             cri_socket: node::DEFAULT_CRI_SOCKET.into(),
             fail_swap_on: false,
@@ -316,6 +335,9 @@ impl Options {
                 "advertise-address" => options.advertise_address = Some(flag.parse()?),
                 "tls-san" => options.tls_sans.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
+                "agent-token-file" => options.agent_token_file = Some(flag.value()?.into()),
+                "agent-token-expires" => options.agent_token_expires = Some(flag.parse()?),
+                "server-ca-file" => options.server_ca_file = Some(flag.value()?.into()),
                 "node-name" => options.node_name = Some(flag.value()?),
                 "cri-socket" => options.cri_socket = flag.value()?.into(),
                 "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
@@ -428,6 +450,15 @@ impl Options {
             advertise: SocketAddr::new(self.advertised(), self.cluster_port),
             mode,
         }))
+    }
+
+    /// The standing tokens nodes join with, if there are any.
+    fn agent_tokens(&self) -> Result<Option<AgentTokenFile>, Error> {
+        match (&self.agent_token_file, self.agent_token_expires) {
+            (Some(file), until) => Ok(Some(AgentTokenFile::open(file.clone(), until)?)),
+            (None, Some(_)) => Err("--agent-token-expires needs --agent-token-file".into()),
+            (None, None) => Ok(None),
+        }
     }
 
     /// The machine's first address: the one of the cluster's primary IP family.
@@ -686,7 +717,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .token_file
         .as_deref()
         .map(JoinToken::read)
-        .transpose()?;
+        .transpose()
+        .map_err(|error| format!("--token-file: {error}"))?;
+    let agent_tokens = options.agent_tokens()?;
 
     // A joining server receives the authorities and the sealing key here,
     // before anything below reads them.
@@ -750,6 +783,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
             .filter(|ip| **ip != options.advertised() && !options.node_ips.contains(*ip))
             .map(ToString::to_string),
     );
+    if let Some(file) = &options.server_ca_file
+        && !supplied::install(&dir.join("pki"), file, now)
+            .map_err(|error| format!("--server-ca-file: {error}"))?
+    {
+        warn!(
+            "the cluster has another certificate authority than --server-ca-file: nodes that \
+             were given the hash of that one do not join"
+        );
+    }
     let pki = Arc::new(Pki::load_or_create(
         PkiConfig {
             dir: dir.join("pki"),
@@ -856,6 +898,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let issuer = format!("https://kubernetes.default.svc.{}", options.cluster_domain);
     let keys = pki.service_account_keys();
     let openid = OpenIdMetadata::new(&issuer, &format!("https://{address}{JWKS_PATH}"), &keys)?;
+    let standing_tokens = agent_tokens
+        .as_ref()
+        .map(AgentTokenFile::accepted)
+        .unwrap_or_default();
     let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let audiences = vec![issuer.clone()];
         vec![
@@ -866,6 +912,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 registry.clone(),
             )),
             Box::new(BootstrapTokenAuthenticator::new(registry.clone())),
+            Box::new(standing_tokens.clone()),
         ]
     };
     registry.set_tokens(Tokens {
@@ -1093,6 +1140,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
             }
         }
     };
+    let following_agent_tokens = async {
+        match agent_tokens {
+            Some(file) => file.follow(pki.server_ca().trust()).await,
+            None => std::future::pending().await,
+        }
+    };
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
@@ -1109,6 +1162,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         () = flow_objects.track_legacy_tokens() => {}
         () = renewal => {}
         () = authorities => {}
+        () = following_agent_tokens => {}
         () = store_probe.run() => {}
         ended = &mut loops => {
             ended??;
@@ -1252,6 +1306,17 @@ mod tests {
         let set = parse(&["--wireguard-port=51821", "--mtu", "1370"]).unwrap();
         assert_eq!((set.wireguard_port, set.mtu), (Some(51821), Some(1370)));
         assert!(parse(&["--wireguard-port=65536"]).is_err());
+    }
+
+    #[test]
+    fn standing_tokens_are_declared_completely_or_not_at_all() {
+        assert!(parse(&[]).unwrap().agent_tokens().unwrap().is_none());
+        let missing = parse(&["--agent-token-file=/nonexistent/token"]).unwrap();
+        let error = missing.agent_tokens().err().unwrap().to_string();
+        assert!(error.starts_with("--agent-token-file: /nonexistent/token: "));
+        let alone = parse(&["--agent-token-expires=2030-01-31T00:00:00Z"]).unwrap();
+        assert!(alone.agent_tokens().is_err());
+        assert!(parse(&["--agent-token-expires=1y"]).is_err());
     }
 
     #[test]

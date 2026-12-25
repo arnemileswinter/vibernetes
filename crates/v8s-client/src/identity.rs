@@ -41,7 +41,7 @@ use crate::config::{
 };
 use crate::connection::jitter;
 use crate::http::HttpClient;
-use crate::join::JoinError;
+use crate::join::{JoinError, JoinToken};
 use crate::servers;
 
 #[cfg(test)]
@@ -596,6 +596,7 @@ pub struct Rotation {
     pub(crate) current: Issued,
     /// What to fall back on should the client certificate expire unrenewed.
     pub(crate) token: Option<Token>,
+    pub(crate) token_file: Option<PathBuf>,
     pub(crate) serving: tokio::sync::watch::Sender<Option<ServingCertificate>>,
     /// Whom the node's own endpoint lets in: the kept client authorities, then the
     /// published ones.
@@ -724,15 +725,28 @@ impl Rotation {
         self.serving.subscribe()
     }
 
+    /// The token to join with now: the one in the file, else the one of the start.
+    fn current_token(&self) -> Option<Token> {
+        let Some(file) = &self.token_file else {
+            return self.token.clone();
+        };
+        match JoinToken::read(file) {
+            Ok(read) => Some(read.token),
+            Err(error) => {
+                tracing::warn!(%error, "using the join token of the last start");
+                self.token.clone()
+            }
+        }
+    }
+
     async fn renew(&self, kind: Kind, expires: Option<i64>) -> Issued {
         let mut failures = 0u32;
         loop {
             if kind == Kind::Client
-                && let (Some(expires), Some(token)) = (expires, &self.token)
-                && now() >= expires
+                && expires.is_some_and(|expires| now() >= expires)
+                && let Some(token) = self.current_token()
             {
-                self.client
-                    .set_credentials(Credentials::Token(token.clone()));
+                self.client.set_credentials(Credentials::Token(token));
             }
             let trust = self.client.trust();
             match request(&self.client, &self.dir, kind, &self.node, &trust).await {

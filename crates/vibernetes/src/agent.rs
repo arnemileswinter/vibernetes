@@ -307,6 +307,7 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
                 .as_deref()
                 .map(JoinToken::read)
                 .transpose()?,
+            token_file: settings.token_file.clone(),
             pin: settings.pin.clone(),
             ca_file: settings.ca_file.clone(),
         };

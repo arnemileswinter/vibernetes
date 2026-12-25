@@ -1,0 +1,216 @@
+//! A server's `--agent-token-file`: standing tokens nodes join with, declared outside the
+//! cluster. The file is the only place they are managed in: what it holds is accepted,
+//! what it no longer holds is not.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tracing::{info, warn};
+use v8s_api::time::Time;
+use v8s_apiserver::authn::AgentTokens;
+use v8s_client::JoinToken;
+use v8s_crypto::cert::{CaPin, TrustBundle};
+
+use crate::Error;
+
+/// How soon a change of the file holds.
+const CHECK: Duration = Duration::from_secs(10);
+
+pub struct AgentTokenFile {
+    path: PathBuf,
+    until: Option<Time>,
+    tokens: Vec<JoinToken>,
+    accepted: AgentTokens,
+}
+
+/// Reads a secret an operator supplies, which nobody but its owner may read.
+///
+/// # Errors
+/// When it is missing, open to others or not text; never with its content.
+pub fn read_secret(path: &Path) -> Result<String, Error> {
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mode = std::fs::metadata(path).map_err(named)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{} is accessible to others (mode {:o}); it must be the owner's alone (chmod 600)",
+            path.display(),
+            mode & 0o7777
+        )
+        .into());
+    }
+    let bytes = std::fs::read(path).map_err(named)?;
+    String::from_utf8(bytes).map_err(|_| format!("{}: not text", path.display()).into())
+}
+
+/// The tokens of a file: any number, each optionally followed by the hash of the
+/// cluster's certificate authority, as in the token file of a node.
+fn parse(text: &str) -> Result<Vec<JoinToken>, &'static str> {
+    let mut entries: Vec<String> = Vec::new();
+    for word in text.split_ascii_whitespace() {
+        match entries.last_mut() {
+            Some(entry) if word.parse::<CaPin>().is_ok() => {
+                entry.push(' ');
+                entry.push_str(word);
+            }
+            _ => entries.push(word.to_owned()),
+        }
+    }
+    if entries.is_empty() {
+        return Err("it is empty");
+    }
+    entries
+        .iter()
+        .map(|entry| JoinToken::parse(entry))
+        .collect()
+}
+
+fn read(path: &Path) -> Result<Vec<JoinToken>, Error> {
+    let text = read_secret(path)?;
+    parse(&text).map_err(|reason| format!("{}: {reason}", path.display()).into())
+}
+
+impl AgentTokenFile {
+    /// Takes the tokens of the file at `path` as valid until `until`, without an end when
+    /// there is none.
+    ///
+    /// # Errors
+    /// When the file is missing, open to others, empty or holds anything else.
+    pub fn open(path: PathBuf, until: Option<Time>) -> Result<Self, Error> {
+        let tokens = read(&path).map_err(|error| format!("--agent-token-file: {error}"))?;
+        let file = Self {
+            path,
+            until,
+            tokens,
+            accepted: AgentTokens::default(),
+        };
+        file.accept();
+        Ok(file)
+    }
+
+    pub fn accepted(&self) -> AgentTokens {
+        self.accepted.clone()
+    }
+
+    fn accept(&self) {
+        let tokens: Vec<_> = self.tokens.iter().map(JoinToken::parts).collect();
+        self.accepted.accept(&tokens, self.until);
+    }
+
+    /// Says when nodes that take a hash from this file will not trust this cluster.
+    fn check_pins(&self, authorities: &TrustBundle) {
+        let trusted = |pin: &CaPin| authorities.certificates().iter().any(|ca| pin.matches(ca));
+        for token in &self.tokens {
+            if token.pin.as_ref().is_some_and(|pin| !trusted(pin)) {
+                warn!(
+                    id = token.parts().0,
+                    file = %self.path.display(),
+                    "the hash after this token is not the one of the cluster's certificate \
+                     authority: nodes that are given both do not join"
+                );
+            }
+        }
+    }
+
+    /// Accepts what the file holds as it changes, and nothing while it cannot be read.
+    pub async fn follow(mut self, authorities: &TrustBundle) {
+        self.check_pins(authorities);
+        let mut readable = true;
+        loop {
+            tokio::time::sleep(CHECK).await;
+            match read(&self.path) {
+                Ok(tokens) if readable && tokens == self.tokens => continue,
+                Ok(tokens) => {
+                    self.tokens = tokens;
+                    readable = true;
+                    info!(
+                        count = self.tokens.len(),
+                        "the standing tokens nodes join with changed"
+                    );
+                    self.check_pins(authorities);
+                }
+                Err(_) if !readable => continue,
+                Err(error) => {
+                    self.tokens.clear();
+                    readable = false;
+                    warn!(%error, "no standing token lets a node join until the file is there");
+                }
+            }
+            self.accept();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use v8s_apiserver::authn::TokenAuthenticator;
+
+    use super::*;
+
+    const ONE: &str = "abcdef.0123456789abcdef";
+    const TWO: &str = "ghijkl.0123456789abcdef";
+
+    #[test]
+    fn a_file_holds_one_token_or_several_and_nothing_else() {
+        let pin = format!("sha384:{}", "0a".repeat(48));
+        assert_eq!(parse(ONE).unwrap().len(), 1);
+        let both = parse(&format!("{ONE} {pin}\n{TWO}\n{pin}\n")).unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|token| token.pin.is_some()));
+        for bad in [
+            "",
+            " \n",
+            &pin,
+            &format!("{ONE} x"),
+            &format!("{ONE} {pin} {pin}"),
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(!error.contains("0123456789abcdef"), "{error}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_file_decides_which_tokens_are_accepted() {
+        let path = std::env::temp_dir().join(format!("v8s-agent-token-{}", std::process::id()));
+        let missing = AgentTokenFile::open(path.clone(), None).err().unwrap();
+        assert!(missing.to_string().starts_with("--agent-token-file: "));
+        let put = |text: &str, mode| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        put("\n", 0o600);
+        assert!(AgentTokenFile::open(path.clone(), None).is_err());
+        put(ONE, 0o644);
+        assert!(AgentTokenFile::open(path.clone(), None).is_err());
+        put(ONE, 0o600);
+        let file = AgentTokenFile::open(path.clone(), None).unwrap();
+        let accepted = file.accepted();
+        let accepts = |token: &str| {
+            let user = accepted.authenticate_token(token, SystemTime::now());
+            user.unwrap().is_some()
+        };
+        assert!(accepts(ONE) && !accepts(TWO));
+        let changes = async {
+            put(&format!("{ONE}\n{TWO}\n"), 0o600);
+            tokio::time::sleep(CHECK * 2).await;
+            assert!(accepts(ONE) && accepts(TWO));
+            put(TWO, 0o600);
+            tokio::time::sleep(CHECK * 2).await;
+            assert!(!accepts(ONE) && accepts(TWO));
+            std::fs::remove_file(&path).unwrap();
+            tokio::time::sleep(CHECK * 2).await;
+            assert!(!accepts(TWO));
+            put(TWO, 0o600);
+            tokio::time::sleep(CHECK * 2).await;
+            assert!(accepts(TWO));
+        };
+        let authorities = TrustBundle::new([]).unwrap();
+        tokio::select! {
+            () = file.follow(&authorities) => {}
+            () = changes => {}
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}

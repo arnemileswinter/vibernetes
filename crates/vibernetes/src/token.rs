@@ -31,6 +31,10 @@ usage: vibernetes token <command> [flags]
     --out=<file>             write the token file there instead of printing it
     --print-join-command     also print the command that joins a node
     --server=<url>           the API server as nodes reach it, for that command
+  generate   print a token without asking or telling a cluster: for the
+             --agent-token-file of the servers and the --token-file of the nodes
+    --ca-file=<file>         append the hash of this certificate authority
+    --out=<file>             write it there instead of printing it
   list       show the tokens, without their secrets
   delete <id>                withdraw a token
   ca-hash --ca-file=<file>   print the hash of a certificate authority
@@ -220,7 +224,8 @@ fn admin(kubeconfig: Option<PathBuf>) -> Result<HttpClient, Error> {
     Ok(HttpClient::new(load_kubeconfig(&path, None)?)?)
 }
 
-fn write_token_file(path: &Path, contents: &str) -> Result<(), Error> {
+/// Writes a new file only its owner reads.
+pub fn write_new_secret(path: &Path, contents: &str) -> Result<(), Error> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -261,7 +266,7 @@ async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let contents = format!("{text} {pin}\n");
     let file = match &out {
         Some(path) => {
-            write_token_file(path, &contents)?;
+            write_new_secret(path, &contents)?;
             path.display().to_string()
         }
         None => {
@@ -272,6 +277,29 @@ async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if join_command {
         let server = server.unwrap_or_else(|| client.server().to_string());
         println!("vibernetes agent --server={server} --token-file={file}");
+    }
+    Ok(())
+}
+
+/// Makes a token file from nothing but, when named, the cluster's authority.
+fn generate_file(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let (mut ca_file, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    flags::parse(args, |flag| {
+        match flag.name() {
+            "ca-file" => ca_file = Some(flag.value()?.into()),
+            "out" => out = Some(flag.value()?.into()),
+            _ => return Err(flag.unknown()),
+        }
+        Ok(())
+    })?;
+    let mut contents = generate()?;
+    if let Some(file) = &ca_file {
+        contents.push_str(&format!(" {}", pin_of(file)?));
+    }
+    contents.push('\n');
+    match &out {
+        Some(path) => write_new_secret(path, &contents)?,
+        None => print!("{contents}"),
     }
     Ok(())
 }
@@ -346,6 +374,13 @@ async fn delete(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     Ok(())
 }
 
+fn pin_of(ca_file: &Path) -> Result<CaPin, Error> {
+    let pem = std::fs::read(ca_file).map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    let certificates = certificates_from_pem(&pem, ca_file)?;
+    let authority = certificates.first().ok_or("no certificate")?;
+    Ok(CaPin::of(authority)?)
+}
+
 fn ca_hash(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut file = None::<PathBuf>;
     flags::parse(args, |flag| {
@@ -356,10 +391,7 @@ fn ca_hash(args: impl Iterator<Item = String>) -> Result<(), Error> {
         Ok(())
     })?;
     let file = file.ok_or("--ca-file is required")?;
-    let pem = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let certificates = certificates_from_pem(&pem, &file)?;
-    let authority = certificates.first().ok_or("no certificate")?;
-    println!("{}", CaPin::of(authority)?);
+    println!("{}", pin_of(&file)?);
     Ok(())
 }
 
@@ -373,6 +405,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     };
     match command.as_deref() {
         Some("create") => runtime()?.block_on(create(args)),
+        Some("generate") => generate_file(args),
         Some("list") => runtime()?.block_on(list(args)),
         Some("delete") => runtime()?.block_on(delete(args)),
         Some("ca-hash") => ca_hash(args),

@@ -135,6 +135,9 @@ pub struct Join {
     /// Where key, certificates and the authority's certificate are kept. Owner-only.
     pub dir: PathBuf,
     pub token: Option<JoinToken>,
+    /// Where the token came from. Read again when the node needs one long after the
+    /// join, since tokens are exchanged there.
+    pub token_file: Option<PathBuf>,
     /// Takes precedence over the pin in the token.
     pub pin: Option<CaPin>,
     /// PEM certificates of the cluster's authority. Takes precedence over any pin.
@@ -374,6 +377,7 @@ impl Join {
                 node,
                 current,
                 token,
+                token_file: self.token_file,
                 serving: tokio::sync::watch::Sender::new(None),
             },
             client,

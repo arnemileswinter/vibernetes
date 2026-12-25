@@ -89,6 +89,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `serverUrl` (one URL or a list), `caCertHash` | agent | `--server` (required, repeatable), `--ca-cert-hash` |
 | `wireguardPort`, `mtu` | both | `--wireguard-port`, `--mtu` |
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
+| `agentTokenFile`, `agentTokenExpires`, `serverCaFile` | server | `--agent-token-file`, `--agent-token-expires`, `--server-ca-file`; see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
@@ -280,6 +281,7 @@ kubeconfig for another address or another user.
 | `--mtu` | from the uplink | MTU of the pod network |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
+| `--agent-token-file`, `--agent-token-expires`, `--server-ca-file` | none | see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
@@ -414,6 +416,42 @@ Notes:
   SelfSubjectReview, again every 5 s until it answers) and exits with the same
   message then. It does not wait for that answer to run its pods, so a node
   starts while the API server is down.
+
+### Machines declared before the cluster exists
+
+A token of `token create` needs a running cluster and ends after a day. Hosts
+whose configuration is declared up front, as with NixOS, are given files that
+exist before the first server starts:
+
+```sh
+vibernetes certificate create-ca --out=server-ca.pem            # prints the hash
+vibernetes token generate --ca-file=server-ca.pem --out=agent-token
+```
+
+Neither command talks to a cluster. Keep both files with the secrets of the
+hosts, mode 0600 or 0400:
+
+- `server --server-ca-file=server-ca.pem` gives a new cluster that certificate
+  authority, so its hash is known. A cluster that has an authority keeps it;
+  the server warns when it is another one.
+- `server --agent-token-file=agent-token`, the same on every server, lets
+  agents join with the token for as long as the file holds it, or until
+  `--agent-token-expires=<time>`.
+- `agent --token-file=agent-token` on every agent. The file carries the hash;
+  nothing else names the authority.
+
+A file that is named and missing, empty or malformed ends the start with a
+message that names it; the server also refuses `--agent-token-file` and
+`--server-ca-file` when others than the owner can read them.
+
+To exchange the token, put a second line with a new token into the servers'
+file, give the agents a file with the new one alone, then remove the old line.
+Servers read the file again within 10 s of a change and need no restart. An
+agent that has joined does not use its token again. While a running server
+cannot read the file, no standing token is accepted.
+
+What a standing token means for security is in
+[security.md § Node join tokens](security.md#node-join-tokens).
 
 ## Three control-plane servers
 

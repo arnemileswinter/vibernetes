@@ -21,6 +21,7 @@
 pub mod published;
 pub mod replace;
 mod request;
+pub mod supplied;
 
 use std::fs;
 use std::io::{self, Write};
@@ -208,43 +209,52 @@ impl Authority {
             (Some(_), None) => Err(PkiError::Incomplete(key_path)),
             (None, Some(_)) => Err(PkiError::Incomplete(cert_path)),
             (Some(key_pem), Some(cert_pem)) => {
-                let invalid = |path: &Path, reason| PkiError::Invalid {
-                    path: path.into(),
-                    reason,
-                };
-                let mut keys = read_keys(&key_path, &key_pem)?;
-                if keys.len() != 1 {
-                    return Err(invalid(&key_path, "expected exactly one private key"));
-                }
-                let key = keys.remove(0);
-                let certificates = CertificateDer::pem_slice_iter(&cert_pem)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| invalid(&cert_path, "not PEM certificates"))?;
-                let mut issuer = None;
-                for certificate in &certificates {
-                    match CertificateAuthority::new(certificate.clone(), &key) {
-                        Ok(authority) => {
-                            issuer = Some(authority);
-                            break;
-                        }
-                        Err(CertError::KeyMismatch) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                let issuer = issuer.ok_or_else(|| {
-                    invalid(&cert_path, "no certificate belongs to the private key")
-                })?;
-                if issuer.not_after() <= unix(now) {
-                    return Err(PkiError::AuthorityExpired);
-                }
-                // The issuing authority comes first, so that who reads the bundle knows
-                // which one new certificates chain to.
-                let issuing = issuer.certificate().clone();
-                let others = certificates.into_iter().filter(|c| *c != issuing);
-                let trust = TrustBundle::new(std::iter::once(issuing.clone()).chain(others))?;
-                Ok(Self { issuer, trust })
+                Self::read((&key_path, &key_pem), (&cert_path, &cert_pem), now)
+                    .map(|(authority, _)| authority)
             }
         }
+    }
+
+    /// The authority a PEM key and the certificates beside it make, and its key.
+    fn read(
+        (key_path, key_pem): (&Path, &[u8]),
+        (cert_path, cert_pem): (&Path, &[u8]),
+        now: SystemTime,
+    ) -> Result<(Self, PrivateKey), PkiError> {
+        let invalid = |path: &Path, reason| PkiError::Invalid {
+            path: path.into(),
+            reason,
+        };
+        let mut keys = read_keys(key_path, key_pem)?;
+        if keys.len() != 1 {
+            return Err(invalid(key_path, "expected exactly one private key"));
+        }
+        let key = keys.remove(0);
+        let certificates = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid(cert_path, "not PEM certificates"))?;
+        let mut issuer = None;
+        for certificate in &certificates {
+            match CertificateAuthority::new(certificate.clone(), &key) {
+                Ok(authority) => {
+                    issuer = Some(authority);
+                    break;
+                }
+                Err(CertError::KeyMismatch) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let issuer = issuer
+            .ok_or_else(|| invalid(cert_path, "no certificate belongs to the private key"))?;
+        if issuer.not_after() <= unix(now) {
+            return Err(PkiError::AuthorityExpired);
+        }
+        // The issuing authority comes first, so that who reads the bundle knows
+        // which one new certificates chain to.
+        let issuing = issuer.certificate().clone();
+        let others = certificates.into_iter().filter(|c| *c != issuing);
+        let trust = TrustBundle::new(std::iter::once(issuing.clone()).chain(others))?;
+        Ok((Self { issuer, trust }, key))
     }
 
     /// How long the issuing authority's certificate is still valid; zero once it is not.
@@ -667,7 +677,7 @@ pub(crate) mod tests {
         Pki::load_or_create(config(dir), SystemTime::now()).unwrap()
     }
 
-    fn config(dir: &TempDir) -> PkiConfig {
+    pub(crate) fn config(dir: &TempDir) -> PkiConfig {
         PkiConfig {
             dir: dir.0.join("pki"),
             key_type: KeyType::DEFAULT,

@@ -84,6 +84,29 @@ What CoreDNS reads (`system:coredns` and its binding) is part of the default pol
 
 All of these roles are objects of the default policy: visible with `kubectl get clusterroles,roles -A`, restored at each start unless annotated `rbac.authorization.kubernetes.io/autoupdate: "false"`.
 
+## Node join tokens
+
+A node joins with a bearer token that may do one thing: ask for the first
+client certificate of a node that is not registered yet. It lets nobody join
+as a server, read an object or take over the name of a registered node.
+
+| | Short-lived (the default) | Standing (`--agent-token-file`) |
+|---|---|---|
+| Made by | `vibernetes token create`, or `--token-file` for a day | the operator, outside the cluster |
+| Good for | 24 hours unless told otherwise | as long as the servers' file holds it, or until `--agent-token-expires` |
+| Kept | as a Secret in `kube-system`, as upstream | nowhere in the cluster; a server holds a SHA-384 digest in memory |
+| Withdrawn by | `vibernetes token delete`, or its end | removing it from the file on every server |
+
+Whoever obtains a standing token can add machines under new names at any later
+time, and a machine that is a node runs pods and is given the Secrets of those
+pods. It lies on every host that has it, for as long as it is good. Use
+short-lived tokens unless hosts are declared before the cluster exists;
+otherwise set an end, exchange the token regularly and when a host is lost, and
+look at `kubectl get nodes` for names that are not yours.
+
+The file of `--server-ca-file` holds the key of the server authority. Whoever
+has it can pass for the API server to every node and client.
+
 ## Node certificates
 
 A node's name is bound to its client certificate. A machine that joins with a

@@ -7,8 +7,8 @@ use v8s_api::time::Time;
 
 use super::{AuthnError, LookupError, TokenAuthenticator, UserInfo};
 
-const USER_PREFIX: &str = "system:bootstrap:";
-const DEFAULT_GROUP: &str = "system:bootstrappers";
+pub(super) const USER_PREFIX: &str = "system:bootstrap:";
+pub(super) const DEFAULT_GROUP: &str = "system:bootstrappers";
 const EXTRA_GROUP_PREFIX: &str = "system:bootstrappers:";
 
 /// The data of a `bootstrap.kubernetes.io/token` Secret, by its keys.
@@ -81,7 +81,7 @@ impl<T: BootstrapTokens> TokenAuthenticator for BootstrapTokenAuthenticator<T> {
 }
 
 /// `[a-z0-9]{6}\.[a-z0-9]{16}`
-fn split(token: &str) -> Option<(&str, &str)> {
+pub(super) fn split(token: &str) -> Option<(&str, &str)> {
     let (id, secret) = token.split_once('.')?;
     let lower_alphanumeric = |s: &str| {
         s.bytes()

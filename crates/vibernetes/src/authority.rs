@@ -1,18 +1,26 @@
-//! `vibernetes certificate`: replacing an authority of the cluster, step by step.
+//! `vibernetes certificate`: making the server authority of a cluster that does not exist
+//! yet, and replacing an authority of one that does, step by step.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use v8s_apiserver::pki::replace::{self, Role};
+use v8s_apiserver::pki::supplied;
 use v8s_crypto::alg::KeyType;
 
-use crate::{Error, flags};
+use crate::{Error, flags, token};
 
 const USAGE: &str = "\
-usage: vibernetes certificate rotate-ca <step> --authority=<name> [--data-dir=<dir>]
+usage: vibernetes certificate create-ca --out=<file>
+       vibernetes certificate rotate-ca <step> --authority=<name> [--data-dir=<dir>]
 
-Replaces a certificate authority of the cluster without a moment in which a
-valid certificate is refused. Every step changes files in <dir>/pki and takes
+create-ca makes a server authority before there is a cluster: it writes
+certificate and key to a file for `vibernetes server --server-ca-file` and
+prints the hash nodes are given (--ca-cert-hash, or after the token in a
+token file). Whoever has the file can pass for the API server.
+
+rotate-ca replaces a certificate authority of the cluster without a moment in
+which a valid certificate is refused. Every step changes files in <dir>/pki and takes
 effect when the servers are started again; copy <dir>/pki to every other
 server before starting any of them. Run it as the user the server runs as.
 
@@ -25,10 +33,27 @@ steps, in this order:
   --authority=<name>    server, client or front-proxy
   --data-dir=<dir>      state directory (default /var/lib/vibernetes)";
 
+fn create_ca(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let mut out = None::<PathBuf>;
+    flags::parse(args, |flag| {
+        match flag.name() {
+            "out" => out = Some(flag.value()?.into()),
+            _ => return Err(flag.unknown()),
+        }
+        Ok(())
+    })?;
+    let out = out.ok_or("--out is required")?;
+    let (pem, pin) = supplied::create(KeyType::DEFAULT, SystemTime::now())?;
+    token::write_new_secret(&out, &pem)?;
+    println!("{pin}");
+    Ok(())
+}
+
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
     match args.next().as_deref() {
         Some("rotate-ca") => {}
+        Some("create-ca") => return create_ca(args),
         Some("help" | "--help" | "-h") | None => {
             println!("{USAGE}");
             return Ok(());

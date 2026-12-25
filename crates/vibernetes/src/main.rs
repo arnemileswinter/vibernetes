@@ -3,6 +3,7 @@
 mod address;
 mod admission;
 mod agent;
+mod agent_token;
 mod authority;
 mod certificates;
 mod children;
@@ -36,7 +37,7 @@ commands:
   agent      run a worker node
   token      manage the tokens nodes join with
   snapshot   back up a running server, or restore a backup
-  certificate replace a certificate authority of the cluster
+  certificate make or replace a certificate authority of the cluster
   member     list or remove the servers of a replicated control plane
   uninstall  take a stopped node off this machine
   version    print the version

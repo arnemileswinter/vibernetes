@@ -229,6 +229,39 @@ in
       '';
     };
 
+    agentTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = "/run/secrets/vibernetes-agent-token";
+      description = ''
+        File on a server holding standing tokens, as `vibernetes token generate`
+        prints them, that agents can join with for as long as the file holds
+        them. The same on every server; nobody but its owner may read it. For
+        machines declared before the cluster exists: agents get the token as
+        their tokenFile. A token that ends within hours is the safer choice
+        where somebody is there to make one.
+      '';
+    };
+
+    agentTokenExpires = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "2030-01-31T00:00:00Z";
+      description = "When the tokens in agentTokenFile end. Unset, they do not.";
+    };
+
+    serverCaFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = "/run/secrets/vibernetes-server-ca";
+      description = ''
+        File holding certificate and key of the certificate authority a new
+        cluster is to have, as `vibernetes certificate create-ca` makes it.
+        Agents can then be given its hash before the first server has started.
+        Without effect on a cluster that has an authority.
+      '';
+    };
+
     caCertHash = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -746,13 +779,19 @@ in
             !cfg.clusterInit
             && cfg.join == null
             && cfg.joinTokenFile == null
+            && cfg.agentTokenFile == null
+            && cfg.serverCaFile == null
             && cfg.advertiseAddress == null
             && cfg.tlsSans == [ ]
             && !cfg.disableAgent
             && !cfg.disableCoredns
             && cfg.corednsImage == null
           );
-        message = "services.vibernetes: clusterInit, join, joinTokenFile, advertiseAddress, tlsSans, disableAgent, disableCoredns and corednsImage are for role server.";
+        message = "services.vibernetes: clusterInit, join, joinTokenFile, agentTokenFile, serverCaFile, advertiseAddress, tlsSans, disableAgent, disableCoredns and corednsImage are for role server.";
+      }
+      {
+        assertion = cfg.agentTokenExpires == null || cfg.agentTokenFile != null;
+        message = "services.vibernetes.agentTokenExpires needs agentTokenFile.";
       }
       {
         assertion = cfg.role == "agent" || (cfg.serverUrl == null && cfg.caCertHash == null);
@@ -969,6 +1008,9 @@ in
               "--cluster-port=${toString cfg.clusterPort}"
               "--service-node-port-range=${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}"
             ]
+            ++ flag "agent-token-file" cfg.agentTokenFile
+            ++ flag "agent-token-expires" cfg.agentTokenExpires
+            ++ flag "server-ca-file" cfg.serverCaFile
             ++ flag "advertise-address" cfg.advertiseAddress
             ++ map (range: "--service-cluster-ip-range=${range}") cfg.serviceCidr
             ++ map (san: "--tls-san=${san}") cfg.tlsSans

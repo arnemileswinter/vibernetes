@@ -166,6 +166,7 @@ impl Cluster {
             node_ips: vec!["192.0.2.1".parse().unwrap()],
             dir: self.state(),
             token: token.map(|text| JoinToken::parse(text).unwrap()),
+            token_file: None,
             pin,
             ca_file: None,
         }

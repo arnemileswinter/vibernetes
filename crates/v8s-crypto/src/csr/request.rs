@@ -141,6 +141,13 @@ impl CertificateRequest {
         &self.spki
     }
 
+    /// The SHA-384 of [`CertificateRequest::spki`]; what [`crate::cert::key_pin`] says of
+    /// a certificate for the key.
+    #[must_use]
+    pub fn pin(&self) -> [u8; 48] {
+        provider::sha384(&self.spki)
+    }
+
     /// Whether the requested key is an ML-DSA key, which can sign and nothing else.
     #[must_use]
     pub fn is_ml_dsa(&self) -> bool {
@@ -247,6 +254,7 @@ mod tests {
             assert_eq!(request.ip_addresses, ips);
             assert!(request.email_addresses.is_empty() && request.uris.is_empty());
             assert_eq!(request.spki(), key.public_key().spki());
+            assert_eq!(request.pin(), key.public_key().pin());
             assert!(!request.is_ml_dsa());
         }
     }

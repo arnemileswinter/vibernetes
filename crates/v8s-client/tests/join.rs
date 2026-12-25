@@ -698,7 +698,7 @@ async fn keys_asked_for(cluster: &Cluster, signer: &str) -> Vec<(String, [u8; 48
             let request = STANDARD.decode(csr["spec"]["request"].as_str().unwrap());
             let request = v8s_apiserver::pki::inspect_request(&request.unwrap()).unwrap();
             let name = csr["metadata"]["name"].as_str().unwrap();
-            (name.to_owned(), request.public_key().pin())
+            (name.to_owned(), request.pin())
         })
         .collect()
 }

@@ -17,7 +17,7 @@ struct ClusterPki(Arc<Pki>);
 impl v8s_controllers::certificates::Pki for ClusterPki {
     fn inspect(&self, request: &[u8]) -> Result<Request, String> {
         let request = inspect_request(request).map_err(|e| e.to_string())?;
-        let key_pin = request.public_key().pin().to_vec();
+        let key_pin = request.pin().to_vec();
         Ok(Request {
             key_pin,
             common_name: request.common_name.unwrap_or_default(),

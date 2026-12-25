@@ -961,8 +961,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             Err(_) => dns_names.push(san.clone()),
         }
     }
-    // The node this machine is has the server's addresses; what belongs to the API alone
-    // is kept out of every node's serving certificate.
+    // Kept out of what any node asks for. The node this machine is does not ask: its
+    // serving certificate is issued here.
     let mut api_server_names: Vec<String> = dns_names.clone();
     api_server_names.extend(
         [
@@ -976,6 +976,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     api_server_names.push(format!("kubernetes.default.svc.{}", options.cluster_domain));
     // Agents reach the server under the machine's name, which is also its node's name.
     for name in options.node_name.iter().cloned().chain(node::host_name()) {
+        api_server_names.push(name.clone());
         if !dns_names.contains(&name) {
             dns_names.push(name);
         }
@@ -988,12 +989,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         ]
         .map(|ip| ip.to_string()),
     );
-    api_server_names.extend(
-        ip_addresses
-            .iter()
-            .filter(|ip| **ip != options.advertised() && !options.node_ips.contains(*ip))
-            .map(ToString::to_string),
-    );
+    api_server_names.extend(ip_addresses.iter().map(ToString::to_string));
     if let Some(file) = &options.server_ca_file
         && !supplied::install(&dir.join("pki"), file, now)
             .map_err(|error| exit::unusable(format!("--server-ca-file: {error}")))?

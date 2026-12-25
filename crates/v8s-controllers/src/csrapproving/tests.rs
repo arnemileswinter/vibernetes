@@ -336,6 +336,12 @@ fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
                 ("InternalIP", "10.43.0.1"),
                 ("Hostname", "kubernetes"),
                 ("InternalIP", "10.9.9.9"),
+                ("ExternalDNS", "*.default.svc"),
+                ("ExternalDNS", "*.example.org"),
+                ("ExternalDNS", "API.example.org"),
+                ("ExternalDNS", "api.example.org"),
+                ("ExternalDNS", "api.example.org."),
+                ("InternalIP", "192.0.2.1"),
             ],
         ),
         names(
@@ -343,7 +349,7 @@ fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
             &[("InternalIP", "10.0.0.2"), ("Hostname", "10.9.9.9")],
         ),
     ];
-    let reserved = ["kubernetes".to_owned(), "10.43.0.1".to_owned()];
+    let reserved = ["kubernetes", "10.43.0.1", "API.Example.org", "192.0.2.1"].map(str::to_owned);
     let check = |dns: &[&str], ips: &[&str]| {
         serving_names_are_the_nodes("n1", &serving_request("n1", dns, ips), &nodes, &reserved)
     };
@@ -362,7 +368,15 @@ fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
         (&["n1", "evil.example"], &[], "not a name of node"),
         (&[], &["10.0.0.3"], "not an address of node"),
         // An address is not a DNS name and the other way round.
-        (&["10.0.0.1"], &[], "not a name of node"),
+        (&["10.0.0.1"], &[], "not a host name"),
+        // What a client matches more broadly, or in another case, than it is written.
+        (&["*.default.svc"], &[], "not a host name"),
+        (&["*.example.org"], &[], "not a host name"),
+        (&["API.example.org"], &[], "not a host name"),
+        (&["api.example.org."], &[], "not a host name"),
+        (&["api.example.org"], &[], "name of the API server"),
+        (&[], &["192.0.2.1"], "name of the API server"),
+        (&[], &["::ffff:192.0.2.1"], "name of the API server"),
         (&["n2"], &[], "belongs to node \"n2\""),
         (&[], &["10.0.0.2"], "belongs to node \"n2\""),
         (&[], &["10.9.9.9"], "belongs to node \"n2\""),

@@ -12,6 +12,7 @@
 //!   asking for that same subject;
 //! - the request has the shape of a kubelet serving request (server auth, DNS or IP names
 //!   only);
+//! - every DNS name asked for is a host name in lower case: no wildcard, no address;
 //! - every name asked for is the node's name or an address recorded on its Node object;
 //! - no name asked for is the name or an address of another Node or one of the API
 //!   server's own names, whatever the node's object claims.
@@ -33,6 +34,7 @@ use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::meta::validation::is_dns1123_subdomain;
 
 use crate::certificates::{
     self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING, NODE_NETWORK_CLIENT,
@@ -62,6 +64,17 @@ struct NodeAddress {
     address: String,
 }
 
+/// The address a text spells, one spelling for each address.
+fn address(text: &str) -> Option<IpAddr> {
+    text.parse().ok().map(|ip: IpAddr| ip.to_canonical())
+}
+
+/// Whether two texts name the same host to whoever checks a certificate.
+fn same_host(a: &str, b: &str) -> bool {
+    let host = |name: &str| name.trim_end_matches('.').to_ascii_lowercase();
+    host(a) == host(b) || address(a).is_some_and(|ip| address(b) == Some(ip))
+}
+
 /// A node's name and what its object records as its addresses.
 struct NodeNames {
     name: String,
@@ -84,28 +97,26 @@ impl NodeNames {
     fn has_dns(&self, name: &str) -> bool {
         self.name == name
             || self.addresses.iter().any(|a| {
-                matches!(&*a.kind, "Hostname" | "InternalDNS" | "ExternalDNS") && a.address == name
+                matches!(&*a.kind, "Hostname" | "InternalDNS" | "ExternalDNS")
+                    && a.address.eq_ignore_ascii_case(name)
             })
     }
 
     fn has_ip(&self, ip: IpAddr) -> bool {
-        self.addresses
-            .iter()
-            .any(|a| matches!(&*a.kind, "InternalIP" | "ExternalIP") && a.address.parse() == Ok(ip))
+        self.addresses.iter().any(|a| {
+            matches!(&*a.kind, "InternalIP" | "ExternalIP")
+                && same_host(&a.address, &ip.to_string())
+        })
     }
 
     /// Whether the text or address is this node's in any role.
     fn claims(&self, name: &str) -> bool {
-        let ip: Option<IpAddr> = name.parse().ok();
-        self.name == name
-            || self
-                .addresses
-                .iter()
-                .any(|a| a.address == name || (ip.is_some() && a.address.parse().ok() == ip))
+        same_host(&self.name, name) || self.addresses.iter().any(|a| same_host(&a.address, name))
     }
 }
 
-/// The serving rule's last two conditions: the names are the node's, and nobody else's.
+/// What the serving rule says of names: they are host names or addresses, the node's, and
+/// nobody else's.
 fn serving_names_are_the_nodes(
     node_name: &str,
     request: &Request,
@@ -122,6 +133,9 @@ fn serving_names_are_the_nodes(
         .cloned()
         .chain(request.ip_addresses.iter().map(ToString::to_string));
     for name in &request.dns_names {
+        if !is_dns1123_subdomain(name).is_empty() || address(name).is_some() {
+            return Err(format!("{name:?} is not a host name in lower case"));
+        }
         if !own.has_dns(name) {
             return Err(format!("{name:?} is not a name of node {node_name:?}"));
         }
@@ -138,11 +152,7 @@ fn serving_names_are_the_nodes(
         {
             return Err(format!("{name:?} belongs to node {:?}", other.name));
         }
-        let ip: Option<IpAddr> = name.parse().ok();
-        if reserved
-            .iter()
-            .any(|r| *r == name || (ip.is_some() && r.parse().ok() == ip))
-        {
+        if reserved.iter().any(|reserved| same_host(reserved, &name)) {
             return Err(format!("{name:?} is a name of the API server"));
         }
     }

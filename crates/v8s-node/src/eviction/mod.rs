@@ -25,7 +25,7 @@ use crate::cri::Runtime;
 use crate::events::{EventRecorder, WARNING, node_reference, pod_reference};
 use crate::image_gc::ImageGc;
 use crate::node::Alerts;
-use crate::pod::admission::Rejection;
+use crate::pod::admission::{Obstacle, Rejection};
 use crate::pod::directory::{PodDirectory, Termination};
 use crate::pod::runtime_pod::{self, State, describe, uid};
 use crate::stats::{PodStats, StatsProvider};
@@ -50,6 +50,7 @@ pub(crate) fn admit(pod: &Pod, alerts: &Alerts) -> Option<Rejection> {
     Some(Rejection {
         reason: REASON.to_owned(),
         message: format!("The node had condition: [{}]. ", names.join(" ")),
+        obstacle: Obstacle::Blocked,
     })
 }
 

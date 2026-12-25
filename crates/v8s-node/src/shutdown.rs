@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use crate::Config;
 use crate::node::Alerts;
-use crate::pod::admission::Rejection;
+use crate::pod::admission::{Obstacle, Rejection};
 use crate::pod::directory::{PodDirectory, Termination};
 use crate::pod::runtime_pod::uid;
 
@@ -26,6 +26,7 @@ pub(crate) fn admit(alerts: &Alerts) -> Option<Rejection> {
     alerts.is_shutting_down().then(|| Rejection {
         reason: REJECTION_REASON.to_owned(),
         message: REJECTION_MESSAGE.to_owned(),
+        obstacle: Obstacle::Transient,
     })
 }
 

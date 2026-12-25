@@ -33,6 +33,7 @@ pub(crate) use self::topology::{Hint, Hints, Mask, Topology};
 pub use self::topology::{TopologyOptions, TopologyPolicy, TopologyScope};
 use crate::cri::{Runtime, v1};
 use crate::devices::DeviceManager;
+use crate::pod::admission::Obstacle;
 use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, qos_class};
 use crate::pod::runtime_pod::{CONTAINER_NAME_LABEL, POD_UID_LABEL, uid};
@@ -145,6 +146,15 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
+    /// What stands in the way of a running pod that is refused other resources.
+    pub(crate) fn obstacle(&self) -> Obstacle {
+        match self.reason {
+            "UnexpectedAdmissionError" => Obstacle::Transient,
+            "SMTAlignmentError" => Obstacle::Infeasible,
+            _ => Obstacle::Blocked,
+        }
+    }
+
     fn unexpected(error: &str) -> Self {
         Self {
             reason: "UnexpectedAdmissionError",
@@ -595,6 +605,12 @@ impl ResourceManagers {
             managers.cpu.cpuset(uid(pod), &container.name),
             managers.memory.cpuset_mems(uid(pod), &container.name),
         )
+    }
+
+    /// Whether the policies give containers CPUs, and memory, for themselves.
+    pub(crate) fn pins(&self) -> (bool, bool) {
+        let managers = self.managers();
+        (managers.cpu.is_static(), managers.memory.is_static())
     }
 
     /// The CPUs that are the container's own.

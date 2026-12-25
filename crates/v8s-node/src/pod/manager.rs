@@ -19,13 +19,13 @@ use tokio::time::Instant;
 use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
-use super::admission::{NodeFacts, Rejection, admit, asks_for_more};
+use super::admission::{NodeFacts, Obstacle, Rejection, admit, asks_for_more};
 use super::allocation::Pending;
 use super::declared_features;
 use super::extra_resources;
 use super::preemption;
 use super::publish;
-use super::resize;
+use super::resize::{self, feasibility};
 use super::resources::{QosClass, qos_class};
 use super::runtime_pod::{self, POD_UID_LABEL, describe, name, namespace, uid};
 use super::static_pods::{self, Manifests, StaticPod};
@@ -68,6 +68,9 @@ enum Finished {
     Room(String),
     Reader,
 }
+
+/// The reason of a resource change that is not tried again until the pod changes.
+const INFEASIBLE: &str = "Infeasible";
 
 /// What the node says to a pod bound to it.
 enum Admission {
@@ -628,17 +631,19 @@ impl<R: Runtime> PodManager<R> {
             }
             return Admission::Waiting(grace_seconds);
         }
-        let rejection = admitted
-            .err()
-            .or_else(|| crate::shutdown::admit(&self.shared.alerts))
-            .or_else(|| crate::eviction::admit(pod, &self.shared.alerts));
-        if let Some(rejection) = rejection {
+        let rejections = [
+            crate::eviction::admit(pod, &self.shared.alerts),
+            admitted.err(),
+            crate::shutdown::admit(&self.shared.alerts),
+        ];
+        if let Some(rejection) = Rejection::weightiest(rejections.into_iter().flatten()) {
             return Admission::Rejected(rejection);
         }
         let active: Vec<&str> = running.iter().map(|other| uid(other)).collect();
         let placed = syncer.resources.admit(pod, &active).await;
         placed.err().map_or(Admission::Admitted, |refusal| {
             Admission::Rejected(Rejection {
+                obstacle: refusal.obstacle(),
                 reason: refusal.reason.to_owned(),
                 message: refusal.message,
             })
@@ -654,13 +659,24 @@ impl<R: Runtime> PodManager<R> {
         if !allocations.has(pod_uid) || is_terminal(pod) {
             return;
         }
-        if Arc::ptr_eq(&allocations.allocated_pod(pod), pod) {
+        let granted = allocations.allocated_pod(pod);
+        if Arc::ptr_eq(&granted, pod) {
             allocations.set_pending(pod_uid, None);
             return;
         }
         let generation = pod.metadata.generation.unwrap_or(0);
         let object = pod_reference(pod, None);
-        match self.admit(pod).await {
+        let (pins_cpus, pins_memory) = syncer.resources.pins();
+        let modes = feasibility::Modes {
+            shared_swap_bytes: syncer.shared_swap_bytes,
+            pins_cpus,
+            pins_memory,
+        };
+        let rejection = match feasibility::admit(pod, &granted, modes) {
+            Some(rejection) => Some(rejection),
+            None => self.admit(pod).await,
+        };
+        match rejection {
             None => {
                 if let Err(error) = allocations.grant(pod) {
                     tracing::warn!(pod = pod_uid, %error, "granted resources not recorded");
@@ -680,8 +696,12 @@ impl<R: Runtime> PodManager<R> {
                 }
             }
             Some(rejection) => {
+                let (reason, event) = match rejection.obstacle {
+                    Obstacle::Infeasible => (INFEASIBLE, "ResizeInfeasible"),
+                    _ => ("Deferred", "ResizeDeferred"),
+                };
                 let pending = Pending {
-                    reason: "Deferred",
+                    reason,
                     message: rejection.message.clone(),
                     generation,
                     since: syncer.clock.unix_nanos(),
@@ -691,11 +711,11 @@ impl<R: Runtime> PodManager<R> {
                     syncer.events.record(
                         &object,
                         WARNING,
-                        "ResizeDeferred",
+                        event,
                         resize::event_message(&prefix, pod, generation, &rejection.message),
                     );
                 }
-                if rejection.reason.starts_with("OutOf") && publish::is_evaluated(pod) {
+                if rejection.obstacle == Obstacle::Shortage && publish::is_evaluated(pod) {
                     allocations.refute_evaluation(pod_uid);
                     if let Some(handle) = self.workers.get(pod_uid) {
                         handle.poke.notify_one();
@@ -705,7 +725,7 @@ impl<R: Runtime> PodManager<R> {
         }
     }
 
-    /// Tries the resource changes that found no room again: first those that ask for no
+    /// Tries the resource changes that were put off again: first those that ask for no
     /// more than before, then by priority, pods that may have made the room by preemption
     /// before those that never do, guaranteed pods first, the longest wait first.
     async fn retry_pending(&self) {
@@ -714,7 +734,8 @@ impl<R: Runtime> PodManager<R> {
             .pending_pods()
             .into_iter()
             .filter_map(|pod_uid| {
-                let since = allocations.pending(&pod_uid)?.since;
+                let pending = allocations.pending(&pod_uid);
+                let since = pending.filter(|p| p.reason != INFEASIBLE)?.since;
                 match &*self.workers.get(&pod_uid)?.updates.borrow() {
                     PodUpdate::Present(pod) => Some((pod.clone(), since)),
                     PodUpdate::Removed(_) => None,

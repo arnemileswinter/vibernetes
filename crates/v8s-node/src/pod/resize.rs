@@ -2,6 +2,8 @@
 //! cgroup and its containers are widened before and narrowed after one another, so that
 //! at no point a container is allowed more than the pod.
 
+pub(crate) mod feasibility;
+
 use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, ResourceRequirements};

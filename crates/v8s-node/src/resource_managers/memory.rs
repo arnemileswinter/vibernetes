@@ -168,6 +168,10 @@ pub(crate) struct Order<'a> {
 }
 
 impl MemoryManager {
+    pub(super) fn is_static(&self) -> bool {
+        self.policy == MemoryPolicy::Static
+    }
+
     /// A manager that pins nothing.
     pub(crate) fn unpinned(root: &Path) -> Self {
         Self {

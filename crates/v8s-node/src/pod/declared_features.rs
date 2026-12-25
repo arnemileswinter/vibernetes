@@ -5,7 +5,7 @@
 use k8s_openapi::api::core::v1::{Pod, Volume};
 
 use super::actions::is_restartable_init;
-use super::admission::Rejection;
+use super::admission::{Obstacle, Rejection};
 
 /// By name, in order. Only what this agent does is named.
 pub(crate) const DECLARED: [&str; 8] = [
@@ -83,6 +83,7 @@ fn rejection(missing: &[&str]) -> Option<Rejection> {
             "Pod requires node features that are not available: {}",
             missing.join(", ")
         ),
+        obstacle: Obstacle::Infeasible,
     })
 }
 

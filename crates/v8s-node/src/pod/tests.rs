@@ -167,6 +167,8 @@ struct Cluster {
     config: Config,
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
+    /// The swap the node shares among its pods.
+    swap_bytes: u64,
     agent: JoinSet<()>,
 }
 
@@ -209,6 +211,7 @@ impl Cluster {
             config,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
+            swap_bytes: 0,
             agent: JoinSet::new(),
         };
         cluster.start_agent();
@@ -240,6 +243,7 @@ impl Cluster {
             None,
             None,
         );
+        syncer.shared_swap_bytes = self.swap_bytes;
         syncer.static_pod_check = Some(crate::pod::static_pods::fixture::check);
         let syncer = Arc::new(syncer);
         let probes = Arc::new(ProbeManager::new(
@@ -1862,6 +1866,49 @@ async fn resources_change_in_place() {
         .await;
     assert_eq!(read("memory.max"), "134217728");
     assert_eq!(restarts(&pod, "a"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resize_the_node_cannot_carry_out_is_infeasible_until_the_pod_changes() {
+    let mut cluster = Cluster::start();
+    cluster.stop_agent().await;
+    cluster.swap_bytes = 1 << 30;
+    cluster.start_agent();
+    let with = |memory| json!({"containers": [sized("a", ("100m", "200m"), (memory, "128Mi"))]});
+    let created = cluster.create_pod("web", with("64Mi")).await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    pod_cgroup_dir(&cluster, &created, 1000);
+    cluster.runtime.clear_calls();
+
+    cluster
+        .patch_pod("web", json!({"spec": with("96Mi")}))
+        .await;
+    let pod = cluster
+        .wait_for("web", "infeasible", |p| {
+            condition(p, "PodResizePending")
+                .is_some_and(|c| c.reason.as_deref() == Some("Infeasible"))
+        })
+        .await;
+    let pending = condition(&pod, "PodResizePending").unwrap();
+    assert_eq!(
+        pending.message.as_deref(),
+        Some("In-place resize of containers with swap is not supported.")
+    );
+    assert_eq!(pending.observed_generation, Some(2));
+    assert_eq!(resources_of(&pod, "a")["requests"]["memory"], "64Mi");
+    cluster
+        .wait_for_event("ResizeInfeasible", "Pod resize Infeasible: {\"containers\"")
+        .await;
+    assert!(cluster.calls_of("UpdateContainerResources").is_empty());
+
+    cluster
+        .patch_pod("web", json!({"spec": with("64Mi")}))
+        .await;
+    cluster
+        .wait_for("web", "as granted", |p| {
+            condition(p, "PodResizePending").is_none()
+        })
+        .await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -120,6 +120,10 @@ pub(crate) struct CpuManager {
 }
 
 impl CpuManager {
+    pub(super) fn is_static(&self) -> bool {
+        self.policy == CpuPolicy::Static
+    }
+
     /// A manager that pins nothing.
     pub(crate) fn unpinned(root: &Path) -> Self {
         Self {

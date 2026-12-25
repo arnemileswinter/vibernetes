@@ -13,10 +13,25 @@ use super::actions::is_restartable_init;
 use super::security::admit_sysctls;
 use crate::node::Allocatable;
 
+/// What it takes for the node to accept the pod after all. The later one outweighs the
+/// earlier when several stand in the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Obstacle {
+    /// Another try may do.
+    Transient,
+    /// The pods next to it leave too little of what the scheduler counts.
+    Shortage,
+    /// Something else about the node or its pods has to change.
+    Blocked,
+    /// The pod itself or the configuration of the node has to change.
+    Infeasible,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rejection {
     pub reason: String,
     pub message: String,
+    pub obstacle: Obstacle,
 }
 
 impl Rejection {
@@ -24,7 +39,19 @@ impl Rejection {
         Self {
             reason: name.to_owned(),
             message: format!("Predicate {name} failed: {description}"),
+            obstacle: Obstacle::Blocked,
         }
+    }
+
+    /// The first of those with the greatest obstacle.
+    pub(crate) fn weightiest(rejections: impl IntoIterator<Item = Self>) -> Option<Self> {
+        rejections.into_iter().reduce(|first, other| {
+            if other.obstacle > first.obstacle {
+                other
+            } else {
+                first
+            }
+        })
     }
 }
 
@@ -208,6 +235,7 @@ fn out_of(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection
         message: format!(
             "Node didn't have enough resource: {resource}, requested: {requested}, used: {used}, capacity: {capacity}"
         ),
+        obstacle: Obstacle::Shortage,
     }
 }
 
@@ -398,6 +426,7 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
         return Err(Rejection {
             reason: "PodOSNotSupported".to_owned(),
             message: "Failed to admit pod as the OS field doesn't match node OS".to_owned(),
+            obstacle: Obstacle::Infeasible,
         });
     }
     if let Err(message) = admit_sysctls(
@@ -408,22 +437,24 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
         return Err(Rejection {
             reason: "SysctlForbidden".to_owned(),
             message,
+            obstacle: Obstacle::Transient,
         });
     }
-    fits_resources(pod, others, facts.allocatable)?;
-    fits_hugepages(pod, others, facts.node)?;
-    if !matches_node(spec, facts.node) {
-        return Err(Rejection::predicate(
+    let shortage = fits_resources(pod, others, facts.allocatable)
+        .and_then(|()| fits_hugepages(pod, others, facts.node))
+        .err();
+    let affinity = (!matches_node(spec, facts.node)).then(|| {
+        Rejection::predicate(
             "NodeAffinity",
             "node(s) didn't match Pod's node affinity/selector",
-        ));
-    }
-    if ports_conflict(pod, others) {
-        return Err(Rejection::predicate(
+        )
+    });
+    let ports = ports_conflict(pod, others).then(|| {
+        Rejection::predicate(
             "NodePorts",
             "node(s) didn't have free ports for the requested pod ports",
-        ));
-    }
+        )
+    });
     let tolerations = spec.tolerations.as_deref().unwrap_or_default();
     let untolerated = facts
         .node
@@ -432,13 +463,14 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
         .flat_map(|s| s.taints.iter().flatten())
         .filter(|taint| taint.effect == "NoExecute")
         .any(|taint| !tolerations.iter().any(|t| tolerates(t, taint)));
-    if untolerated {
-        return Err(Rejection::predicate(
+    let taints = untolerated.then(|| {
+        Rejection::predicate(
             "TaintToleration",
             "node(s) had taints that the pod didn't tolerate",
-        ));
-    }
-    Ok(())
+        )
+    });
+    let rejections = [shortage, affinity, ports, taints].into_iter().flatten();
+    Rejection::weightiest(rejections).map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -677,6 +709,21 @@ mod tests {
                 "{tolerations}"
             );
         }
+    }
+
+    #[test]
+    fn what_no_free_resources_would_solve_outweighs_a_shortage() {
+        let n = node(json!({"zone": "a"}), json!([]));
+        let mut elsewhere = requesting("3", "1Mi");
+        assert_eq!(
+            check(&elsewhere, &[], &n).unwrap_err().obstacle,
+            Obstacle::Shortage
+        );
+        elsewhere.spec.as_mut().unwrap().node_selector =
+            Some([("zone".to_owned(), "b".to_owned())].into());
+        let rejection = check(&elsewhere, &[], &n).unwrap_err();
+        assert_eq!(rejection.reason, "NodeAffinity");
+        assert_eq!(rejection.obstacle, Obstacle::Blocked);
     }
 
     #[test]

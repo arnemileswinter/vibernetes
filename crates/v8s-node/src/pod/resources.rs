@@ -107,6 +107,49 @@ pub(crate) fn container_resources(
     resources
 }
 
+/// The memory the container's own spec requests and is limited to.
+fn memory_range(container: &Container) -> (i64, i64) {
+    let limit = amount(container_limits(container), MEMORY).map_or(0, |q| q.value());
+    (memory_request(container), limit)
+}
+
+/// Whether the pod itself, not only its containers, says what it takes.
+pub(crate) fn is_sized_as_a_whole(pod: &Pod) -> bool {
+    let own = pod.spec.as_ref().and_then(|s| s.resources.as_ref());
+    let lists = requests(own).into_iter().chain(limits(own));
+    lists
+        .flat_map(BTreeMap::keys)
+        .any(|name| is_pod_level(name))
+}
+
+/// The memory request that makes the pod as a whole one that may swap, on a node that
+/// shares `shared_swap_bytes`.
+pub(crate) fn swappable_request(pod: &Pod, shared_swap_bytes: u64) -> Option<i64> {
+    let request = pod_requests(pod, false).memory.unwrap_or(0);
+    let limit = pod_limits(pod, false).memory.unwrap_or(0);
+    let swappable = request > 0 && request != limit;
+    (swappable && crate::swap::allowed(pod, shared_swap_bytes)).then_some(request)
+}
+
+/// Whether the container may swap on a node that shares `shared_swap_bytes`.
+pub(crate) fn swaps(pod: &Pod, container: &Container, shared_swap_bytes: u64) -> bool {
+    if !crate::swap::allowed(pod, shared_swap_bytes) {
+        return false;
+    }
+    let pod_requests_memory = pod
+        .spec
+        .as_ref()
+        .and_then(|s| amount(requests(s.resources.as_ref()), MEMORY))
+        .is_some_and(|request| !request.is_zero());
+    if pod_requests_memory && swappable_request(pod, shared_swap_bytes).is_none() {
+        return false;
+    }
+    match memory_range(container) {
+        (0, 0) => pod_requests_memory,
+        (request, limit) => request > 0 && request != limit,
+    }
+}
+
 /// What `memory.swap.max` of the container is to hold. Swap goes by what the
 /// container's own spec requests of memory. In a pod that requests memory as a whole,
 /// the pod decides whether its containers swap: only when its request, with what its
@@ -118,22 +161,12 @@ fn swap_max(
     node_memory_capacity_bytes: i64,
     shared_swap_bytes: u64,
 ) -> String {
-    let own = container.resources.as_ref();
-    let request = amount(requests(own), MEMORY).map_or(0, |q| q.value());
-    let limit = amount(limits(own), MEMORY).map_or(0, |q| q.value());
-    let pod_requests_memory = pod
-        .spec
-        .as_ref()
-        .and_then(|s| amount(requests(s.resources.as_ref()), MEMORY))
-        .is_some_and(|request| !request.is_zero());
-    if pod_requests_memory {
-        let whole = pod_requests(pod, false).memory.unwrap_or(0);
-        if whole <= 0 || whole == pod_limits(pod, false).memory.unwrap_or(0) {
-            return "0".to_owned();
-        }
-        if request == 0 && limit == 0 && crate::swap::allowed(pod, shared_swap_bytes) {
-            return "max".to_owned();
-        }
+    if !swaps(pod, container, shared_swap_bytes) {
+        return "0".to_owned();
+    }
+    let (request, limit) = memory_range(container);
+    if request == 0 && limit == 0 {
+        return "max".to_owned();
     }
     crate::swap::limit_bytes(
         pod,

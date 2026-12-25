@@ -32,7 +32,7 @@ use v8s_api::meta::{ObjectMeta, OwnerReference};
 use v8s_api::status::Status;
 
 use self::graph::{Effect, Graph, Identity, Kind, Snapshot, Uid};
-use crate::discovery::{ApiResource, Discovered, Discovery, Undiscovered, Verbs};
+use crate::discovery::{ApiResource, Discovery, Undiscovered, Verbs};
 use crate::framework::{
     Context, EventRecorder, EventType, Informers, Owner, Shutdown, restarted_on_panic,
 };

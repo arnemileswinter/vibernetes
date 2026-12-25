@@ -88,8 +88,17 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
     fill(&store, 300).await;
     let serving = backup::serve(&from.0, store.clone(), None).unwrap();
     let file = files.0.join("state.snap");
+    // A link someone left where a temporary file might be expected leads nowhere.
+    let bait = files.0.join("bait");
+    std::os::unix::fs::symlink(&bait, files.0.join("state.partial")).unwrap();
     let length = save(&from.0, &file).await;
     assert_eq!(length, std::fs::metadata(&file).unwrap().len());
+    assert!(!bait.exists());
+    let left: Vec<_> = std::fs::read_dir(&files.0).unwrap().flatten().collect();
+    assert_eq!(left.len(), 2, "only the snapshot and the link remain");
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
     let original = store.dump().await.unwrap();
     assert_eq!(original.entries.len(), 300 - 300usize.div_ceil(7));
     let key = Bytes::from_static(b"/registry/things/0001");

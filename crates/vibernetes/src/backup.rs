@@ -158,12 +158,22 @@ pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
     let socket = dir.join(SOCKET);
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("no server to ask at {}: {e}", socket.display()))?;
-    let partial = file.with_extension("partial");
+    // Under a name nobody can have prepared, and never through a link
+    // that waits there: the file is made new or not at all.
+    let suffix: String = v8s_crypto::random::bytes::<8>()?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut name = file
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file name", file.display()))?
+        .to_owned();
+    name.push(format!(".{suffix}.partial"));
+    let partial = file.with_file_name(name);
     let named = |e: std::io::Error| format!("{}: {e}", partial.display());
     let mut out = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&partial)
         .map_err(named)?;

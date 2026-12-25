@@ -320,6 +320,14 @@ impl<R: Runtime> ProbeManager<R> {
                 last = Some(result.success);
                 streak = 1;
             }
+            if result.warning {
+                self.events.record(
+                    &pod_reference(&target.pod, Some(target.field_path.clone())),
+                    WARNING,
+                    "ProbeWarning",
+                    format!("{} probe warning: {}", target.kind.title(), result.output),
+                );
+            }
             if !result.success {
                 self.events.record(
                     &pod_reference(&target.pod, Some(target.field_path.clone())),

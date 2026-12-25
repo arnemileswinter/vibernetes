@@ -9,6 +9,7 @@ use bytes::Bytes;
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{
@@ -1191,6 +1192,37 @@ async fn commands_of_probes_are_expanded_and_those_of_hooks_are_not() {
         )
         .await;
     cluster.wait_for("hooked", "ready", is_ready).await;
+}
+
+/// In real time: the probe goes over a socket.
+#[tokio::test]
+async fn a_probe_led_to_another_host_succeeds_with_a_warning() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let answer = b"HTTP/1.1 302 Found\r\nLocation: http://elsewhere.invalid/\r\n\r\nmoved";
+            let _ = stream.write_all(answer).await;
+        }
+    });
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "led-away",
+            json!({"containers": [{"name": "a", "readinessProbe": {
+                "httpGet": {"host": "127.0.0.1", "port": port}, "timeoutSeconds": 30}}]}),
+        )
+        .await;
+    cluster.wait_for("led-away", "ready", is_ready).await;
+    cluster
+        .wait_for_event(
+            "ProbeWarning",
+            "Readiness probe warning: Probe terminated redirects, Response body: moved",
+        )
+        .await;
+    server.abort();
 }
 
 #[tokio::test(start_paused = true)]

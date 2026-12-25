@@ -43,6 +43,8 @@ pub type TlsConnecting<'a> =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionResult {
     pub success: bool,
+    /// Whether the user is to hear of a success that may not be one.
+    pub warning: bool,
     pub output: String,
 }
 
@@ -50,13 +52,22 @@ impl ActionResult {
     fn success(output: impl Into<String>) -> Self {
         Self {
             success: true,
+            warning: false,
             output: output.into(),
+        }
+    }
+
+    fn warning(output: impl Into<String>) -> Self {
+        Self {
+            warning: true,
+            ..Self::success(output)
         }
     }
 
     pub(crate) fn failure(output: impl Into<String>) -> Self {
         Self {
             success: false,
+            warning: false,
             output: output.into(),
         }
     }
@@ -80,6 +91,7 @@ pub(crate) async fn exec<R: Runtime>(
             output.extend_from_slice(&response.stderr);
             ActionResult {
                 success: response.exit_code == 0,
+                warning: false,
                 output: truncate(output),
             }
         }
@@ -445,15 +457,30 @@ pub(crate) async fn http_get(
     };
     let mut headers = String::new();
     let (mut has_agent, mut has_accept) = (false, false);
+    let (mut has_host, mut accepts) = (false, true);
     for header in action.http_headers.iter().flatten() {
-        if header.name.eq_ignore_ascii_case("host") {
-            target.host_header = Some(header.value.clone());
+        let is = |name: &str| header.name.eq_ignore_ascii_case(name);
+        // Of these the first counts, and an empty one leaves the header out.
+        if is("host") {
+            if !std::mem::replace(&mut has_host, true) && !header.value.is_empty() {
+                target.host_header = Some(header.value.clone());
+            }
             continue;
         }
-        has_agent |= header.name.eq_ignore_ascii_case("user-agent");
-        has_accept |= header.name.eq_ignore_ascii_case("accept");
-        // An empty value removes a default header.
-        if header.value.is_empty() {
+        if is("user-agent") && (std::mem::replace(&mut has_agent, true) || header.value.is_empty())
+        {
+            continue;
+        }
+        if is("accept") {
+            if !std::mem::replace(&mut has_accept, true) {
+                accepts = !header.value.is_empty();
+            }
+            if !accepts {
+                continue;
+            }
+        }
+        // They would announce a body, and there is none.
+        if is("content-length") || is("transfer-encoding") || is("trailer") {
             continue;
         }
         match header_line(&header.name, &header.value) {
@@ -516,7 +543,7 @@ pub(crate) async fn http_get(
                     return ActionResult::success(truncate(response.body));
                 }
                 None if (300..400).contains(&response.code) => {
-                    return ActionResult::success(format!(
+                    return ActionResult::warning(format!(
                         "Probe terminated redirects, Response body: {}",
                         truncate(response.body)
                     ));
@@ -756,6 +783,7 @@ mod tests {
             .await;
             assert_eq!(result.success, success, "{response}");
             assert_eq!(result.output, output, "{response}");
+            assert_eq!(result.warning, response.contains(" 302 "), "{response}");
         }
     }
 
@@ -787,6 +815,59 @@ mod tests {
         assert!(request.contains("X-Probe: 1\r\n"));
         assert!(request.contains("User-Agent: kube-probe/1.38\r\n"));
         assert!(!request.contains("Accept:"));
+    }
+
+    #[tokio::test]
+    async fn empty_headers_are_sent_unless_they_stand_for_a_default() {
+        let sent = async |headers: &[(&str, &str)]| {
+            let (port, mut requests) = serve("HTTP/1.1 200 OK\r\n\r\n").await;
+            let header = |(name, value): &(&str, &str)| HTTPHeader {
+                name: (*name).to_owned(),
+                value: (*value).to_owned(),
+            };
+            let action = HTTPGetAction {
+                http_headers: Some(headers.iter().map(header).collect()),
+                ..HTTPGetAction::default()
+            };
+            let result = http_get(&action, "127.0.0.1", port, "agent", None, TIMEOUT).await;
+            assert!(result.success && !result.warning, "{}", result.output);
+            let request = requests.recv().await.unwrap();
+            let own_address = format!("Host: 127.0.0.1:{port}\r\n");
+            (
+                request.replace(&own_address, ""),
+                request.contains(&own_address),
+            )
+        };
+        let (request, own_address) = sent(&[("X-Empty", ""), ("Host", "")]).await;
+        assert!(own_address);
+        assert_eq!(
+            request,
+            "GET / HTTP/1.1\r\nX-Empty: \r\nUser-Agent: agent\r\nAccept: */*\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let (request, _) = sent(&[
+            ("user-agent", ""),
+            ("User-Agent", "late"),
+            ("accept", ""),
+            ("Accept", "text/plain"),
+            ("Content-Length", "5"),
+            ("Transfer-Encoding", "chunked"),
+        ])
+        .await;
+        assert_eq!(request, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+        let (request, _) = sent(&[
+            ("Host", "a.test"),
+            ("Host", "b.test"),
+            ("User-Agent", "mine"),
+            ("Accept", "text/plain"),
+            ("Accept", "text/html"),
+        ])
+        .await;
+        assert_eq!(
+            request,
+            "GET / HTTP/1.1\r\nHost: a.test\r\nUser-Agent: mine\r\nAccept: text/plain\r\n\
+             Accept: text/html\r\nConnection: close\r\n\r\n"
+        );
     }
 
     #[tokio::test]
@@ -938,7 +1019,7 @@ mod tests {
                 ..HTTPGetAction::default()
             };
             let result = get(port, &action, None).await;
-            assert!(result.success, "{path}");
+            assert!(result.success && result.warning, "{path}");
             assert!(
                 result
                     .output

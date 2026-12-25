@@ -261,3 +261,56 @@ async fn repeated_events_are_counted_and_floods_are_cut() {
     assert_eq!(floods, 21);
     h.stop().await;
 }
+
+/// Panics on the first sync of each key and counts the syncs that came to an end.
+struct PanicsOnce {
+    queue: WorkQueue<ObjectKey>,
+    panicked: Mutex<Vec<ObjectKey>>,
+    synced: AtomicUsize,
+}
+
+impl Reconciler for PanicsOnce {
+    fn name(&self) -> &'static str {
+        "panics-once"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let first = {
+                let mut panicked = self.panicked.lock().unwrap();
+                let first = !panicked.contains(key);
+                if first {
+                    panicked.push(key.clone());
+                }
+                first
+            };
+            assert!(!first, "the first sync of {key} panics");
+            self.synced.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_panics_is_replaced_and_counted_and_its_key_comes_back() {
+    let mut h = Harness::new();
+    let controller = Arc::new(PanicsOnce {
+        queue: WorkQueue::default(),
+        panicked: Mutex::new(Vec::new()),
+        synced: AtomicUsize::new(0),
+    });
+    let before = metrics::worker_restarts("panics-once");
+    h.start(controller.clone());
+    // More keys than workers: without replacements the controller would run dry.
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        controller.queue.add(ObjectKey::new("default", name));
+    }
+    h.advance(Duration::from_secs(600)).await;
+    assert_eq!(controller.synced.load(Ordering::Relaxed), 8);
+    assert_eq!(metrics::worker_restarts("panics-once") - before, 8);
+    h.stop().await;
+}

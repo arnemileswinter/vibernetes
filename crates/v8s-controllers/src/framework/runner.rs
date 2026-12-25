@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -19,12 +20,34 @@ pub trait Reconciler: Send + Sync + 'static {
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>>;
 }
 
+/// Hands a key back to its queue if the sync that holds it does not come to an end: a panic
+/// in one sync must not take the key out of the controller's hands for good.
+struct Held<'a> {
+    queue: &'a WorkQueue<ObjectKey>,
+    key: &'a ObjectKey,
+    finished: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.queue.add_rate_limited(self.key.clone());
+            self.queue.done(self.key);
+        }
+    }
+}
+
 async fn work(controller: Arc<dyn Reconciler>) {
     let queue = controller.queue();
     let name = controller.name();
     while let Some((key, waited)) = queue.take().await {
         metrics::taken(name, waited, queue.len());
         let started = Instant::now();
+        let mut held = Held {
+            queue,
+            key: &key,
+            finished: false,
+        };
         match controller.sync(&key).await {
             Ok(()) => queue.forget(&key),
             Err(error) => {
@@ -34,9 +57,16 @@ async fn work(controller: Arc<dyn Reconciler>) {
             }
         }
         queue.done(&key);
+        held.finished = true;
+        drop(held);
         metrics::worked(name, started.elapsed(), queue.len());
     }
 }
+
+/// The wait before a worker that ended is started again: doubles from [`RESTART_MIN`] to
+/// [`RESTART_MAX`] and starts over once a worker has run for [`RESTART_MAX`].
+pub const RESTART_MIN: Duration = Duration::from_secs(1);
+pub const RESTART_MAX: Duration = Duration::from_secs(60);
 
 /// Runs `workers` workers of a controller once the informers are filled, until shutdown; the
 /// workers finish the key they hold.
@@ -50,11 +80,48 @@ pub async fn run_workers(
         () = informers.wait_synced() => {}
         _ = shutdown.wait_for(|stop| *stop) => return,
     }
+    let name = controller.name();
     let mut tasks = JoinSet::new();
     for _ in 0..workers.max(1) {
         tasks.spawn(work(controller.clone()));
     }
-    let _ = shutdown.wait_for(|stop| *stop).await;
+    // A worker ends before shutdown only by a panic in a sync. It is replaced, so that the
+    // controller keeps its workers, after a wait that grows while the panics keep coming.
+    let mut wait = RESTART_MIN;
+    let mut last_restart = Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            Some(ended) = tasks.join_next() => {
+                match ended {
+                    Err(error) if error.is_panic() => {
+                        tracing::error!(controller = name, %error, "a worker panicked; starting another");
+                    }
+                    Err(error) => {
+                        tracing::error!(controller = name, %error, "a worker was cancelled; starting another");
+                    }
+                    Ok(()) => {
+                        tracing::error!(controller = name, "a worker ended while its queue is open; starting another");
+                    }
+                }
+                metrics::worker_restarted(name);
+                if last_restart.elapsed() >= RESTART_MAX {
+                    wait = RESTART_MIN;
+                }
+                tokio::select! {
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                wait = (wait * 2).min(RESTART_MAX);
+                last_restart = Instant::now();
+                tasks.spawn(work(controller.clone()));
+            }
+        }
+    }
     controller.queue().shut_down();
-    while tasks.join_next().await.is_some() {}
+    while let Some(ended) = tasks.join_next().await {
+        if let Err(error) = ended {
+            tracing::error!(controller = name, %error, "a worker ended abnormally at shutdown");
+        }
+    }
 }

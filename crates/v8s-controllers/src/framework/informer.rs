@@ -253,12 +253,43 @@ impl Informers {
         loop {
             tokio::select! {
                 Some(informer) = pending.recv() => {
-                    let client = self.client.clone();
-                    tasks.spawn(async move { informer.run(client).await });
+                    tasks.spawn(keep_running(informer, self.client.clone()));
                 }
                 _ = shutdown.wait_for(|stop| *stop) => break,
             }
         }
         tasks.shutdown().await;
+    }
+}
+
+/// Ends the task with whoever waits for it.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs an informer and starts it again when it ends, which it does only by a panic: a cache
+/// that silently stops following the API would leave its controllers deciding on old state.
+async fn keep_running(informer: Arc<Informer>, client: Arc<dyn Client>) {
+    let mut wait = RETRY_MIN;
+    loop {
+        let run = tokio::spawn({
+            let (informer, client) = (informer.clone(), client.clone());
+            async move { informer.run(client).await }
+        });
+        let abort = AbortOnDrop(run.abort_handle());
+        let ended = run.await;
+        drop(abort);
+        let resource = informer.gvr.to_string();
+        match ended {
+            Ok(()) => tracing::error!(resource, "an informer ended; starting it again"),
+            Err(error) => tracing::error!(resource, %error, "an informer panicked; starting it again"),
+        }
+        super::metrics::worker_restarted(&resource);
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RETRY_MAX);
     }
 }

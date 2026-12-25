@@ -46,6 +46,13 @@ static RETRIES: CounterVec<1> = CounterVec::new(
     QUEUES,
     (),
 );
+static WORKER_RESTARTS: CounterVec<1> = CounterVec::new(
+    "v8s_controller_worker_restarts_total",
+    "Counter of controller workers and informers started again after they ended, by controller or resource.",
+    ["name"],
+    QUEUES,
+    (),
+);
 static LEADING: GaugeVec<1> = GaugeVec::new(
     "leader_election_master_status",
     "Gauge of if the reporting system is master of the relevant lease, 0 indicates backup, 1 indicates master. 'name' is the string used to identify the lease. Please make sure to group by name.",
@@ -60,6 +67,7 @@ pub static METRICS: Group = Group(&[
     &QUEUE_DURATION,
     &WORK_DURATION,
     &RETRIES,
+    &WORKER_RESTARTS,
     &LEADING,
 ]);
 
@@ -127,4 +135,14 @@ mod tests {
             .map(|sample| sample.value);
         assert_eq!(status, Some(0.0));
     }
+}
+
+pub(super) fn worker_restarted(name: &str) {
+    WORKER_RESTARTS.with(&[name]).inc();
+}
+
+/// How often a worker or an informer of `name` was started again.
+#[must_use]
+pub fn worker_restarts(name: &str) -> u64 {
+    WORKER_RESTARTS.with(&[name]).get()
 }

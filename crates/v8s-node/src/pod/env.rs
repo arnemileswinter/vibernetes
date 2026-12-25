@@ -11,7 +11,9 @@ use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
 
 use self::file::EnvFileError;
-use super::downward::{DownwardError, FieldContext, default_limits, field_value, resource_value};
+use super::downward::{
+    DownwardError, FieldContext, container_named, default_limits, field_value, resource_value,
+};
 use super::expansion::expand;
 use super::runtime_pod::namespace;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICES};
@@ -286,7 +288,11 @@ pub(crate) async fn resolve(
             if let Some(field) = &from.field_ref {
                 value = field_value(&field.field_path, &fields)?;
             } else if let Some(resource) = &from.resource_field_ref {
-                value = resource_value(resource, container, &defaults)?;
+                let of = match resource.container_name.as_deref() {
+                    None | Some("") => container,
+                    Some(name) => container_named(pod, name)?,
+                };
+                value = resource_value(resource, of, &defaults)?;
             } else if let Some(reference) = &from.config_map_key_ref {
                 let optional = reference.optional == Some(true);
                 let Some(data) = sources.config_map(&reference.name, optional).await? else {

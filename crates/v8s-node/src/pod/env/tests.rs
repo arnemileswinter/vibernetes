@@ -218,6 +218,26 @@ async fn resource_references_know_the_limits_of_the_pod() {
 }
 
 #[tokio::test]
+async fn resource_references_may_name_another_container() {
+    let client = cluster().await;
+    let mut with_other = pod(Some(false));
+    let other = json!({"name": "other", "resources": {"limits": {"cpu": "3"}}});
+    with_other.spec.as_mut().unwrap().containers = vec![serde_json::from_value(other).unwrap()];
+    let container = |name: &str| {
+        json!({"name": "c", "env": [{"name": "CPU", "valueFrom":
+            {"resourceFieldRef": {"containerName": name, "resource": "limits.cpu"}}}]})
+    };
+    for (name, cpus) in [("other", "3"), ("", "2")] {
+        let env = run(&client, &with_other, container(name)).await.unwrap();
+        assert_eq!(env["CPU"], cpus, "{name:?}");
+    }
+    let error = run(&client, &with_other, container("absent"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "container absent not found");
+}
+
+#[tokio::test]
 async fn missing_sources_fail_the_container() {
     let client = cluster().await;
     let p = pod(Some(false));

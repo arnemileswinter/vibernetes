@@ -97,7 +97,7 @@ usage: vibernetes server [flags]
   --swap-behavior=<name>            what pods get of the machine's swap: NoSwap
                                     (default) or LimitedSwap
   --pod-manifest-path=<dir>         directory of static pod manifests (default
-                                    /etc/kubernetes/manifests); empty for none
+                                    <data-dir>/agent/pod-manifests); empty for none
   --image-credential-provider-config=<path>
                                     configuration of the image credential providers, a
                                     file or a directory of files

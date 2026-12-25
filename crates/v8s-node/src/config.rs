@@ -141,7 +141,7 @@ impl Config {
             shutdown_grace_period_critical_pods: Duration::from_secs(10),
             fail_swap_on: false,
             swap_behavior: SwapBehavior::NoSwap,
-            pod_manifest_path: Some(PathBuf::from("/etc/kubernetes/manifests")),
+            pod_manifest_path: None,
             serialize_image_pulls: true,
             max_parallel_image_pulls: None,
             image_credential_provider_config: None,

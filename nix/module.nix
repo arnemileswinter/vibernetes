@@ -279,7 +279,7 @@ in
       example = "/etc/vibernetes/manifests";
       description = ''
         Directory of static pod manifests: the node runs the pods described there,
-        with or without an API server. `null` keeps /etc/kubernetes/manifests; an
+        with or without an API server. `null` keeps agent/pod-manifests in the data directory; an
         empty string turns static pods off.
       '';
     };

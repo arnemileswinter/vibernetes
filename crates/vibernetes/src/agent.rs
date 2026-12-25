@@ -30,7 +30,7 @@ usage: vibernetes agent [flags]
   --cri-socket=<path>        socket of the container runtime
                              (default /run/containerd/containerd.sock)
   --pod-manifest-path=<dir>  directory of static pod manifests (default
-                             /etc/kubernetes/manifests); empty for none
+                             <data-dir>/agent/pod-manifests); empty for none
   --image-credential-provider-config=<path>
                              configuration of the image credential providers, a file
                              or a directory of files

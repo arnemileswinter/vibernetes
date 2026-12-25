@@ -177,9 +177,10 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     }
     config.fail_swap_on = options.fail_swap_on;
     config.swap_behavior = options.swap_behavior;
-    if let Some(path) = options.pod_manifest_path {
-        config.pod_manifest_path = (!path.as_os_str().is_empty()).then_some(path);
-    }
+    config.pod_manifest_path = match options.pod_manifest_path {
+        Some(path) => (!path.as_os_str().is_empty()).then_some(path),
+        None => Some(options.state_dir.join("agent/pod-manifests")),
+    };
     config.image_credential_provider_config = options.image_credential_provider_config;
     config.image_credential_provider_bin_dir = options.image_credential_provider_bin_dir;
     config.check_image_credential_providers()?;

@@ -556,6 +556,28 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
     assert_eq!(status.membership.members.len(), 2);
 }
 
+/// Whoever is asked: the leader itself, which hands over and passes the
+/// question on, or a follower, for which the leader hands over.
+#[tokio::test(start_paused = true)]
+async fn a_leader_is_removed_by_asking_any_member_once() {
+    for of_the_leader in [true, false] {
+        let mut cluster = Cluster::new(3).await;
+        cluster.put("before", "1").await;
+        let leader = cluster.leader().await;
+        let follower = *cluster.servers.keys().find(|id| **id != leader).unwrap();
+        let asked = if of_the_leader { leader } else { follower };
+        cluster::remove(cluster.node(asked), leader, Duration::from_secs(30))
+            .await
+            .unwrap();
+        cluster.stop(leader).await;
+        let index = cluster.put("after", "2").await;
+        cluster.settled(index).await;
+        let members = cluster.node(follower).status().await.unwrap().membership;
+        assert_eq!(members.members.len(), 2);
+        assert!(!members.members.contains_key(&leader));
+    }
+}
+
 /// A state machine that takes minutes over one entry is slow, not broken:
 /// its member fails nothing and goes on when it is done.
 #[tokio::test(start_paused = true)]

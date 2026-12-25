@@ -476,7 +476,11 @@ impl Node {
     /// Removes a member. The leader cannot remove itself: it hands
     /// leadership over first and reports [`ChangeError::NotLeader`].
     pub async fn remove(&self, id: NodeId) -> Result<(), ChangeError> {
-        match self.change(Change::Remove { id }, true).await {
+        self.removal(id, true).await
+    }
+
+    async fn removal(&self, id: NodeId, forward: bool) -> Result<(), ChangeError> {
+        match self.change(Change::Remove { id }, forward).await {
             Err(ChangeError::Rejected(Rejected::IsLeader)) => {
                 self.transfer_leadership(None)
                     .await
@@ -489,7 +493,11 @@ impl Node {
 
     /// Answers a membership request that arrived over the transport.
     pub async fn serve(&self, change: Change) -> Reply {
-        match self.change(change, false).await {
+        let made = match change {
+            Change::Remove { id } => self.removal(id, false).await,
+            change => self.change(change, false).await,
+        };
+        match made {
             Ok(()) => Reply::Done,
             Err(ChangeError::NotLeader { leader }) => Reply::NotLeader { leader },
             Err(ChangeError::Rejected(rejected)) => Reply::Refused(rejected),

@@ -95,6 +95,8 @@ const LIFE: i64 = net::ADMISSION.as_secs().cast_signed();
 /// How far the clocks of two servers may be apart: a record is written to end that much
 /// earlier, so that it counts at once on a server whose clock is behind.
 const CLOCKS_APART: i64 = 60;
+/// How long a removal waits for leadership that is moving.
+const REMOVE_PATIENCE: Duration = Duration::from_secs(30);
 
 pub enum Mode {
     /// Start a new cluster with this server as its only member.
@@ -1065,7 +1067,7 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
     if let Err(error) = end_admissions(store).await {
         return Err(format!("the admissions could not be ended: {error}"));
     }
-    match node.remove(id).await {
+    match cluster::remove(node, id, REMOVE_PATIENCE).await {
         // Once more: until now the removed server could write.
         Ok(()) => match end_admissions_after_removal(store).await {
             Ok(()) => Ok(format!("removed {id:016x}\n")),

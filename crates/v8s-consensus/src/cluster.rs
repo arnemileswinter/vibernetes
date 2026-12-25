@@ -1,6 +1,6 @@
 //! Forming, growing, rescuing and restoring a cluster. The first three
 //! prepare a server's log store before its [`Node`](crate::Node) starts;
-//! [`join`] runs next to a started node.
+//! [`join`] runs next to a started node, and [`remove`] asks one.
 
 use std::io::Read;
 use std::time::Duration;
@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::core::{Change, HardState, Rejected, Save};
 use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
 use crate::machine::{InstallError, MachineError, StateMachine};
+use crate::node::{ChangeError, Node};
 use crate::snapshot::SnapshotError;
 use crate::storage::{Identity, LogStore, StorageError};
 use crate::transport::{Reply, Transport};
@@ -243,5 +244,30 @@ pub async fn join<T: Transport>(
     match tokio::time::timeout(patience, attempt).await {
         Ok(()) => Ok(()),
         Err(_) => Err(JoinError { last }),
+    }
+}
+
+/// Removes the member `id`, whichever member is asked and whichever leads. A
+/// leader that is to go hands leadership over first; while leadership moves,
+/// for that reason or another, nothing was removed yet and the question is
+/// put again, for as long as `patience`.
+pub async fn remove(node: &Node, id: NodeId, patience: Duration) -> Result<(), ChangeError> {
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        match node.remove(id).await {
+            Err(
+                ChangeError::NotLeader { .. }
+                | ChangeError::Lost
+                | ChangeError::Rejected(
+                    Rejected::NotLeader { .. }
+                    | Rejected::Transferring
+                    | Rejected::NotReady
+                    | Rejected::ChangeInProgress,
+                ),
+            ) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            settled => return settled,
+        }
     }
 }

@@ -12,6 +12,33 @@ pub use serde_json::{Map, Number, Value};
 
 use crate::gofmt::{self, FloatStyle};
 
+/// The deepest nesting of objects and arrays a value may have. It is what the JSON
+/// decoder reads back, so a deeper value could be stored and never read again, and it
+/// keeps every recursive walk over a value far from the end of the stack.
+pub const MAX_DEPTH: usize = 127;
+
+/// How deep objects and arrays nest in `value`, `None` if deeper than `limit`. A scalar
+/// has height zero. The walk itself never goes deeper than `limit`.
+#[must_use]
+pub fn height(value: &Value, limit: usize) -> Option<usize> {
+    let below = limit.checked_sub(1);
+    let mut deepest = 0;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                deepest = deepest.max(height(item, below?)?);
+            }
+        }
+        Value::Object(members) => {
+            for member in members.values() {
+                deepest = deepest.max(height(member, below?)?);
+            }
+        }
+        _ => return Some(0),
+    }
+    below.map(|_| deepest + 1)
+}
+
 struct Canonical;
 
 impl serde_json::ser::Formatter for Canonical {
@@ -51,6 +78,15 @@ mod tests {
     fn canonical(text: &str) -> String {
         let value: Value = serde_json::from_str(text).unwrap();
         String::from_utf8(to_canonical_bytes(&value).to_vec()).unwrap()
+    }
+
+    #[test]
+    fn height_counts_nested_containers() {
+        let value: Value = serde_json::from_str(r#"{"a": [1, {"b": 2}], "c": 3}"#).unwrap();
+        assert_eq!(height(&Value::Null, 0), Some(0));
+        assert_eq!(height(&value, 3), Some(3));
+        assert_eq!(height(&value, MAX_DEPTH), Some(3));
+        assert_eq!(height(&value, 2), None);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::schema::Schema;
 use crate::status::field::{self, ErrorList, Path};
 use crate::status::{Reason, Status, StatusCause, StatusDetails};
 use crate::time::Time;
+use crate::value::{MAX_DEPTH, height};
 
 pub const JSON_PATCH: &str = "application/json-patch+json";
 pub const MERGE_PATCH: &str = "application/merge-patch+json";
@@ -177,6 +178,19 @@ fn patched(object: Value) -> PatchOutcome {
     }
 }
 
+/// No patch may leave an object that nests deeper than bodies may. The patches place
+/// values no deeper than the object or the body had them, and JSON Patch checks each
+/// operation; this holds the line should one of them ever do otherwise.
+fn bounded(outcome: PatchOutcome) -> Result<PatchOutcome, Status> {
+    if height(&outcome.object, MAX_DEPTH).is_some() {
+        Ok(outcome)
+    } else {
+        Err(unprocessable(format!(
+            "the patched object would nest deeper than {MAX_DEPTH} levels"
+        )))
+    }
+}
+
 /// RFC 6902.
 ///
 /// # Errors
@@ -200,6 +214,7 @@ pub fn json_patch(
             }
             JsonPatchError::Apply(reason) => unprocessable(reason),
         })
+        .and_then(bounded)
 }
 
 /// RFC 7386.
@@ -218,6 +233,7 @@ pub fn merge_patch(
     merge::apply(current, patch)
         .map(patched)
         .map_err(|e| Status::bad_request(e.to_string()))
+        .and_then(bounded)
 }
 
 /// Strategic merge patch, for kinds whose schema has patch strategies.
@@ -249,6 +265,7 @@ pub fn strategic_merge_patch(
             StrategicPatchError::NoListOfLists => unprocessable(e.to_string()),
             StrategicPatchError::Other(reason) => crate::apply::unclassified(reason),
         })
+        .and_then(bounded)
 }
 
 /// Server-side apply with a YAML (or JSON) body. Creates the object if
@@ -293,7 +310,7 @@ pub fn apply_patch(
         options.force.unwrap_or(false),
         options.now,
     )?;
-    Ok(PatchOutcome {
+    bounded(PatchOutcome {
         object,
         created: current.is_none(),
     })

@@ -8,7 +8,7 @@
 use serde_json::{Map, Value};
 
 use crate::gofmt::quote;
-use crate::value::to_canonical_bytes;
+use crate::value::{MAX_DEPTH, height, to_canonical_bytes};
 
 /// The most operations one patch may hold.
 pub const MAX_OPERATIONS: usize = 10_000;
@@ -62,6 +62,7 @@ pub fn apply(doc: &Value, patch: &[u8], max_copy_bytes: usize) -> Result<Value, 
     let mut doc = doc.clone();
     let mut copied = 0;
     for op in ops {
+        check_depth(&doc, &op)?;
         apply_op(&mut doc, op, &mut copied, max_copy_bytes)?;
     }
     Ok(doc)
@@ -223,6 +224,47 @@ fn remove(container: &mut Value, key: &str) -> Result<Value, String> {
             Ok(elements.remove(at))
         }
         _ => Ok(Value::Null),
+    }
+}
+
+/// The value at `path`, read like the operations read their source.
+fn lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut at = doc;
+    for segment in path.split('/').skip(1) {
+        let segment = unescape(segment);
+        at = match at {
+            Value::Object(members) => members.get(&segment)?,
+            Value::Array(elements) => elements.get(element(&segment, elements.len()).ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(at)
+}
+
+/// Refuses an operation that would nest the document deeper than [`MAX_DEPTH`], before
+/// the value it places is copied or inserted: `copy` into the copied value's own
+/// subtree would otherwise double the depth with every operation.
+fn check_depth(doc: &Value, op: &Map<String, Value>) -> Result<(), JsonPatchError> {
+    let text = |member: &str| op.get(member).and_then(Value::as_str);
+    let placed = match text("op") {
+        Some("add" | "replace") => op.get("value"),
+        Some("copy" | "move") => text("from").and_then(|from| lookup(doc, from)),
+        _ => None,
+    };
+    let (Some(placed), Some(path)) = (placed, text("path")) else {
+        return Ok(());
+    };
+    let above = path.bytes().filter(|byte| *byte == b'/').count();
+    let fits = MAX_DEPTH
+        .checked_sub(above)
+        .is_some_and(|room| height(placed, room).is_some());
+    if fits {
+        Ok(())
+    } else {
+        apply_error(format!(
+            "Unable to complete the operation, the document would nest deeper than {MAX_DEPTH} \
+             levels"
+        ))
     }
 }
 
@@ -483,6 +525,31 @@ mod tests {
         let patch = br#"[{"op":"remove","path":"/a"},{"op":"remove","path":"/a"}]"#;
         assert!(apply(&doc, patch, 0).is_err());
         assert_eq!(doc, json!({"a": 1}));
+    }
+
+    #[test]
+    fn copies_into_the_copied_value_cannot_deepen_without_bound() {
+        let ops: Vec<String> = (0..13)
+            .map(|i| {
+                let path = "/a".repeat((1 << i) + 1);
+                format!(r#"{{"op":"copy","from":"/a","path":"{path}"}}"#)
+            })
+            .collect();
+        let patch = format!("[{}]", ops.join(","));
+        assert!(patch.len() < 3 << 20);
+        let error = run(r#"{"a":{}}"#, &patch, 1 << 30).unwrap_err();
+        assert!(error.contains("nest deeper than 127 levels"), "{error}");
+
+        let adds: Vec<String> = (0..200)
+            .map(|i| {
+                let path = "/a".repeat(i + 1);
+                format!(r#"{{"op":"add","path":"{path}","value":{{}}}}"#)
+            })
+            .collect();
+        let error = run("{}", &format!("[{}]", adds.join(",")), 0).unwrap_err();
+        assert!(error.contains("nest deeper than 127 levels"), "{error}");
+        let fits = format!("[{}]", adds[..126].join(","));
+        assert!(run("{}", &fits, 0).is_ok());
     }
 
     #[test]

@@ -17,6 +17,12 @@ pub const NAMESPACE_ROLES: &str = include_str!("bootstrap_policy/namespace-roles
 pub const NAMESPACE_ROLE_BINDINGS: &str =
     include_str!("bootstrap_policy/namespace-role-bindings.json");
 
+/// What every node's agent needs beyond the upstream policy to build the pod network, as
+/// one list of roles and bindings of both scopes: reading all pods, namespaces and network
+/// policies to enforce the policies, and reading the Secret `kube-system/vibernetes-mesh`
+/// that the preshared keys of the node-to-node tunnels are derived from.
+pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
+
 /// Makes the holders of the administrator certificate cluster administrators
 /// through RBAC, where the grant can be seen and revoked.
 pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:cluster-admins"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"vibernetes:cluster-admins"}]}"#;
@@ -47,6 +53,8 @@ struct List {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Object {
+    #[serde(default)]
+    kind: String,
     metadata: Metadata,
     /// Null for roles whose rules are aggregated from other roles.
     #[serde(default)]
@@ -113,11 +121,22 @@ impl Policy {
                 .into_iter()
                 .map(Object::binding),
         );
-        let mut by_namespace: HashMap<String, Vec<Binding>> = HashMap::new();
-        for binding in list(NAMESPACE_ROLE_BINDINGS)?
+        let mut namespace_role_bindings: Vec<Binding> = list(NAMESPACE_ROLE_BINDINGS)?
             .into_iter()
             .map(Object::binding)
-        {
+            .collect();
+        for object in list(POD_NETWORK)? {
+            match object.kind.as_str() {
+                "ClusterRoleBinding" => cluster_role_bindings.push(object.binding()),
+                "RoleBinding" => namespace_role_bindings.push(object.binding()),
+                _ => {
+                    let (key, rules) = object.rules();
+                    roles.insert(key, rules);
+                }
+            }
+        }
+        let mut by_namespace: HashMap<String, Vec<Binding>> = HashMap::new();
+        for binding in namespace_role_bindings {
             by_namespace
                 .entry(binding.namespace.clone())
                 .or_default()
@@ -182,16 +201,16 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32);
-        assert_eq!(policy.roles.len() - cluster_roles, 7);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 3 + 3);
+        assert_eq!(cluster_roles, 32 + 1);
+        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 3 + 3 + 1);
         assert_eq!(
             policy
                 .role_bindings
                 .values()
                 .map(|bindings| bindings.len())
                 .sum::<usize>(),
-            7
+            7 + 1
         );
         // Every binding refers to a role of the policy.
         let bindings = policy
@@ -372,6 +391,57 @@ mod tests {
         for call in refused {
             assert!(!allowed(*call), "{call:?}");
         }
+    }
+
+    #[test]
+    fn nodes_read_what_the_pod_network_needs_and_no_more() {
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let node = user("system:node:n1", &["system:nodes", "system:authenticated"]);
+        for (group, kind) in [
+            ("", "pods"),
+            ("", "namespaces"),
+            ("networking.k8s.io", "networkpolicies"),
+        ] {
+            for verb in ["list", "watch"] {
+                assert!(
+                    rbac.authorize(&resource(&node, verb, group, kind))
+                        .is_allowed(),
+                    "{verb} {kind}"
+                );
+            }
+            for verb in ["create", "update", "patch", "delete"] {
+                assert!(
+                    !rbac
+                        .authorize(&resource(&node, verb, group, kind))
+                        .is_allowed(),
+                    "{verb} {kind}"
+                );
+            }
+        }
+        let secret = |verb, namespace, name| Attributes {
+            namespace,
+            name,
+            ..resource(&node, verb, "", "secrets")
+        };
+        assert!(
+            rbac.authorize(&secret("get", "kube-system", "vibernetes-mesh"))
+                .is_allowed()
+        );
+        for other in [
+            secret("get", "kube-system", "other"),
+            secret("get", "default", "vibernetes-mesh"),
+            secret("list", "kube-system", ""),
+            secret("watch", "kube-system", "vibernetes-mesh"),
+            secret("update", "kube-system", "vibernetes-mesh"),
+        ] {
+            assert!(!rbac.authorize(&other).is_allowed());
+        }
+        let stranger = user("someone", &["system:authenticated"]);
+        assert!(
+            !rbac
+                .authorize(&resource(&stranger, "list", "", "pods"))
+                .is_allowed()
+        );
     }
 
     #[test]

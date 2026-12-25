@@ -60,37 +60,49 @@ impl Registry {
             ("roles", bootstrap_policy::NAMESPACE_ROLES),
             ("rolebindings", bootstrap_policy::NAMESPACE_ROLE_BINDINGS),
         ];
-        let extra_bindings = [
-            parse("clusterrolebindings", ADMIN_CLUSTER_ROLE_BINDING)?,
-            parse("clusterrolebindings", KUBELET_CLIENT_CLUSTER_ROLE_BINDING)?,
-            parse(
+        let mut objects = vec![
+            (
                 "clusterrolebindings",
-                bootstrap_policy::NODE_PROXIER_CLUSTER_ROLE_BINDING,
-            )?,
+                parse("clusterrolebindings", ADMIN_CLUSTER_ROLE_BINDING)?,
+            ),
+            (
+                "clusterrolebindings",
+                parse("clusterrolebindings", KUBELET_CLIENT_CLUSTER_ROLE_BINDING)?,
+            ),
+            (
+                "clusterrolebindings",
+                parse(
+                    "clusterrolebindings",
+                    bootstrap_policy::NODE_PROXIER_CLUSTER_ROLE_BINDING,
+                )?,
+            ),
         ];
         for (resource, list) in lists {
-            let list: Value = parse(resource, list)?;
-            let items = list.get("items").and_then(Value::as_array);
-            let extra = (resource == "clusterrolebindings").then_some(&extra_bindings);
-            for object in items
-                .into_iter()
-                .flatten()
-                .chain(extra.into_iter().flatten())
-            {
-                let namespace = object
-                    .pointer("/metadata/namespace")
-                    .and_then(Value::as_str);
-                let scope = ResourceScope {
-                    gvr: rbac(resource),
-                    namespace: namespace.map(Into::into),
-                };
-                self.ensure(&user, &scope, object)
-                    .await
-                    .map_err(|status| BootstrapError {
-                        what: format!("default RBAC policy, {resource}"),
-                        status,
-                    })?;
-            }
+            objects.extend(items(resource, list)?.map(|object| (resource, object)));
+        }
+        for object in items("pod network", bootstrap_policy::POD_NETWORK)? {
+            let resource = match object.get("kind").and_then(Value::as_str) {
+                Some("ClusterRole") => "clusterroles",
+                Some("ClusterRoleBinding") => "clusterrolebindings",
+                Some("Role") => "roles",
+                _ => "rolebindings",
+            };
+            objects.push((resource, object));
+        }
+        for (resource, object) in objects {
+            let namespace = object
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str);
+            let scope = ResourceScope {
+                gvr: rbac(resource),
+                namespace: namespace.map(Into::into),
+            };
+            self.ensure(&user, &scope, &object)
+                .await
+                .map_err(|status| BootstrapError {
+                    what: format!("default RBAC policy, {resource}"),
+                    status,
+                })?;
         }
         for wanted in strategy::bootstrap_objects(self) {
             let scope = ResourceScope {
@@ -163,6 +175,13 @@ impl Registry {
             other => other.map(|_| ()),
         }
     }
+}
+
+/// The objects of a `List`.
+fn items(what: &str, json: &str) -> Result<impl Iterator<Item = Value>, BootstrapError> {
+    let list: Value = parse(what, json)?;
+    let items = list.get("items").and_then(Value::as_array);
+    Ok(items.cloned().unwrap_or_default().into_iter())
 }
 
 fn parse(resource: &str, json: &str) -> Result<Value, BootstrapError> {

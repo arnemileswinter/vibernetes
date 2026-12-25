@@ -2,8 +2,9 @@
 //! while this server leads, and keep nothing between terms: all they know is derived from
 //! the API again when a term starts.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,10 +23,10 @@ use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::discovery::RemoteVersion;
 use v8s_apiserver::aggregator::proxy::Route;
 use v8s_apiserver::inprocess::InProcess;
-use v8s_apiserver::pki::{CONTROLLER_MANAGER_USER, Pki};
+use v8s_apiserver::pki::Pki;
 use v8s_apiserver::registry::Registry;
 use v8s_apiserver::resource_metrics::{ExtensionApis, ResourceMetrics};
-use v8s_client::HttpClient;
+use v8s_client::{Config as ClientConfig, Credentials, HttpClient, Server, Token};
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
 use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
@@ -34,7 +35,9 @@ use v8s_controllers::disruption::BuiltinScaleTargets;
 use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
 use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
-use v8s_controllers::framework::{Context, Reconciler, Shutdown, SystemClock, run_workers};
+use v8s_controllers::framework::{
+    Accounts, Context, Reconciler, Shutdown, SystemClock, run_workers,
+};
 use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
     self, AggregatedApi, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig,
@@ -59,6 +62,7 @@ use v8s_controllers::validatingadmissionpolicy_status::{
     ExpressionWarning, TypeChecker, ValidatingAdmissionPolicyStatusController,
 };
 use v8s_controllers::workloads;
+use v8s_crypto::cert::TrustBundle;
 use vibernetes::supervise::{self, Ended};
 
 use crate::Error;
@@ -73,12 +77,30 @@ pub const SERVICE_PORT: u16 = 443;
 /// The identity the autoscaler reads custom and external metrics as, as upstream.
 const HPA_USER: &str = "system:serviceaccount:kube-system:horizontal-pod-autoscaler";
 
+/// The user the controller manager itself is: its informers, its events, the tokens
+/// controller, and the requests for the tokens of its controllers.
+const CONTROLLER_MANAGER: &str = "system:kube-controller-manager";
+const SCHEDULER: &str = "system:kube-scheduler";
+/// Where the service accounts of the controllers live.
+const ACCOUNT_NAMESPACE: &str = "kube-system";
+const SERVICE_ACCOUNTS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "serviceaccounts");
+/// How long the token of a controller is valid, as upstream, and when it is replaced.
+const TOKEN_SECONDS: u64 = 600;
+const TOKEN_RENEWAL: Duration = Duration::from_secs(TOKEN_SECONDS / 2);
+
+/// This server's own HTTP endpoint, the way to what extension API servers serve.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub server: Server,
+    pub trust: TrustBundle,
+}
+
 pub struct Settings {
     pub registry: Registry,
     pub resource_metrics: ResourceMetrics,
     pub aggregator: Arc<Aggregator>,
-    /// This server's own HTTP endpoint, the way to what extension API servers serve.
-    pub endpoint: Arc<HttpClient>,
+    pub endpoint: Endpoint,
     pub service_cidr: Cidr,
     pub cluster_cidr: Cidr,
     /// The certificates clients in the cluster trust the API server by, as PEM.
@@ -162,26 +184,125 @@ impl Discovery for Served {
     }
 }
 
-/// The client of the control loops: the registry itself for what this server stores, and
-/// the server's HTTP endpoint for what an extension API server serves.
+/// A controller's way to this server's HTTP endpoint: as its service account, by a token
+/// the controller manager requests for it and replaces in time, as upstream's controller
+/// manager does for each of its controllers.
+struct AccountToken {
+    manager: Arc<InProcess>,
+    account: &'static str,
+    endpoint: Endpoint,
+    held: tokio::sync::Mutex<Option<(Arc<HttpClient>, Instant)>>,
+}
+
+impl AccountToken {
+    /// A token of the account, which is created if it is not there.
+    async fn request(&self) -> Result<Token, Status> {
+        let accounts = ResourceScope::namespaced(SERVICE_ACCOUNTS, ACCOUNT_NAMESPACE);
+        let account = accounts.object(self.account);
+        let options = WriteOptions::default();
+        match self.manager.get(&account).await {
+            Ok(_) => {}
+            Err(status) if status.is_not_found() => {
+                let body = serde_json::json!({"metadata": {"name": self.account}});
+                match self
+                    .manager
+                    .create(&accounts, body.to_string().into(), &options)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(status) if status.is_already_exists() => {}
+                    Err(status) => return Err(status),
+                }
+            }
+            Err(status) => return Err(status),
+        }
+        let request = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": {"expirationSeconds": TOKEN_SECONDS},
+        });
+        let answer = self
+            .manager
+            .create_subresource(
+                &account.subresource("token"),
+                request.to_string().into(),
+                &options,
+            )
+            .await?;
+        let answer: serde_json::Value =
+            serde_json::from_slice(&answer).map_err(Status::internal_error)?;
+        let token = answer["status"]["token"].as_str().unwrap_or_default();
+        Token::new(token).map_err(Status::internal_error)
+    }
+
+    async fn client(&self) -> Result<Arc<HttpClient>, Status> {
+        let mut held = self.held.lock().await;
+        let now = Instant::now();
+        if let Some((client, renewal)) = &*held
+            && now < *renewal
+        {
+            return Ok(client.clone());
+        }
+        let credentials = Credentials::Token(self.request().await?);
+        let client = match held.take() {
+            Some((client, _)) => {
+                client.set_credentials(credentials);
+                client
+            }
+            None => {
+                let endpoint = self.endpoint.clone();
+                let config = ClientConfig::new(endpoint.server, endpoint.trust, credentials);
+                Arc::new(HttpClient::new(config).map_err(Status::internal_error)?)
+            }
+        };
+        *held = Some((client.clone(), now + TOKEN_RENEWAL));
+        Ok(client)
+    }
+}
+
+/// The client of one identity among the control loops: the registry itself for what this
+/// server stores, and the server's HTTP endpoint for what an extension API server serves.
 struct Routed {
     local: InProcess,
-    endpoint: Arc<HttpClient>,
+    /// None for the controller manager itself, which is no service account and reaches
+    /// nothing an extension API server serves.
+    remote: Option<AccountToken>,
     aggregator: Arc<Aggregator>,
 }
 
 impl Routed {
-    fn to(&self, gvr: &GroupVersionResource) -> &dyn Client {
+    /// The client for a resource an extension API server serves, none for a resource of
+    /// this server.
+    async fn remote(&self, gvr: &GroupVersionResource) -> Result<Option<Arc<HttpClient>>, Status> {
         match self.aggregator.proxy().route(&gvr.group, &gvr.version) {
-            Some(Route::Remote(_)) => &*self.endpoint,
-            Some(Route::Local) | None => &self.local,
+            Some(Route::Remote(_)) => match &self.remote {
+                Some(account) => account.client().await.map(Some),
+                None => Err(Status::internal_error(format_args!(
+                    "{CONTROLLER_MANAGER} itself reaches no extension API server"
+                ))),
+            },
+            Some(Route::Local) | None => Ok(None),
         }
     }
 }
 
+macro_rules! routed {
+    ($self:ident, $gvr:expr, $client:ident => $call:expr) => {
+        Box::pin(async move {
+            match $self.remote($gvr).await? {
+                Some($client) => $call.await,
+                None => {
+                    let $client = &$self.local;
+                    $call.await
+                }
+            }
+        })
+    };
+}
+
 impl Client for Routed {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object, Status>> {
-        self.to(&target.gvr).get(target)
+        routed!(self, &target.gvr, client => client.get(target))
     }
 
     fn list<'a>(
@@ -189,7 +310,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList, Status>> {
-        self.to(&scope.gvr).list(scope, options)
+        routed!(self, &scope.gvr, client => client.list(scope, options))
     }
 
     fn watch<'a>(
@@ -197,7 +318,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream, Status>> {
-        self.to(&scope.gvr).watch(scope, options)
+        routed!(self, &scope.gvr, client => client.watch(scope, options))
     }
 
     fn list_metadata<'a>(
@@ -205,7 +326,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList, Status>> {
-        self.to(&scope.gvr).list_metadata(scope, options)
+        routed!(self, &scope.gvr, client => client.list_metadata(scope, options))
     }
 
     fn watch_metadata<'a>(
@@ -213,7 +334,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream, Status>> {
-        self.to(&scope.gvr).watch_metadata(scope, options)
+        routed!(self, &scope.gvr, client => client.watch_metadata(scope, options))
     }
 
     fn create<'a>(
@@ -222,7 +343,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        self.to(&scope.gvr).create(scope, body, options)
+        routed!(self, &scope.gvr, client => client.create(scope, body, options))
     }
 
     fn create_subresource<'a>(
@@ -231,8 +352,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes, Status>> {
-        self.to(&target.gvr)
-            .create_subresource(target, body, options)
+        routed!(self, &target.gvr, client => client.create_subresource(target, body, options))
     }
 
     fn update<'a>(
@@ -241,7 +361,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        self.to(&target.gvr).update(target, body, options)
+        routed!(self, &target.gvr, client => client.update(target, body, options))
     }
 
     fn patch<'a>(
@@ -250,7 +370,7 @@ impl Client for Routed {
         patch: Patch,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        self.to(&target.gvr).patch(target, patch, options)
+        routed!(self, &target.gvr, client => client.patch(target, patch, options))
     }
 
     fn delete<'a>(
@@ -258,7 +378,7 @@ impl Client for Routed {
         target: &'a ResourceRef,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>, Status>> {
-        self.to(&target.gvr).delete(target, options)
+        routed!(self, &target.gvr, client => client.delete(target, options))
     }
 
     fn delete_collection<'a>(
@@ -267,9 +387,35 @@ impl Client for Routed {
         selection: &'a ListOptions,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        self.to(&scope.gvr)
-            .delete_collection(scope, selection, options)
+        routed!(self, &scope.gvr, client => client.delete_collection(scope, selection, options))
     }
+}
+
+/// Gives each controller the client of its own service account, one per account, so
+/// that controllers sharing an account share its token.
+fn accounts(settings: &Settings) -> Accounts {
+    let registry = settings.registry.clone();
+    let aggregator = settings.aggregator.clone();
+    let endpoint = settings.endpoint.clone();
+    let manager = Arc::new(InProcess::user(registry.clone(), CONTROLLER_MANAGER));
+    let made: Mutex<HashMap<&'static str, Arc<dyn Client>>> = Mutex::default();
+    Arc::new(move |account| {
+        let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+        let client = made.entry(account).or_insert_with(|| {
+            let client: Arc<dyn Client> = Arc::new(Routed {
+                local: InProcess::service_account(registry.clone(), ACCOUNT_NAMESPACE, account),
+                remote: Some(AccountToken {
+                    manager: manager.clone(),
+                    account,
+                    endpoint: endpoint.clone(),
+                    held: tokio::sync::Mutex::new(None),
+                }),
+                aggregator: aggregator.clone(),
+            });
+            client
+        });
+        client.clone()
+    })
 }
 
 /// The usage the server has scraped, as the autoscaler reads it.
@@ -366,12 +512,16 @@ fn start(
     stop: &Shutdown,
 ) -> Result<JoinSet<Ended>, IpamError> {
     let registry = &settings.registry;
-    let client: Arc<dyn Client> = Arc::new(Routed {
-        local: InProcess::new(registry.clone(), CONTROLLER_MANAGER_USER),
-        endpoint: settings.endpoint.clone(),
+    let manager: Arc<dyn Client> = Arc::new(Routed {
+        local: InProcess::user(registry.clone(), CONTROLLER_MANAGER),
+        remote: None,
         aggregator: settings.aggregator.clone(),
     });
-    let ctx = Arc::new(Context::new(client.clone(), Arc::new(SystemClock)));
+    let ctx = Arc::new(Context::with_accounts(
+        manager,
+        Arc::new(SystemClock),
+        accounts(settings),
+    ));
     let discovery: Arc<dyn Discovery> = Arc::new(Served {
         registry: registry.clone(),
         aggregator: settings.aggregator.clone(),
@@ -467,8 +617,7 @@ fn start(
         tokens.run(stop.clone()),
     );
 
-    let scheduler: Arc<dyn Client> =
-        Arc::new(InProcess::new(registry.clone(), "system:kube-scheduler"));
+    let scheduler: Arc<dyn Client> = Arc::new(InProcess::user(registry.clone(), SCHEDULER));
     let mut stopped = stop.clone();
     spawn(&mut tasks, "scheduler", async move {
         tokio::select! {

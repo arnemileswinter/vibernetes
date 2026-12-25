@@ -1,0 +1,142 @@
+//! The pods the node runs, as the parts of the agent see them that act on all pods at
+//! once, and their way to have one of them terminated.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use k8s_openapi::api::core::v1::Pod;
+use tokio::sync::Notify;
+
+/// The reason of the `DisruptionTarget` condition of pods the agent terminates.
+pub(crate) const TERMINATION_BY_KUBELET: &str = "TerminationByKubelet";
+
+/// An order to fail a pod and stop its containers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Termination {
+    /// Reason and message of the pod's status.
+    pub reason: String,
+    pub message: String,
+    /// How long the containers get to stop, whatever the pod asks for.
+    pub grace_seconds: i64,
+    /// Message of the `DisruptionTarget` condition the pod gets, if it gets one.
+    pub disruption: Option<String>,
+}
+
+struct Entry {
+    pod: Arc<Pod>,
+    poke: Arc<Notify>,
+    ordered: Option<Termination>,
+    terminating: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PodDirectory {
+    entries: Mutex<HashMap<String, Entry>>,
+    synced: AtomicBool,
+}
+
+fn is_terminal(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+impl PodDirectory {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the pod as it is now; `poke` wakes its worker.
+    pub(crate) fn put(&self, uid: &str, pod: Arc<Pod>, poke: &Arc<Notify>) {
+        let mut entries = self.lock();
+        match entries.get_mut(uid) {
+            Some(entry) => entry.pod = pod,
+            None => {
+                entries.insert(
+                    uid.to_owned(),
+                    Entry {
+                        pod,
+                        poke: poke.clone(),
+                        ordered: None,
+                        terminating: false,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn remove(&self, uid: &str) {
+        self.lock().remove(uid);
+    }
+
+    /// Whether the pod has finished; `None` when the node does not know the pod.
+    pub(crate) fn is_finished(&self, uid: &str) -> Option<bool> {
+        self.lock().get(uid).map(|e| is_terminal(&e.pod))
+    }
+
+    /// The pods of this node have been listed: a pod that is not here does not exist.
+    pub(crate) fn mark_synced(&self) {
+        self.synced.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_synced(&self) -> bool {
+        self.synced.load(Ordering::Relaxed)
+    }
+
+    /// The pods that run or are about to: not finished, not ordered to terminate.
+    pub(crate) fn active(&self) -> Vec<Arc<Pod>> {
+        self.lock()
+            .values()
+            .filter(|e| !e.terminating && !is_terminal(&e.pod))
+            .map(|e| e.pod.clone())
+            .collect()
+    }
+
+    /// Orders the pod's worker to terminate it. `false` when the pod is not known or
+    /// already ordered to terminate.
+    pub(crate) fn terminate(&self, uid: &str, termination: Termination) -> bool {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(uid).filter(|e| !e.terminating) else {
+            return false;
+        };
+        entry.ordered = Some(termination);
+        entry.terminating = true;
+        entry.poke.notify_one();
+        true
+    }
+
+    /// The order the pod's worker has not carried out yet.
+    pub(crate) fn take_order(&self, uid: &str) -> Option<Termination> {
+        self.lock().get_mut(uid)?.ordered.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orders_reach_the_worker_once() {
+        let directory = PodDirectory::default();
+        let poke = Arc::new(Notify::new());
+        directory.put("u1", Arc::new(Pod::default()), &poke);
+        assert_eq!(directory.active().len(), 1);
+        let order = Termination {
+            reason: "Evicted".to_owned(),
+            message: "low".to_owned(),
+            grace_seconds: 1,
+            disruption: None,
+        };
+        assert!(!directory.terminate("u2", order.clone()));
+        assert!(directory.terminate("u1", order.clone()));
+        assert!(!directory.terminate("u1", order.clone()));
+        assert!(directory.active().is_empty());
+        assert_eq!(directory.take_order("u1"), Some(order));
+        assert_eq!(directory.take_order("u1"), None);
+        assert_eq!(directory.is_finished("u1"), Some(false));
+        directory.remove("u1");
+        assert_eq!(directory.is_finished("u1"), None);
+    }
+}

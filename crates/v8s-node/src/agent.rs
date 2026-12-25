@@ -2,11 +2,16 @@ use std::sync::Arc;
 
 use v8s_api::client::Client;
 
+use crate::container_gc::ContainerGc;
 use crate::cri::Runtime;
 use crate::events::EventRecorder;
+use crate::eviction::EvictionManager;
+use crate::image_gc::ImageGc;
+use crate::log_rotation::LogRotator;
 use crate::network::PodNetwork;
-use crate::node::{Allocatable, Machine, NodeLifecycle, RuntimeHealth};
+use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
+use crate::pod::directory::PodDirectory;
 use crate::pod::host::PodView;
 use crate::pod::manager::PodManager;
 use crate::pod::probe::ProbeManager;
@@ -14,6 +19,9 @@ use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
+use crate::pods_cgroup::PodsCgroup;
+use crate::shutdown::NodeShutdown;
+use crate::stats::StatsProvider;
 use crate::volume::csi::{PluginHandler, Sha256};
 use crate::{Clock, Config};
 
@@ -27,6 +35,8 @@ pub struct Agent<R> {
     sha256: Option<Sha256>,
     pod_network: Option<Arc<PodNetwork>>,
     pod_view: Arc<PodView>,
+    pods: Arc<PodDirectory>,
+    alerts: Arc<Alerts>,
 }
 
 impl<R: Runtime> Agent<R> {
@@ -47,6 +57,8 @@ impl<R: Runtime> Agent<R> {
             clock,
             sha256: None,
             pod_network: None,
+            pods: Arc::new(PodDirectory::default()),
+            alerts: Arc::new(Alerts::default()),
         }
     }
 
@@ -70,6 +82,12 @@ impl<R: Runtime> Agent<R> {
     pub fn with_sha256(mut self, sha256: Sha256) -> Self {
         self.sha256 = Some(sha256);
         self
+    }
+
+    /// The way to stop the node's pods ahead of the machine going down.
+    #[must_use]
+    pub fn shutdown(&self) -> NodeShutdown {
+        NodeShutdown::new(self.pods.clone(), self.alerts.clone(), &self.config)
     }
 
     /// Runs the agent until the returned future is dropped. Containers keep running when it
@@ -128,10 +146,44 @@ impl<R: Runtime> Agent<R> {
             self.clock,
             tls,
         ));
+        let directory = self.pods;
+        let alerts = self.alerts;
+        let stats = Arc::new(StatsProvider::new(
+            self.runtime.clone(),
+            self.clock,
+            &self.config,
+            &self.machine,
+        ));
+        let image_gc = Arc::new(ImageGc::new(
+            self.runtime.clone(),
+            stats.clone(),
+            events.clone(),
+            &self.config,
+        ));
+        let container_gc = Arc::new(ContainerGc::new(
+            self.runtime.clone(),
+            directory.clone(),
+            &self.config,
+        ));
+        let log_rotator = LogRotator::new(self.runtime.clone(), self.clock, &self.config);
+        let pods_cgroup = PodsCgroup::new(directory.clone(), &self.config, &self.machine);
+        let eviction = EvictionManager::new(
+            self.config.eviction.clone(),
+            &self.config.node_name,
+            self.runtime.clone(),
+            stats,
+            directory.clone(),
+            alerts.clone(),
+            events.clone(),
+            image_gc.clone(),
+            container_gc.clone(),
+        );
         let pods = PodManager::new(
             Arc::new(Shared {
                 syncer,
                 probes,
+                pods: directory,
+                alerts: alerts.clone(),
                 runtime_name,
                 view: self.pod_view,
             }),
@@ -144,6 +196,7 @@ impl<R: Runtime> Agent<R> {
             self.config,
             self.machine,
             health,
+            alerts,
             events,
         )
         .with_volumes_in_use(volumes_in_use);
@@ -153,7 +206,12 @@ impl<R: Runtime> Agent<R> {
             pods.run(),
             csi.run(&plugin_handlers),
             dra.run(),
-            network
+            eviction.run(),
+            image_gc.run(),
+            container_gc.run(),
+            log_rotator.run(),
+            pods_cgroup.run(),
+            network,
         );
     }
 }

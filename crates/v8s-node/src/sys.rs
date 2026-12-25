@@ -18,6 +18,31 @@ pub(crate) fn filesystem_capacity(path: &Path) -> io::Result<u64> {
     Ok(stat.f_blocks.saturating_mul(stat.f_frsize))
 }
 
+/// Size and free room of a filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Filesystem {
+    pub device: u64,
+    pub capacity_bytes: u64,
+    /// Free to unprivileged users.
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub inodes: u64,
+    pub inodes_free: u64,
+}
+
+/// The filesystem that holds `path`.
+pub(crate) fn filesystem(path: &Path) -> io::Result<Filesystem> {
+    let stat = rustix::fs::statvfs(path)?;
+    Ok(Filesystem {
+        device: std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(path)?),
+        capacity_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
+        available_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+        free_bytes: stat.f_bfree.saturating_mul(stat.f_frsize),
+        inodes: stat.f_files,
+        inodes_free: stat.f_ffree,
+    })
+}
+
 /// Whether the agent may mount and change ownership at all.
 pub(crate) fn is_root() -> bool {
     rustix::process::geteuid().is_root()

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::eviction::EvictionConfig;
 
 /// The Kubernetes version whose node behaviour the agent implements, reported as the node's
 /// kubelet version.
@@ -41,8 +44,8 @@ pub struct Config {
     pub max_pods: u32,
     pub system_reserved: Reserved,
     pub kube_reserved: Reserved,
-    /// Memory kept free by eviction; subtracted from allocatable like a reservation.
-    pub eviction_memory_bytes: u64,
+    /// What hard thresholds keep free is subtracted from allocatable like a reservation.
+    pub eviction: EvictionConfig,
     /// Labels set on the node in addition to the well-known ones.
     pub node_labels: BTreeMap<String, String>,
     pub register_with_taints: Vec<Taint>,
@@ -57,6 +60,27 @@ pub struct Config {
     /// Containers that name no seccomp profile run under the runtime's default profile;
     /// `false` leaves them unconfined.
     pub seccomp_default: bool,
+    /// How many stopped instances of each container of a living pod stay in the runtime;
+    /// unbounded when unset.
+    pub max_dead_containers_per_container: Option<u32>,
+    /// How many stopped containers stay in the runtime in total; unbounded when unset.
+    pub max_dead_containers: Option<u32>,
+    /// Unused images are removed once the image filesystem is fuller than the high
+    /// percentage, until it is down to the low one.
+    pub image_gc_high_percent: u8,
+    pub image_gc_low_percent: u8,
+    /// An image is not removed before it has been on the node for this long.
+    pub image_minimum_gc_age: Duration,
+    /// An image unused for this long is removed whatever the disk usage; never when unset.
+    pub image_maximum_gc_age: Option<Duration>,
+    /// A container log is rotated once it is this large.
+    pub container_log_max_size_bytes: u64,
+    /// How many files a container's log may take, the current one included; at least 2.
+    pub container_log_max_files: u32,
+    /// How long a shutdown of the machine waits for the pods to stop; the last part of
+    /// it belongs to the critical pods.
+    pub shutdown_grace_period: Duration,
+    pub shutdown_grace_period_critical_pods: Duration,
 }
 
 impl Config {
@@ -75,7 +99,7 @@ impl Config {
             max_pods: 110,
             system_reserved: Reserved::default(),
             kube_reserved: Reserved::default(),
-            eviction_memory_bytes: 100 * 1024 * 1024,
+            eviction: EvictionConfig::default(),
             node_labels: BTreeMap::new(),
             register_with_taints: Vec::new(),
             kubelet_port: 10250,
@@ -83,6 +107,16 @@ impl Config {
             pod_pids_limit: None,
             allowed_unsafe_sysctls: Vec::new(),
             seccomp_default: true,
+            max_dead_containers_per_container: Some(1),
+            max_dead_containers: None,
+            image_gc_high_percent: 85,
+            image_gc_low_percent: 80,
+            image_minimum_gc_age: Duration::from_secs(120),
+            image_maximum_gc_age: None,
+            container_log_max_size_bytes: 10 * 1024 * 1024,
+            container_log_max_files: 5,
+            shutdown_grace_period: Duration::from_secs(30),
+            shutdown_grace_period_critical_pods: Duration::from_secs(10),
         }
     }
 }

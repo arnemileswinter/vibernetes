@@ -373,6 +373,56 @@ impl Runtime for GrpcRuntime {
         }
         Ok(response.image_ref)
     }
+
+    async fn list_images(&self) -> Result<Vec<v1::Image>> {
+        let mut client = self.images.clone();
+        let request = v1::ListImagesRequest { filter: None };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.list_images(r).await
+        })
+        .await?;
+        Ok(response.images)
+    }
+
+    async fn remove_image(&self, image: v1::ImageSpec) -> Result<()> {
+        let mut client = self.images.clone();
+        let request = v1::RemoveImageRequest { image: Some(image) };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.remove_image(r).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn image_fs_info(&self) -> Result<v1::ImageFsInfoResponse> {
+        let mut client = self.images.clone();
+        call(v1::ImageFsInfoRequest {}, REQUEST_TIMEOUT, async |r| {
+            client.image_fs_info(r).await
+        })
+        .await
+    }
+
+    async fn list_pod_sandbox_stats(&self) -> Result<Vec<v1::PodSandboxStats>> {
+        let mut client = self.runtime.clone();
+        let request = v1::ListPodSandboxStatsRequest { filter: None };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.list_pod_sandbox_stats(r).await
+        })
+        .await?;
+        Ok(response.stats)
+    }
+
+    async fn reopen_container_log(&self, container_id: &str) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::ReopenContainerLogRequest {
+            container_id: container_id.to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.reopen_container_log(r).await
+        })
+        .await?;
+        Ok(())
+    }
 }
 
 struct Events(tonic::Streaming<v1::ContainerEventResponse>);

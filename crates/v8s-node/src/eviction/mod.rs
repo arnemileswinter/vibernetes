@@ -1,0 +1,453 @@
+//! Keeps the node alive when memory, disk space, inodes or process ids run short: first by
+//! clearing away what nothing uses, then by evicting pods one at a time.
+
+mod threshold;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::Pod;
+use tokio::time::Instant;
+use v8s_api::quantity::{Format, Quantity};
+
+pub use self::threshold::{Amount, EvictionConfig, Signal, Threshold};
+use self::threshold::{
+    Observations, PressuresSeen, Ranking, Resource, by_eviction_priority, first_observed_at,
+    memory_usage, merge_thresholds, met_grace_period, observe, pressures_last_observed,
+    pressures_since, rank, thresholds_met,
+};
+pub(crate) use self::threshold::{Pressure, is_critical};
+use crate::container_gc::ContainerGc;
+use crate::cri::Runtime;
+use crate::events::{EventRecorder, WARNING, node_reference, pod_reference};
+use crate::image_gc::ImageGc;
+use crate::node::Alerts;
+use crate::pod::admission::Rejection;
+use crate::pod::directory::{PodDirectory, Termination};
+use crate::pod::runtime_pod::{self, State, describe, uid};
+use crate::stats::{PodStats, StatsProvider};
+
+const MONITORING_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the next eviction waits for the containers of the last evicted pod to stop.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+const CLEANUP_POLL: Duration = Duration::from_secs(1);
+/// What a pod evicted for a hard threshold gets to stop.
+const IMMEDIATE_GRACE_SECONDS: i64 = 1;
+pub(crate) const REASON: &str = "Evicted";
+
+/// The rejection of a pod that may not start under the node's current pressures.
+pub(crate) fn admit(pod: &Pod, alerts: &Alerts) -> Option<Rejection> {
+    let pressures = alerts.pressures();
+    if threshold::admits(pod, &pressures) {
+        return None;
+    }
+    let names: Vec<&str> = pressures.iter().map(|p| p.as_str()).collect();
+    Some(Rejection {
+        reason: REASON.to_owned(),
+        message: format!("The node had condition: [{}]. ", names.join(" ")),
+    })
+}
+
+fn limit(
+    list: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity>>,
+) -> Option<Quantity> {
+    list?.get("ephemeral-storage")?.0.parse().ok()
+}
+
+fn bytes(value: u64) -> Quantity {
+    Quantity::new(i64::try_from(value).unwrap_or(i64::MAX), Format::BinarySI)
+}
+
+/// Why the pod holds more local storage than it may, if it does.
+fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> Option<String> {
+    let spec = pod.spec.as_ref()?;
+    for volume in spec.volumes.iter().flatten() {
+        let Some(empty_dir) = &volume.empty_dir else {
+            continue;
+        };
+        let size: Option<Quantity> = empty_dir.size_limit.as_ref().and_then(|q| q.0.parse().ok());
+        let used = stats
+            .volumes
+            .iter()
+            .find(|v| v.name == volume.name)
+            .and_then(|v| v.fs.used_bytes);
+        if let (Some(size), Some(used)) = (size, used)
+            && size.sign() > 0
+            && bytes(used) > size
+        {
+            return Some(format!(
+                "Usage of EmptyDir volume {:?} exceeds the limit {:?}. ",
+                volume.name,
+                size.to_string()
+            ));
+        }
+    }
+
+    let limited = |c: &&k8s_openapi::api::core::v1::Container| {
+        limit(c.resources.as_ref().and_then(|r| r.limits.as_ref())).filter(|l| !l.is_zero())
+    };
+    let sidecars = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .filter(|c| c.restart_policy.as_deref() == Some("Always"));
+    let containers: Vec<_> = spec.containers.iter().chain(sidecars).collect();
+    let pod_level = limit(spec.resources.as_ref().and_then(|r| r.limits.as_ref()));
+    let pod_limit = pod_level.or_else(|| {
+        let mut total: Option<Quantity> = None;
+        for container_limit in containers.iter().filter_map(limited) {
+            total.get_or_insert_with(|| bytes(0)).add(&container_limit);
+        }
+        total
+    });
+    let total_used = stats.ephemeral_storage.as_ref().and_then(|e| e.used_bytes);
+    if let (Some(pod_limit), Some(used)) = (pod_limit, total_used)
+        && bytes(used) > pod_limit
+    {
+        return Some(format!(
+            "Pod ephemeral local storage usage exceeds the total limit of containers {pod_limit}. "
+        ));
+    }
+
+    for container in &stats.containers {
+        let Some(container_limit) = containers
+            .iter()
+            .find(|c| c.name == container.name)
+            .and_then(limited)
+        else {
+            continue;
+        };
+        let used_of =
+            |fs: Option<&crate::stats::FsStats>| fs.and_then(|f| f.used_bytes).unwrap_or(0);
+        let mut used = used_of(container.logs.as_ref());
+        if !dedicated_image_fs {
+            used += used_of(container.rootfs.as_ref());
+        }
+        if bytes(used) > container_limit {
+            return Some(format!(
+                "Container {} exceeded its local ephemeral storage limit {:?}. ",
+                container.name,
+                container_limit.to_string()
+            ));
+        }
+    }
+    None
+}
+
+/// The status message of a pod evicted to reclaim `resource`, and the annotations of the
+/// event about it.
+fn eviction_message(
+    resource: Resource,
+    pod: &Pod,
+    stats: Option<&PodStats>,
+    thresholds: &[Threshold],
+    observations: &Observations,
+) -> (String, BTreeMap<String, String>) {
+    let mut annotations = BTreeMap::new();
+    let mut message = format!("The node was low on resource: {}. ", resource.as_str());
+    let met = thresholds
+        .iter()
+        .filter(|t| t.signal.resource() == resource)
+        .find_map(|t| Some((t, observations.get(&t.signal)?)));
+    if let Some((threshold, observed)) = met {
+        let quantity = match threshold.value {
+            Amount::Absolute(_) => resource.quantity(threshold.value.of(observed.capacity)),
+            Amount::BasisPoints(_) => {
+                Quantity::new(threshold.value.of(observed.capacity), Format::BinarySI)
+            }
+        };
+        message.push_str(&format!(
+            "Threshold quantity: {quantity}, available: {}. ",
+            resource.quantity(observed.available)
+        ));
+    }
+    let Some(stats) = stats else {
+        return (message, annotations);
+    };
+    let name = resource.as_str();
+    let spec = pod.spec.as_ref();
+    let pod_request = spec
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.requests.as_ref())
+        .and_then(|r| r.get(name));
+    if let (Resource::Memory, Some(request), Some(_)) = (resource, pod_request, &stats.memory) {
+        let usage = resource.quantity(memory_usage(stats)).to_string();
+        let pod_name = pod.metadata.name.as_deref().unwrap_or_default();
+        message.push_str(&format!(
+            "Pod {pod_name} was using {usage}, request is {}, has larger consumption of {name}. ",
+            request.0
+        ));
+        annotations.insert("offending_pod".to_owned(), pod_name.to_owned());
+        annotations.insert("offending_pod_usage".to_owned(), usage);
+    }
+    let mut offenders = Vec::new();
+    let mut usages = Vec::new();
+    let specs = spec
+        .iter()
+        .flat_map(|s| s.init_containers.iter().flatten().chain(&s.containers));
+    for container in specs {
+        let Some(container_stats) = stats.containers.iter().find(|c| c.name == container.name)
+        else {
+            continue;
+        };
+        let request: Quantity = container
+            .resources
+            .as_ref()
+            .and_then(|r| r.requests.as_ref())
+            .and_then(|r| r.get(name))
+            .and_then(|q| q.0.parse().ok())
+            .unwrap_or_else(|| resource.quantity(0));
+        let used = match resource {
+            Resource::EphemeralStorage => {
+                let rootfs = container_stats.rootfs.as_ref().and_then(|f| f.used_bytes);
+                let logs = container_stats.logs.as_ref().and_then(|f| f.used_bytes);
+                rootfs.zip(logs).map(|(rootfs, logs)| rootfs + logs)
+            }
+            Resource::Memory => container_stats
+                .memory
+                .as_ref()
+                .and_then(|m| m.working_set_bytes),
+            Resource::Inodes | Resource::Pids => None,
+        };
+        if let Some(used) = used.map(bytes).filter(|used| *used > request) {
+            message.push_str(&format!(
+                "Container {} was using {used}, request is {request}, has larger consumption of {name}. ",
+                container.name
+            ));
+            offenders.push(container.name.clone());
+            usages.push(used.to_string());
+        }
+    }
+    annotations.insert("offending_containers".to_owned(), offenders.join(","));
+    annotations.insert("offending_containers_usage".to_owned(), usages.join(","));
+    annotations.insert("starved_resource".to_owned(), name.to_owned());
+    (message, annotations)
+}
+
+pub(crate) struct EvictionManager<R> {
+    config: EvictionConfig,
+    thresholds: Vec<Threshold>,
+    runtime: Arc<R>,
+    stats: Arc<StatsProvider<R>>,
+    pods: Arc<PodDirectory>,
+    alerts: Arc<Alerts>,
+    events: EventRecorder,
+    node_name: String,
+    image_gc: Arc<ImageGc<R>>,
+    container_gc: Arc<ContainerGc<R>>,
+    /// Whether images live on a filesystem of their own, once known.
+    dedicated_image_fs: Option<bool>,
+    first_observed: HashMap<Threshold, Instant>,
+    pressures_seen: PressuresSeen,
+    /// The thresholds met at the last look whose minimum reclaim is still owed.
+    unresolved: Vec<Threshold>,
+}
+
+impl<R: Runtime> EvictionManager<R> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the agent's shared parts, wired once"
+    )]
+    pub(crate) fn new(
+        config: EvictionConfig,
+        node_name: &str,
+        runtime: Arc<R>,
+        stats: Arc<StatsProvider<R>>,
+        pods: Arc<PodDirectory>,
+        alerts: Arc<Alerts>,
+        events: EventRecorder,
+        image_gc: Arc<ImageGc<R>>,
+        container_gc: Arc<ContainerGc<R>>,
+    ) -> Self {
+        Self {
+            thresholds: config.effective_thresholds(),
+            config,
+            runtime,
+            stats,
+            pods,
+            alerts,
+            events,
+            node_name: node_name.to_owned(),
+            image_gc,
+            container_gc,
+            dedicated_image_fs: None,
+            first_observed: HashMap::new(),
+            pressures_seen: PressuresSeen::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn evict(&self, pod: &Pod, order: Termination, annotations: BTreeMap<String, String>) -> bool {
+        if is_critical(pod) {
+            tracing::warn!(pod = %describe(pod), "cannot evict a critical pod");
+            return false;
+        }
+        self.events.record_annotated(
+            &pod_reference(pod, None),
+            WARNING,
+            REASON,
+            &*order.message,
+            annotations,
+        );
+        tracing::info!(pod = %describe(pod), message = %order.message, "evicting pod");
+        self.pods.terminate(uid(pod), order)
+    }
+
+    /// Removes dead containers and unused images where that can relieve `signal`. Returns
+    /// whether no threshold is met afterwards.
+    async fn reclaim_node_level(&self, signal: Signal, dedicated_image_fs: bool) -> bool {
+        let reclaimable = match signal {
+            Signal::ImageFsAvailable | Signal::ImageFsInodesFree => true,
+            Signal::NodeFsAvailable | Signal::NodeFsInodesFree => !dedicated_image_fs,
+            _ => false,
+        };
+        if !reclaimable {
+            return false;
+        }
+        self.container_gc.collect(true).await;
+        if let Err(error) = self.image_gc.delete_unused().await {
+            tracing::warn!(%error, "removing unused images failed");
+        }
+        let summary = self.stats.summary(&self.pods.active()).await;
+        thresholds_met(&self.thresholds, &observe(&summary), true).is_empty()
+    }
+
+    /// One look at the node. Returns the uids of the pods it evicted: every pod over its
+    /// own storage limits, or else at most one to relieve the node.
+    async fn synchronize(&mut self) -> Vec<String> {
+        if self.dedicated_image_fs.is_none() {
+            self.dedicated_image_fs = self.stats.has_dedicated_image_fs().await;
+        }
+        let dedicated_image_fs = self.dedicated_image_fs.unwrap_or(false);
+        let mut active = self.pods.active();
+        let summary = self.stats.summary(&active).await;
+        let observations = observe(&summary);
+        let now = Instant::now();
+
+        let mut met = thresholds_met(&self.thresholds, &observations, false);
+        if !self.unresolved.is_empty() {
+            let unresolved = thresholds_met(&self.unresolved, &observations, true);
+            met = merge_thresholds(met, unresolved);
+        }
+        self.first_observed = first_observed_at(&met, &self.first_observed, now);
+        self.pressures_seen =
+            pressures_last_observed(&met, std::mem::take(&mut self.pressures_seen), now);
+        let period = self.config.pressure_transition_period;
+        self.pressures_seen
+            .retain(|_, at| now.saturating_duration_since(*at) < period);
+        self.alerts
+            .set_pressures(&pressures_since(&self.pressures_seen, period, now));
+        let mut met = met_grace_period(&self.first_observed, now);
+        self.unresolved.clone_from(&met);
+
+        let mut over_limit = Vec::new();
+        for pod in &active {
+            let violation = summary
+                .pod(uid(pod))
+                .and_then(|stats| storage_violation(pod, stats, dedicated_image_fs));
+            if let Some(message) = violation {
+                let order = Termination {
+                    reason: REASON.to_owned(),
+                    message,
+                    grace_seconds: IMMEDIATE_GRACE_SECONDS,
+                    disruption: None,
+                };
+                if self.evict(pod, order, BTreeMap::new()) {
+                    over_limit.push(uid(pod).to_owned());
+                }
+            }
+        }
+        if !over_limit.is_empty() {
+            return over_limit;
+        }
+
+        by_eviction_priority(&mut met);
+        let Some(to_reclaim) = met.first().copied() else {
+            return Vec::new();
+        };
+        let resource = to_reclaim.signal.resource();
+        tracing::info!(resource = resource.as_str(), "attempting to reclaim");
+        self.events.record(
+            &node_reference(&self.node_name),
+            WARNING,
+            "EvictionThresholdMet",
+            format!("Attempting to reclaim {}", resource.as_str()),
+        );
+        if self
+            .reclaim_node_level(to_reclaim.signal, dedicated_image_fs)
+            .await
+        {
+            tracing::info!("pressure relieved without evicting pods");
+            return Vec::new();
+        }
+        if active.is_empty() {
+            tracing::warn!("eviction thresholds are met, but no pods are active to evict");
+            return Vec::new();
+        }
+        rank(
+            &mut active,
+            &summary,
+            Ranking::of(to_reclaim.signal, dedicated_image_fs),
+        );
+        for pod in &active {
+            let grace_seconds = if to_reclaim.is_hard() {
+                IMMEDIATE_GRACE_SECONDS
+            } else {
+                let max = self.config.max_pod_grace_period_seconds;
+                pod.spec
+                    .as_ref()
+                    .and_then(|s| s.termination_grace_period_seconds)
+                    .map_or(max, |own| own.min(max))
+            };
+            let (message, annotations) =
+                eviction_message(resource, pod, summary.pod(uid(pod)), &met, &observations);
+            let order = Termination {
+                reason: REASON.to_owned(),
+                disruption: Some(message.clone()),
+                message,
+                grace_seconds,
+            };
+            if self.evict(pod, order, annotations) {
+                return vec![uid(pod).to_owned()];
+            }
+        }
+        tracing::warn!("unable to evict any pods from the node");
+        Vec::new()
+    }
+
+    async fn has_stopped(&self, pod_uid: &str) -> bool {
+        match runtime_pod::fetch(&*self.runtime, pod_uid).await {
+            Ok(pod) => pod.containers.iter().all(|c| c.state == State::Exited),
+            Err(_) => false,
+        }
+    }
+
+    async fn wait_for_cleanup(&self, evicted: &[String]) {
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        'poll: while Instant::now() < deadline {
+            tokio::time::sleep(CLEANUP_POLL).await;
+            for pod_uid in evicted {
+                if !self.has_stopped(pod_uid).await {
+                    continue 'poll;
+                }
+            }
+            return;
+        }
+        tracing::warn!(pods = ?evicted, "evicted pods have not stopped in time");
+    }
+
+    pub(crate) async fn run(mut self) {
+        loop {
+            let evicted = self.synchronize().await;
+            if evicted.is_empty() {
+                tokio::time::sleep(MONITORING_INTERVAL).await;
+            } else {
+                self.wait_for_cleanup(&evicted).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

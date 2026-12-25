@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Pod, PodStatus};
+use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
 use tokio::sync::{Notify, watch};
 
 use super::actions;
 use super::admission::Rejection;
+use super::directory::{PodDirectory, TERMINATION_BY_KUBELET};
 use super::generate::pod_log_dir;
 use super::host::PodView;
 use super::probe::ProbeManager;
@@ -20,6 +21,7 @@ use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
 use crate::api;
 use crate::cri::Runtime;
 use crate::events::{WARNING, pod_reference};
+use crate::node::Alerts;
 
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
@@ -28,6 +30,8 @@ const RETRY: Duration = Duration::from_secs(10);
 pub(crate) struct Shared<R> {
     pub syncer: Arc<Syncer<R>>,
     pub probes: Arc<ProbeManager<R>>,
+    pub pods: Arc<PodDirectory>,
+    pub alerts: Arc<Alerts>,
     /// The runtime's name, the scheme of container ids in pod statuses.
     pub runtime_name: String,
     /// What the kubelet API is shown of the pods.
@@ -104,6 +108,10 @@ pub(crate) struct Worker<R> {
     published: Option<PodStatus>,
     /// Why the agent failed the pod, if it did.
     failed: Option<(String, String)>,
+    /// Set when another part of the agent ordered the pod to terminate: the grace its
+    /// containers get, and the message of its `DisruptionTarget` condition.
+    kill_grace: Option<i64>,
+    disruption: Option<String>,
     delete_requested: bool,
 }
 
@@ -128,6 +136,8 @@ impl<R: Runtime> Worker<R> {
             last_status,
             published: None,
             failed: rejection.map(|r| (r.reason, format!("Pod was rejected: {}", r.message))),
+            kill_grace: None,
+            disruption: None,
             delete_requested: false,
         }
     }
@@ -175,7 +185,7 @@ impl<R: Runtime> Worker<R> {
     /// starting over: it left the API, or its deletion got less patient.
     async fn terminate(&mut self, pod: &Arc<Pod>, status: &RuntimePod) -> Option<bool> {
         let syncer = self.shared.syncer.clone();
-        let kill = syncer.kill_pod(Some(pod), status, None);
+        let kill = syncer.kill_pod(Some(pod), status, self.kill_grace);
         tokio::pin!(kill);
         let grace = pod.metadata.deletion_grace_period_seconds;
         let mut watching = true;
@@ -254,6 +264,11 @@ impl<R: Runtime> Worker<R> {
         }
 
         if self.phase == Phase::Syncing {
+            if let Some(order) = shared.pods.take_order(pod_uid) {
+                self.failed = Some((order.reason, order.message));
+                self.kill_grace = Some(order.grace_seconds);
+                self.disruption = order.disruption;
+            }
             if self.deadline_in(pod).is_some_and(|left| left <= 0) {
                 self.failed = Some((
                     "DeadlineExceeded".to_owned(),
@@ -401,6 +416,27 @@ impl<R: Runtime> Worker<R> {
             restarting_all,
         });
         syncer.dra.update_status(pod, &mut status);
+        if let Some(message) = &self.disruption {
+            let conditions = status.conditions.get_or_insert_default();
+            conditions.retain(|c| c.type_ != "DisruptionTarget");
+            let previous = self
+                .last_status
+                .conditions
+                .iter()
+                .flatten()
+                .find(|c| c.type_ == "DisruptionTarget" && c.status == "True");
+            conditions.push(PodCondition {
+                type_: "DisruptionTarget".to_owned(),
+                status: "True".to_owned(),
+                reason: Some(TERMINATION_BY_KUBELET.to_owned()),
+                message: Some(message.clone()),
+                observed_generation: pod.metadata.generation,
+                last_transition_time: previous
+                    .and_then(|c| c.last_transition_time.clone())
+                    .or_else(|| Some(api::time(syncer.clock.unix_seconds()))),
+                ..PodCondition::default()
+            });
+        }
         status::finalize(
             &mut status,
             &self.last_status,

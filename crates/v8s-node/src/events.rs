@@ -3,7 +3,7 @@
 //! Recording never blocks and never fails the caller: events go through a bounded queue to
 //! one task that writes them, and are dropped when the queue is full or the API refuses them.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference, Pod};
@@ -24,6 +24,16 @@ const DEDUP_CAPACITY: usize = 256;
 pub(crate) const NORMAL: &str = "Normal";
 pub(crate) const WARNING: &str = "Warning";
 
+/// The object events about the node `name` are attached to.
+pub(crate) fn node_reference(name: &str) -> ObjectReference {
+    ObjectReference {
+        kind: Some("Node".to_owned()),
+        name: Some(name.to_owned()),
+        uid: Some(name.to_owned()),
+        ..ObjectReference::default()
+    }
+}
+
 /// A reference to `pod`, or to one of its containers when `field_path` names it, as in
 /// `spec.containers{name}`.
 pub(crate) fn pod_reference(pod: &Pod, field_path: Option<String>) -> ObjectReference {
@@ -43,6 +53,7 @@ struct Record {
     type_: &'static str,
     reason: String,
     message: String,
+    annotations: BTreeMap<String, String>,
     unix_nanos: i64,
 }
 
@@ -82,11 +93,23 @@ impl EventRecorder {
         reason: &str,
         message: impl Into<String>,
     ) {
+        self.record_annotated(object, type_, reason, message, BTreeMap::new());
+    }
+
+    pub(crate) fn record_annotated(
+        &self,
+        object: &ObjectReference,
+        type_: &'static str,
+        reason: &str,
+        message: impl Into<String>,
+        annotations: BTreeMap<String, String>,
+    ) {
         let record = Record {
             object: object.clone(),
             type_,
             reason: reason.to_owned(),
             message: message.into(),
+            annotations,
             unix_nanos: self.clock.unix_nanos(),
         };
         if self.queue.try_send(record).is_err() {
@@ -132,6 +155,7 @@ async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Recor
             metadata: ObjectMeta {
                 name: Some(name.clone()),
                 namespace: Some(namespace.clone()),
+                annotations: Some(record.annotations).filter(|a| !a.is_empty()),
                 ..ObjectMeta::default()
             },
             involved_object: record.object,

@@ -7,6 +7,7 @@ use v8s_api::client::{Client, DeleteOptions, Preconditions, WriteOptions};
 use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
 
+use super::directory::TERMINATION_BY_KUBELET;
 use super::runtime_pod::{name, namespace, uid};
 use super::status::is_owned_condition;
 use crate::api::PODS;
@@ -40,6 +41,13 @@ pub(crate) enum Published {
     Gone,
 }
 
+/// `DisruptionTarget` belongs to whoever disrupts the pod; the agent writes it only when
+/// it is the one.
+fn is_own_disruption(condition: &Value) -> bool {
+    condition.get("type").and_then(Value::as_str) == Some("DisruptionTarget")
+        && condition.get("reason").and_then(Value::as_str) == Some(TERMINATION_BY_KUBELET)
+}
+
 fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
     let mut conditions: Vec<Value> = current
         .get("conditions")
@@ -58,12 +66,15 @@ fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
     }
     for (field, value) in wanted {
         if field == "conditions" {
-            let owned = value.as_array().into_iter().flatten().filter(|c| {
-                c.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_owned_condition)
-            });
-            conditions.extend(owned.cloned());
+            for condition in value.as_array().into_iter().flatten() {
+                let type_ = condition.get("type").and_then(Value::as_str);
+                if type_.is_some_and(is_owned_condition) {
+                    conditions.push(condition.clone());
+                } else if is_own_disruption(condition) {
+                    conditions.retain(|c| c.get("type") != condition.get("type"));
+                    conditions.push(condition.clone());
+                }
+            }
         } else if OWNED_FIELDS.contains(&field.as_str()) {
             current.insert(field, value);
         }

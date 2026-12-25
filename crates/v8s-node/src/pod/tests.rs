@@ -18,6 +18,7 @@ use v8s_api::client::{
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
+use super::directory::{PodDirectory, Termination};
 use super::host::PodView;
 use super::manager::PodManager;
 use super::probe::ProbeManager;
@@ -27,7 +28,7 @@ use crate::api::{CONFIGMAPS, EVENTS, PODS, SECRETS};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
-use crate::node::{Allocatable, RuntimeHealth};
+use crate::node::{Alerts, Allocatable, RuntimeHealth};
 use crate::{Clock, Config};
 
 /// The in-memory API plus what it lacks for pods: token requests, and the grace period
@@ -164,6 +165,8 @@ struct Cluster {
     clock: Clock,
     root: PathBuf,
     config: Config,
+    pods: Arc<PodDirectory>,
+    alerts: Arc<Alerts>,
     agent: JoinSet<()>,
 }
 
@@ -199,6 +202,8 @@ impl Cluster {
             clock,
             root,
             config,
+            pods: Arc::new(PodDirectory::default()),
+            alerts: Arc::new(Alerts::default()),
             agent: JoinSet::new(),
         };
         cluster.start_agent();
@@ -236,6 +241,8 @@ impl Cluster {
         let shared = Arc::new(Shared {
             syncer,
             probes,
+            pods: self.pods.clone(),
+            alerts: self.alerts.clone(),
             runtime_name: "fake".to_owned(),
             view: Arc::new(PodView::new(PathBuf::from("/var/log/pods"))),
         });
@@ -2000,4 +2007,184 @@ async fn one_exit_can_restart_all_containers() {
         .await;
     assert_eq!(restarts(&pod, "regular"), 1);
     assert_eq!(cluster.calls_of("CreateContainer").len(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_ordered_to_terminate_fails_with_the_reason_given() {
+    let cluster = Cluster::start();
+    let created = cluster
+        .create_pod(
+            "hog",
+            json!({"terminationGracePeriodSeconds": 30, "containers": [{"name": "a"}]}),
+        )
+        .await;
+    let uid = created.metadata.uid.clone().unwrap();
+    cluster.runtime.ignore_sigterm("a");
+    cluster.wait_for("hog", "ready", is_ready).await;
+    assert_eq!(cluster.pods.active().len(), 1);
+    cluster.runtime.clear_calls();
+
+    let message = "The node was low on resource: memory. ";
+    assert!(cluster.pods.terminate(
+        &uid,
+        Termination {
+            reason: "Evicted".to_owned(),
+            message: message.to_owned(),
+            grace_seconds: 1,
+            disruption: Some(message.to_owned()),
+        },
+    ));
+    assert!(cluster.pods.active().is_empty());
+    let failed = cluster
+        .wait_for("hog", "failed", |p| phase(p) == "Failed")
+        .await;
+    let status = failed.status.unwrap();
+    assert_eq!(status.reason.as_deref(), Some("Evicted"));
+    assert_eq!(status.message.as_deref(), Some(message));
+    let disruption = status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| c.type_ == "DisruptionTarget")
+        .expect("disruption condition");
+    assert_eq!(disruption.status, "True");
+    assert_eq!(disruption.reason.as_deref(), Some("TerminationByKubelet"));
+    assert_eq!(disruption.message.as_deref(), Some(message));
+    assert!(disruption.last_transition_time.is_some());
+    // The eviction's grace replaces the pod's thirty seconds; two is the least there is.
+    let stops: Vec<String> = cluster
+        .runtime
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("StopContainer"))
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].ends_with(" 2"), "{stops:?}");
+    // The pod object stays for whoever owns it to see why it failed.
+    assert!(cluster.pod("hog").await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pods_are_turned_away_while_the_node_is_under_pressure() {
+    use crate::eviction::Pressure;
+
+    let cluster = Cluster::start();
+    cluster.alerts.set_pressures(&[Pressure::Memory]);
+    cluster
+        .create_pod("free-rider", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster
+        .create_pod(
+            "paying",
+            json!({"containers": [{"name": "a",
+                "resources": {"requests": {"memory": "10Mi"}}}]}),
+        )
+        .await;
+    let rejected = cluster
+        .wait_for("free-rider", "failed", |p| phase(p) == "Failed")
+        .await;
+    let status = rejected.status.unwrap();
+    assert_eq!(status.reason.as_deref(), Some("Evicted"));
+    assert_eq!(
+        status.message.as_deref(),
+        Some("Pod was rejected: The node had condition: [MemoryPressure]. ")
+    );
+    cluster.wait_for("paying", "ready", is_ready).await;
+
+    cluster
+        .alerts
+        .set_pressures(&[Pressure::Memory, Pressure::Disk]);
+    cluster
+        .create_pod(
+            "late",
+            json!({"containers": [{"name": "a",
+                "resources": {"requests": {"memory": "10Mi"}}}]}),
+        )
+        .await;
+    let rejected = cluster
+        .wait_for("late", "failed", |p| phase(p) == "Failed")
+        .await;
+    assert_eq!(
+        rejected.status.unwrap().message.as_deref(),
+        Some("Pod was rejected: The node had condition: [MemoryPressure DiskPressure]. ")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_critical_pods_last_and_turns_new_ones_away() {
+    let cluster = Cluster::start();
+    for (name, priority) in [("app", 0), ("dns", 2_000_001_000_i64)] {
+        cluster
+            .create_pod(
+                name,
+                json!({"priority": priority, "terminationGracePeriodSeconds": 60,
+                    "containers": [{"name": name}]}),
+            )
+            .await;
+        cluster.runtime.ignore_sigterm(name);
+        cluster.wait_for(name, "ready", is_ready).await;
+    }
+    cluster
+        .create_pod(
+            "quick",
+            json!({"terminationGracePeriodSeconds": 5, "containers": [{"name": "quick"}]}),
+        )
+        .await;
+    cluster.runtime.ignore_sigterm("quick");
+    cluster.wait_for("quick", "ready", is_ready).await;
+    cluster.runtime.clear_calls();
+
+    let shutdown = crate::shutdown::NodeShutdown::new(
+        cluster.pods.clone(),
+        cluster.alerts.clone(),
+        &cluster.config,
+    );
+    let started = tokio::time::Instant::now();
+    shutdown.terminate_pods().await;
+    assert!(started.elapsed() <= Duration::from_secs(31));
+
+    // Twenty of the thirty seconds belong to the pods that are not critical.
+    let stops: Vec<String> = cluster
+        .runtime
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("StopContainer"))
+        .map(|c| c.rsplit(' ').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(stops.len(), 3);
+    let mut first = stops[..2].to_vec();
+    first.sort();
+    assert_eq!(first, ["20", "5"]);
+    assert_eq!(stops[2], "10");
+
+    for name in ["app", "quick", "dns"] {
+        let failed = cluster
+            .wait_for(name, "failed", |p| phase(p) == "Failed")
+            .await;
+        let status = failed.status.unwrap();
+        assert_eq!(status.reason.as_deref(), Some("Terminated"));
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Pod was terminated in response to imminent node shutdown.")
+        );
+        assert!(
+            status
+                .conditions
+                .iter()
+                .flatten()
+                .any(|c| c.type_ == "DisruptionTarget"
+                    && c.reason.as_deref() == Some("TerminationByKubelet"))
+        );
+    }
+
+    cluster
+        .create_pod("late", json!({"containers": [{"name": "a"}]}))
+        .await;
+    let rejected = cluster
+        .wait_for("late", "failed", |p| phase(p) == "Failed")
+        .await;
+    assert_eq!(
+        rejected.status.unwrap().reason.as_deref(),
+        Some("NodeShutdown")
+    );
 }

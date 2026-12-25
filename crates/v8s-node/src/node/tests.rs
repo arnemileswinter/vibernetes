@@ -23,6 +23,7 @@ fn machine() -> Machine {
 struct Fixture {
     client: Arc<FakeClient>,
     runtime: Arc<FakeRuntime>,
+    alerts: Arc<Alerts>,
     lifecycle: NodeLifecycle<FakeRuntime>,
 }
 
@@ -37,6 +38,7 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
     let dyn_client: Arc<dyn Client> = client.clone();
     let (events, task) = EventRecorder::new(dyn_client.clone(), clock, "n1");
     tokio::spawn(task);
+    let alerts = Arc::new(Alerts::default());
     let lifecycle = NodeLifecycle::new(
         dyn_client,
         runtime.clone(),
@@ -44,11 +46,13 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
         Arc::new(config),
         machine(),
         Arc::new(RuntimeHealth::default()),
+        alerts.clone(),
         events,
     );
     Fixture {
         client,
         runtime,
+        alerts,
         lifecycle,
     }
 }
@@ -121,7 +125,8 @@ async fn registers_with_labels_capacity_and_conditions() {
     assert_eq!(allocatable["cpu"].0, "3800m");
     // 1014532Ki - 50Mi reserved - 100Mi eviction threshold.
     assert_eq!(allocatable["memory"].0, "860932Ki");
-    assert_eq!(allocatable["ephemeral-storage"].0, "15Gi");
+    // 16Gi - 1Gi reserved - the tenth the eviction threshold keeps free.
+    assert_eq!(allocatable["ephemeral-storage"].0, "14388140442");
     let addresses = status.addresses.as_ref().unwrap();
     assert_eq!(addresses[0].type_, "InternalIP");
     assert_eq!(addresses[0].address, "192.168.1.7");
@@ -321,4 +326,53 @@ async fn run_registers_heartbeats_and_reports_readiness_changes() {
         first.spec.unwrap().renew_time
     );
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressures_and_shutdown_show_in_the_conditions() {
+    use crate::eviction::Pressure;
+
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    let before = node(&f.client).await;
+    let calm = condition(&before, "DiskPressure");
+    assert_eq!(calm.status, "False");
+    assert_eq!(calm.reason.as_deref(), Some("KubeletHasNoDiskPressure"));
+    assert_eq!(
+        calm.message.as_deref(),
+        Some("kubelet has no disk pressure")
+    );
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+    f.alerts.set_pressures(&[Pressure::Memory, Pressure::Pid]);
+    f.lifecycle.sync_status().await.unwrap();
+    let pressed = node(&f.client).await;
+    let memory = condition(&pressed, "MemoryPressure");
+    assert_eq!(memory.status, "True");
+    assert_eq!(
+        memory.reason.as_deref(),
+        Some("KubeletHasInsufficientMemory")
+    );
+    assert_eq!(
+        memory.message.as_deref(),
+        Some("kubelet has insufficient memory available")
+    );
+    assert_ne!(
+        memory.last_transition_time,
+        condition(&before, "MemoryPressure").last_transition_time
+    );
+    let pid = condition(&pressed, "PIDPressure");
+    assert_eq!(pid.status, "True");
+    assert_eq!(pid.reason.as_deref(), Some("KubeletHasInsufficientPID"));
+    assert_eq!(condition(&pressed, "DiskPressure").status, "False");
+    assert_eq!(condition(&pressed, "Ready").status, "True");
+
+    f.alerts.set_pressures(&[]);
+    f.alerts.set_shutting_down();
+    f.lifecycle.sync_status().await.unwrap();
+    let leaving = node(&f.client).await;
+    assert_eq!(condition(&leaving, "MemoryPressure").status, "False");
+    let ready = condition(&leaving, "Ready");
+    assert_eq!(ready.status, "False");
+    assert_eq!(ready.message.as_deref(), Some("node is shutting down"));
 }

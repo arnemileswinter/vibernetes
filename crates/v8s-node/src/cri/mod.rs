@@ -170,4 +170,20 @@ pub trait Runtime: Send + Sync + 'static {
         auth: Option<v1::AuthConfig>,
         sandbox_config: Option<v1::PodSandboxConfig>,
     ) -> impl Future<Output = Result<String>> + Send;
+
+    fn list_images(&self) -> impl Future<Output = Result<Vec<v1::Image>>> + Send;
+
+    /// Idempotent.
+    fn remove_image(&self, image: v1::ImageSpec) -> impl Future<Output = Result<()>> + Send;
+
+    /// Where the runtime keeps images and container layers, and how much they hold.
+    fn image_fs_info(&self) -> impl Future<Output = Result<v1::ImageFsInfoResponse>> + Send;
+
+    /// Usage of every sandbox with its containers.
+    fn list_pod_sandbox_stats(
+        &self,
+    ) -> impl Future<Output = Result<Vec<v1::PodSandboxStats>>> + Send;
+
+    /// Makes the runtime open the container's log file anew after it was moved away.
+    fn reopen_container_log(&self, container_id: &str) -> impl Future<Output = Result<()>> + Send;
 }

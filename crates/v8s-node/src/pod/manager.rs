@@ -181,6 +181,7 @@ impl<R: Runtime> PodManager<R> {
                         self.workers.remove(&uid);
                         self.fingerprints.remove(&uid);
                         self.retry_pending().await;
+                        self.shared.pods.remove(&uid);
                     }
                     Ok(Finished::Cleanup(uid)) => {
                         self.cleaning.remove(&uid);
@@ -227,6 +228,7 @@ impl<R: Runtime> PodManager<R> {
             }
         }
         self.synced = true;
+        self.shared.pods.mark_synced();
     }
 
     async fn apply(&mut self, object: &Object) {
@@ -270,7 +272,10 @@ impl<R: Runtime> PodManager<R> {
             allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
             kernel_release: &self.kernel_release,
         };
-        admit(pod, &others, &facts).err()
+        admit(pod, &others, &facts)
+            .err()
+            .or_else(|| crate::shutdown::admit(&self.shared.alerts))
+            .or_else(|| crate::eviction::admit(pod, &self.shared.alerts))
     }
 
     /// Grants the pod the resources it asks for if they differ from those it holds and
@@ -360,6 +365,7 @@ impl<R: Runtime> PodManager<R> {
         let pod_uid = uid(&pod).to_owned();
         if let Some(handle) = self.workers.get(&pod_uid) {
             if !handle.rejected {
+                self.shared.pods.put(&pod_uid, pod.clone(), &handle.poke);
                 self.allocate(&pod).await;
             }
             if let Some(handle) = self.workers.get(&pod_uid) {
@@ -388,9 +394,12 @@ impl<R: Runtime> PodManager<R> {
                 &*rejection.message,
             );
         }
-        let (updates, receiver) = watch::channel(PodUpdate::Present(pod));
         let poke = Arc::new(Notify::new());
         let rejected = rejection.is_some();
+        if !rejected {
+            self.shared.pods.put(&pod_uid, pod.clone(), &poke);
+        }
+        let (updates, receiver) = watch::channel(PodUpdate::Present(pod));
         let worker = Worker::new(self.shared.clone(), receiver, poke.clone(), rejection);
         self.tasks
             .spawn(async move { Finished::Worker(worker.run().await) });

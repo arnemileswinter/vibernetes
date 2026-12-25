@@ -5,6 +5,7 @@ pub(crate) mod actions;
 pub(crate) mod admission;
 pub(crate) mod allocation;
 pub(crate) mod backoff;
+pub(crate) mod directory;
 pub(crate) mod dns;
 pub(crate) mod downward;
 pub(crate) mod env;

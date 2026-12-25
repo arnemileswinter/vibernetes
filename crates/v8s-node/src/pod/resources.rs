@@ -564,6 +564,16 @@ fn milli_cpu_to_quota(milli_cpu: i64) -> i64 {
     (milli_cpu.saturating_mul(QUOTA_PERIOD_US) / MILLI_CPU_PER_CPU).max(MIN_QUOTA_US)
 }
 
+/// What the pod requests of the CPU, overhead included.
+pub(crate) fn cpu_request_millis(pod: &Pod) -> i64 {
+    pod_requests(pod, true).cpu.unwrap_or(0)
+}
+
+/// The `cpu.weight` of a cgroup whose members are entitled to `milli_cpu` together.
+pub(crate) fn cpu_weight_of(milli_cpu: i64) -> u64 {
+    cpu_weight(milli_cpu_to_shares(milli_cpu))
+}
+
 /// Maps shares in [2, 262144] linearly onto cpu.weight's [1, 10000].
 fn cpu_weight(shares: i64) -> u64 {
     let shares = shares.clamp(MIN_SHARES, MAX_SHARES).unsigned_abs();

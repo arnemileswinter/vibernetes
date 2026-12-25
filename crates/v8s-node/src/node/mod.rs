@@ -3,6 +3,7 @@
 mod machine;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde_json::Value;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use v8s_api::client::{Client, Result};
 use v8s_api::ident::{ResourceRef, ResourceScope};
@@ -25,6 +27,7 @@ use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
 use crate::events::{self, EventRecorder};
+use crate::eviction::{Pressure, Signal};
 use crate::network::PodNetwork;
 use crate::volume::in_use::VolumesInUse;
 
@@ -138,11 +141,13 @@ pub(crate) struct Allocatable {
 impl Allocatable {
     pub(crate) fn of(config: &Config, machine: &Machine) -> Self {
         let cpu = config.system_reserved.cpu_millis + config.kube_reserved.cpu_millis;
+        let eviction = |signal, capacity| config.eviction.hard_reservation(signal, capacity);
         let memory = config.system_reserved.memory_bytes
             + config.kube_reserved.memory_bytes
-            + config.eviction_memory_bytes;
+            + eviction(Signal::MemoryAvailable, machine.memory_bytes);
         let storage = config.system_reserved.ephemeral_storage_bytes
-            + config.kube_reserved.ephemeral_storage_bytes;
+            + config.kube_reserved.ephemeral_storage_bytes
+            + eviction(Signal::NodeFsAvailable, machine.ephemeral_storage_bytes);
         Self {
             cpu_millis: (u64::from(machine.cpus) * 1000).saturating_sub(cpu),
             memory_bytes: machine.memory_bytes.saturating_sub(memory),
@@ -152,10 +157,97 @@ impl Allocatable {
     }
 }
 
-fn pressure_condition(type_: &str, reason: &str, message: &str) -> NodeCondition {
+/// What the parts of the agent that watch over the node have found and its status
+/// reports: resources running short, and the machine going down.
+#[derive(Debug, Default)]
+pub(crate) struct Alerts {
+    memory: AtomicBool,
+    disk: AtomicBool,
+    pid: AtomicBool,
+    shutting_down: AtomicBool,
+    shutdown_begun: Notify,
+}
+
+impl Alerts {
+    pub(crate) fn set_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        self.shutdown_begun.notify_one();
+    }
+
+    /// Returns once, when the shutdown begins.
+    async fn shutdown_begun(&self) {
+        self.shutdown_begun.notified().await;
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    fn flag(&self, pressure: Pressure) -> &AtomicBool {
+        match pressure {
+            Pressure::Memory => &self.memory,
+            Pressure::Disk => &self.disk,
+            Pressure::Pid => &self.pid,
+        }
+    }
+
+    pub(crate) fn set_pressures(&self, present: &[Pressure]) {
+        for pressure in [Pressure::Memory, Pressure::Disk, Pressure::Pid] {
+            self.flag(pressure)
+                .store(present.contains(&pressure), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn pressures(&self) -> Vec<Pressure> {
+        [Pressure::Memory, Pressure::Disk, Pressure::Pid]
+            .into_iter()
+            .filter(|pressure| self.flag(*pressure).load(Ordering::Relaxed))
+            .collect()
+    }
+}
+
+/// Reason and message of a pressure condition, and the reason of the event about its
+/// change, for both of its states.
+fn pressure_texts(pressure: Pressure, present: bool) -> (&'static str, &'static str, &'static str) {
+    match (pressure, present) {
+        (Pressure::Memory, false) => (
+            "KubeletHasSufficientMemory",
+            "kubelet has sufficient memory available",
+            "NodeHasSufficientMemory",
+        ),
+        (Pressure::Memory, true) => (
+            "KubeletHasInsufficientMemory",
+            "kubelet has insufficient memory available",
+            "NodeHasInsufficientMemory",
+        ),
+        (Pressure::Disk, false) => (
+            "KubeletHasNoDiskPressure",
+            "kubelet has no disk pressure",
+            "NodeHasNoDiskPressure",
+        ),
+        (Pressure::Disk, true) => (
+            "KubeletHasDiskPressure",
+            "kubelet has disk pressure",
+            "NodeHasDiskPressure",
+        ),
+        (Pressure::Pid, false) => (
+            "KubeletHasSufficientPID",
+            "kubelet has sufficient PID available",
+            "NodeHasSufficientPID",
+        ),
+        (Pressure::Pid, true) => (
+            "KubeletHasInsufficientPID",
+            "kubelet has insufficient PID available",
+            "NodeHasInsufficientPID",
+        ),
+    }
+}
+
+fn pressure_condition(pressure: Pressure, present: bool) -> NodeCondition {
+    let (reason, message, _) = pressure_texts(pressure, present);
     NodeCondition {
-        type_: type_.to_owned(),
-        status: "False".to_owned(),
+        type_: pressure.as_str().to_owned(),
+        status: if present { "True" } else { "False" }.to_owned(),
         reason: Some(reason.to_owned()),
         message: Some(message.to_owned()),
         ..NodeCondition::default()
@@ -170,6 +262,7 @@ pub struct NodeLifecycle<R> {
     config: Arc<Config>,
     machine: Machine,
     health: Arc<RuntimeHealth>,
+    alerts: Arc<Alerts>,
     events: EventRecorder,
     runtime_version: String,
     node_uid: String,
@@ -178,6 +271,10 @@ pub struct NodeLifecycle<R> {
 }
 
 impl<R: Runtime> NodeLifecycle<R> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the agent's shared parts, wired once"
+    )]
     pub(crate) fn new(
         client: Arc<dyn Client>,
         runtime: Arc<R>,
@@ -185,6 +282,7 @@ impl<R: Runtime> NodeLifecycle<R> {
         config: Arc<Config>,
         machine: Machine,
         health: Arc<RuntimeHealth>,
+        alerts: Arc<Alerts>,
         events: EventRecorder,
     ) -> Self {
         Self {
@@ -194,6 +292,7 @@ impl<R: Runtime> NodeLifecycle<R> {
             config,
             machine,
             health,
+            alerts,
             events,
             runtime_version: String::new(),
             node_uid: String::new(),
@@ -242,10 +341,18 @@ impl<R: Runtime> NodeLifecycle<R> {
     /// whose status did not change.
     fn conditions(&self, previous: &[NodeCondition]) -> Vec<NodeCondition> {
         let now = api::time(self.clock.unix_seconds());
-        let errors: Vec<String> = [self.health.runtime_error(), self.health.network_error()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let shutdown = self
+            .alerts
+            .is_shutting_down()
+            .then(|| "node is shutting down".to_owned());
+        let errors: Vec<String> = [
+            self.health.runtime_error(),
+            self.health.network_error(),
+            shutdown,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let ready = if errors.is_empty() {
             NodeCondition {
                 type_: "Ready".to_owned(),
@@ -267,24 +374,12 @@ impl<R: Runtime> NodeLifecycle<R> {
                 ..NodeCondition::default()
             }
         };
-        let mut conditions = vec![
-            pressure_condition(
-                "MemoryPressure",
-                "KubeletHasSufficientMemory",
-                "kubelet has sufficient memory available",
-            ),
-            pressure_condition(
-                "DiskPressure",
-                "KubeletHasNoDiskPressure",
-                "kubelet has no disk pressure",
-            ),
-            pressure_condition(
-                "PIDPressure",
-                "KubeletHasSufficientPID",
-                "kubelet has sufficient PID available",
-            ),
-            ready,
-        ];
+        let pressures = self.alerts.pressures();
+        let mut conditions: Vec<NodeCondition> = [Pressure::Memory, Pressure::Disk, Pressure::Pid]
+            .into_iter()
+            .map(|pressure| pressure_condition(pressure, pressures.contains(&pressure)))
+            .collect();
+        conditions.push(ready);
         for condition in &mut conditions {
             let unchanged = previous
                 .iter()
@@ -460,9 +555,20 @@ impl<R: Runtime> NodeLifecycle<R> {
         let conditions = wanted.conditions.clone().unwrap_or_default();
         for condition in &conditions {
             let before = previous.iter().find(|p| p.type_ == condition.type_);
-            if condition.type_ == "Ready"
-                && before.is_some_and(|before| before.status != condition.status)
-            {
+            let changed = before.is_some_and(|before| before.status != condition.status);
+            let pressure = [Pressure::Memory, Pressure::Disk, Pressure::Pid]
+                .into_iter()
+                .find(|pressure| pressure.as_str() == condition.type_);
+            if let (Some(pressure), true) = (pressure, changed) {
+                let (_, _, reason) = pressure_texts(pressure, condition.status == "True");
+                self.events.record(
+                    &self.object_reference(),
+                    events::NORMAL,
+                    reason,
+                    format!("Node {} status is now: {reason}", self.config.node_name),
+                );
+            }
+            if condition.type_ == "Ready" && changed {
                 let reason = if condition.status == "True" {
                     "NodeReady"
                 } else {
@@ -593,11 +699,14 @@ impl<R: Runtime> NodeLifecycle<R> {
             Some(volumes) => volumes.changed().await,
             None => std::future::pending().await,
         };
+        let alerts = self.alerts.clone();
         loop {
             tokio::select! {
                 // The attach/detach controller acts on the list, so it is not left to
                 // the next period.
                 () = volumes_changed() => update.reset_immediately(),
+                // The machine may be gone before the next period.
+                () = alerts.shutdown_begun() => update.reset_immediately(),
                 _ = runtime_check.tick() => {
                     self.check_runtime().await;
                     // Readiness is announced at once, not at the next period.

@@ -85,6 +85,8 @@ struct State {
     runtime_ready: bool,
     network_ready: bool,
     pull_auth: Vec<Option<v1::AuthConfig>>,
+    image_fs: v1::ImageFsInfoResponse,
+    sandbox_stats: Vec<v1::PodSandboxStats>,
 }
 
 pub struct FakeRuntime {
@@ -272,6 +274,19 @@ impl FakeRuntime {
         if let Some(image) = state.registry.get(name).cloned() {
             state.images.insert(name.to_owned(), image);
         }
+    }
+
+    /// Replaces a present image, as a runtime with more to tell would report it.
+    pub fn set_image(&self, name: &str, image: v1::Image) {
+        self.state().images.insert(name.to_owned(), image);
+    }
+
+    pub fn set_image_fs(&self, info: v1::ImageFsInfoResponse) {
+        self.state().image_fs = info;
+    }
+
+    pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
+        self.state().sandbox_stats = stats;
     }
 
     pub fn remove_local_image(&self, name: &str) {
@@ -845,6 +860,43 @@ impl Runtime for FakeRuntime {
         let id = found.id.clone();
         state.images.insert(image.image, found);
         Ok(id)
+    }
+
+    async fn list_images(&self) -> Result<Vec<v1::Image>> {
+        let mut state = self.state();
+        state.enter("ListImages", "")?;
+        Ok(state.images.values().cloned().collect())
+    }
+
+    async fn remove_image(&self, image: v1::ImageSpec) -> Result<()> {
+        let mut state = self.state();
+        state.enter("RemoveImage", &image.image)?;
+        state
+            .images
+            .retain(|name, found| *name != image.image && found.id != image.image);
+        Ok(())
+    }
+
+    async fn image_fs_info(&self) -> Result<v1::ImageFsInfoResponse> {
+        let mut state = self.state();
+        state.enter("ImageFsInfo", "")?;
+        Ok(state.image_fs.clone())
+    }
+
+    async fn list_pod_sandbox_stats(&self) -> Result<Vec<v1::PodSandboxStats>> {
+        let mut state = self.state();
+        state.enter("ListPodSandboxStats", "")?;
+        Ok(state.sandbox_stats.clone())
+    }
+
+    async fn reopen_container_log(&self, container_id: &str) -> Result<()> {
+        let mut state = self.state();
+        state.enter("ReopenContainerLog", container_id)?;
+        if state.containers.contains_key(container_id) {
+            Ok(())
+        } else {
+            Err(not_found("container", container_id))
+        }
     }
 }
 

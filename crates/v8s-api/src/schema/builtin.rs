@@ -1,6 +1,7 @@
 //! The built-in tables and the registry of kinds and resources over them.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use super::table::{self, Tables, VERBS};
 use super::{NONE, Schema};
@@ -26,6 +27,7 @@ static BUILTIN: Tables = Tables {
     groups: Cow::Borrowed(&generated::GROUPS),
     versions: Cow::Borrowed(&generated::VERSIONS),
     resources: Cow::Borrowed(&generated::RESOURCES),
+    proto_order: OnceLock::new(),
 };
 
 impl Tables {

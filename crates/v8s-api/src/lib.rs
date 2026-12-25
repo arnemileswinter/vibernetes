@@ -7,6 +7,7 @@ pub mod ident;
 pub mod intstr;
 pub mod meta;
 pub mod patch;
+pub mod proto;
 pub mod quantity;
 pub mod schema;
 pub mod selector;

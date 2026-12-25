@@ -127,6 +127,10 @@ impl<'a> Schema<'a> {
         self.node().flags & flag != 0
     }
 
+    pub(crate) fn tables(self) -> &'a Tables {
+        self.t
+    }
+
     #[must_use]
     pub fn kind(self) -> Kind {
         self.node().kind
@@ -142,7 +146,7 @@ impl<'a> Schema<'a> {
 
     /// The node that describes this node's JSON objects: the schema inside a
     /// schema-or kind, else the node itself.
-    fn object(self) -> Self {
+    pub(crate) fn object(self) -> Self {
         match self.kind() {
             Kind::SchemaOrBool | Kind::SchemaOrArray | Kind::SchemaOrStringArray => {
                 self.at(self.node().elem).unwrap_or(self)
@@ -171,6 +175,20 @@ impl<'a> Schema<'a> {
             t: self.t,
             f: &fields[at],
         })
+    }
+
+    /// The declared fields that have a protobuf form, ordered by protobuf
+    /// path.
+    pub(crate) fn proto_fields(self) -> ProtoFields<'a> {
+        let span = self.node().fields.range();
+        let fields = &self.t.fields[span.clone()];
+        let order = &self.t.proto_order()[span];
+        let len = order.partition_point(|at| fields[usize::from(*at)].proto_path[0] != 0);
+        ProtoFields {
+            t: self.t,
+            fields,
+            order: &order[..len],
+        }
     }
 
     /// The schema of array elements.
@@ -293,6 +311,32 @@ impl<'a> Schema<'a> {
         self.t.unions[self.extra().unions.range()]
             .iter()
             .map(move |u| Union { t: self.t, u })
+    }
+}
+
+/// The fields of a struct in protobuf order.
+#[derive(Clone, Copy)]
+pub(crate) struct ProtoFields<'a> {
+    t: &'a Tables,
+    fields: &'a [table::Field],
+    order: &'a [u16],
+}
+
+impl<'a> ProtoFields<'a> {
+    pub(crate) fn len(self) -> usize {
+        self.order.len()
+    }
+
+    pub(crate) fn get(self, at: usize) -> Field<'a> {
+        Field {
+            t: self.t,
+            f: &self.fields[usize::from(self.order[at])],
+        }
+    }
+
+    /// The path of the field at `at`, zero-terminated.
+    pub(crate) fn path(self, at: usize) -> [u8; 3] {
+        self.fields[usize::from(self.order[at])].proto_path
     }
 }
 

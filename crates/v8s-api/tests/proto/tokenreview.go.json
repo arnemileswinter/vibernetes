@@ -1,0 +1,1 @@
+{"kind":"TokenReview","apiVersion":"authentication.k8s.io/v1","metadata":{},"spec":{"token":"t"},"status":{"authenticated":true,"user":{"username":"u","extra":{"nil":[],"none":[],"scopes":["a","b"]}}}}

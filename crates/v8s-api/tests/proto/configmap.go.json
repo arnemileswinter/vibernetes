@@ -1,0 +1,1 @@
+{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"full","annotations":{"a":"2","m":"","z":"1"}},"data":{"a":"","b":"2","c":"line\nline"},"binaryData":{"blob":"AAEC/w==","none":""}}

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
@@ -101,6 +102,7 @@ impl<'d> Builder<'d> {
             groups: Cow::Borrowed(&[]),
             versions: Cow::Borrowed(&[]),
             resources: Cow::Borrowed(&[]),
+            proto_order: OnceLock::new(),
         }
     }
 

@@ -1,0 +1,1 @@
+{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0,"preconditions":{"uid":"0a7b0c3e-6d4f-4a53-8f0b-3c1d6f1c2a10"},"propagationPolicy":"Background","dryRun":["All"]}

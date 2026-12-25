@@ -1,0 +1,1 @@
+{"kind":"Event","apiVersion":"v1","metadata":{"name":"e","namespace":"default"},"involvedObject":{"kind":"Pod","name":"a"},"reason":"Started","source":{},"firstTimestamp":"1960-01-01T00:00:00Z","lastTimestamp":null,"count":-1,"type":"Normal","eventTime":"1969-12-31T23:59:59.999999Z","reportingComponent":"","reportingInstance":""}

@@ -1,0 +1,1 @@
+{"apiVersion":"apps/v1","kind":"ControllerRevision","metadata":{"name":"r"},"data":{"spec":{"template":{"$patch":"replace","b":[1,2.5,"x"],"a":null}}},"revision":3}

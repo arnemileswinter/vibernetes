@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Index value meaning "no record".
 pub(crate) const NONE: u32 = u32::MAX;
@@ -356,10 +357,35 @@ pub struct Tables {
     pub(crate) groups: Cow<'static, [Group]>,
     pub(crate) versions: Cow<'static, [GroupVersion]>,
     pub(crate) resources: Cow<'static, [Resource]>,
+    pub(crate) proto_order: OnceLock<Vec<u16>>,
 }
 
 impl Tables {
     pub(crate) fn str(&self, s: Str) -> &str {
         &self.strs[s.range()]
+    }
+
+    /// Parallel to `fields`: for the field span of a struct, the offsets of
+    /// its fields in the order of their protobuf paths, those without one
+    /// last. Computed on first use.
+    pub(crate) fn proto_order(&self) -> &[u16] {
+        self.proto_order.get_or_init(|| {
+            let mut order = vec![0; self.fields.len()];
+            for node in self.nodes.iter() {
+                let span = node.fields.range();
+                let fields = &self.fields[span.clone()];
+                // Only built-in structs have protobuf paths, and none is this large.
+                let Ok(len) = u16::try_from(fields.len()) else {
+                    continue;
+                };
+                let mut offsets: Vec<u16> = (0..len).collect();
+                offsets.sort_by_key(|at| {
+                    let path = fields[usize::from(*at)].proto_path;
+                    (path[0] == 0, path)
+                });
+                order[span].copy_from_slice(&offsets);
+            }
+            order
+        })
     }
 }

@@ -1,0 +1,1 @@
+{"kind":"EndpointSlice","apiVersion":"discovery.k8s.io/v1","metadata":{"name":"es"},"addressType":"IPv4","endpoints":[{"addresses":["10.0.0.1"],"conditions":{"ready":true,"serving":false},"zone":""}],"ports":[{"name":"","protocol":"TCP","port":80},{}]}

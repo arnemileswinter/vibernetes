@@ -5,6 +5,7 @@ mod body;
 mod impersonate;
 mod negotiate;
 mod options;
+mod protobuf;
 mod table;
 mod watch;
 
@@ -18,13 +19,16 @@ use http::request::Parts;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde_json::{Value, json};
-use v8s_api::client::{Patch, PatchType};
 use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta::ObjectMeta;
+use v8s_api::patch::yaml;
+use v8s_api::proto::{Envelope, ListEncoder};
+use v8s_api::schema::Tables;
 use v8s_api::status::Status;
 
-use self::negotiate::{JSON, Output, Transform};
+use self::negotiate::{JSON, Output, PROTOBUF, Transform, YAML};
 use self::options::Query;
+pub use self::protobuf::Encodings;
 use self::table::{IncludeObject, ListMeta};
 use crate::audit::{self, AuditLog, Stage};
 use crate::authn::{
@@ -36,19 +40,13 @@ use crate::discovery::Discovery;
 use crate::health::HealthChecks;
 use crate::openapi::OpenApi;
 use crate::registry::{
-    Deleted, List, Registry, ResourceInfo, Written, inconsistent_continue, not_served,
+    Deleted, List, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue, not_served,
 };
 use crate::request_info::RequestInfo;
 use crate::serve::{Body, BodyError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body};
 use crate::version;
 
 const TEXT: &str = "text/plain; charset=utf-8";
-const PATCH_TYPES: [&str; 4] = [
-    "application/json-patch+json",
-    "application/merge-patch+json",
-    "application/strategic-merge-patch+json",
-    "application/apply-patch+yaml",
-];
 /// A watch without `timeoutSeconds` ends after this long, plus up to as much again so
 /// that the watches of one client do not all end together.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -64,6 +62,8 @@ pub struct Api {
     pub health: HealthChecks,
     /// The issuer documents of service account tokens.
     pub openid: OpenIdMetadata,
+    /// The protobuf encodings shared between responses.
+    pub encodings: Encodings,
 }
 
 fn response(code: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
@@ -124,6 +124,7 @@ fn resource_version(bytes: &[u8]) -> String {
 /// What a request wants back and how.
 struct Rendering<'a> {
     resource: &'a ResourceInfo,
+    encodings: &'a Encodings,
     output: Output,
     include: IncludeObject,
     pretty: bool,
@@ -133,6 +134,9 @@ impl Rendering<'_> {
     fn object(&self, code: StatusCode, bytes: Bytes) -> Result<Response<Body>, Status> {
         let version = self.output.meta_version;
         let value = match self.output.transform {
+            Transform::None if self.output.protobuf() => {
+                return Ok(response(code, PROTOBUF, full(self.encodings.body(&bytes)?)));
+            }
             Transform::None if !self.pretty => return Ok(response(code, JSON, full(bytes))),
             Transform::None => serde_json::from_slice(&bytes).map_err(Status::internal_error)?,
             Transform::PartialObjectMetadata => table::metadata(&bytes, version)?,
@@ -145,7 +149,35 @@ impl Rendering<'_> {
                 crate::registry::now(),
             )?,
         };
-        Ok(value_response(code, &value, self.pretty))
+        self.value(code, &value)
+    }
+
+    fn value(&self, code: StatusCode, value: &Value) -> Result<Response<Body>, Status> {
+        if self.output.protobuf() {
+            return Ok(response(code, PROTOBUF, full(protobuf::encode(value)?)));
+        }
+        Ok(value_response(code, value, self.pretty))
+    }
+
+    /// The list as protobuf: each item is encoded once, whoever lists it.
+    fn protobuf_list(&self, items: &[Bytes], meta: &ListMeta) -> Result<Response<Body>, Status> {
+        let gvk = &self.resource.gvk;
+        let kind = format!("{}List", gvk.kind);
+        let unacceptable = || Status::not_acceptable(&[JSON]);
+        let schema = Tables::builtin()
+            .kind(&gvk.group, &gvk.version, &kind)
+            .ok_or_else(unacceptable)?;
+        let mut list = ListEncoder::new(schema).map_err(|_| unacceptable())?;
+        for item in items {
+            let body = self.encodings.body(item)?;
+            let envelope = Envelope::parse(&body).map_err(Status::internal_error)?;
+            list.push_message(envelope.raw);
+        }
+        let list = list
+            .finish(&gvk.api_version(), &kind, &meta.to_value())
+            .map_err(Status::internal_error)?;
+        let parts = vec![list.head, list.items, Bytes::from_static(list.tail)];
+        Ok(response(StatusCode::OK, PROTOBUF, body::parts(parts)))
     }
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
@@ -153,6 +185,7 @@ impl Rendering<'_> {
         let kind = format!("{}List", self.resource.gvk.kind);
         let api_version = self.resource.gvk.api_version();
         let value = match self.output.transform {
+            Transform::None if self.output.protobuf() => return self.protobuf_list(&items, meta),
             Transform::None if !self.pretty => {
                 // The stored bytes go out as they are, between the pieces of the list.
                 let head = json!({
@@ -197,7 +230,7 @@ impl Rendering<'_> {
                 crate::registry::now(),
             )?,
         };
-        Ok(value_response(StatusCode::OK, &value, self.pretty))
+        self.value(StatusCode::OK, &value)
     }
 
     fn written(&self, written: Written) -> Result<Response<Body>, Status> {
@@ -275,11 +308,42 @@ async fn read(body: Incoming) -> Result<Bytes, Status> {
         })
 }
 
-fn require_json(parts: &Parts) -> Result<(), Status> {
-    match negotiate::content_type(&parts.headers) {
-        JSON => Ok(()),
-        _ => Err(Status::unsupported_media_type(&negotiate::SERIALIZATIONS)),
+/// The request body as JSON. `default` is the type, as `apiVersion` and `kind`, of a
+/// protobuf body that does not name its own.
+async fn read_object(
+    parts: &Parts,
+    body: Incoming,
+    default: (&str, &str),
+) -> Result<Bytes, Status> {
+    let content_type = negotiate::content_type(&parts.headers);
+    if !negotiate::BODIES.contains(&content_type) {
+        return Err(Status::unsupported_media_type(&negotiate::BODIES));
     }
+    let body = read(body).await?;
+    match content_type {
+        PROTOBUF => protobuf::to_json(&body, default),
+        YAML => {
+            let object = yaml::to_value(&body).map_err(|e| Status::bad_request(e.to_string()))?;
+            serde_json::to_vec(&object)
+                .map(Bytes::from)
+                .map_err(Status::internal_error)
+        }
+        _ => Ok(body),
+    }
+}
+
+/// The options of a write, with the client's name for the fields it comes to manage.
+fn write_options(parts: &Parts, query: Query<'_>, kind: &str) -> Result<WriteOptions, Status> {
+    let mut options = query.write(kind)?;
+    options.client = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|agent| agent.to_str().ok())
+        .and_then(|agent| agent.split('/').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    Ok(options)
 }
 
 fn watch_timeout(requested: Option<u64>) -> Duration {
@@ -373,9 +437,17 @@ impl Api {
         let addressed = resource.namespaced == namespace.is_some();
         let verb = info.verb.as_str();
         let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
+        let api_version = resource.gvk.api_version();
+        let kind = (api_version.as_str(), &*resource.gvk.kind);
+        let delete_options = ("v1", "DeleteOptions");
         let rendering = Rendering {
             resource,
-            output: negotiate::output(&parts.headers, resource.has_verb("get"))?,
+            encodings: &self.encodings,
+            output: negotiate::output(
+                &parts.headers,
+                resource.has_verb("get"),
+                resource.schema.is_some(),
+            )?,
             include: IncludeObject::parse(query.first("includeObject").as_deref())?,
             pretty: wants_pretty(parts, query),
         };
@@ -412,6 +484,7 @@ impl Api {
                 let timeout = watch_timeout(query.timeout_seconds()?);
                 let watch = registry.watch(&scope, &options)?;
                 let rendering = watch::Rendering {
+                    encodings: self.encodings.clone(),
                     registry: registry.clone(),
                     resource: gvr.clone(),
                     output: rendering.output,
@@ -420,49 +493,40 @@ impl Api {
                 Ok(watch::respond(watch, rendering, timeout))
             }
             "create" if addressed && info.name.is_empty() => {
-                require_json(parts)?;
-                let options = query.write("CreateOptions")?;
-                let body = read(body).await?;
+                let options = write_options(parts, query, "CreateOptions")?;
+                let body = read_object(parts, body, kind).await?;
                 rendering.written(registry.create(user, &scope, &body, &options).await?)
             }
             "create" if addressed && !info.subresource.is_empty() => {
-                require_json(parts)?;
-                let options = query.write("CreateOptions")?;
-                let body = read(body).await?;
+                let options = write_options(parts, query, "CreateOptions")?;
+                let body = read_object(parts, body, kind).await?;
                 let answer = registry
                     .create_subresource(user, &target(), &body, &options)
                     .await?;
                 rendering.object(StatusCode::CREATED, answer)
             }
             "update" if addressed && !info.name.is_empty() => {
-                require_json(parts)?;
-                let options = query.write("UpdateOptions")?;
-                let body = read(body).await?;
+                let options = write_options(parts, query, "UpdateOptions")?;
+                let body = read_object(parts, body, kind).await?;
                 rendering.written(registry.update(user, &target(), &body, &options).await?)
             }
             "patch" if addressed && !info.name.is_empty() => {
-                let patch_type = match negotiate::content_type(&parts.headers) {
-                    "application/json-patch+json" => PatchType::Json,
-                    "application/merge-patch+json" => PatchType::Merge,
-                    "application/strategic-merge-patch+json" => PatchType::StrategicMerge,
-                    "application/apply-patch+yaml" => PatchType::Apply,
-                    _ => return Err(Status::unsupported_media_type(&PATCH_TYPES)),
-                };
-                let options = query.write("PatchOptions")?;
-                let patch = Patch {
-                    patch_type,
-                    body: read(body).await?,
-                    force: query.flag("force").unwrap_or(false),
-                };
-                rendering.written(registry.patch(user, &target(), &patch, &options).await?)
+                let options = write_options(parts, query, "PatchOptions")?;
+                let content_type = negotiate::content_type(&parts.headers);
+                let force = query.flag("force");
+                let body = read(body).await?;
+                let written = registry
+                    .patch(user, &target(), content_type, &body, force, &options)
+                    .await?;
+                rendering.written(written)
             }
             "delete" if addressed && !info.name.is_empty() => {
-                let options = query.delete(&read(body).await?)?;
+                let options = query.delete(&read_object(parts, body, delete_options).await?)?;
                 rendering.deleted(registry.delete(user, &target(), &options).await?)
             }
             "deletecollection" => {
                 let selection = query.list()?;
-                let options = query.delete(&read(body).await?)?;
+                let options = query.delete(&read_object(parts, body, delete_options).await?)?;
                 let items = registry
                     .delete_collection(user, &scope, &selection, &options)
                     .await?;

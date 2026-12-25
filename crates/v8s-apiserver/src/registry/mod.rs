@@ -36,7 +36,7 @@ pub use self::list::{List, ListOptions, inconsistent_continue};
 pub use self::resource::{Catalog, ResourceInfo, StorageClass};
 pub use self::rules::RegistryAuthorizer;
 pub use self::watch::{Watch, WatchEvent};
-pub use self::write::{Transform, WriteOptions, Written};
+pub use self::write::{WriteOptions, Written};
 
 pub use crate::authn::UserInfo;
 use crate::authn::{AUTHENTICATED_GROUP, TokenAuthenticator, TokenIssuer};

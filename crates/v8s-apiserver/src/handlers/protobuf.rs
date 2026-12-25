@@ -1,0 +1,241 @@
+//! The protobuf serialisation of requests and responses. Stored objects are JSON; what
+//! is encoded for one reader is kept, within bounds, for the next.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
+use serde_json::Value;
+use v8s_api::meta::ObjectMeta;
+use v8s_api::proto::{self, EncodeError, Envelope};
+use v8s_api::schema::{Schema, Tables};
+use v8s_api::status::Status;
+
+use super::negotiate::JSON;
+
+pub(super) const WATCH_CONTENT_TYPE: &str = "application/vnd.kubernetes.protobuf;stream=watch";
+
+/// Bytes of encodings kept.
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// What is kept of an object: its body, or the watch frame of an event with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Form {
+    Body,
+    Frame(&'static str),
+}
+
+/// An object in one state: no two differ in content and agree in these.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    uid: Box<str>,
+    resource_version: Box<str>,
+    kind: Box<str>,
+    form: Form,
+}
+
+impl Key {
+    /// `None` for objects that have no identity of their own, as the result of a dry run.
+    fn of(object: &[u8], form: Form) -> Option<Self> {
+        let meta = ObjectMeta::from_json(object).ok()?;
+        if meta.uid.is_empty() || meta.resource_version.is_empty() {
+            return None;
+        }
+        Some(Self {
+            uid: (*meta.uid).into(),
+            resource_version: (*meta.resource_version).into(),
+            kind: format!("{}/{}", &*meta.api_version, &*meta.kind).into(),
+            form,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Kept {
+    entries: HashMap<Key, Bytes>,
+    oldest_first: VecDeque<Key>,
+    bytes: usize,
+}
+
+/// Encodings of objects by the state they are in, oldest dropped first.
+#[derive(Clone, Default)]
+pub struct Encodings(Arc<Mutex<Kept>>);
+
+fn unacceptable() -> Status {
+    Status::not_acceptable(&[JSON])
+}
+
+fn schema_of(api_version: &str, kind: &str) -> Option<Schema<'static>> {
+    let (group, version) = api_version.rsplit_once('/').unwrap_or(("", api_version));
+    Tables::builtin().kind(group, version, kind)
+}
+
+/// The body of an object of any built-in kind.
+///
+/// # Errors
+/// 406 for a kind without a protobuf form.
+pub(super) fn encode(object: &Value) -> Result<Bytes, Status> {
+    let type_of = |key| object.get(key).and_then(Value::as_str).unwrap_or_default();
+    let schema = schema_of(type_of("apiVersion"), type_of("kind")).ok_or_else(unacceptable)?;
+    match proto::encode(object, schema) {
+        Ok(encoded) => Ok(encoded.bytes.into()),
+        Err(EncodeError::Unsupported { .. }) => Err(unacceptable()),
+        Err(error) => Err(Status::internal_error(error)),
+    }
+}
+
+fn encode_json(object: &[u8]) -> Result<Bytes, Status> {
+    encode(&serde_json::from_slice(object).map_err(Status::internal_error)?)
+}
+
+impl Encodings {
+    fn kept(
+        &self,
+        object: &[u8],
+        form: Form,
+        make: impl FnOnce() -> Result<Bytes, Status>,
+    ) -> Result<Bytes, Status> {
+        let Some(key) = Key::of(object, form) else {
+            return make();
+        };
+        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = lock().entries.get(&key) {
+            return Ok(found.clone());
+        }
+        let made = make()?;
+        if made.len() > CACHE_BYTES / 8 {
+            return Ok(made);
+        }
+        let mut kept = lock();
+        if kept.entries.insert(key.clone(), made.clone()).is_none() {
+            kept.bytes += made.len();
+            kept.oldest_first.push_back(key);
+        }
+        while kept.bytes > CACHE_BYTES {
+            let Some(oldest) = kept.oldest_first.pop_front() else {
+                break;
+            };
+            if let Some(dropped) = kept.entries.remove(&oldest) {
+                kept.bytes -= dropped.len();
+            }
+        }
+        Ok(made)
+    }
+
+    /// The body of the object in `json`.
+    pub(super) fn body(&self, json: &[u8]) -> Result<Bytes, Status> {
+        self.kept(json, Form::Body, || encode_json(json))
+    }
+
+    /// The watch frame of an event of `event_type` with the object in `json`; every
+    /// watcher is sent the same buffer.
+    pub(super) fn frame(&self, event_type: &'static str, json: &[u8]) -> Result<Bytes, Status> {
+        self.kept(json, Form::Frame(event_type), || {
+            Ok(proto::watch_frame(event_type, &self.body(json)?))
+        })
+    }
+}
+
+/// The JSON of a protobuf request body. `default` is the type, as `apiVersion` and `kind`,
+/// of a body that does not name its own.
+///
+/// # Errors
+/// 400 for a body that is malformed or of an unknown kind.
+pub(super) fn to_json(body: &[u8], default: (&str, &str)) -> Result<Bytes, Status> {
+    let refuse = |error: &dyn std::fmt::Display| Status::bad_request(error.to_string());
+    let envelope = Envelope::parse(body).map_err(|e| refuse(&e))?;
+    let api_version = Some(envelope.api_version).filter(|v| !v.is_empty());
+    let kind = Some(envelope.kind).filter(|k| !k.is_empty());
+    let (api_version, kind) = (api_version.unwrap_or(default.0), kind.unwrap_or(default.1));
+    // Options are sent to every group in the one form they have.
+    let schema = schema_of(api_version, kind)
+        .or_else(|| schema_of("v1", kind).filter(|_| kind.ends_with("Options")))
+        .ok_or_else(|| {
+            refuse(&proto::DecodeError::UnknownKind {
+                api_version: api_version.to_owned(),
+                kind: kind.to_owned(),
+            })
+        })?;
+    let mut object = proto::decode_message(envelope.raw, schema).map_err(|e| refuse(&e))?;
+    if let Value::Object(fields) = &mut object {
+        fields.insert("apiVersion".to_owned(), api_version.into());
+        fields.insert("kind".to_owned(), kind.into());
+    }
+    serde_json::to_vec(&object)
+        .map(Bytes::from)
+        .map_err(Status::internal_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn configmap(revision: &str) -> Vec<u8> {
+        let object = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "a", "namespace": "n", "uid": "u-1", "resourceVersion": revision},
+            "data": {"k": "v"},
+        });
+        serde_json::to_vec(&object).unwrap()
+    }
+
+    #[test]
+    fn bodies_round_trip_and_are_shared() {
+        let encodings = Encodings::default();
+        let stored = configmap("7");
+        let body = encodings.body(&stored).unwrap();
+        let again = encodings.body(&stored).unwrap();
+        assert_eq!(body.as_ptr(), again.as_ptr());
+        assert_ne!(body, encodings.body(&configmap("8")).unwrap());
+        let json = to_json(&body, ("", "")).unwrap();
+        let back: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back, serde_json::from_slice::<Value>(&stored).unwrap());
+
+        let frame = encodings.frame("ADDED", &stored).unwrap();
+        assert_eq!(
+            frame.as_ptr(),
+            encodings.frame("ADDED", &stored).unwrap().as_ptr()
+        );
+        assert_ne!(frame, encodings.frame("DELETED", &stored).unwrap());
+        let (event, rest) = proto::read_frame(&frame).unwrap();
+        assert!(rest.is_empty());
+        assert!(event.windows(body.len()).any(|window| window == &body[..]));
+    }
+
+    #[test]
+    fn the_cache_is_bounded() {
+        let encodings = Encodings::default();
+        let big = "x".repeat(64 * 1024);
+        for revision in 0..400 {
+            let object = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "a", "uid": "u", "resourceVersion": revision.to_string()},
+                "data": {"k": big},
+            });
+            encodings
+                .body(&serde_json::to_vec(&object).unwrap())
+                .unwrap();
+        }
+        let kept = encodings.0.lock().unwrap();
+        assert!(kept.bytes <= CACHE_BYTES);
+        assert_eq!(kept.entries.len(), kept.oldest_first.len());
+        assert!(kept.entries.len() < 400);
+    }
+
+    #[test]
+    fn untyped_bodies_take_the_type_of_the_endpoint_and_unknown_kinds_are_refused() {
+        let body = encode(&json!({"apiVersion": "", "kind": "", "gracePeriodSeconds": 3}));
+        assert_eq!(body.unwrap_err().code, 406);
+        let options = json!({"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 3});
+        let body = encode(&options).unwrap();
+        let read: Value = serde_json::from_slice(&to_json(&body, ("", "")).unwrap()).unwrap();
+        assert_eq!(read, options);
+        assert_eq!(to_json(b"{}", ("v1", "ConfigMap")).unwrap_err().code, 400);
+        let custom = json!({"apiVersion": "example.com/v1", "kind": "Widget"});
+        assert_eq!(encode(&custom).unwrap_err().code, 406);
+    }
+}

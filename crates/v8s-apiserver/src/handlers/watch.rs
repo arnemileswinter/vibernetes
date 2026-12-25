@@ -1,4 +1,4 @@
-//! Watch responses: one JSON document per event, sent as it happens.
+//! Watch responses: one JSON document or one protobuf frame per event, sent as it happens.
 
 use std::time::Duration;
 
@@ -9,10 +9,12 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use v8s_api::ident::GroupVersionResource;
+use v8s_api::proto::watch_frame;
 use v8s_api::status::Status;
 
 use super::body;
 use super::negotiate::{Output, Transform};
+use super::protobuf::{self, Encodings, WATCH_CONTENT_TYPE};
 use super::table::{self, IncludeObject};
 use crate::registry::{Registry, Watch, WatchEvent};
 use crate::serve::Body;
@@ -28,6 +30,7 @@ static DELETED: Bytes = Bytes::from_static(br#"{"type":"DELETED","object":"#);
 static END: Bytes = Bytes::from_static(b"}\n");
 
 pub(super) struct Rendering {
+    pub encodings: Encodings,
     pub registry: Registry,
     pub resource: GroupVersionResource,
     pub output: Output,
@@ -40,13 +43,29 @@ fn line(value: &Value) -> Bytes {
     bytes.into()
 }
 
-fn error(status: &Status) -> Bytes {
-    line(&json!({"type": "ERROR", "object": status}))
-}
-
 impl Rendering {
+    /// An event with an object that is made for this watcher alone.
+    fn event(&self, event_type: &'static str, object: &Value) -> Vec<Bytes> {
+        if !self.output.protobuf() {
+            return vec![line(&json!({"type": event_type, "object": object}))];
+        }
+        match protobuf::encode(object) {
+            Ok(body) => vec![watch_frame(event_type, &body)],
+            Err(status) if event_type == "ERROR" => {
+                tracing::warn!(reason = %status.message, "a watch error has no protobuf form");
+                Vec::new()
+            }
+            Err(status) => self.error(&status),
+        }
+    }
+
+    fn error(&self, status: &Status) -> Vec<Bytes> {
+        self.event("ERROR", &serde_json::to_value(status).unwrap_or_default())
+    }
+
     /// The frames of one event. An untransformed object is sent as the stored bytes
-    /// between two constant pieces, so nothing is encoded or copied per watcher.
+    /// between two constant pieces, or as the one protobuf frame all watchers share, so
+    /// nothing is encoded or copied per watcher.
     fn frames(&self, event: WatchEvent) -> Vec<Bytes> {
         let (kind, prefix, object) = match event {
             WatchEvent::Added(object) => ("ADDED", &ADDED, object),
@@ -55,15 +74,21 @@ impl Rendering {
             WatchEvent::Bookmark {
                 revision,
                 initial_events_end,
-            } => return vec![self.bookmark(revision, initial_events_end)],
-            WatchEvent::Error(status) => return vec![error(&status)],
+            } => return self.bookmark(revision, initial_events_end),
+            WatchEvent::Error(status) => return self.error(&status),
         };
         if self.output.transform == Transform::None {
-            return vec![prefix.clone(), object, END.clone()];
+            if !self.output.protobuf() {
+                return vec![prefix.clone(), object, END.clone()];
+            }
+            return match self.encodings.frame(kind, &object) {
+                Ok(frame) => vec![frame],
+                Err(status) => self.error(&status),
+            };
         }
         match self.transformed(&object) {
-            Ok(object) => vec![line(&json!({"type": kind, "object": object}))],
-            Err(status) => vec![error(&status)],
+            Ok(object) => self.event(kind, &object),
+            Err(status) => self.error(&status),
         }
     }
 
@@ -84,7 +109,7 @@ impl Rendering {
         )
     }
 
-    fn bookmark(&self, revision: u64, initial_events_end: bool) -> Bytes {
+    fn bookmark(&self, revision: u64, initial_events_end: bool) -> Vec<Bytes> {
         let (kind, api_version) = match self.registry.resource(&self.resource) {
             Ok(info) => (info.gvk.kind.to_string(), info.gvk.api_version()),
             Err(_) => (String::new(), String::new()),
@@ -93,10 +118,8 @@ impl Rendering {
         if initial_events_end {
             metadata["annotations"] = json!({INITIAL_EVENTS_END: "true"});
         }
-        line(&json!({
-            "type": "BOOKMARK",
-            "object": {"kind": kind, "apiVersion": api_version, "metadata": metadata},
-        }))
+        let object = json!({"kind": kind, "apiVersion": api_version, "metadata": metadata});
+        self.event("BOOKMARK", &object)
     }
 }
 
@@ -129,7 +152,11 @@ async fn pump(
 /// stream ends after `timeout`, when the watch ends, or when the client goes away.
 pub(super) fn respond(watch: Watch, rendering: Rendering, timeout: Duration) -> Response<Body> {
     let (sender, receiver) = mpsc::channel(FRAME_BUFFER);
-    let media_type = rendering.output.media_type;
+    let media_type = if rendering.output.protobuf() {
+        WATCH_CONTENT_TYPE
+    } else {
+        rendering.output.media_type
+    };
     tokio::spawn(pump(watch, rendering, sender, Instant::now() + timeout));
     let mut response = Response::new(body::stream(receiver));
     response

@@ -1,16 +1,18 @@
 //! Content negotiation: which representation the `Accept` header asks for.
 //!
-//! JSON is the one serialisation. Other serialisations plug in here: a media type added to
-//! [`SERIALIZATIONS`] is negotiated like JSON and reaches the encoder through
-//! [`Output::media_type`].
+//! JSON serialises everything; protobuf the built-in kinds, but not tables.
 
 use http::HeaderMap;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use v8s_api::status::Status;
 
 pub(super) const JSON: &str = "application/json";
+pub(super) const YAML: &str = "application/yaml";
+pub(super) use v8s_api::proto::CONTENT_TYPE as PROTOBUF;
 /// The media types responses can be serialised as.
-pub(super) const SERIALIZATIONS: [&str; 1] = [JSON];
+pub(super) const SERIALIZATIONS: [&str; 2] = [JSON, PROTOBUF];
+/// The media types of the request bodies that are objects.
+pub(super) const BODIES: [&str; 3] = [JSON, YAML, PROTOBUF];
 
 const META_GROUP: &str = "meta.k8s.io";
 
@@ -37,6 +39,10 @@ impl Output {
         meta_version: "v1",
         media_type: JSON,
     };
+
+    pub fn protobuf(self) -> bool {
+        self.media_type == PROTOBUF
+    }
 }
 
 struct Clause<'a> {
@@ -81,8 +87,17 @@ fn clauses(headers: &HeaderMap) -> Vec<Clause<'_>> {
 }
 
 /// Picks the first acceptable clause. `transforms` says whether the endpoint can answer as
-/// a table or as bare metadata.
-pub(super) fn output(headers: &HeaderMap, transforms: bool) -> Result<Output, Status> {
+/// a table or as bare metadata, `protobuf` whether its kind has a protobuf form.
+pub(super) fn output(
+    headers: &HeaderMap,
+    transforms: bool,
+    protobuf: bool,
+) -> Result<Output, Status> {
+    let offered = if protobuf {
+        &SERIALIZATIONS[..]
+    } else {
+        &SERIALIZATIONS[..1]
+    };
     let clauses = clauses(headers);
     if clauses.is_empty() {
         return Ok(Output::JSON);
@@ -90,7 +105,7 @@ pub(super) fn output(headers: &HeaderMap, transforms: bool) -> Result<Output, St
     for clause in clauses {
         let media_type = match clause.media_type {
             "*/*" | "application/*" => JSON,
-            other => match SERIALIZATIONS.iter().find(|s| **s == other) {
+            other => match offered.iter().find(|s| **s == other) {
                 Some(media_type) => media_type,
                 None => continue,
             },
@@ -106,6 +121,9 @@ pub(super) fn output(headers: &HeaderMap, transforms: bool) -> Result<Output, St
             },
             _ => continue,
         };
+        if transform == Transform::Table && media_type == PROTOBUF {
+            continue;
+        }
         let meta_version = match clause.version {
             Some("v1beta1") => "v1beta1",
             _ => "v1",
@@ -116,7 +134,7 @@ pub(super) fn output(headers: &HeaderMap, transforms: bool) -> Result<Output, St
             media_type,
         });
     }
-    Err(Status::not_acceptable(&SERIALIZATIONS))
+    Err(Status::not_acceptable(offered))
 }
 
 /// The media type of a request body; JSON when the client does not say.
@@ -139,12 +157,33 @@ mod tests {
     fn negotiate(accept: &'static str, transforms: bool) -> Result<Output, Status> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        output(&headers, transforms)
+        output(&headers, transforms, false)
+    }
+
+    #[test]
+    fn protobuf_is_chosen_where_the_kind_and_the_form_have_it() {
+        let mut headers = HeaderMap::new();
+        let client = "application/vnd.kubernetes.protobuf,application/json";
+        headers.insert(ACCEPT, HeaderValue::from_static(client));
+        assert!(output(&headers, true, true).unwrap().protobuf());
+        assert_eq!(output(&headers, true, false).unwrap(), Output::JSON);
+        let watch = "application/vnd.kubernetes.protobuf;stream=watch";
+        headers.insert(ACCEPT, HeaderValue::from_static(watch));
+        assert!(output(&headers, true, true).unwrap().protobuf());
+        let metadata =
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+        headers.insert(ACCEPT, HeaderValue::from_static(metadata));
+        let chosen = output(&headers, true, true).unwrap();
+        assert!(chosen.protobuf());
+        assert_eq!(chosen.transform, Transform::PartialObjectMetadata);
+        let table = "application/vnd.kubernetes.protobuf;as=Table;g=meta.k8s.io;v=v1";
+        headers.insert(ACCEPT, HeaderValue::from_static(table));
+        assert_eq!(output(&headers, true, true).unwrap_err().code, 406);
     }
 
     #[test]
     fn json_is_the_default_and_the_fallback() {
-        assert_eq!(output(&HeaderMap::new(), true).unwrap(), Output::JSON);
+        assert_eq!(output(&HeaderMap::new(), true, true).unwrap(), Output::JSON);
         assert_eq!(negotiate("*/*", true).unwrap(), Output::JSON);
         assert_eq!(
             negotiate("application/json, */*", true).unwrap(),

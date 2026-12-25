@@ -125,6 +125,7 @@ impl<'a> Query<'a> {
             dry_run: self.dry_run(kind, &self.dry_run_values())?,
             field_manager,
             field_validation,
+            client: None,
         })
     }
 

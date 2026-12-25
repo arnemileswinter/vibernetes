@@ -24,7 +24,7 @@ use v8s_apiserver::authn::{
     BearerToken, Chain, OpenIdMetadata, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
 use v8s_apiserver::discovery::Discovery;
-use v8s_apiserver::handlers::Api;
+use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{LeafSpec, Pki, Usage};
@@ -100,6 +100,7 @@ async fn server_with(config: Config) -> Server {
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
+        encodings: Encodings::default(),
         openid: OpenIdMetadata::new(
             &issuer,
             &format!("https://{address}/openid/v1/jwks"),
@@ -837,13 +838,13 @@ async fn tables_metadata_and_negotiation() {
     assert!(metadata["items"][0].get("data").is_none());
     assert_eq!(metadata["items"][0]["kind"], "PartialObjectMetadata");
 
-    let protobuf = [("accept", "application/vnd.kubernetes.protobuf")];
-    let refused = client.call(Method::GET, CONFIGMAPS, &protobuf, "").await;
+    let yaml = [("accept", "application/yaml")];
+    let refused = client.call(Method::GET, CONFIGMAPS, &yaml, "").await;
     assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
     assert_eq!(refused.json()["reason"], "NotAcceptable");
     let body = [("content-type", "application/vnd.kubernetes.protobuf")];
-    let unreadable = client.call(Method::POST, CONFIGMAPS, &body, "k8s\0").await;
-    assert_eq!(unreadable.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let unreadable = client.call(Method::POST, CONFIGMAPS, &body, "{}").await;
+    assert_eq!(unreadable.status, StatusCode::BAD_REQUEST);
     let either = [(
         "accept",
         "application/vnd.kubernetes.protobuf,application/json",
@@ -1012,4 +1013,155 @@ async fn service_account_tokens_are_issued_and_accepted() {
         .call(Method::GET, "/api", &[("authorization", &bearer)], "")
         .await;
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+}
+
+const PROTOBUF: &str = "application/vnd.kubernetes.protobuf";
+
+#[tokio::test]
+async fn protobuf_bodies_lists_and_watch_frames() {
+    use v8s_api::proto;
+    use v8s_api::schema::Tables;
+
+    let tables = Tables::builtin();
+    let server = server().await;
+    let mut client = server.admin().await;
+    let object = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "p", "labels": {"app": "x"}},
+        "data": {"k": "v"},
+    });
+    let schema = tables.kind("", "v1", "ConfigMap").unwrap();
+    let body = proto::encode(&object, schema).unwrap().bytes;
+    let both = [("content-type", PROTOBUF), ("accept", PROTOBUF)];
+    let created = client.call(Method::POST, CONFIGMAPS, &both, body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.headers[CONTENT_TYPE], PROTOBUF);
+    let created = proto::decode(&created.body, tables).unwrap();
+    assert_eq!(created["data"], json!({"k": "v"}));
+    assert_eq!(created["metadata"]["namespace"], "default");
+
+    let accept = [("accept", PROTOBUF)];
+    let path = format!("{CONFIGMAPS}/p");
+    let read = client.call(Method::GET, &path, &accept, "").await;
+    assert_eq!(proto::decode(&read.body, tables).unwrap(), created);
+    let as_json = client.get(&path).await.json();
+    assert_eq!(as_json, created);
+
+    let listed = client.call(Method::GET, CONFIGMAPS, &accept, "").await;
+    assert_eq!(listed.headers[CONTENT_TYPE], PROTOBUF);
+    let list = proto::decode(&listed.body, tables).unwrap();
+    assert_eq!(list["kind"], "ConfigMapList");
+    let names: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["metadata"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"p"), "{names:?}");
+    assert!(list["metadata"]["resourceVersion"].is_string());
+
+    let metadata =
+        "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+    let partial = client
+        .call(Method::GET, &path, &[("accept", metadata)], "")
+        .await;
+    let partial = proto::decode(&partial.body, tables).unwrap();
+    assert_eq!(partial["kind"], "PartialObjectMetadata");
+    assert_eq!(partial["metadata"]["labels"], json!({"app": "x"}));
+
+    let table = "application/vnd.kubernetes.protobuf;as=Table;g=meta.k8s.io;v=v1";
+    let refused = client
+        .call(Method::GET, &path, &[("accept", table)], "")
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+    let gnostic = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+    let refused = client
+        .call(Method::GET, "/openapi/v2", &[("accept", gnostic)], "")
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+
+    let mut watcher = server.admin().await;
+    let stream = [("accept", "application/vnd.kubernetes.protobuf;stream=watch")];
+    let watch = format!("{CONFIGMAPS}?watch=true&fieldSelector=metadata.name%3Dp");
+    let response = watcher.send(Method::GET, &watch, &stream, "").await;
+    assert_eq!(
+        response.headers()[CONTENT_TYPE],
+        "application/vnd.kubernetes.protobuf;stream=watch"
+    );
+    let options = json!({"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 0});
+    let options_schema = tables.kind("", "v1", "DeleteOptions").unwrap();
+    let options = proto::encode(&options, options_schema).unwrap().bytes;
+    let deleted = client.call(Method::DELETE, &path, &both, options).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.body);
+
+    let mut body = response.into_body();
+    let mut buffer = Vec::new();
+    let mut events = Vec::new();
+    let event_schema = tables.kind("", "v1", "WatchEvent").unwrap();
+    while events.len() < 2 {
+        let frame = timeout(Duration::from_secs(10), body.frame())
+            .await
+            .unwrap()
+            .unwrap();
+        buffer.extend_from_slice(&frame.unwrap().into_data().unwrap());
+        while let Some((event, rest)) = proto::read_frame(&buffer) {
+            events.push(proto::decode_message(event, event_schema).unwrap());
+            buffer = rest.to_vec();
+        }
+    }
+    assert_eq!(events[0]["type"], "ADDED");
+    assert_eq!(events[1]["type"], "DELETED");
+}
+
+#[tokio::test]
+async fn apply_and_field_ownership() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let agent = [("user-agent", "kubectl/v1.38.0 (linux/amd64)")];
+    let body = json!({"metadata": {"name": "a"}, "data": {"k": "v"}});
+    let created = client
+        .call(Method::POST, CONFIGMAPS, &agent, body.to_string())
+        .await
+        .json();
+    let managed = &created["metadata"]["managedFields"];
+    assert_eq!(managed[0]["manager"], "kubectl");
+    assert_eq!(managed[0]["operation"], "Update");
+    assert_eq!(managed[0]["fieldsV1"]["f:data"]["f:k"], json!({}));
+
+    let apply = [("content-type", "application/apply-patch+yaml")];
+    let manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\ndata:\n  k: mine\n";
+    let path = format!("{CONFIGMAPS}/a?fieldManager=applier");
+    let conflict = client.call(Method::PATCH, &path, &apply, manifest).await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{:?}", conflict.body);
+    assert_eq!(conflict.json()["details"]["causes"][0]["field"], ".data.k");
+    let forced = client
+        .call(
+            Method::PATCH,
+            &format!("{path}&force=true"),
+            &apply,
+            manifest,
+        )
+        .await;
+    assert_eq!(forced.status, StatusCode::OK, "{:?}", forced.body);
+    assert_eq!(forced.json()["data"]["k"], "mine");
+
+    let fresh = format!("{CONFIGMAPS}/fresh?fieldManager=applier");
+    let manifest = manifest.replace("name: a", "name: fresh");
+    let applied = client.call(Method::PATCH, &fresh, &apply, manifest).await;
+    assert_eq!(applied.status, StatusCode::CREATED, "{:?}", applied.body);
+    let managed = &applied.json()["metadata"]["managedFields"];
+    assert_eq!(managed[0]["operation"], "Apply");
+
+    let yaml = [("content-type", "application/yaml")];
+    let manifest = "metadata:\n  name: yam\ndata:\n  k: v\n";
+    let created = client.call(Method::POST, CONFIGMAPS, &yaml, manifest).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let unknown = [("content-type", "text/plain")];
+    let refused = client.call(Method::POST, CONFIGMAPS, &unknown, "x").await;
+    assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let refused = client
+        .call(Method::PATCH, &format!("{CONFIGMAPS}/a"), &unknown, "x")
+        .await;
+    assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }

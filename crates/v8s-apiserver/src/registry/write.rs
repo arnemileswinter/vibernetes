@@ -1,6 +1,10 @@
-//! Create, update and the seam for patch.
+//! Create, update and the seam for patch. Every write records field ownership in
+//! `managedFields`.
+
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use v8s_api::apply::{FieldManager, PathElement, Set, builtin_zero_object};
 use v8s_api::ident::{GroupResource, ResourceRef, ResourceScope};
 use v8s_api::meta::StoreEncoding;
 use v8s_api::status::{Status, StatusCause};
@@ -31,6 +35,18 @@ pub struct WriteOptions {
     pub dry_run: bool,
     pub field_manager: Option<String>,
     pub field_validation: FieldValidation,
+    /// The client's name, from its user agent: the field manager when none is given.
+    pub client: Option<String>,
+}
+
+impl WriteOptions {
+    fn manager(&self) -> &str {
+        let given = self
+            .field_manager
+            .as_deref()
+            .filter(|manager| !manager.is_empty());
+        given.or(self.client.as_deref()).unwrap_or("unknown")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +59,67 @@ pub struct Written {
     pub warnings: Vec<String>,
 }
 
-/// A function from the current object to its replacement.
-pub type Transform<'a> = &'a (dyn Fn(&Value) -> Result<Value, Status> + Send + Sync);
+/// What a patch makes of an object.
+pub(super) struct Transformed {
+    pub object: Value,
+    /// The `managedFields` of `object` already record this write, as after an apply.
+    pub managed: bool,
+}
+
+/// A function from the current object, if there is one, to its replacement.
+pub(super) type Transform<'a> =
+    &'a (dyn Fn(Option<&Value>) -> Result<Transformed, Status> + Send + Sync);
+
+/// The field ownership of one write: which fields the endpoint cannot change, and the
+/// manager that tracks the rest.
+pub(super) struct Ownership {
+    api_version: String,
+    reset: BTreeMap<String, Set>,
+}
+
+impl Ownership {
+    pub(super) fn new(info: &ResourceInfo, subresource: Option<&str>) -> Self {
+        let api_version = info.gvk.api_version();
+        let field = |name: &str| [PathElement::Field(name.to_owned())];
+        let mut reset = BTreeMap::new();
+        if info.has_status() {
+            let fields = match subresource {
+                Some("status") => Set::from_paths([&field("spec")[..]]),
+                _ => Set::from_paths([&field("status")[..]]),
+            };
+            reset.insert(api_version.clone(), fields);
+        }
+        Self { api_version, reset }
+    }
+
+    pub(super) fn manager<'a>(
+        &'a self,
+        info: &'a ResourceInfo,
+        subresource: Option<&'a str>,
+    ) -> FieldManager<'a> {
+        let manager = FieldManager::new(info.schema, &self.api_version, &info.gvk.kind)
+            .with_subresource(subresource.unwrap_or_default())
+            .with_reset_fields(&self.reset);
+        match info.schema {
+            Some(schema) => manager.with_zero_object(builtin_zero_object(schema)),
+            None => manager,
+        }
+    }
+}
+
+/// `object` without what differs between two writes of the same content: its revision
+/// and the times in `managedFields`.
+fn timeless(object: &Value) -> Value {
+    let mut object = object.clone();
+    set_meta(&mut object, "resourceVersion", None);
+    let managed = object.pointer_mut("/metadata/managedFields");
+    for entry in managed.and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Value::Object(entry) = entry {
+            entry.remove("time");
+        }
+    }
+    object
+}
 
 enum Source<'a> {
     Replace(Value),
@@ -171,8 +246,15 @@ impl Registry {
             ));
         }
         let decoded = decode(info, body, options.field_validation)?;
-        self.create_decoded(info, user, scope.namespace.as_deref(), decoded, options)
-            .await
+        self.create_decoded(
+            info,
+            user,
+            scope.namespace.as_deref(),
+            decoded,
+            false,
+            options,
+        )
+        .await
     }
 
     async fn create_decoded(
@@ -181,6 +263,7 @@ impl Registry {
         user: &UserInfo,
         namespace: Option<&str>,
         decoded: Decoded,
+        managed: bool,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let Decoded {
@@ -248,6 +331,13 @@ impl Registry {
         }
         strategy.admit(&ctx, &object, None)?;
         strategy.canonicalize(&mut object);
+        if !managed {
+            let ownership = Ownership::new(info, None);
+            let fields = ownership.manager(info, None);
+            object = fields
+                .update(None, object, options.manager(), ctx.now)
+                .object;
+        }
         if !meta_str(&object, "resourceVersion").is_empty() {
             return Err(Status::bad_request(
                 "resourceVersion should not be set on objects to be created",
@@ -405,7 +495,7 @@ impl Registry {
     ///
     /// # Errors
     /// The `Status` an HTTP client would receive.
-    pub async fn transform(
+    pub(super) async fn transform(
         &self,
         user: &UserInfo,
         target: &ResourceRef,
@@ -454,13 +544,32 @@ impl Registry {
                             object,
                             warnings: Vec::new(),
                         };
-                        Box::pin(self.create_decoded(info, user, namespace, decoded, options)).await
+                        Box::pin(
+                            self.create_decoded(info, user, namespace, decoded, false, options),
+                        )
+                        .await
+                    }
+                    // A patch that makes an object out of nothing is an apply.
+                    Source::Transform(transform) if subresource.is_none() => {
+                        let created = transform(None)?;
+                        if meta_str(&created.object, "name") != name {
+                            return Err(name_mismatch(&created.object, name));
+                        }
+                        let body =
+                            serde_json::to_vec(&created.object).map_err(Status::internal_error)?;
+                        let decoded = decode(info, &body, options.field_validation)?;
+                        let managed = created.managed;
+                        Box::pin(
+                            self.create_decoded(info, user, namespace, decoded, managed, options),
+                        )
+                        .await
                     }
                     _ => Err(Status::not_found(&resource, name)),
                 };
             };
             let old = parse_stored(&current.bytes)?;
             let mut warnings = Vec::new();
+            let mut managed = false;
             let (mut object, conditional) = match &source {
                 Source::Replace(object) => {
                     let version = meta_str(object, "resourceVersion");
@@ -470,11 +579,13 @@ impl Registry {
                     let view = subresource
                         .and_then(|s| strategy.subresource_view(s, &old))
                         .ok_or_else(not_served)?;
-                    (transform(&view)?, false)
+                    (transform(Some(&view))?.object, false)
                 }
                 Source::Transform(transform) => {
-                    let patched = transform(&old)?;
-                    let body = serde_json::to_vec(&patched).map_err(Status::internal_error)?;
+                    let patched = transform(Some(&old))?;
+                    managed = patched.managed;
+                    let body =
+                        serde_json::to_vec(&patched.object).map_err(Status::internal_error)?;
                     let decoded = decode(info, &body, options.field_validation)?;
                     warnings = decoded.warnings;
                     (decoded.object, false)
@@ -561,20 +672,36 @@ impl Registry {
 
             // Removing the last finalizer of an object that is waiting to go completes
             // its deletion.
-            let finished = is_deleting(&old)
-                && finalizers(&object).is_empty()
-                && metadata(&old)
-                    .get("deletionGracePeriodSeconds")
-                    .and_then(Value::as_i64)
-                    == Some(0);
+            // An object deleted without a grace period of its own was held back by its
+            // strategy, and goes once the strategy holds it no longer.
+            let grace = metadata(&old).get("deletionGracePeriodSeconds");
+            let released = || match grace.map(Value::as_i64) {
+                Some(seconds) => seconds == Some(0),
+                None => matches!(strategy.begin_delete(&mut object.clone()), Ok(false)),
+            };
+            let finished = is_deleting(&old) && finalizers(&object).is_empty() && released();
             let effects =
                 strategy.side_effects(&ctx, (!finished).then_some(&object), Some(&old))?;
             if let Some(replaced) = effects.object {
                 object = replaced;
             }
+            if !managed {
+                let ownership = Ownership::new(info, subresource);
+                let fields = ownership.manager(info, subresource);
+                object = fields
+                    .update(Some(&old), object, options.manager(), ctx.now)
+                    .object;
+            }
+            // A write that changes nothing is not one: the revision stays.
+            if timeless(&object) == timeless(&old) {
+                return Ok(Written {
+                    object: current.bytes,
+                    created: false,
+                    warnings,
+                });
+            }
             let encoding = encode(&object)?;
-            let unchanged = encoding.with_revision(current.mod_revision) == current.bytes;
-            if unchanged || options.dry_run {
+            if options.dry_run {
                 return Ok(Written {
                     object: encoding.with_revision(current.mod_revision),
                     created: false,

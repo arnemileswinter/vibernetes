@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::patch::{APPLY_PATCH_YAML, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::{Reason, Status};
 use v8s_store::{Config, Memory, Store};
 
@@ -567,13 +568,7 @@ async fn namespaces_terminate_through_finalize() {
         .update(&f.user, &finalize, body.as_bytes(), &options)
         .await
         .unwrap();
-    assert!(f.registry.get(&at).is_ok());
-    let gone = f
-        .registry
-        .delete(&f.user, &at, &DeleteOptions::default())
-        .await
-        .unwrap();
-    assert!(!gone.pending);
+    // Nothing holds the namespace any longer, so the update that says so removes it.
     assert_eq!(f.registry.get(&at).unwrap_err().code, 404);
 
     let immortal = f
@@ -1002,22 +997,98 @@ async fn delete_collection_removes_the_selection() {
 }
 
 #[tokio::test]
-async fn transform_retries_on_the_current_state() {
+async fn patches_and_applies_record_who_manages_what() {
     let f = fixture().await;
     f.configmap("a", json!({})).await;
     let at = target(&CONFIGMAPS, "a");
-    let add = |old: &Value| {
-        let mut new = old.clone();
-        new["data"]["added"] = "yes".into();
-        Ok(new)
+    let options = WriteOptions {
+        field_manager: Some("patcher".to_owned()),
+        ..WriteOptions::default()
     };
+    let merge = br#"{"data":{"added":"yes"}}"#;
     let written = f
         .registry
-        .transform(&f.user, &at, &add, &WriteOptions::default())
+        .patch(&f.user, &at, MERGE_PATCH, merge, None, &options)
         .await
         .unwrap();
     let object = parse(&written.object);
+    assert!(!written.created);
     assert_eq!(object["data"], json!({"k": "v", "added": "yes"}));
+    let managers = object["metadata"]["managedFields"].as_array().unwrap();
+    let patcher = managers.iter().find(|m| m["manager"] == "patcher").unwrap();
+    assert_eq!(patcher["operation"], "Update");
+    assert_eq!(patcher["fieldsV1"]["f:data"]["f:added"], json!({}));
+
+    let strategic = br#"{"data":{"k":null}}"#;
+    let written = f
+        .registry
+        .patch(
+            &f.user,
+            &at,
+            STRATEGIC_MERGE_PATCH,
+            strategic,
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse(&written.object)["data"], json!({"added": "yes"}));
+
+    let applier = WriteOptions {
+        field_manager: Some("applier".to_owned()),
+        ..WriteOptions::default()
+    };
+    let body = b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\ndata:\n  added: mine\n";
+    let conflict = f
+        .registry
+        .patch(&f.user, &at, APPLY_PATCH_YAML, body, None, &applier)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, 409);
+    let forced = f
+        .registry
+        .patch(&f.user, &at, APPLY_PATCH_YAML, body, Some(true), &applier)
+        .await
+        .unwrap();
+    let object = parse(&forced.object);
+    assert_eq!(object["data"]["added"], "mine");
+    let managers = object["metadata"]["managedFields"].as_array().unwrap();
+    assert!(
+        managers
+            .iter()
+            .any(|m| m["manager"] == "applier" && m["operation"] == "Apply")
+    );
+
+    let fresh = target(&CONFIGMAPS, "applied");
+    let body =
+        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"applied"},"data":{"x":"1"}}"#;
+    let created = f
+        .registry
+        .patch(&f.user, &fresh, APPLY_PATCH_YAML, body, None, &applier)
+        .await
+        .unwrap();
+    assert!(created.created);
+    assert!(parse(&created.object)["metadata"]["uid"].is_string());
+    let missing = target(&CONFIGMAPS, "missing");
+    let absent = f
+        .registry
+        .patch(&f.user, &missing, MERGE_PATCH, merge, None, &options)
+        .await
+        .unwrap_err();
+    assert_eq!(absent.code, 404);
+    let unnamed = f
+        .registry
+        .patch(
+            &f.user,
+            &at,
+            APPLY_PATCH_YAML,
+            body,
+            None,
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unnamed.code, 422);
 }
 
 #[tokio::test]
@@ -1070,4 +1141,50 @@ async fn events_and_leases_are_volatile_and_secrets_sealed() {
         .await
         .unwrap();
     assert!(event["metadata"]["resourceVersion"].is_string());
+}
+
+#[tokio::test]
+async fn bootstrap_completes_the_default_policy_but_respects_opt_outs() {
+    let f = fixture().await;
+    let roles =
+        GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles");
+    let at = |name: &str| ResourceScope::all(roles.clone()).object(name);
+    let options = WriteOptions::default();
+    let strip = |name: &'static str, opt_out: bool| {
+        let f = &f;
+        let options = &options;
+        async move {
+            let mut role = parse(&f.registry.get(&at(name)).unwrap());
+            let rules = role["rules"].as_array().unwrap().len();
+            assert!(rules > 1, "{name}");
+            role["rules"].as_array_mut().unwrap().truncate(1);
+            role["rules"].as_array_mut().unwrap().push(json!({
+                "apiGroups": ["example.com"], "resources": ["widgets"], "verbs": ["get"],
+            }));
+            if opt_out {
+                role["metadata"]["annotations"]["rbac.authorization.kubernetes.io/autoupdate"] =
+                    "false".into();
+            }
+            let body = serde_json::to_vec(&role).unwrap();
+            f.registry
+                .update(&f.user, &at(name), &body, options)
+                .await
+                .unwrap();
+            rules
+        }
+    };
+    let completed = strip("system:node", false).await;
+    strip("system:kube-scheduler", true).await;
+    f.registry.bootstrap().await.unwrap();
+    let rules = |name: &str| {
+        parse(&f.registry.get(&at(name)).unwrap())["rules"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(rules("system:node"), completed + 1);
+    assert_eq!(rules("system:kube-scheduler"), 2);
+    let revision = f.registry.revision();
+    f.registry.bootstrap().await.unwrap();
+    assert_eq!(f.registry.revision(), revision);
 }

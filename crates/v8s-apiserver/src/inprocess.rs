@@ -8,10 +8,11 @@ use bytes::Bytes;
 use futures_core::Stream;
 use tokio::sync::mpsc;
 use v8s_api::client::{
-    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result, WatchEvent,
-    WatchOptions, WatchStream, WriteOptions,
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
+    WatchEvent, WatchOptions, WatchStream, WriteOptions,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::patch::{APPLY_PATCH_YAML, JSON_PATCH, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::Status;
 
 use crate::registry::{self, FieldValidation, Registry, UserInfo, system_user};
@@ -39,11 +40,16 @@ fn object(bytes: Bytes) -> Result<Object> {
     Object::from_bytes(bytes).map_err(Status::internal_error)
 }
 
-fn write_options(options: &WriteOptions) -> registry::WriteOptions {
-    registry::WriteOptions {
-        dry_run: options.dry_run,
-        field_manager: options.field_manager.clone(),
-        field_validation: FieldValidation::Ignore,
+impl InProcess {
+    /// Fields the component writes are recorded under its name without `system:`.
+    fn write_options(&self, options: &WriteOptions) -> registry::WriteOptions {
+        let name = &self.user.name;
+        registry::WriteOptions {
+            dry_run: options.dry_run,
+            field_manager: options.field_manager.clone(),
+            field_validation: FieldValidation::Ignore,
+            client: Some(name.strip_prefix("system:").unwrap_or(name).to_owned()),
+        }
     }
 }
 
@@ -144,7 +150,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            let options = write_options(options);
+            let options = self.write_options(options);
             let written = self
                 .registry
                 .create(&self.user, scope, &body, &options)
@@ -160,7 +166,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
-            let options = write_options(options);
+            let options = self.write_options(options);
             self.registry
                 .create_subresource(&self.user, target, &body, &options)
                 .await
@@ -174,7 +180,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            let options = write_options(options);
+            let options = self.write_options(options);
             let written = self
                 .registry
                 .update(&self.user, target, &body, &options)
@@ -190,10 +196,23 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            let options = write_options(options);
+            let options = self.write_options(options);
+            let (content_type, force) = match patch.patch_type {
+                PatchType::Json => (JSON_PATCH, None),
+                PatchType::Merge => (MERGE_PATCH, None),
+                PatchType::StrategicMerge => (STRATEGIC_MERGE_PATCH, None),
+                PatchType::Apply => (APPLY_PATCH_YAML, Some(patch.force)),
+            };
             let written = self
                 .registry
-                .patch(&self.user, target, &patch, &options)
+                .patch(
+                    &self.user,
+                    target,
+                    content_type,
+                    &patch.body,
+                    force,
+                    &options,
+                )
                 .await?;
             object(written.object)
         })

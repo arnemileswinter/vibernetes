@@ -1,72 +1,56 @@
-//! Patch requests: the patch formats of `v8s-api` applied through
-//! [`Registry::transform`]. Apply plugs in the same way.
+//! Patch requests: the patch formats and server-side apply of `v8s-api`, through the
+//! write path of updates.
 
-use v8s_api::client::{Patch, PatchType};
 use v8s_api::ident::ResourceRef;
-use v8s_api::patch::json::JsonPatchError;
-use v8s_api::patch::{json, merge, strategic};
-use v8s_api::status::{Reason, Status};
-use v8s_api::value::Value;
+use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher};
+use v8s_api::status::Status;
 
-use super::{Registry, UserInfo, WriteOptions, Written};
+use super::write::{Ownership, Transformed};
+use super::{Registry, UserInfo, WriteOptions, Written, now};
 
-const SUPPORTED: [&str; 3] = [
-    "application/json-patch+json",
-    "application/merge-patch+json",
-    "application/strategic-merge-patch+json",
-];
 /// Bytes the `copy` operations of one JSON patch may duplicate.
 const MAX_COPY_BYTES: usize = 8 * 1024 * 1024;
 
-fn unprocessable(message: String) -> Status {
-    Status {
-        code: 422,
-        reason: Reason::Invalid,
-        message,
-        details: None,
-    }
-}
-
 impl Registry {
-    /// Patches the object, or the part of it the subresource in `target` owns.
+    /// Patches the object, or the part of it the subresource in `target` owns, with a body
+    /// of `content_type`. An apply patch creates the object if there is none.
     ///
     /// # Errors
-    /// The `Status` an HTTP client would receive; 415 for a patch type that is not
-    /// supported.
+    /// The `Status` an HTTP client would receive; 415 for a patch type the kind does not
+    /// accept.
     pub async fn patch(
         &self,
         user: &UserInfo,
         target: &ResourceRef,
-        patch: &Patch,
+        content_type: &str,
+        body: &[u8],
+        force: Option<bool>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let body = &patch.body;
-        let patch_type = patch.patch_type;
-        let schema = self.resource(&target.gvr)?.schema;
-        // Custom resources have no patch strategy: upstream refuses the type for them.
-        let strategic = patch_type == PatchType::StrategicMerge && schema.is_some();
-        if !matches!(patch_type, PatchType::Merge | PatchType::Json) && !strategic {
-            return Err(Status::unsupported_media_type(&SUPPORTED));
-        }
-        let apply = |current: &Value| match (patch_type, schema) {
-            (PatchType::Merge, _) => {
-                merge::apply(current, body).map_err(|e| Status::bad_request(e.to_string()))
-            }
-            (PatchType::StrategicMerge, Some(schema)) => {
-                let patch: Value = serde_json::from_slice(body)
-                    .map_err(|e| Status::bad_request(format!("error decoding patch: {e}")))?;
-                let (Value::Object(patch), Some(current)) = (patch, current.as_object()) else {
-                    return Err(Status::bad_request("error decoding patch: not an object"));
-                };
-                strategic::apply(current, patch, schema)
-                    .map(Value::Object)
-                    .map_err(|e| Status::bad_request(e.to_string()))
-            }
-            _ => json::apply(current, body, MAX_COPY_BYTES).map_err(|e| match e {
-                JsonPatchError::Apply(message) => unprocessable(message),
-                other => Status::bad_request(other.to_string()),
-            }),
+        let info = self.resource(&target.gvr)?;
+        let patch = patcher(content_type, info.schema.is_some())?;
+        let subresource = target.subresource.as_deref();
+        let ownership = Ownership::new(info, subresource);
+        let resource = info.group_resource();
+        let (field_manager, now) = (options.field_manager.as_deref(), now());
+        let apply = |current: Option<&_>| {
+            let patch_options = PatchOptions {
+                resource: &resource,
+                name: &target.name,
+                fields: &ownership.manager(info, subresource),
+                field_manager: field_manager.unwrap_or_default(),
+                force,
+                now,
+                max_copy_bytes: MAX_COPY_BYTES,
+            };
+            let outcome = patch(current, body, info.schema, &patch_options)?;
+            Ok(Transformed {
+                object: outcome.object,
+                managed: content_type == APPLY_PATCH_YAML,
+            })
         };
-        self.transform(user, target, &apply, options).await
+        let mut written = self.transform(user, target, &apply, options).await?;
+        written.created &= content_type == APPLY_PATCH_YAML;
+        Ok(written)
     }
 }

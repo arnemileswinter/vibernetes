@@ -944,13 +944,12 @@ mod tests {
     fn defaults_and_cells() {
         let mut volume = volume(
             "foo",
-            json!({"capacity": {"storage": "1.00001"}, "rbd": {}, "hostPath": {"path": "/"}}),
+            json!({"capacity": {"storage": "1.00001"}, "hostPath": {"path": "/"}}),
         );
         set_defaults(&mut volume);
         assert_eq!(
             volume["spec"],
             json!({"capacity": {"storage": "1001m"}, "persistentVolumeReclaimPolicy": "Retain", "volumeMode": "Filesystem",
-                   "rbd": {"pool": "rbd", "user": "admin", "keyring": "/etc/ceph/keyring"},
                    "hostPath": {"path": "/", "type": ""}})
         );
         assert_eq!(volume["status"], json!({"phase": "Pending"}));

@@ -70,6 +70,7 @@ fn pod_uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
                 if secret {
                     projected
                         || named(volume, "/secret/secretName")
+                        || named(volume, "/azureFile/secretName")
                         || references_secret(volume, name)
                 } else {
                     projected || named(volume, "/configMap/name")
@@ -93,6 +94,47 @@ fn references_secret(value: &Value, name: &str) -> bool {
         Value::Array(items) => items.iter().any(|item| references_secret(item, name)),
         _ => false,
     }
+}
+
+fn or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.is_empty() { fallback } else { text }
+}
+
+/// The Secrets a node needs to mount the volume, as `(namespace, name)`: the references
+/// of its source that a kubelet uses. Those of a CSI driver's controller side are not
+/// among them. A reference without a namespace of its own means the claim's.
+fn volume_secrets(volume: &Value) -> Vec<(&str, &str)> {
+    let claim_namespace = text(volume, "/spec/claimRef/namespace");
+    let or_claims = |namespace| or(namespace, claim_namespace);
+    let Some(spec) = volume.get("spec") else {
+        return Vec::new();
+    };
+    let mut secrets = vec![(
+        or_claims(text(spec, "/azureFile/secretNamespace")),
+        text(spec, "/azureFile/secretName"),
+    )];
+    for source in ["cephfs", "flexVolume", "rbd", "scaleIO", "iscsi"] {
+        let reference = format!("/{source}/secretRef");
+        if let Some(reference) = spec.pointer(&reference) {
+            secrets.push((
+                or_claims(text(reference, "/namespace")),
+                text(reference, "/name"),
+            ));
+        }
+    }
+    for reference in [
+        "/cinder/secretRef",
+        "/storageos/secretRef",
+        "/csi/nodePublishSecretRef",
+        "/csi/nodeStageSecretRef",
+        "/csi/nodeExpandSecretRef",
+    ] {
+        if let Some(reference) = spec.pointer(reference) {
+            secrets.push((text(reference, "/namespace"), text(reference, "/name")));
+        }
+    }
+    secrets.retain(|(_, name)| !name.is_empty());
+    secrets
 }
 
 impl Registry {
@@ -161,10 +203,7 @@ impl NodeGraph for Registry {
                         .objects("", "persistentvolumes", "")
                         .iter()
                         .any(|volume| {
-                            // A reference without a namespace means the claim's namespace.
-                            let claim_namespace = text(volume, "/spec/claimRef/namespace");
-                            references_secret(volume, name)
-                                && claim_namespace == namespace
+                            volume_secrets(volume).contains(&(namespace, name))
                                 && self.volume_on_node(node, volume)
                         })
             }
@@ -227,5 +266,46 @@ mod tests {
         assert!(!pod_uses(&pod, NodeObject::Secret, "env-config"));
         assert!(!pod_uses(&pod, NodeObject::ConfigMap, "vol-secret"));
         assert!(!pod_uses(&pod, NodeObject::PersistentVolumeClaim, "p-a"));
+    }
+
+    #[test]
+    fn a_volume_gives_a_node_its_node_side_secrets_only() {
+        let reference = |name: &str| json!({"name": name, "namespace": "storage"});
+        let csi = json!({
+            "spec": {
+                "claimRef": {"namespace": "apps", "name": "claim"},
+                "csi": {
+                    "controllerPublishSecretRef": reference("controller-publish"),
+                    "controllerExpandSecretRef": reference("controller-expand"),
+                    "nodePublishSecretRef": reference("node-publish"),
+                    "nodeStageSecretRef": reference("node-stage"),
+                    "nodeExpandSecretRef": reference("node-expand"),
+                },
+            },
+        });
+        assert_eq!(
+            volume_secrets(&csi),
+            [
+                ("storage", "node-publish"),
+                ("storage", "node-stage"),
+                ("storage", "node-expand"),
+            ]
+        );
+
+        // Where a reference may leave its namespace out, it means the claim's.
+        let source = |source: Value| {
+            let mut spec = source;
+            spec["claimRef"] = json!({"namespace": "apps", "name": "claim"});
+            json!({"spec": spec})
+        };
+        let rbd = source(json!({"rbd": {"secretRef": {"name": "ceph"}}}));
+        assert_eq!(volume_secrets(&rbd), [("apps", "ceph")]);
+        let elsewhere =
+            source(json!({"cephfs": {"secretRef": {"name": "ceph", "namespace": "storage"}}}));
+        assert_eq!(volume_secrets(&elsewhere), [("storage", "ceph")]);
+        let azure = source(json!({"azureFile": {"secretName": "account", "shareName": "s"}}));
+        assert_eq!(volume_secrets(&azure), [("apps", "account")]);
+        let local = source(json!({"hostPath": {"path": "/data"}}));
+        assert!(volume_secrets(&local).is_empty());
     }
 }

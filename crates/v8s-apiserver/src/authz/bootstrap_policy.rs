@@ -444,6 +444,40 @@ mod tests {
         );
     }
 
+    /// What a node may do it may do as `system:node:<name>`, through the node
+    /// authorizer. A credential that is merely in the nodes' group is no node.
+    #[test]
+    fn the_nodes_group_alone_grants_no_reads() {
+        let policy = Policy::load().unwrap();
+        let node = NodeAuthorizer::new(NoRelations, policy.node_rules().unwrap());
+        let rbac = Rbac::new(policy);
+        let member = user("someone", &["system:nodes", "system:authenticated"]);
+        let reads = [
+            ("", "pods", ""),
+            ("", "nodes", ""),
+            ("", "namespaces", ""),
+            ("", "services", ""),
+            ("", "secrets", "kube-system"),
+            ("discovery.k8s.io", "endpointslices", ""),
+            ("networking.k8s.io", "networkpolicies", ""),
+            ("networking.k8s.io", "servicecidrs", ""),
+        ];
+        for (group, kind, namespace) in reads {
+            for (verb, name) in [("list", ""), ("watch", ""), ("get", "vibernetes-mesh")] {
+                let attributes = Attributes {
+                    namespace,
+                    name,
+                    ..resource(&member, verb, group, kind)
+                };
+                assert!(
+                    !node.authorize(&attributes).is_allowed()
+                        && !rbac.authorize(&attributes).is_allowed(),
+                    "{verb} {kind}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn administrator_certificate_group_is_cluster_admin() {
         assert!(ADMIN_CLUSTER_ROLE_BINDING.contains(&format!(

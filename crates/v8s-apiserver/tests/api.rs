@@ -655,13 +655,19 @@ async fn a_node_sees_its_own_pods_whole_and_the_others_as_network_peers() {
         "hunter2"
     );
 
+    // Whatever lets a node list beyond its own pods, it is shown the network view of them.
+    let granted = [
+        ("impersonate-user", "system:node:n1"),
+        ("impersonate-group", "system:nodes"),
+        ("impersonate-group", "system:masters"),
+    ];
     for path in [
         "/api/v1/pods",
         "/api/v1/namespaces/default/pods",
         "/api/v1/pods?fieldSelector=spec.nodeName%3Dn2",
         "/api/v1/pods?fieldSelector=spec.nodeName!%3Dn2",
     ] {
-        let all = node.get(path).await;
+        let all = admin.call(Method::GET, path, &granted, "").await;
         assert_eq!(all.status, StatusCode::OK, "{path}: {:?}", all.body);
         let all = all.json();
         let items = all["items"].as_array().unwrap();

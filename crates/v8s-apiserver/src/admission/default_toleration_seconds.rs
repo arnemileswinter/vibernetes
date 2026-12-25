@@ -6,11 +6,23 @@ use super::{Operation, Outcome, Plugin, Request};
 
 const NOT_READY: &str = "node.kubernetes.io/not-ready";
 const UNREACHABLE: &str = "node.kubernetes.io/unreachable";
-const SECONDS: i64 = 300;
 
 /// Gives every pod a bounded toleration for a node that is not ready or unreachable,
 /// unless the pod says how it tolerates that itself.
-pub struct DefaultTolerationSeconds;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultTolerationSeconds {
+    pub not_ready: i64,
+    pub unreachable: i64,
+}
+
+impl Default for DefaultTolerationSeconds {
+    fn default() -> Self {
+        Self {
+            not_ready: 300,
+            unreachable: 300,
+        }
+    }
+}
 
 /// Whether a toleration covers the `NoExecute` taint with `key`.
 fn tolerates(toleration: &Value, key: &str) -> bool {
@@ -46,13 +58,13 @@ impl Plugin for DefaultTolerationSeconds {
         let Some(tolerations) = tolerations.as_array_mut() else {
             return Ok(());
         };
-        for key in [NOT_READY, UNREACHABLE] {
+        for (key, seconds) in [(NOT_READY, self.not_ready), (UNREACHABLE, self.unreachable)] {
             if !tolerations.iter().any(|t| tolerates(t, key)) {
                 tolerations.push(json!({
                     "key": key,
                     "operator": "Exists",
                     "effect": "NoExecute",
-                    "tolerationSeconds": SECONDS,
+                    "tolerationSeconds": seconds,
                 }));
             }
         }

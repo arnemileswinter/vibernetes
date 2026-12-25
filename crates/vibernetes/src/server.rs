@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tracing::{info, warn};
+use v8s_apiserver::admission::DefaultTolerationSeconds;
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
@@ -147,6 +148,11 @@ usage: vibernetes server [flags]
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
+  --default-not-ready-toleration-seconds=<n>
+                                    how long a pod that does not say so itself stays
+                                    bound to a node that is not ready (default 300)
+  --default-unreachable-toleration-seconds=<n>
+                                    the same for a node that is unreachable (default 300)
   --allow-pods-to-kubelet           let pods of this node reach port 10250 of every node;
                                     the kubelet's own checks are then the only protection
   --ephemeral-store                 keep all state in memory; it is lost on exit
@@ -207,6 +213,7 @@ struct Options {
     disable_coredns: bool,
     anonymous_health_checks: bool,
     allow_service_external_ips: bool,
+    default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
     ephemeral_store: bool,
     max_requests_inflight: usize,
@@ -260,6 +267,7 @@ impl Options {
             disable_coredns: false,
             anonymous_health_checks: false,
             allow_service_external_ips: false,
+            default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
             ephemeral_store: false,
             max_requests_inflight: 400,
@@ -331,6 +339,12 @@ impl Options {
                 "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
+                }
+                "default-not-ready-toleration-seconds" => {
+                    options.default_tolerations.not_ready = flag.parse()?;
+                }
+                "default-unreachable-toleration-seconds" => {
+                    options.default_tolerations.unreachable = flag.parse()?;
                 }
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
                 "max-requests-inflight" => options.max_requests_inflight = flag.parse()?,
@@ -805,6 +819,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     registry.set_admission(Arc::new(admission::chain(
         &registry,
         options.allow_service_external_ips,
+        options.default_tolerations,
     )));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
@@ -1172,6 +1187,18 @@ mod tests {
         assert_eq!(harness.advertised(), IpAddr::from([192, 168, 1, 1]));
         assert_eq!(harness.tls_sans, ["127.0.0.1"]);
         assert_eq!(harness.token_file, Some(PathBuf::from("/t")));
+    }
+
+    #[test]
+    fn default_tolerations_are_set_one_by_one() {
+        let defaults = parse(&[]).unwrap().default_tolerations;
+        assert_eq!((defaults.not_ready, defaults.unreachable), (300, 300));
+        let own = parse(&["--default-not-ready-toleration-seconds=30"]).unwrap();
+        assert_eq!(own.default_tolerations.not_ready, 30);
+        assert_eq!(own.default_tolerations.unreachable, 300);
+        let own = parse(&["--default-unreachable-toleration-seconds=0"]).unwrap();
+        assert_eq!(own.default_tolerations.unreachable, 0);
+        assert!(parse(&["--default-not-ready-toleration-seconds=5m"]).is_err());
     }
 
     #[test]

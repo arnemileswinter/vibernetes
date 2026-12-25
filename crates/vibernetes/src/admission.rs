@@ -10,21 +10,26 @@ use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceScope};
 use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
-    BoxFuture, Chain, Charge, Connection, Dependencies, Dialer, Operation,
-    PodSecurityConfiguration, QuotaEvaluator, ResourceList, Target,
+    BoxFuture, Chain, Charge, Connection, DefaultTolerationSeconds, Dependencies, Dialer,
+    Operation, PodSecurityConfiguration, QuotaEvaluator, ResourceList, Target,
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::{ListOptions, Registry};
 use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, LookupError, Quota};
 
 /// The chain of built-in plugins for `registry`.
-pub fn chain(registry: &Registry, allow_service_external_ips: bool) -> Chain {
+pub fn chain(
+    registry: &Registry,
+    allow_service_external_ips: bool,
+    default_tolerations: DefaultTolerationSeconds,
+) -> Chain {
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
         pod_security: PodSecurityConfiguration::default(),
         allow_service_external_ips,
+        default_tolerations,
     })
 }
 

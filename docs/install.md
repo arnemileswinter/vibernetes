@@ -206,6 +206,8 @@ kubeconfig for another address or another user.
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
+| `--default-not-ready-toleration-seconds` | 300 | how long a pod that sets no toleration of its own stays bound to a node that is not ready |
+| `--default-unreachable-toleration-seconds` | 300 | the same for a node that is unreachable |
 | `--max-requests-inflight` | 400 | with the next, the requests served at once: the sum is what the priority levels share; both `0` lifts the bound |
 | `--max-mutating-requests-inflight` | 200 | see above |
 | `--snapshot-schedule` | `0 */12 * * *` | when the server saves a snapshot of its state: five cron fields in UTC ([operations.md § Backup and restore](operations.md#backup-and-restore)) |

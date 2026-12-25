@@ -463,6 +463,7 @@ pub struct Dependencies {
     pub pod_security: PodSecurityConfiguration,
     /// Whether Services may gain `spec.externalIPs`.
     pub allow_service_external_ips: bool,
+    pub default_tolerations: DefaultTolerationSeconds,
 }
 
 pub struct Chain {
@@ -485,6 +486,7 @@ impl Chain {
             dialer,
             pod_security,
             allow_service_external_ips,
+            default_tolerations,
         } = dependencies;
         let webhooks = Arc::new(webhook_client::Client::new(dialer));
         let mut steps = vec![
@@ -495,7 +497,7 @@ impl Chain {
             Step::sync(TaintNodesByCondition),
             Step::sync(PodSecurity::new(pod_security)),
             Step::sync(Priority),
-            Step::sync(DefaultTolerationSeconds),
+            Step::sync(default_tolerations),
             Step::sync(DefaultStorageClass),
             Step::sync(StorageObjectInUseProtection),
             Step::sync(OwnerReferencesPermissionEnforcement::new(Arc::clone(

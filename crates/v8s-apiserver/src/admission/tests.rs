@@ -217,7 +217,7 @@ async fn default_toleration_seconds_table() {
             json!([{"operator": "Exists"}]),
         ),
     ];
-    let f = Fixture::new(vec![Step::sync(DefaultTolerationSeconds)]).await;
+    let f = Fixture::new(vec![Step::sync(DefaultTolerationSeconds::default())]).await;
     for (index, (name, given, expected)) in cases.into_iter().enumerate() {
         let mut body = pod(&format!("p{index}"));
         if given != json!([]) {
@@ -226,6 +226,20 @@ async fn default_toleration_seconds_table() {
         let created = f.create(&PODS, Some("default"), body).await.unwrap();
         assert_eq!(created["spec"]["tolerations"], expected, "{name}");
     }
+
+    let own = DefaultTolerationSeconds {
+        not_ready: 30,
+        unreachable: 0,
+    };
+    let f = Fixture::new(vec![Step::sync(own)]).await;
+    let created = f.create(&PODS, Some("default"), pod("p")).await.unwrap();
+    assert_eq!(
+        created["spec"]["tolerations"],
+        json!([
+            custom("node.kubernetes.io/not-ready", 30),
+            custom("node.kubernetes.io/unreachable", 0),
+        ])
+    );
 }
 
 pub(super) static SERVICE_ACCOUNTS: GroupVersionResource =
@@ -1454,6 +1468,7 @@ fn the_standard_chain_runs_in_upstream_order() {
         dialer: Arc::new(NoNetwork),
         pod_security: PodSecurityConfiguration::default(),
         allow_service_external_ips: false,
+        default_tolerations: DefaultTolerationSeconds::default(),
     });
     assert_eq!(
         chain.names().collect::<Vec<_>>(),

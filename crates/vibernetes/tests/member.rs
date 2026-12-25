@@ -484,6 +484,10 @@ async fn tokens_a_removed_server_made_let_nobody_in() {
     }
     let removed = ask(&one, &format!("remove {id:016x}")).await;
     assert_eq!(removed.unwrap(), format!("removed {id:016x}\n"));
+    // Said again, as after an error: what waits then ends, and that is no failure.
+    ask(&one, "token").await.unwrap();
+    let again = ask(&one, &format!("remove {id:016x}")).await.unwrap();
+    assert!(again.contains("is not a member"), "{again}");
     let joins = v8s_store::Range {
         prefix: b"vibernetes/join/",
         ..tokens()

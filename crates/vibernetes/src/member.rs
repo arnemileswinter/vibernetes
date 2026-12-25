@@ -39,7 +39,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use v8s_apiserver::pki::{PkiError, supplied, write_private};
-use v8s_consensus::core::Config as CoreConfig;
+use v8s_consensus::core::{Config as CoreConfig, Rejected};
 use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
 use v8s_consensus::{
@@ -1033,6 +1033,10 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
                  for up to an hour: {error}; run the same command again to end them"
             )),
         },
+        // Removed before, by a command that could not end the tokens: they have ended now.
+        Err(ChangeError::Rejected(Rejected::UnknownMember)) => Ok(format!(
+            "{id:016x} is not a member; the join tokens made until now have ended\n"
+        )),
         Err(ChangeError::NotLeader { .. }) => {
             Err("leadership is moving to another server; ask again".to_owned())
         }

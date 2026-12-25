@@ -128,8 +128,10 @@ async fn read_status(mut stream: spdy::RecvStream) -> Value {
                 reported.extend_from_slice(&chunk);
             }
             Ok(Some(_)) => return internal_error("error stream protocol error: status too large"),
-            Ok(None) => return client_status(&reported),
-            // The runtime ends a session by closing the connection once it wrote the status.
+            // The runtime ends a session by resetting every stream and closing the
+            // connection once it wrote the status; a reset is how its streams end, and
+            // the outcome is what the error stream carried until then.
+            Ok(None) | Err(spdy::Error::Reset(_)) => return client_status(&reported),
             Err(spdy::Error::Closed) if !reported.is_empty() => return client_status(&reported),
             Err(error) => return internal_error(&error.to_string()),
         }

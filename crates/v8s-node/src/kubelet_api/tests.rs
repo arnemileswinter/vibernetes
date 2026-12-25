@@ -355,6 +355,61 @@ async fn exec_carries_stdin_half_close_and_exit_code() {
     served.await.unwrap();
 }
 
+/// The runtime's server never finishes its streams: when the command is over it writes
+/// the status, resets every stream and closes the connection.
+async fn ends_by_reset(status: Option<Vec<u8>>) -> (HashMap<u8, Vec<u8>>, u16) {
+    let (mut client, mut runtime) = session(ALL);
+    let served = tokio::spawn(async move {
+        let mut ids = HashMap::new();
+        for _ in 0..4 {
+            let (stream, kind) = runtime.accept_next().await;
+            ids.insert(kind, stream);
+        }
+        // Standard input is closed by the client before the command ends.
+        loop {
+            match runtime.next_payload().await {
+                Event::Data { fin: true, .. } => break,
+                Event::Data { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        runtime.data(ids["stdout"], b"hi\n", false).await;
+        if let Some(status) = status {
+            runtime.data(ids["error"], &status, false).await;
+        }
+        for kind in ["stdin", "stdout", "stderr", "error"] {
+            runtime.reset(ids[kind], 5).await;
+        }
+    });
+    assert_eq!(server_frame(&mut client).await, (2, vec![1]));
+    client
+        .write_all(&client_frame(2, true, &[255, 0]))
+        .await
+        .unwrap();
+    let outcome = collect_channels(&mut client).await;
+    served.await.unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn streams_reset_after_the_command_are_its_normal_end() {
+    let success = br#"{"metadata":{},"status":"Success"}"#.to_vec();
+    for reported in [Some(success), None] {
+        let (channels, close) = ends_by_reset(reported).await;
+        assert_eq!(channels[&1], b"hi\n");
+        assert_eq!(
+            status(&channels),
+            serde_json::json!({"metadata": {}, "status": "Success"})
+        );
+        assert_eq!(close, 1000);
+    }
+    let (channels, close) = ends_by_reset(Some(exit_status(3))).await;
+    assert_eq!(channels[&1], b"hi\n");
+    assert_eq!(status(&channels)["reason"], "NonZeroExitCode");
+    assert_eq!(status(&channels)["details"]["causes"][0]["message"], "3");
+    assert_eq!(close, 1000);
+}
+
 #[tokio::test]
 async fn a_terminal_gets_a_resize_stream_and_no_stderr() {
     let streams = Streams {

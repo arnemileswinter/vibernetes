@@ -12,7 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use v8s_crypto::key::{Jwk, KeyError, KeySet, PrivateKey};
 
-use super::{AuthnError, CREDENTIAL_ID_KEY, LookupError, TokenAuthenticator, UserInfo, jwt};
+use super::{
+    AuthnError, CREDENTIAL_ID_KEY, LookupError, Reviewed, TokenAuthenticator, UserInfo, jwt,
+};
 
 pub const OPENID_CONFIGURATION_PATH: &str = "/.well-known/openid-configuration";
 pub const JWKS_PATH: &str = "/openid/v1/jwks";
@@ -532,6 +534,19 @@ impl<L: ServiceAccountLookup> TokenAuthenticator for TokenVerifier<L> {
         now: SystemTime,
     ) -> Result<Option<UserInfo>, AuthnError> {
         Ok(self.verify(token, None, now)?.map(|verified| verified.user))
+    }
+
+    fn authenticate_for(
+        &self,
+        token: &str,
+        audiences: &[String],
+        now: SystemTime,
+    ) -> Option<Result<Option<Reviewed>, AuthnError>> {
+        let verified = self.verify(token, Some(audiences), now);
+        Some(match verified {
+            Ok(verified) => Ok(verified.map(|verified| (verified.user, verified.audiences))),
+            Err(error) => Err(error.into()),
+        })
     }
 }
 

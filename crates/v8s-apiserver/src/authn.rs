@@ -94,7 +94,22 @@ pub trait TokenAuthenticator: Send + Sync {
         token: &str,
         now: SystemTime,
     ) -> Result<Option<UserInfo>, AuthnError>;
+
+    /// As [`TokenAuthenticator::authenticate_token`] for a caller that accepts
+    /// `audiences` in place of the server's own: with the user come those of them the
+    /// token is valid for. `None` for a kind of token that is bound to no audience.
+    fn authenticate_for(
+        &self,
+        _token: &str,
+        _audiences: &[String],
+        _now: SystemTime,
+    ) -> Option<Result<Option<Reviewed>, AuthnError>> {
+        None
+    }
 }
+
+/// A user and the audiences their token was found valid for.
+pub type Reviewed = (UserInfo, Vec<String>);
 
 /// Authenticators in order, then the anonymous user.
 pub struct Chain {

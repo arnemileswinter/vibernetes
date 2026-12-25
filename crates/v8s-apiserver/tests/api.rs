@@ -1585,6 +1585,43 @@ async fn service_account_tokens_are_issued_and_accepted() {
         ])
     );
 
+    // A token for another audience is reviewed by whoever answers to that audience.
+    let request = json!({"spec": {"audiences": ["vault"], "expirationSeconds": 600}});
+    let issued = admin
+        .post(&format!("{accounts}/robot/token"), &request)
+        .await
+        .json();
+    let foreign = issued["status"]["token"].as_str().unwrap();
+    let review = json!({"spec": {"token": foreign, "audiences": ["vault", "other"]}});
+    let reviewed = admin
+        .post("/apis/authentication.k8s.io/v1/tokenreviews", &review)
+        .await
+        .json();
+    assert_eq!(reviewed["status"]["authenticated"], true, "{reviewed}");
+    assert_eq!(reviewed["status"]["audiences"], json!(["vault"]));
+    assert_eq!(
+        reviewed["status"]["user"]["username"],
+        "system:serviceaccount:default:robot"
+    );
+    for audiences in [json!([]), json!(["other"])] {
+        let review = json!({"spec": {"token": foreign, "audiences": audiences}});
+        let reviewed = admin
+            .post("/apis/authentication.k8s.io/v1/tokenreviews", &review)
+            .await
+            .json();
+        assert!(reviewed["status"].get("authenticated").is_none(), "{reviewed}");
+        assert!(reviewed["status"]["error"].is_string(), "{reviewed}");
+    }
+    let stranger = robot
+        .call(
+            Method::GET,
+            "/api",
+            &[("authorization", &format!("Bearer {foreign}"))],
+            "",
+        )
+        .await;
+    assert_eq!(stranger.status, StatusCode::UNAUTHORIZED);
+
     // The token dies with its account.
     assert_eq!(
         admin.delete(&format!("{accounts}/robot")).await.status,

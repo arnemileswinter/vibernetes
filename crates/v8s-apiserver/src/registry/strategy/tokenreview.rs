@@ -23,37 +23,45 @@ impl Strategy for TokenReview {
             let kind = GroupKind::new("authentication.k8s.io", "TokenReview");
             return Some(Err(Status::invalid(&kind, "", &error.into())));
         }
-        let wanted: Vec<&str> = object
+        let wanted: Vec<String> = object
             .pointer("/spec/audiences")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .map(str::to_owned)
             .collect();
         let Some(tokens) = ctx.registry.tokens() else {
             object["status"] = json!({"user": {}, "error": "token authentication is not set up"});
             return Some(Ok(()));
         };
-        let audiences: Vec<&str> = tokens
+        // A token bound to no audience is one for the server itself.
+        let own: Vec<String> = tokens
             .audiences
             .iter()
-            .map(String::as_str)
             .filter(|audience| wanted.is_empty() || wanted.contains(audience))
+            .cloned()
             .collect();
         let now = std::time::SystemTime::now();
         let mut outcome = Ok(None);
         for authenticator in &tokens.authenticators {
-            outcome = authenticator.authenticate_token(token, now);
+            let asked = (!wanted.is_empty())
+                .then(|| authenticator.authenticate_for(token, &wanted, now))
+                .flatten();
+            outcome = asked.unwrap_or_else(|| {
+                let user = authenticator.authenticate_token(token, now)?;
+                Ok(user.map(|user| (user, own.clone())))
+            });
             if !matches!(outcome, Ok(None)) {
                 break;
             }
         }
         object["status"] = match outcome {
-            Ok(Some(_)) if audiences.is_empty() => json!({
+            Ok(Some((_, audiences))) if audiences.is_empty() => json!({
                 "user": {},
                 "error": "token audiences are not among the requested audiences",
             }),
-            Ok(Some(user)) => json!({
+            Ok(Some((user, audiences))) => json!({
                 "authenticated": true,
                 "user": user_info(&mark_authenticated(user)),
                 "audiences": audiences,

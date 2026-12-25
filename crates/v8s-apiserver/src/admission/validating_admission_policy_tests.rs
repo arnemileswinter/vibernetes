@@ -104,9 +104,9 @@ async fn validations_decide_with_message_reason_and_code() {
             403,
         ),
         (
-            json!({"expression": "object.data.size == '1'", "reason": "Unauthorized"}),
+            json!({"expression": "object.data.size == '1'", "reason": "RequestEntityTooLarge"}),
             "failed expression: object.data.size == '1'",
-            401,
+            413,
         ),
         (
             json!({"expression": "object.data.absent == '1'"}),
@@ -501,4 +501,23 @@ async fn a_policy_decides_about_connecting_to_a_pod() {
         .admit_connect(&f.user, &target, "PodAttachOptions", options)
         .await
         .unwrap();
+}
+
+#[test]
+fn a_denial_is_answered_by_its_reason() {
+    use v8s_api::status::Reason;
+
+    use super::validating_admission_policy::denial_answer;
+
+    assert!(matches!(
+        denial_answer("Unauthorized"),
+        (Reason::Unauthorized, 401)
+    ));
+    assert!(matches!(denial_answer("Forbidden"), (Reason::Forbidden, 403)));
+    assert!(matches!(
+        denial_answer("RequestEntityTooLarge"),
+        (Reason::RequestEntityTooLarge, 413)
+    ));
+    assert!(matches!(denial_answer("Invalid"), (Reason::Invalid, 422)));
+    assert!(matches!(denial_answer(""), (Reason::Invalid, 422)));
 }

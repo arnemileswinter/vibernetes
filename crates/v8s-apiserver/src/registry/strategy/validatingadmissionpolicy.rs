@@ -12,12 +12,7 @@ use super::admissionregistration::{
 use super::apimachinery::qualified_name;
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy, conditions};
 
-const REASONS: [&str; 4] = [
-    "Forbidden",
-    "Invalid",
-    "RequestEntityTooLarge",
-    "Unauthorized",
-];
+const REASONS: [&str; 3] = ["Forbidden", "Invalid", "RequestEntityTooLarge"];
 const MAX_AUDIT_ANNOTATIONS: usize = 20;
 const MAX_VALUE_EXPRESSION_LENGTH: usize = 5 * 1024;
 
@@ -420,8 +415,16 @@ mod tests {
                 policy(|spec| spec["validations"][0]["reason"] = json!("other")),
                 vec![
                     "spec.validations[0].reason: Unsupported value: \"other\": supported \
-                     values: \"Forbidden\", \"Invalid\", \"RequestEntityTooLarge\", \
-                     \"Unauthorized\""
+                     values: \"Forbidden\", \"Invalid\", \"RequestEntityTooLarge\""
+                        .into(),
+                ],
+            ),
+            (
+                "a reason the plugin knows and validation does not",
+                policy(|spec| spec["validations"][0]["reason"] = json!("Unauthorized")),
+                vec![
+                    "spec.validations[0].reason: Unsupported value: \"Unauthorized\": \
+                     supported values: \"Forbidden\", \"Invalid\", \"RequestEntityTooLarge\""
                         .into(),
                 ],
             ),

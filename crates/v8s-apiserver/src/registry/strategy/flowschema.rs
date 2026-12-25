@@ -971,9 +971,17 @@ mod tests {
         assert_eq!(FlowSchema.cells(&written)[3], "False");
 
         object["status"] = json!({"conditions": [{"type": "a"}, {"type": "a"}]});
-        registry
+        let refused = registry
             .update(&user, &target, object.to_string().as_bytes(), &options)
             .await
             .unwrap_err();
+        assert_eq!(refused.code, 422, "{}", refused.message);
+        assert!(
+            refused
+                .message
+                .contains("status.conditions[1]: Duplicate value: "),
+            "{}",
+            refused.message
+        );
     }
 }

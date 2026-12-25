@@ -133,6 +133,16 @@ struct Verdict {
     audited: Vec<Value>,
 }
 
+/// The reason and code a denial is answered with, by the reason its validation names.
+pub(super) fn denial_answer(reason: &str) -> (Reason, u16) {
+    match reason {
+        "Unauthorized" => (Reason::Unauthorized, 401),
+        "Forbidden" => (Reason::Forbidden, 403),
+        "RequestEntityTooLarge" => (Reason::RequestEntityTooLarge, 413),
+        _ => (Reason::Invalid, 422),
+    }
+}
+
 impl ValidatingAdmissionPolicy {
     pub(super) fn new(authorizer: Arc<dyn Authorizer>) -> Self {
         Self {
@@ -442,12 +452,7 @@ impl ValidatingAdmissionPolicy {
             ),
         };
         let mut status = request.forbidden(object, &message);
-        (status.reason, status.code) = match denial.reason.as_str() {
-            "Unauthorized" => (Reason::Unauthorized, 401),
-            "Forbidden" => (Reason::Forbidden, 403),
-            "RequestEntityTooLarge" => (Reason::RequestEntityTooLarge, 413),
-            _ => (Reason::Invalid, 422),
-        };
+        (status.reason, status.code) = denial_answer(&denial.reason);
         if let Some(details) = &mut status.details {
             details.causes.push(StatusCause {
                 message,

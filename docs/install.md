@@ -24,7 +24,7 @@ Every machine, server or agent, runs a node unless the server has
 | Container runtime | containerd serving CRI `runtime.v1` on `/run/containerd/containerd.sock` (`--cri-socket` names another path), with crun as the OCI runtime |
 | CNI plugins | `ptp`, `host-local` and `bandwidth` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd, unless it runs with `use_internal_loopback`), executable in a directory that containerd's `bin_dirs` names. All of them are needed whatever the pods ask for: the agent looks when it starts and every 30 s, and while one is missing the node is NotReady with a reason that names it and the directories. The NixOS module provides them |
 | On `PATH` of the unit | `nft` (nftables), `mount` (util-linux), `systemctl` |
-| For `iscsi` and `fc` volumes, also on `PATH` | `blkid`, `blockdev` and `fsck` (util-linux), `mkfs.<type>` and `fsck.<type>` of the filesystems in use, `iscsiadm` with a running `iscsid` (open-iscsi) for `iscsi`, `multipath` with a running `multipathd` where disks have several paths. The module adds them from `services.openiscsi`, `services.multipath` and `boot.supportedFilesystems` |
+| For `iscsi` and `fc` volumes, also on `PATH` | `blkid`, `blockdev` and `fsck` (util-linux), `mkfs.<type>` and `fsck.<type>` of the filesystems in use, `iscsiadm` with a running `iscsid` (open-iscsi) for `iscsi`, its records in `/var/lib/iscsi` or `/etc/iscsi` if volumes use CHAP, `multipath` with a running `multipathd` where disks have several paths. The module adds them from `services.openiscsi`, `services.multipath` and `boot.supportedFilesystems` |
 | User | root |
 
 The code checks no version of containerd, crun or the CNI plugins. What is

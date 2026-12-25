@@ -8,7 +8,7 @@ use k8s_openapi::api::core::v1::ISCSIVolumeSource;
 use serde::{Deserialize, Serialize};
 
 use super::host::{Host, Output, PROGRAM_TIMEOUT, names};
-use super::{Chap, SanError};
+use super::{Chap, SanError, records};
 
 const DEFAULT_PORT: &str = "3260";
 const DEFAULT_INTERFACE: &str = "default";
@@ -20,6 +20,9 @@ const MIN_ROUNDS: usize = 2;
 const MAX_ROUNDS: usize = 5;
 const DISK_WAIT_SECONDS: usize = 30;
 const MULTIPATH_WAIT_SECONDS: usize = 10;
+
+/// Longer names and passwords are cut off by `iscsiadm`.
+const MAX_CHAP_LENGTH: usize = 255;
 
 const SESSION_NOT_FOUND: i32 = 2;
 const SESSION_EXISTS: i32 = 15;
@@ -208,31 +211,51 @@ async fn make_interface(host: &Host, initiator: &Initiator, shown: &str) -> Resu
     Ok(())
 }
 
-/// Sets the CHAP names and passwords among `keys` in the record that `record` selects.
-/// What `iscsiadm` says is left out of errors: it could repeat a password.
+/// A name or password as `iscsiadm` reads it from its record: without the blanks around
+/// it, such as the line break at the end of a file.
+fn chap_value(key: &str, value: &[u8]) -> Result<String, SanError> {
+    let value = std::str::from_utf8(value)
+        .map_err(|_| SanError::Invalid(format!("the Secret's {key} is not text")))?
+        .trim_matches(|c: char| c.is_ascii_whitespace());
+    if value.contains(['\n', '\0']) || value.len() > MAX_CHAP_LENGTH {
+        return Err(SanError::Invalid(format!(
+            "the Secret's {key} is not one line of at most {MAX_CHAP_LENGTH} bytes"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+/// Turns on CHAP in the record that `record` selects, with the names and passwords among
+/// `keys`.
 async fn set_chap(
     host: &Host,
     record: &[&str],
     method: &str,
-    keys: [&str; 4],
+    keys: [&'static str; 4],
     chap: &Chap,
 ) -> Result<(), SanError> {
-    let mut settings = vec![(method, "CHAP")];
+    let mut settings = Vec::new();
     for key in keys {
-        let Some(value) = chap.get(key).filter(|value| !value.is_empty()) else {
+        let Some(value) = chap.get(key) else {
             continue;
         };
-        let value = std::str::from_utf8(value)
-            .map_err(|_| SanError::Invalid(format!("the Secret's {key} is not text")))?;
-        settings.push((key, value));
-    }
-    for (key, value) in settings {
-        let args = [record, &["-o", "update", "-n", key, "-v", value]].concat();
-        if iscsiadm(host, &args).await?.code != Some(0) {
-            return Err(SanError::Invalid(format!("iscsiadm did not take {key}")));
+        let value = chap_value(key, value)?;
+        if !value.is_empty() {
+            settings.push((key, value));
         }
     }
-    Ok(())
+    let on = ["-o", "update", "-n", method, "-v", "CHAP"];
+    iscsiadm(host, &[record, &on].concat())
+        .await?
+        .checked(format!("setting {method}"))?;
+    if settings.is_empty() {
+        return Ok(());
+    }
+    // Passwords are starred out in this.
+    let shown = iscsiadm(host, &[record, &["-o", "show"]].concat())
+        .await?
+        .checked("reading the record to set CHAP in")?;
+    records::set(host, &shown, settings).await
 }
 
 async fn log_in(host: &Host, target: &Target, portal: &str, chap: &Chap) -> Result<(), SanError> {

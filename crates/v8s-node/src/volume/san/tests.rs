@@ -28,6 +28,33 @@ case "$*" in
     echo 'iface.transport_name = tcp'
     echo 'iface.initiatorname = <empty>'
     echo 'iface.mtu = 0' ;;
+  *"-m discoverydb"*"-o new")
+    mkdir -p etc/iscsi/send_targets/192.0.2.7,3260
+    cat > etc/iscsi/send_targets/192.0.2.7,3260/st_config <<'RECORD'
+# BEGIN RECORD 2.1.13
+discovery.startup = manual
+discovery.sendtargets.address = 192.0.2.7
+discovery.sendtargets.port = 3260
+# END RECORD
+RECORD
+    ;;
+  *"-m discoverydb"*"-o show")
+    sed 's/\(auth.password.* = \).*/\1********/' etc/iscsi/send_targets/*/st_config ;;
+  *--discover)
+    mkdir -p etc/iscsi/nodes/iqn.2024-01.example:disks/192.0.2.7,3260,1
+    cat > etc/iscsi/nodes/iqn.2024-01.example:disks/192.0.2.7,3260,1/default <<'RECORD'
+# BEGIN RECORD 2.1.13
+node.name = iqn.2024-01.example:disks
+node.tpgt = 1
+node.session.auth.password = older
+iface.iscsi_ifacename = default
+node.conn[0].address = 192.0.2.7
+node.conn[0].port = 3260
+# END RECORD
+RECORD
+    ;;
+  *"-m node"*"-o show")
+    sed 's/\(auth.password.* = \).*/\1********/' etc/iscsi/nodes/*/*/default ;;
   *--login*) mv offline sys/class/iscsi_host ;;
   *--logout*) mv sys/class/iscsi_host offline ;;
 esac
@@ -200,42 +227,110 @@ async fn an_iscsi_disk_comes_with_a_login_and_goes_with_a_logout() {
 }
 
 #[tokio::test]
-async fn chap_passwords_reach_iscsiadm_and_no_error() {
+async fn chap_passwords_reach_iscsiadm_in_its_records_only() {
+    const PORTAL_RECORD: &str = "etc/iscsi/send_targets/192.0.2.7,3260/st_config";
+    const NODE_RECORD: &str = "etc/iscsi/nodes/iqn.2024-01.example:disks/192.0.2.7,3260,1/default";
     let machine = Machine::new();
     machine.iscsi_disk();
+    // Of an earlier build that kept its records elsewhere.
+    let left = "var/lib/iscsi/send_targets/192.0.2.7,3260/st_config";
+    machine.write(left, "discovery.sendtargets.address = 192.0.2.7\n");
+    std::fs::File::options()
+        .write(true)
+        .open(machine.dir.join(left))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     let host = machine.host();
     let target = target(json!({"chapAuthDiscovery": true, "chapAuthSession": true})).unwrap();
-    let chap = Chap::from([
+    let mut chap = Chap::from([
         (
             "discovery.sendtargets.auth.password".to_owned(),
             b"first".to_vec(),
         ),
-        ("node.session.auth.password".to_owned(), b"second".to_vec()),
+        ("node.session.auth.username".to_owned(), b"me".to_vec()),
+        (
+            "node.session.auth.password".to_owned(),
+            b"second = #2\n".to_vec(),
+        ),
         ("unrelated".to_owned(), b"third".to_vec()),
     ]);
     iscsi::attach(&host, &target, &chap).await.unwrap();
     let ran = machine.ran().join("\n");
     for setting in [
         "-n discovery.sendtargets.auth.authmethod -v CHAP",
-        "-n discovery.sendtargets.auth.password -v first",
         "-n node.session.auth.authmethod -v CHAP",
-        "-n node.session.auth.password -v second",
     ] {
         assert!(ran.contains(setting), "{setting}: {ran}");
     }
-    assert!(!ran.contains("third"));
+    for secret in ["first", "second", "third", "username"] {
+        assert!(!ran.contains(secret), "{secret}: {ran}");
+    }
+    assert_eq!(
+        machine.read(PORTAL_RECORD),
+        "# BEGIN RECORD 2.1.13\n\
+         discovery.startup = manual\n\
+         discovery.sendtargets.address = 192.0.2.7\n\
+         discovery.sendtargets.port = 3260\n\
+         # END RECORD\n\
+         discovery.sendtargets.auth.password = first\n"
+    );
+    let node = machine.read(NODE_RECORD);
+    assert!(node.contains("\nnode.tpgt = 1\n"), "{node}");
+    assert!(
+        node.ends_with(
+            "\nnode.session.auth.username = me\nnode.session.auth.password = second = #2\n"
+        ),
+        "{node}"
+    );
+    assert!(!node.contains("older"), "{node}");
+    for record in [PORTAL_RECORD, NODE_RECORD] {
+        let mode = std::fs::metadata(machine.dir.join(record))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{record}");
+    }
+    assert!(!machine.read(left).contains("first"));
+    assert!(!machine.dir.join("etc/iscsi/.vibernetes.new").exists());
 
+    // What would add settings of its own to the record is not a password.
     iscsi::detach(&host, &target, false).await.unwrap();
-    machine.program(
-        "iscsiadm",
-        "case \"$*\" in *show) echo 'iface.transport_name = tcp';; \
-         *password*) echo \"bad $*\"; exit 7;; esac",
+    chap.insert(
+        "discovery.sendtargets.auth.password".to_owned(),
+        b"first\nnode.startup = automatic".to_vec(),
     );
     let error = iscsi::attach(&host, &target, &chap).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        "iscsiadm did not take discovery.sendtargets.auth.password"
+        "the Secret's discovery.sendtargets.auth.password is not one line of at most 255 bytes"
     );
+}
+
+#[tokio::test]
+async fn a_record_cannot_lead_out_of_the_database() {
+    let machine = Machine::new();
+    machine.write("etc/iscsi/nodes/a/b,3260,1/default", "");
+    let settings = || vec![("node.session.auth.password", "secret".to_owned())];
+    for (address, error) in [
+        (
+            "../../../b",
+            "iscsiadm shows no record that CHAP could be set in",
+        ),
+        (
+            "192.0.2.9",
+            "writing the CHAP settings for iscsiadm: neither in /var/lib/iscsi nor in /etc/iscsi",
+        ),
+    ] {
+        let shown = format!(
+            "# BEGIN RECORD 2.1.13\nnode.name = a\nnode.tpgt = 1\n\
+             iface.iscsi_ifacename = default\nnode.conn[0].address = {address}\n\
+             node.conn[0].port = 3260\n# END RECORD\n"
+        );
+        let refused = records::set(&machine.host(), &shown, settings()).await;
+        assert_eq!(refused.unwrap_err().to_string(), error);
+    }
+    assert_eq!(machine.read("etc/iscsi/nodes/a/b,3260,1/default"), "");
 }
 
 #[tokio::test]

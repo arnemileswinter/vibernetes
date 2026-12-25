@@ -10,6 +10,7 @@ mod fc;
 mod filesystem;
 mod host;
 mod iscsi;
+mod records;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

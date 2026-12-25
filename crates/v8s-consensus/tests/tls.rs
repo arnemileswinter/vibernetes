@@ -75,7 +75,7 @@ async fn channel(serving: &Chain, dialling: &Chain, trust: &TrustBundle) -> (Tls
     let serving = (serving.0.clone(), &serving.1);
     let dialling = (dialling.0.clone(), &dialling.1);
     (
-        Tls::new(listener, serving, dialling, trust).unwrap(),
+        Tls::new(listener, serving, dialling, trust, None).unwrap(),
         address,
     )
 }
@@ -255,4 +255,39 @@ async fn a_cluster_forms_over_tls() {
         assert_eq!(*applied.0.lock().unwrap(), ["one", "two"]);
     }
     assert_eq!(*first_applied.0.lock().unwrap(), ["one", "two"]);
+}
+
+#[tokio::test]
+async fn a_new_server_gets_one_question_answered_and_nothing_more() {
+    let peers = Authority::new("control-plane peers");
+    let (serving, dialling) = peers.server(1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let enroller: v8s_consensus::tls::Enroller =
+        Arc::new(|request: &[u8]| (request == b"the secret").then(|| b"welcome".to_vec()));
+    let one = Tls::new(
+        listener,
+        (serving.0.clone(), &serving.1),
+        (dialling.0.clone(), &dialling.1),
+        &peers.trust,
+        Some(enroller),
+    )
+    .unwrap();
+
+    let enroll = v8s_consensus::tls::enroll;
+    assert_eq!(
+        enroll(&address, &peers.trust, b"the secret").await.unwrap(),
+        b"welcome"
+    );
+    assert!(enroll(&address, &peers.trust, b"a guess").await.is_err());
+    assert!(enroll(&address, &peers.trust, &[0; 5000]).await.is_err());
+    // The asking side checks whom it asks: another authority's server is not asked.
+    let strangers = Authority::new("somebody else");
+    assert!(
+        enroll(&address, &strangers.trust, b"the secret")
+            .await
+            .is_err()
+    );
+    // None of this is a connection between servers.
+    nobody_arrives(&one).await;
 }

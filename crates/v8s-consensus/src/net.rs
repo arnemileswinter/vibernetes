@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -76,6 +77,8 @@ pub struct Limits {
     pub request: Duration,
     /// Largest secret bundle handed to a joining server.
     pub max_bundle: usize,
+    /// Largest question or answer of a call between servers.
+    pub max_call: usize,
 }
 
 impl Default for Limits {
@@ -90,6 +93,7 @@ impl Default for Limits {
             max_inbound: 64,
             request: Duration::from_secs(30),
             max_bundle: 1 << 20,
+            max_call: 16 << 20,
         }
     }
 }
@@ -99,11 +103,32 @@ impl Default for Limits {
 /// here; `None` while this server has nothing to give.
 pub type Bundle = Arc<dyn Fn() -> Option<Bytes> + Send + Sync>;
 
+/// Answers what other servers ask of this one beyond consensus itself;
+/// question and answer are opaque here.
+pub type Calls = Arc<dyn Fn(Bytes) -> Pin<Box<dyn Future<Output = Bytes> + Send>> + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    /// The question did not leave: nothing happened at the other server.
+    #[error("not asked: {0}")]
+    NotSent(TransportError),
+    /// The question left and no answer came: what it caused is unknown.
+    #[error("no answer: {0}")]
+    Lost(TransportError),
+}
+
+#[derive(Clone, Default)]
+struct Services {
+    bundle: Option<Bundle>,
+    calls: Option<Calls>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Stream,
     Request,
     Bundle,
+    Call,
 }
 
 struct Shared<C> {
@@ -127,7 +152,7 @@ pub struct Net<C: Channel> {
     links: Links,
     /// The stream each peer sends on; a new one replaces the old.
     inbound: Arc<Mutex<BTreeMap<NodeId, oneshot::Sender<()>>>>,
-    bundle: Mutex<Option<Bundle>>,
+    services: Mutex<Services>,
 }
 
 fn unreachable(address: &str, source: io::Error) -> TransportError {
@@ -176,6 +201,7 @@ fn hello(kind: Kind, identity: Identity, address: &str) -> Vec<u8> {
         Kind::Stream => 0,
         Kind::Request => 1,
         Kind::Bundle => 2,
+        Kind::Call => 3,
     });
     w.u64(identity.cluster);
     w.u64(identity.node);
@@ -195,6 +221,7 @@ fn read_hello(frame: Bytes) -> Result<(Kind, Identity, String), WireError> {
         0 => Kind::Stream,
         1 => Kind::Request,
         2 => Kind::Bundle,
+        3 => Kind::Call,
         _ => return Err(WireError::Invalid("connection kind")),
     };
     let identity = Identity {
@@ -452,13 +479,51 @@ impl<C: Channel> Net<C> {
             }),
             links: Links::default(),
             inbound: Arc::default(),
-            bundle: Mutex::default(),
+            services: Mutex::default(),
         }
     }
 
-    /// Sets what [`Net::fetch_bundle`] on another server receives from this one.
+    fn services(&self) -> std::sync::MutexGuard<'_, Services> {
+        self.services.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets what [`Net::fetch_bundle`] on another server receives from this
+    /// one. Takes effect with [`Net::listen`].
     pub fn provide_bundle(&self, bundle: Bundle) {
-        *self.bundle.lock().unwrap_or_else(PoisonError::into_inner) = Some(bundle);
+        self.services().bundle = Some(bundle);
+    }
+
+    /// Sets who answers [`Net::call`] from other servers. Takes effect with
+    /// [`Net::listen`].
+    pub fn provide_calls(&self, calls: Calls) {
+        self.services().calls = Some(calls);
+    }
+
+    /// Asks the server `node` at `address` a question its [`Calls`] answer.
+    pub async fn call(
+        &self,
+        address: &str,
+        node: NodeId,
+        question: Bytes,
+    ) -> Result<Bytes, CallError> {
+        let shared = &self.shared;
+        let asked = async {
+            let mut stream = shared
+                .connect(address, Kind::Call, Some(node))
+                .await
+                .map_err(CallError::NotSent)?;
+            let lost = |e| CallError::Lost(unreachable(address, e));
+            write_frame(&mut stream, &question).await.map_err(lost)?;
+            stream.flush().await.map_err(lost)?;
+            match read_frame(&mut stream, shared.limits.max_call).await {
+                Ok(frame) => Ok(frame),
+                Err(FrameError::Wire(e)) => Err(CallError::Lost(e.into())),
+                Err(FrameError::Io(e)) => Err(lost(e)),
+            }
+        };
+        tokio::time::timeout(shared.limits.request, asked)
+            .await
+            .unwrap_or(Err(CallError::Lost(TransportError::Timeout)))
     }
 
     /// Asks the server at `address` for its bundle; `None` if it has none.
@@ -483,11 +548,7 @@ impl<C: Channel> Net<C> {
         let shared = self.shared.clone();
         let inbound = self.inbound.clone();
         let links = self.links.clone();
-        let bundle = self
-            .bundle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let services = self.services().clone();
         let slots = Arc::new(Semaphore::new(shared.limits.max_inbound));
         tokio::spawn(async move {
             loop {
@@ -503,15 +564,15 @@ impl<C: Channel> Net<C> {
                     tracing::warn!(peer = peer.node, "too many connections; refused one");
                     continue;
                 };
-                let (shared, inbound, node, bundle) = (
+                let (shared, inbound, node, services) = (
                     shared.clone(),
                     inbound.clone(),
                     node.clone(),
-                    bundle.clone(),
+                    services.clone(),
                 );
                 let links = links.clone();
                 tokio::spawn(async move {
-                    let served = serve(&shared, &inbound, &links, &node, bundle, stream, peer);
+                    let served = serve(&shared, &inbound, &links, &node, services, stream, peer);
                     if let Err(error) = served.await {
                         tracing::debug!(peer = peer.node, %error, "connection ended");
                     }
@@ -527,7 +588,7 @@ async fn serve<C: Channel>(
     inbound: &Mutex<BTreeMap<NodeId, oneshot::Sender<()>>>,
     links: &Mutex<BTreeMap<NodeId, Link>>,
     node: &Node,
-    bundle: Option<Bundle>,
+    services: Services,
     mut stream: C::Stream,
     peer: Peer,
 ) -> Result<(), FrameError> {
@@ -583,7 +644,8 @@ async fn serve<C: Channel>(
                 .map_err(timed_out)?
         }
         Kind::Bundle => {
-            let secret = bundle
+            let secret = services
+                .bundle
                 .and_then(|bundle| bundle())
                 .filter(|b| b.len() <= limits.max_bundle);
             let mut frame = vec![u8::from(secret.is_some())];
@@ -593,6 +655,19 @@ async fn serve<C: Channel>(
                 Ok::<_, FrameError>(stream.flush().await?)
             };
             tokio::time::timeout(limits.stall, answer)
+                .await
+                .map_err(timed_out)?
+        }
+        Kind::Call => {
+            let calls = services
+                .calls
+                .ok_or(WireError::Invalid("connection kind"))?;
+            let answer = async {
+                let question = read_frame(&mut stream, limits.max_call).await?;
+                write_frame(&mut stream, &calls(question).await).await?;
+                Ok::<_, FrameError>(stream.flush().await?)
+            };
+            tokio::time::timeout(limits.request, answer)
                 .await
                 .map_err(timed_out)?
         }

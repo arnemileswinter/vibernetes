@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use rustls::sign::SingleCertAndKey;
 use rustls_pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -30,6 +31,58 @@ use crate::net::{Channel, Peer};
 pub const ORGANIZATION: &str = "vibernetes:control-plane";
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
+const ENROLLMENT: Duration = Duration::from_secs(30);
+const ENROLL_REQUEST: usize = 4096;
+const ENROLL_REPLY: usize = 4 << 20;
+
+/// Answers a server that has no certificate yet and asks to be let in:
+/// given what it sent, returns what it is to receive, or nothing to refuse
+/// it. Telling a rightful request from any other is the answerer's part;
+/// the request reaches it over TLS from a client that proved nothing.
+pub type Enroller = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+async fn frame<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    stream.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, body: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    stream.write_all(&len.to_le_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+/// Asks the server at `address`, which must present a certificate of
+/// `trust`, to let this one in. Presents no certificate: `request` is all
+/// the server learns, and what it answers is returned.
+pub async fn enroll(address: &str, trust: &TrustBundle, request: &[u8]) -> io::Result<Vec<u8>> {
+    let config = client_config(trust, None).map_err(io::Error::other)?;
+    let connector = TlsConnector::from(Arc::new(config));
+    let exchange = async {
+        let tcp = TcpStream::connect(address).await?;
+        let mut stream = connector.connect(server_name(address)?, tcp).await?;
+        send(&mut stream, request).await?;
+        frame(&mut stream, ENROLL_REPLY).await
+    };
+    tokio::time::timeout(ENROLLMENT, exchange)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+fn server_name(address: &str) -> io::Result<ServerName<'static>> {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    ServerName::try_from(host.to_owned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "address is no server name"))
+}
 const HANDSHAKES: usize = 64;
 
 /// The common name in the certificate of the server with this node id.
@@ -69,12 +122,14 @@ pub struct Tls {
 impl Tls {
     /// Listens on `listener`. `serving` and `dialling` are this server's two
     /// certificate chains, leaf first, with their keys; `trust` holds the
-    /// authorities whose control-plane certificates are accepted.
+    /// authorities whose control-plane certificates are accepted. With an
+    /// `enroller`, a client without a certificate gets one question answered.
     pub fn new(
         listener: TcpListener,
         serving: (Vec<CertificateDer<'static>>, &PrivateKey),
         dialling: (Vec<CertificateDer<'static>>, &PrivateKey),
         trust: &TrustBundle,
+        enroller: Option<Enroller>,
     ) -> Result<Self, TlsError> {
         let resolver = SingleCertAndKey::from(certified_key(serving.0, serving.1)?);
         let acceptor = TlsAcceptor::from(Arc::new(server_config(trust, Arc::new(resolver))?));
@@ -93,18 +148,29 @@ impl Tls {
                     continue;
                 };
                 let (acceptor, ready) = (acceptor.clone(), ready.clone());
+                let enroller = enroller.clone();
                 tokio::spawn(async move {
                     let handshake = async {
                         tcp.set_nodelay(true)?;
-                        let stream = acceptor.accept(tcp).await?;
-                        // The policy asks for a certificate without insisting; here it is required.
+                        let mut stream = acceptor.accept(tcp).await?;
+                        // The policy asks for a certificate without insisting; here it is
+                        // required for everything but the one question of a new server.
+                        let chain = stream.get_ref().1.peer_certificates();
+                        if let (None, Some(enroller)) = (chain, enroller) {
+                            let request = frame(&mut stream, ENROLL_REQUEST).await?;
+                            let answer = enroller(&request).ok_or_else(|| refused("not let in"))?;
+                            send(&mut stream, &answer).await?;
+                            stream.shutdown().await?;
+                            return Ok(None);
+                        }
                         let peer = peer(stream.get_ref().1.peer_certificates())?;
-                        Ok::<_, io::Error>((TlsStream::from(stream), peer))
+                        Ok::<_, io::Error>(Some((TlsStream::from(stream), peer)))
                     };
                     match tokio::time::timeout(HANDSHAKE, handshake).await {
-                        Ok(Ok(accepted)) => {
+                        Ok(Ok(Some(accepted))) => {
                             let _ = ready.send(accepted).await;
                         }
+                        Ok(Ok(None)) => tracing::info!("let a new server in"),
                         Ok(Err(error)) => tracing::debug!(%error, "connection refused"),
                         Err(_) => tracing::debug!("handshake took too long"),
                     }
@@ -130,11 +196,7 @@ impl Channel for Tls {
     type Stream = TlsStream<TcpStream>;
 
     async fn dial(&self, address: &str) -> io::Result<(Self::Stream, Peer)> {
-        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "address is no server name")
-        })?;
+        let name = server_name(address)?;
         let tcp = TcpStream::connect(address).await?;
         tcp.set_nodelay(true)?;
         let stream = self.connector.connect(name, tcp).await?;

@@ -688,6 +688,10 @@ macro_rules! routed {
 }
 
 impl Client for Routed {
+    fn request_bookmarks(&self) {
+        self.local.request_bookmarks();
+    }
+
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object, Status>> {
         routed!(self, "get", &target.gvr, client => client.get(target))
     }

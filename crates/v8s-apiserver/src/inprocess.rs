@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
     WatchEvent, WatchOptions, WatchStream, WriteOptions,
@@ -28,22 +28,25 @@ const WATCH_BUFFER: usize = 16;
 pub struct InProcess {
     registry: Registry,
     user: UserInfo,
+    /// Changes when bookmarks are asked for.
+    bookmark_requests: watch::Sender<()>,
 }
 
 impl InProcess {
     /// A client acting as a part of the API server itself, `name`, which may do anything.
     #[must_use]
     pub fn new(registry: Registry, name: &str) -> Self {
-        Self {
-            registry,
-            user: system_user(name),
-        }
+        Self::acting_as(registry, system_user(name))
     }
 
     /// A client acting as `user`, allowed what the cluster's policy allows that user.
     #[must_use]
     pub fn acting_as(registry: Registry, user: UserInfo) -> Self {
-        Self { registry, user }
+        Self {
+            registry,
+            user,
+            bookmark_requests: watch::Sender::default(),
+        }
     }
 
     /// A client acting as the user `name`, member of no group of its own.
@@ -76,31 +79,27 @@ impl InProcess {
     /// itself.
     #[must_use]
     pub fn node(registry: Registry, node_name: &str) -> Self {
-        Self {
-            registry,
-            user: UserInfo {
-                name: format!("{NODE_USER_PREFIX}{node_name}"),
-                groups: vec![NODES_GROUP.to_owned(), AUTHENTICATED_GROUP.to_owned()],
-                ..UserInfo::default()
-            },
-        }
+        let user = UserInfo {
+            name: format!("{NODE_USER_PREFIX}{node_name}"),
+            groups: vec![NODES_GROUP.to_owned(), AUTHENTICATED_GROUP.to_owned()],
+            ..UserInfo::default()
+        };
+        Self::acting_as(registry, user)
     }
 
     /// A client acting as the network identity of the node `node_name`: what the service
     /// proxy and the pod network of a server that is a node itself read the cluster with.
     #[must_use]
     pub fn node_network(registry: Registry, node_name: &str) -> Self {
-        Self {
-            registry,
-            user: UserInfo {
-                name: format!("system:node-network:{node_name}"),
-                groups: vec![
-                    "system:node-networks".to_owned(),
-                    AUTHENTICATED_GROUP.to_owned(),
-                ],
-                ..UserInfo::default()
-            },
-        }
+        let user = UserInfo {
+            name: format!("system:node-network:{node_name}"),
+            groups: vec![
+                "system:node-networks".to_owned(),
+                AUTHENTICATED_GROUP.to_owned(),
+            ],
+            ..UserInfo::default()
+        };
+        Self::acting_as(registry, user)
     }
 }
 
@@ -224,6 +223,10 @@ fn convert(event: registry::WatchEvent) -> Result<WatchEvent> {
 }
 
 impl Client for InProcess {
+    fn request_bookmarks(&self) {
+        self.bookmark_requests.send_replace(());
+    }
+
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
             self.authorize(&Access::to("get", target)).await?;
@@ -269,7 +272,9 @@ impl Client for InProcess {
                 allow_watch_bookmarks: options.allow_bookmarks,
                 ..registry::ListOptions::default()
             };
+            let bookmark_requests = self.bookmark_requests.subscribe();
             let mut watch = self.registry.watch(scope, &options).await?;
+            watch.bookmark_on(bookmark_requests);
             let (sender, receiver) = mpsc::channel(WATCH_BUFFER);
             tokio::spawn(async move {
                 loop {
@@ -716,6 +721,37 @@ mod tests {
                 .map(|status| status.code),
             Some(403)
         );
+    }
+
+    #[tokio::test]
+    async fn a_requested_bookmark_follows_the_events_before_it() {
+        let client = client().await;
+        let watch_options = WatchOptions {
+            allow_bookmarks: true,
+            ..WatchOptions::default()
+        };
+        let watched = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
+        let elsewhere = ResourceScope::namespaced(CONFIGMAPS.clone(), "kube-system");
+        let options = WriteOptions::default();
+        let mut events = client.watch(&watched, &watch_options).await.unwrap();
+        let mut next = async || {
+            let event = poll_fn(|cx| events.as_mut().poll_next(cx)).await;
+            event.unwrap().unwrap()
+        };
+        let revision = |bookmark: WatchEvent| match bookmark {
+            WatchEvent::Bookmark { resource_version } => resource_version.parse::<u64>().unwrap(),
+            other => panic!("expected a bookmark, got {other:?}"),
+        };
+        // The initial events, of which there are none, end with one.
+        revision(next().await);
+
+        let created = client.create(&watched, config_map("a"), &options).await;
+        created.unwrap();
+        let created = client.create(&elsewhere, config_map("b"), &options).await;
+        let last: u64 = created.unwrap().meta.resource_version.parse().unwrap();
+        client.request_bookmarks();
+        assert!(matches!(next().await, WatchEvent::Added(object) if &*object.meta.name == "a"));
+        assert!(revision(next().await) >= last);
     }
 
     #[tokio::test]

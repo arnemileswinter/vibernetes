@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 use v8s_api::ident::ResourceScope;
 use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
@@ -41,6 +41,8 @@ pub struct Watch {
     live: Option<v8s_store::Watch>,
     selection: Selection,
     next_bookmark: Option<Instant>,
+    /// Changes when a bookmark is asked for.
+    bookmark_requests: Option<tokio::sync::watch::Receiver<()>>,
     /// Set when the objects are watched through an alias of their resource.
     alias: Option<Aliased>,
     /// What the client is shown of each object instead of the object.
@@ -58,7 +60,21 @@ fn restamp(bytes: &Bytes, revision: u64) -> Bytes {
         )
 }
 
+async fn requested(requests: Option<&mut tokio::sync::watch::Receiver<()>>) {
+    if let Some(requests) = requests
+        && requests.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 impl Watch {
+    /// Sends a bookmark, if the watch asked for them, also whenever `requests` changes.
+    pub fn bookmark_on(&mut self, requests: tokio::sync::watch::Receiver<()>) {
+        self.bookmark_requests = Some(requests);
+    }
+
     /// Shows the client `view` of every object from here on.
     pub fn view_through(&mut self, view: fn(&Bytes) -> Bytes) {
         self.view = Some(view);
@@ -112,19 +128,23 @@ impl Watch {
             let live = self.live.as_mut()?;
             let event = match self.next_bookmark {
                 None => live.recv().await,
-                Some(at) => match timeout_at(at, live.recv()).await {
-                    Ok(event) => event,
-                    Err(_) => {
+                Some(at) => tokio::select! {
+                    // A bookmark that is due follows the events that are waiting.
+                    biased;
+                    event = live.recv() => event,
+                    () = requested(self.bookmark_requests.as_mut()) => {
+                        self.next_bookmark = Some(Instant::now());
+                        continue;
+                    }
+                    () = sleep_until(at) => {
+                        let Some(revision) = live.progress() else {
+                            continue;
+                        };
                         self.next_bookmark = Some(Instant::now() + BOOKMARK_INTERVAL);
-                        match live.progress() {
-                            Some(revision) => {
-                                return Some(WatchEvent::Bookmark {
-                                    revision,
-                                    initial_events_end: false,
-                                });
-                            }
-                            None => continue,
-                        }
+                        return Some(WatchEvent::Bookmark {
+                            revision,
+                            initial_events_end: false,
+                        });
                     }
                 },
             };
@@ -294,6 +314,7 @@ impl Registry {
             next_bookmark: options
                 .allow_watch_bookmarks
                 .then(|| Instant::now() + BOOKMARK_INTERVAL),
+            bookmark_requests: None,
             alias: None,
             view: None,
         })

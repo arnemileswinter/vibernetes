@@ -102,12 +102,36 @@ impl ListWatch {
         &self.scope
     }
 
+    /// The revision up to which every event has been returned.
+    #[must_use]
+    pub fn position(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::List => None,
+            Phase::Watch {
+                resource_version, ..
+            } => Some(resource_version),
+        }
+    }
+
     /// The next event.
     ///
     /// # Errors
     /// The `Status` of a failed list or watch request, or one delivered in the watch, unless
     /// it only means "list again", which is handled here.
     pub async fn next(&mut self) -> Result<ListWatchEvent> {
+        loop {
+            if let Some(event) = self.advance().await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// As [`ListWatch::next`], but also returns, with `None`, when a bookmark moved only the
+    /// [position](ListWatch::position).
+    ///
+    /// # Errors
+    /// As [`ListWatch::next`].
+    pub async fn advance(&mut self) -> Result<Option<ListWatchEvent>> {
         loop {
             let (resource_version, stream) = match &mut self.phase {
                 Phase::List => {
@@ -117,7 +141,7 @@ impl ListWatch {
                         resource_version,
                         stream: None,
                     };
-                    return Ok(ListWatchEvent::Replace(items));
+                    return Ok(Some(ListWatchEvent::Replace(items)));
                 }
                 Phase::Watch {
                     resource_version,
@@ -159,14 +183,15 @@ impl ListWatch {
                     resource_version: bookmark,
                 })) => {
                     *resource_version = bookmark;
+                    return Ok(None);
                 }
                 Some(Ok(WatchEvent::Added(object) | WatchEvent::Modified(object))) => {
                     *resource_version = object.meta.resource_version.to_string();
-                    return Ok(ListWatchEvent::Apply(object));
+                    return Ok(Some(ListWatchEvent::Apply(object)));
                 }
                 Some(Ok(WatchEvent::Deleted(object))) => {
                     *resource_version = object.meta.resource_version.to_string();
-                    return Ok(ListWatchEvent::Delete(object));
+                    return Ok(Some(ListWatchEvent::Delete(object)));
                 }
             }
         }

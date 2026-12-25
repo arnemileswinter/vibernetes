@@ -8,8 +8,9 @@
 //! What the graph lacks cannot be confirmed that way: an owner whose dependents it does not
 //! know would go without them being orphaned, and they would be deleted for want of an
 //! owner. So work begins with the complete list of every resource, or some time later where
-//! one cannot be listed. Orphaning always waits for all that this server stores, and for a
-//! limited time for what extension API servers hold: one of those may be away for good.
+//! one cannot be listed. Orphaning always waits for all that this server stores, until the
+//! graph has what happened before the owner was deleted, and for a limited time for what
+//! extension API servers hold: one of those may be away for good.
 
 mod graph;
 
@@ -23,7 +24,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
-    Client, DeleteOptions, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
+    Client, DeleteOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
     Preconditions, PropagationPolicy, WriteOptions,
 };
 use v8s_api::contain::{Panicked, contained};
@@ -54,8 +55,10 @@ const ABSENT_OWNERS: usize = 500;
 const DELETE_WORKERS: usize = 4;
 /// Many, for each is busy until all dependents of its owner have been written.
 const ORPHAN_WORKERS: usize = 20;
-/// Page size of the lists that look for dependents.
-const ORPHAN_PAGE: u32 = 500;
+/// How long an orphan worker waits for events to arrive before it turns to another owner.
+const EVENTS_TIMEOUT: Duration = Duration::from_secs(30);
+/// A request for bookmarks that is not answered by then may have been lost.
+const BOOKMARK_RETRY: Duration = Duration::from_secs(1);
 
 /// The owners most recently verified absent; the oldest make room.
 #[derive(Default)]
@@ -107,8 +110,6 @@ enum AttemptError {
     NamespacedOwnerOfClusterScoped(Box<str>),
     #[error("waiting for the complete list of {0}")]
     Unlisted(String),
-    #[error("there were dependents whose events had not arrived")]
-    Unseen,
 }
 
 enum Attempt {
@@ -150,10 +151,6 @@ fn followed(resources: &[ApiResource]) -> impl Iterator<Item = &ApiResource> {
         .filter(move |r| r.verbs.contains(collectable) && r.gvr.resource.as_str() != "events")
 }
 
-fn refers_to(meta: &ObjectMeta, owner: &str) -> bool {
-    meta.owner_references.iter().any(|r| *r.uid == *owner)
-}
-
 fn has_finalizer(meta: &ObjectMeta, finalizer: &str) -> bool {
     meta.finalizers.iter().any(|f| &**f == finalizer)
 }
@@ -174,7 +171,7 @@ struct Followed<'a>(&'a GarbageCollector, &'a GroupVersionResource);
 
 impl Drop for Followed<'_> {
     fn drop(&mut self) {
-        self.0.set_listed(self.1, false);
+        self.0.set_listed(self.1, None);
     }
 }
 
@@ -187,8 +184,9 @@ pub struct GarbageCollector {
     recorder: EventRecorder,
     state: Mutex<State>,
     resources: RwLock<Resources>,
-    /// The followed resources, and whether the graph has all objects of each.
-    listed: watch::Sender<BTreeMap<GroupVersionResource, bool>>,
+    /// The followed resources, and the revision up to which the graph has all objects of
+    /// each. None while it does not.
+    listed: watch::Sender<BTreeMap<GroupVersionResource, Option<u64>>>,
     // Both queues hold each node of the graph at most once.
     attempt_to_delete: WorkQueue<Uid>,
     attempt_to_orphan: WorkQueue<Uid>,
@@ -221,8 +219,8 @@ impl GarbageCollector {
         let mut working = false;
         let mut listed = self.listed.subscribe();
         let all_listed = async {
-            let all = |resources: &BTreeMap<GroupVersionResource, bool>| {
-                !resources.is_empty() && resources.values().all(|complete| *complete)
+            let all = |resources: &BTreeMap<GroupVersionResource, Option<u64>>| {
+                !resources.is_empty() && resources.values().all(Option::is_some)
             };
             listed.wait_for(all).await.map(drop)
         };
@@ -268,7 +266,7 @@ impl GarbageCollector {
     fn unlisted(&self) -> Missing {
         let discovered = self.discovery.preferred_resources();
         let listed = self.listed.borrow();
-        let incomplete = listed.iter().filter(|(_, complete)| !**complete);
+        let incomplete = listed.iter().filter(|(_, reached)| reached.is_none());
         let unknown = followed(&discovered.resources)
             .map(|resource| &resource.gvr)
             .filter(|gvr| !listed.contains_key(*gvr));
@@ -303,17 +301,47 @@ impl GarbageCollector {
         Ok(missing.remote)
     }
 
-    /// Notes whether the graph has all objects of a resource, if it is still followed.
-    fn set_listed(&self, resource: &GroupVersionResource, complete: bool) {
-        let changed = self.listed.send_if_modified(|listed| {
-            listed
-                .get_mut(resource)
-                .is_some_and(|known| std::mem::replace(known, complete) != complete)
+    /// Notes up to where the graph has all objects of a resource, if it is still followed.
+    fn set_listed(&self, resource: &GroupVersionResource, reached: Option<u64>) {
+        let mut completed = false;
+        self.listed.send_if_modified(|listed| {
+            let Some(known) = listed.get_mut(resource) else {
+                return false;
+            };
+            completed = known.is_none() && reached.is_some();
+            std::mem::replace(known, reached) != reached
         });
-        if changed && complete {
+        if completed {
             for owner in self.state().orphaning.keys() {
                 self.attempt_to_orphan.add(owner.clone());
             }
+        }
+    }
+
+    /// Waits until the graph has what happened up to `revision` to the objects this server
+    /// stores.
+    async fn reach(&self, revision: u64) -> Result<(), AttemptError> {
+        let is_behind = |(gvr, reached): &(&GroupVersionResource, &Option<u64>)| {
+            reached.is_none_or(|reached| reached < revision) && !self.discovery.is_remote(gvr)
+        };
+        let mut listed = self.listed.subscribe();
+        let deadline = Instant::now() + EVENTS_TIMEOUT;
+        loop {
+            let behind: Vec<String> = listed
+                .borrow_and_update()
+                .iter()
+                .filter(is_behind)
+                .map(|(gvr, _)| gvr.group_resource().to_string())
+                .collect();
+            if behind.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(AttemptError::Unlisted(behind.join(", ")));
+            }
+            self.follower.request_bookmarks();
+            let arrived = listed.wait_for(|listed| !listed.iter().any(|entry| is_behind(&entry)));
+            let _ = timeout(BOOKMARK_RETRY, arrived).await;
         }
     }
 
@@ -380,7 +408,7 @@ impl GarbageCollector {
                 .graph
                 .kind(&gvr.api_version(), resource.kind.as_str());
             self.listed.send_modify(|listed| {
-                listed.insert(gvr.clone(), false);
+                listed.insert(gvr.clone(), None);
             });
             let collector = self.clone();
             let monitored = (gvr.clone(), kind.clone());
@@ -419,26 +447,31 @@ impl GarbageCollector {
         );
         loop {
             let event = match retry_at.filter(|_| !broken.is_empty()) {
-                None => source.next().await?,
-                Some(retry_at) => match timeout_at(retry_at, source.next()).await {
+                None => source.advance().await?,
+                Some(retry_at) => match timeout_at(retry_at, source.advance()).await {
                     Ok(event) => event?,
                     Err(_) => return Ok(()),
                 },
             };
             match event {
-                ListWatchEvent::Replace(objects) => {
+                Some(ListWatchEvent::Replace(objects)) => {
                     self.replace(kind, &objects, broken).await;
                     retry_at = Some(Instant::now() + RESYNC_PERIOD);
                 }
-                ListWatchEvent::Apply(object) => self.take_in(kind, &object.meta, broken).await,
-                ListWatchEvent::Delete(object) => {
+                Some(ListWatchEvent::Apply(object)) => {
+                    self.take_in(kind, &object.meta, broken).await;
+                }
+                Some(ListWatchEvent::Delete(object)) => {
                     broken.remove(&Uid::new(&object.meta.uid));
                     let mut state = self.state();
                     let deleted = state.graph.identity_of(kind, &object.meta);
                     self.removed(state, &deleted, false);
                 }
+                None => {}
             }
-            self.set_listed(resource, broken.is_empty());
+            let position = source.position().and_then(|revision| revision.parse().ok());
+            let reached = broken.is_empty().then(|| position.unwrap_or_default());
+            self.set_listed(resource, reached);
         }
     }
 
@@ -870,30 +903,46 @@ impl GarbageCollector {
             let first = state.orphaning.entry(uid.clone());
             *first.or_insert_with(Instant::now)
         };
-        self.require_lists(since)?;
-        let (owner, dependents) = {
-            let state = self.state();
-            let Some(owner) = state.graph.snapshot(uid) else {
-                return Ok(());
-            };
-            (owner, state.graph.dependents(uid))
+        let skipped = self.require_lists(since)?;
+        let owner = self.state().graph.snapshot(uid);
+        let Some(owner) = owner else {
+            return Ok(());
         };
+        let latest = self.get(&owner.identity).await?;
+        // An extension API server has revisions of its own.
+        if let Some(latest) = &latest
+            && !self.discovery.is_remote(&self.target(&owner.identity)?.gvr)
+            && let Ok(revision) = latest.meta.resource_version.parse()
+        {
+            self.reach(revision).await?;
+        }
         let owner_uid = uid.to_string();
+        let mut seen = HashSet::new();
         let mut refused = None;
-        for dependent in dependents {
-            if let Err(error) = self.orphan_known(&dependent.identity, &owner_uid).await {
-                refused.get_or_insert(error);
+        loop {
+            // Some may have come while the others were written.
+            let mut dependents = self.state().graph.dependents(uid);
+            dependents.retain(|dependent| seen.insert(dependent.identity.uid.clone()));
+            if dependents.is_empty() {
+                break;
+            }
+            for dependent in dependents {
+                if let Err(error) = self.orphan(&dependent.identity, &owner_uid).await {
+                    refused.get_or_insert(error);
+                }
             }
         }
         if let Some(error) = refused {
             return Err(error);
         }
-        let Some(latest) = self.get(&owner.identity).await? else {
+        let Some(latest) = latest else {
             return Ok(());
         };
-        let mut still = self.require_lists(since)?;
-        self.orphan_unseen(&owner.identity, since, &mut still)
-            .await?;
+        let still = self.require_lists(since)?;
+        if !skipped.iter().all(|resource| still.contains(resource)) {
+            // One was listed meanwhile, and may have added dependents.
+            return Err(AttemptError::Unlisted(skipped.join(", ")));
+        }
         let target = self.target(&owner.identity)?;
         self.remove_finalizer(&target, &latest, FINALIZER_ORPHAN)
             .await?;
@@ -905,90 +954,22 @@ impl GarbageCollector {
         Ok(())
     }
 
-    /// Takes the owner out of the references of a dependent in the graph.
-    async fn orphan_known(&self, dependent: &Identity, owner: &str) -> Result<(), AttemptError> {
-        match self.get(dependent).await? {
-            Some(latest) if refers_to(&latest.meta, owner) => {
-                self.orphan(&self.target(dependent)?, &latest, owner).await
-            }
-            _ => Ok(()),
+    /// Takes the owner out of the references of one dependent.
+    async fn orphan(&self, dependent: &Identity, owner: &str) -> Result<(), AttemptError> {
+        let Some(latest) = self.get(dependent).await? else {
+            return Ok(());
+        };
+        if !latest
+            .meta
+            .owner_references
+            .iter()
+            .any(|r| *r.uid == *owner)
+        {
+            return Ok(());
         }
-    }
-
-    /// Looks in the API for dependents whose events have not arrived, and fails if there
-    /// were any, for there may be more by then. Adds to `unlisted` what does not answer and
-    /// is not waited for any longer.
-    async fn orphan_unseen(
-        &self,
-        owner: &Identity,
-        since: Instant,
-        unlisted: &mut Vec<String>,
-    ) -> Result<(), AttemptError> {
-        let discovered = self.discovery.preferred_resources();
-        let owner_uid = owner.uid.to_string();
-        let mut unfinished = None;
-        for resource in followed(&discovered.resources) {
-            let name = resource.gvr.group_resource().to_string();
-            // Only objects in its namespace can depend on a namespaced owner.
-            let scope = match &*owner.namespace {
-                "" => ResourceScope::all(resource.gvr.clone()),
-                _ if !resource.namespaced => continue,
-                namespace => ResourceScope::namespaced(resource.gvr.clone(), namespace),
-            };
-            if unlisted.contains(&name) {
-                continue;
-            }
-            let remote = self.discovery.is_remote(&resource.gvr);
-            let mut options = ListOptions {
-                limit: Some(ORPHAN_PAGE),
-                ..ListOptions::default()
-            };
-            loop {
-                let list = self.follower.list(&scope, &options);
-                let page = if remote {
-                    match timeout(REMOTE_PATIENCE, list).await {
-                        Ok(Ok(page)) => page,
-                        _ if since.elapsed() < REMOTE_PATIENCE => {
-                            return Err(AttemptError::Unlisted(name));
-                        }
-                        _ => {
-                            unlisted.push(name);
-                            break;
-                        }
-                    }
-                } else {
-                    list.await?
-                };
-                for object in &page.items {
-                    if !refers_to(&object.meta, &owner_uid) {
-                        continue;
-                    }
-                    let gvr = resource.gvr.clone();
-                    let target = match &*object.meta.namespace {
-                        "" => ResourceRef::cluster(gvr, &*object.meta.name),
-                        namespace => ResourceRef::namespaced(gvr, namespace, &*object.meta.name),
-                    };
-                    let orphaned = self.orphan(&target, object, &owner_uid).await;
-                    let error = orphaned.err().unwrap_or(AttemptError::Unseen);
-                    unfinished.get_or_insert(error);
-                }
-                match page.continue_token {
-                    Some(token) if !token.is_empty() => options.continue_token = Some(token),
-                    _ => break,
-                }
-            }
-        }
-        unfinished.map_or(Ok(()), Err)
-    }
-
-    async fn orphan(
-        &self,
-        target: &ResourceRef,
-        dependent: &Object,
-        owner: &str,
-    ) -> Result<(), AttemptError> {
+        let target = self.target(dependent)?;
         match self
-            .remove_owner_references(target, dependent, &[owner])
+            .remove_owner_references(&target, &latest, &[owner])
             .await
         {
             Err(AttemptError::Api(status)) if status.is_not_found() => Ok(()),

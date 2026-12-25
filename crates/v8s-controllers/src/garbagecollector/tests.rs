@@ -701,11 +701,10 @@ async fn an_object_that_cannot_be_taken_in_holds_up_orphaning_but_no_other_objec
 }
 
 #[tokio::test(start_paused = true)]
-async fn dependents_whose_events_have_not_arrived_are_orphaned() {
-    let h = Harness::new();
-    h.silence_watches(&REPLICA_SETS);
-    let f = Fixture::on(h);
+async fn dependents_whose_events_are_late_are_orphaned() {
+    let f = Fixture::new();
     f.work().await;
+    f.h.client.hold_events(&REPLICA_SETS);
     f.deployment().await;
     let role = f.create(&CLUSTER_ROLES, "", "role", &[]).await;
     let owner = owned_by("rbac.authorization.k8s.io/v1", "ClusterRole", &role, true);
@@ -715,10 +714,58 @@ async fn dependents_whose_events_have_not_arrived_are_orphaned() {
     f.delete(&CLUSTER_ROLES, "", "role", PropagationPolicy::Orphan)
         .await;
     f.work().await;
+    f.assert_waits_for_orphans().await;
+    f.h.advance(EVENTS_TIMEOUT).await;
+    f.assert_waits_for_orphans().await;
+    let expected = "waiting for the complete list of replicasets.apps".to_owned();
+    assert!(
+        f.h.events()
+            .await
+            .contains(&("OrphaningDelayed".to_owned(), expected))
+    );
+
+    f.h.client.release_events();
+    f.h.advance(RESYNC_PERIOD).await;
     f.assert_orphaned().await;
     assert!(f.names(&CLUSTER_ROLES, "").await.is_empty());
     let left = f.h.try_get(&REPLICA_SETS, "other", "owned").await.unwrap();
     assert!(left.meta.owner_references.is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn thousands_of_owners_cost_no_lists_and_few_bookmarks() {
+    const OWNERS: usize = 2000;
+    // Fewer events at a time than end a watch.
+    const BATCH: usize = 250;
+    let f = Fixture::new();
+    let names: Vec<String> = (0..OWNERS).map(|n| format!("owner-{n}")).collect();
+    for batch in names.chunks(BATCH) {
+        for name in batch {
+            let owner = f.create(&CONFIG_MAPS, "ns", name, &[]).await;
+            let owner = owned_by("v1", "ConfigMap", &owner, true);
+            f.create(&PODS, "ns", name, &[owner]).await;
+        }
+        f.h.settle().await;
+    }
+    f.work().await;
+    let (lists, bookmarks) = f.h.asked();
+    for batch in names.chunks(BATCH) {
+        for name in batch {
+            f.delete(&CONFIG_MAPS, "ns", name, PropagationPolicy::Orphan)
+                .await;
+        }
+        f.h.settle().await;
+    }
+    f.work().await;
+    assert!(f.names(&CONFIG_MAPS, "ns").await.is_empty());
+    let left = f.h.pods("ns").await;
+    assert_eq!(left.len(), OWNERS);
+    assert!(left.iter().all(|pod| pod.meta.owner_references.is_empty()));
+    let (lists_after, bookmarks_after) = f.h.asked();
+    assert_eq!(lists_after, lists);
+    let bookmarks = bookmarks_after - bookmarks;
+    assert!(bookmarks <= OWNERS / 10, "{bookmarks}");
     f.stop().await;
 }
 
@@ -730,7 +777,7 @@ async fn a_refused_dependent_keeps_its_owner_but_no_other_dependent() {
     let owner = owned_by("apps/v1", "Deployment", &owner, true);
     f.create(&PODS, "ns", "second", &[owner]).await;
     f.work().await;
-    f.h.fail_patches(Some(("web-1", Status::internal_error("refused"))));
+    f.h.fail_patches("web-1", Some(Status::internal_error("refused")));
     f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
         .await;
     f.work().await;
@@ -738,7 +785,7 @@ async fn a_refused_dependent_keeps_its_owner_but_no_other_dependent() {
     let second = f.h.try_get(&PODS, "ns", "second").await.unwrap();
     assert!(second.meta.owner_references.is_empty());
 
-    f.h.fail_patches(None);
+    f.h.answer_patches();
     f.h.advance(RESYNC_PERIOD).await;
     f.assert_orphaned().await;
     f.stop().await;
@@ -748,10 +795,11 @@ async fn a_refused_dependent_keeps_its_owner_but_no_other_dependent() {
 async fn an_owner_that_takes_long_does_not_hold_up_the_others() {
     let f = Fixture::new();
     f.deployment().await;
-    f.create(&CLUSTER_ROLES, "", "role", &[]).await;
+    let role = f.create(&CLUSTER_ROLES, "", "role", &[]).await;
+    let owner = owned_by("rbac.authorization.k8s.io/v1", "ClusterRole", &role, true);
+    f.create(&PODS, "ns", "slow", &[owner]).await;
     f.work().await;
-    // Asked for dependents of the ClusterRole, but not of the namespaced Deployment.
-    f.h.fail_lists(&NODES, None);
+    f.h.fail_patches("slow", None);
     f.delete(&CLUSTER_ROLES, "", "role", PropagationPolicy::Orphan)
         .await;
     f.work().await;
@@ -762,7 +810,7 @@ async fn an_owner_that_takes_long_does_not_hold_up_the_others() {
     f.assert_orphaned().await;
     assert_eq!(f.names(&CLUSTER_ROLES, "").await, ["role"]);
 
-    f.h.answer_lists(&NODES);
+    f.h.answer_patches();
     f.work().await;
     assert!(f.names(&CLUSTER_ROLES, "").await.is_empty());
     f.stop().await;

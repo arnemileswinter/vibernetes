@@ -1279,6 +1279,25 @@ async fn list_watch_gives_state_then_changes_without_gaps_or_repeats() {
 }
 
 #[tokio::test]
+async fn list_watch_tells_how_far_it_is() {
+    let client = Arc::new(FakeClient::new());
+    create_pod(&client, "a", json!({})).await;
+    let mut source = list_watch(&client, ListWatchOptions::default());
+    assert_eq!(source.position(), None);
+    source.next().await.unwrap();
+    assert_eq!(source.position(), Some("1"));
+
+    // A request for bookmarks reaches a watch that is open, as it is from here on.
+    create_pod(&client, "b", json!({})).await;
+    source.next().await.unwrap();
+    let elsewhere = json!({"metadata": {"name": "c"}});
+    create(&client, &pods("other"), elsewhere).await;
+    client.request_bookmarks();
+    assert_eq!(source.advance().await.unwrap(), None);
+    assert_eq!(source.position(), Some("3"));
+}
+
+#[tokio::test]
 async fn list_watch_lists_again_when_its_revision_is_gone() {
     let client = Arc::new(FakeClient::new());
     create_pod(&client, "a", json!({})).await;

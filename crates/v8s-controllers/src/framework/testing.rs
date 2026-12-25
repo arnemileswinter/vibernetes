@@ -2,7 +2,7 @@
 //! controllers, and a stand-in for scheduler and kubelet that moves pods through their life.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,15 +53,26 @@ impl Clock for FakeClock {
 /// The resources whose lists fail with a status, or are not answered while there is none.
 type FailingLists = HashMap<GroupVersionResource, Option<Status>>;
 
+/// The name of an object whose patches fail, as [`FailingLists`].
+type FailingPatches = Option<(String, Option<Status>)>;
+
+/// How often the controllers asked for something.
+#[derive(Default)]
+struct Asked {
+    lists: AtomicUsize,
+    bookmarks: AtomicUsize,
+}
+
 /// The fake API with switches that make lists or creates of one resource, patches of one object
-/// or all deletes fail, watches of one resource silent or a read of one object panic, and with `scale` subresources a test puts there.
+/// or all deletes fail or a read of one object panic, and with `scale` subresources a test puts
+/// there.
 struct Faulty {
     inner: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     failing_lists: watch::Receiver<FailingLists>,
-    failing_patches: Arc<Mutex<Option<(String, Status)>>>,
-    silent: Arc<Mutex<Option<GroupVersionResource>>>,
+    failing_patches: watch::Receiver<FailingPatches>,
+    asked: Arc<Asked>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -71,6 +82,11 @@ struct Faulty {
 pub(crate) type AccessRule = Box<dyn Fn(&Value) -> bool + Send>;
 
 impl Client for Faulty {
+    fn request_bookmarks(&self) {
+        self.asked.bookmarks.fetch_add(1, Ordering::Relaxed);
+        self.inner.request_bookmarks();
+    }
+
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         let breaking = self.breaking.lock().unwrap().clone();
         assert_ne!(
@@ -90,6 +106,7 @@ impl Client for Faulty {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList>> {
+        self.asked.lists.fetch_add(1, Ordering::Relaxed);
         let mut failing = self.failing_lists.clone();
         Box::pin(async move {
             let answered = |failing: &FailingLists| !matches!(failing.get(&scope.gvr), Some(None));
@@ -109,16 +126,7 @@ impl Client for Faulty {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>> {
-        if self.silent.lock().unwrap().as_ref() != Some(&scope.gvr) {
-            return self.inner.watch(scope, options);
-        }
-        Box::pin(async move {
-            let nothing = WatchOptions {
-                label_selector: Some("on=nothing".to_owned()),
-                ..options.clone()
-            };
-            self.inner.watch(scope, &nothing).await
-        })
+        self.inner.watch(scope, options)
     }
 
     fn create<'a>(
@@ -175,13 +183,22 @@ impl Client for Faulty {
         patch: Patch,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
-        let failing = self.failing_patches.lock().unwrap().clone();
-        match failing {
-            Some((name, status)) if target.name == *name => {
-                Box::pin(std::future::ready(Err(status)))
+        let mut failing = self.failing_patches.clone();
+        Box::pin(async move {
+            let of_target = |failing: &FailingPatches| match failing {
+                Some((name, failure)) if target.name == **name => Some(failure.clone()),
+                _ => None,
+            };
+            let answered = |failing: &FailingPatches| of_target(failing) != Some(None);
+            let failure = match failing.wait_for(answered).await {
+                Ok(failing) => of_target(&failing).flatten(),
+                Err(_) => None,
+            };
+            match failure {
+                Some(status) => Err(status),
+                None => self.inner.patch(target, patch, options).await,
             }
-            _ => self.inner.patch(target, patch, options),
-        }
+        })
     }
 
     fn delete<'a>(
@@ -212,8 +229,8 @@ pub(crate) struct Harness {
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     failing_lists: watch::Sender<FailingLists>,
-    failing_patches: Arc<Mutex<Option<(String, Status)>>>,
-    silent: Arc<Mutex<Option<GroupVersionResource>>>,
+    failing_patches: watch::Sender<FailingPatches>,
+    asked: Arc<Asked>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -237,8 +254,8 @@ impl Harness {
         let failing_deletes = Arc::new(AtomicBool::new(false));
         let failing_creates = Arc::new(Mutex::new(None));
         let failing_lists = watch::Sender::new(FailingLists::new());
-        let failing_patches = Arc::new(Mutex::new(None));
-        let silent = Arc::new(Mutex::new(None));
+        let failing_patches = watch::Sender::new(None);
+        let asked = Arc::new(Asked::default());
         let breaking = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
         let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
@@ -247,8 +264,8 @@ impl Harness {
             failing_deletes: failing_deletes.clone(),
             failing_creates: failing_creates.clone(),
             failing_lists: failing_lists.subscribe(),
-            failing_patches: failing_patches.clone(),
-            silent: silent.clone(),
+            failing_patches: failing_patches.subscribe(),
+            asked: asked.clone(),
             breaking: breaking.clone(),
             scales: scales.clone(),
             access: access.clone(),
@@ -264,7 +281,7 @@ impl Harness {
             failing_creates,
             failing_lists,
             failing_patches,
-            silent,
+            asked,
             breaking,
             scales,
             access,
@@ -312,15 +329,25 @@ impl Harness {
         });
     }
 
-    /// Makes the controllers' patches of objects called by a name fail, or work again.
-    pub(crate) fn fail_patches(&self, failure: Option<(&str, Status)>) {
-        *self.failing_patches.lock().unwrap() =
-            failure.map(|(name, status)| (name.to_owned(), status));
+    /// Makes the controllers' patches of objects called `name` fail with `status`, or wait
+    /// while there is none.
+    pub(crate) fn fail_patches(&self, name: &str, failure: Option<Status>) {
+        self.failing_patches
+            .send_replace(Some((name.to_owned(), failure)));
     }
 
-    /// Keeps the events of `gvr` from the watches that controllers open from now on.
-    pub(crate) fn silence_watches(&self, gvr: &GroupVersionResource) {
-        *self.silent.lock().unwrap() = Some(gvr.clone());
+    /// Answers the controllers' patches again.
+    pub(crate) fn answer_patches(&self) {
+        self.failing_patches.send_replace(None);
+    }
+
+    /// How many lists and how many bookmarks the controllers have asked for.
+    pub(crate) fn asked(&self) -> (usize, usize) {
+        let Asked { lists, bookmarks } = &*self.asked;
+        (
+            lists.load(Ordering::Relaxed),
+            bookmarks.load(Ordering::Relaxed),
+        )
     }
 
     /// Makes the controllers' deletes fail, or work again.

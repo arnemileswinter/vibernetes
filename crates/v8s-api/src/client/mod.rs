@@ -299,6 +299,12 @@ pub trait Client: Send + Sync {
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>>;
 
+    /// Asks for a [`WatchEvent::Bookmark`] on every watch opened with this client that allows
+    /// them, each once it has delivered what happened until now. For a consumer that has to
+    /// know how far its watches are. A request can be lost while a watch is being opened, and
+    /// clients that cannot pass it on ignore it.
+    fn request_bookmarks(&self) {}
+
     /// [`Client::list`] for consumers that need only metadata: every item is the
     /// `PartialObjectMetadata` of its object. An implementation that can ask the server for
     /// this form overrides it so that the full objects are never transferred.

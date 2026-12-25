@@ -23,7 +23,9 @@ use super::{
     PropagationPolicy, ResourceVersionMatch, Result, WatchEvent, WatchOptions, WatchStream,
     WriteOptions,
 };
-use crate::ident::{GroupKind, GroupResource, Name, ResourceRef, ResourceScope};
+use crate::ident::{
+    GroupKind, GroupResource, GroupVersionResource, Name, ResourceRef, ResourceScope,
+};
 use crate::meta::{self, MetaError, StoreEncoding};
 use crate::selector::{fields, labels};
 use crate::status::field::{Error as FieldError, Path};
@@ -177,6 +179,8 @@ struct State {
     objects: BTreeMap<Key, Entry>,
     log: VecDeque<Logged>,
     watchers: Vec<Watcher>,
+    /// The resource whose events are not delivered for now.
+    held: Option<GroupVersionResource>,
     now: Time,
     generated: u64,
 }
@@ -309,8 +313,9 @@ impl State {
             object: object.clone(),
             previous,
         };
+        let held = self.held.as_ref();
         self.watchers.retain(|watcher| {
-            if !logged.key.in_scope(&watcher.scope) {
+            if !logged.key.in_scope(&watcher.scope) || held == Some(&watcher.scope.gvr) {
                 return true;
             }
             match watcher.filter.translate(&logged) {
@@ -659,6 +664,7 @@ impl State {
             options.label_selector.as_deref(),
             options.field_selector.as_deref(),
         )?;
+        let held = self.held.as_ref() == Some(&scope.gvr);
         let initial: Vec<WatchEvent> = match options.resource_version.as_deref() {
             None | Some("" | "0") => self
                 .matching(scope, &filter)
@@ -678,7 +684,7 @@ impl State {
                 }
                 self.log
                     .iter()
-                    .filter(|logged| logged.revision > from && logged.key.in_scope(scope))
+                    .filter(|logged| !held && logged.revision > from && logged.key.in_scope(scope))
                     .filter_map(|logged| filter.translate(logged))
                     .collect()
             }
@@ -754,6 +760,7 @@ impl FakeClient {
                 objects: BTreeMap::new(),
                 log: VecDeque::new(),
                 watchers: Vec::new(),
+                held: None,
                 now: Time::from_unix(0),
                 generated: 0,
             }),
@@ -788,12 +795,28 @@ impl FakeClient {
         self.state().watchers.clear();
     }
 
+    /// Keeps the events and bookmarks of `gvr` from watches that start at a revision.
+    pub fn hold_events(&self, gvr: &GroupVersionResource) {
+        self.state().held = Some(gvr.clone());
+    }
+
+    /// Ends the watches whose events were held: opened again, they deliver them.
+    pub fn release_events(&self) {
+        let mut state = self.state();
+        let held = state.held.take();
+        state
+            .watchers
+            .retain(|watcher| held.as_ref() != Some(&watcher.scope.gvr));
+    }
+
     /// Sends a bookmark at the current revision to the watches that asked for bookmarks.
     pub fn send_bookmarks(&self) {
         let mut state = self.state();
         let resource_version = state.revision.to_string();
+        let held = state.held.clone();
         state.watchers.retain(|watcher| {
             !watcher.bookmarks
+                || held.as_ref() == Some(&watcher.scope.gvr)
                 || watcher
                     .events
                     .try_send(Ok(WatchEvent::Bookmark {
@@ -809,6 +832,10 @@ fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
 }
 
 impl Client for FakeClient {
+    fn request_bookmarks(&self) {
+        self.send_bookmarks();
+    }
+
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         let result = match target.subresource.as_deref() {
             None | Some("status") => self

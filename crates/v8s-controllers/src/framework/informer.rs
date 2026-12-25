@@ -1,0 +1,264 @@
+//! One cache per resource, shared by every controller that reads it.
+//!
+//! An [`Informer`] mirrors a whole collection as served bytes plus metadata and tells its
+//! handlers about each change after the cache reflects it. Handlers run on the informer's task
+//! and must not block: they turn a change into work queue keys.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use v8s_api::client::cache::{Change, ObjectKey, Store};
+use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::selector::labels::Selector;
+
+use super::Shutdown;
+
+pub type Handler = Box<dyn Fn(&Change<ObjectKey>) + Send + Sync>;
+
+const RETRY_MIN: Duration = Duration::from_millis(800);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+pub struct Informer {
+    gvr: GroupVersionResource,
+    store: Store<ObjectKey>,
+    /// Keys of the objects controlled by an owner UID. One entry per controlled object.
+    owned: RwLock<HashMap<Box<str>, BTreeSet<ObjectKey>>>,
+    handlers: RwLock<Vec<Handler>>,
+    synced: watch::Sender<bool>,
+}
+
+fn controller_uid(object: &Object) -> Option<&str> {
+    object.meta.controller().map(|owner| &*owner.uid)
+}
+
+impl Informer {
+    fn new(gvr: GroupVersionResource) -> Self {
+        Self {
+            gvr,
+            store: Store::default(),
+            owned: RwLock::default(),
+            handlers: RwLock::default(),
+            synced: watch::Sender::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn resource(&self) -> &GroupVersionResource {
+        &self.gvr
+    }
+
+    #[must_use]
+    pub fn get(&self, namespace: &str, name: &str) -> Option<Object> {
+        self.store.get(&ObjectKey::new(namespace, name))
+    }
+
+    #[must_use]
+    pub fn get_key(&self, key: &ObjectKey) -> Option<Object> {
+        self.store.get(key)
+    }
+
+    #[must_use]
+    pub fn list(&self) -> Vec<Object> {
+        self.store.list()
+    }
+
+    #[must_use]
+    pub fn in_namespace(&self, namespace: &str) -> Vec<Object> {
+        let end = format!("{namespace}\0");
+        self.store
+            .range(ObjectKey::new(namespace, "")..ObjectKey::new(&end, ""))
+    }
+
+    /// The objects of a namespace whose labels the selector matches.
+    #[must_use]
+    pub fn select(&self, namespace: &str, selector: &Selector) -> Vec<Object> {
+        let mut objects = self.in_namespace(namespace);
+        objects.retain(|object| selector.matches(&object.meta.labels));
+        objects
+    }
+
+    /// The objects whose controller reference names `uid`.
+    #[must_use]
+    pub fn controlled_by(&self, uid: &str) -> Vec<Object> {
+        let keys: Vec<ObjectKey> = self
+            .owned
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default();
+        keys.iter()
+            .filter_map(|key| self.store.get(key))
+            .filter(|object| controller_uid(object) == Some(uid))
+            .collect()
+    }
+
+    /// Calls `handler` for every change from now on, after telling it of each object already
+    /// cached as an addition.
+    pub fn on_change(&self, handler: impl Fn(&Change<ObjectKey>) + Send + Sync + 'static) {
+        let mut handlers = self
+            .handlers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for object in self.store.list() {
+            handler(&Change::Added {
+                key: ObjectKey::of(&object),
+                new: object,
+            });
+        }
+        handlers.push(Box::new(handler));
+    }
+
+    /// Waits until the cache has held the whole collection and the handlers have seen it.
+    pub async fn wait_synced(&self) {
+        let mut synced = self.synced.subscribe();
+        // The sender lives in self.
+        let _ = synced.wait_for(|synced| *synced).await;
+    }
+
+    fn index(&self, change: &Change<ObjectKey>) {
+        let (key, old, new) = match change {
+            Change::Added { key, new } => (key, None, controller_uid(new)),
+            Change::Updated { key, old, new } => (key, controller_uid(old), controller_uid(new)),
+            Change::Deleted { key, old } => (key, controller_uid(old), None),
+        };
+        if old == new {
+            return;
+        }
+        let mut owned = self.owned.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(uid) = old
+            && let Some(keys) = owned.get_mut(uid)
+        {
+            keys.remove(key);
+            if keys.is_empty() {
+                owned.remove(uid);
+            }
+        }
+        if let Some(uid) = new {
+            owned.entry(uid.into()).or_default().insert(key.clone());
+        }
+    }
+
+    fn dispatch(&self, change: &Change<ObjectKey>) {
+        self.index(change);
+        for handler in &*self.handlers.read().unwrap_or_else(PoisonError::into_inner) {
+            handler(change);
+        }
+    }
+
+    /// Applies one event as the reflector would. The seam for tests that drive a cache by hand.
+    pub(crate) fn apply(&self, event: ListWatchEvent) {
+        let changes = match event {
+            ListWatchEvent::Replace(objects) => self.store.replace(objects),
+            ListWatchEvent::Apply(object) => vec![self.store.apply(object)],
+            ListWatchEvent::Delete(object) => self.store.delete(&object).into_iter().collect(),
+        };
+        for change in &changes {
+            self.dispatch(change);
+        }
+        self.synced.send_replace(true);
+    }
+
+    async fn run(&self, client: Arc<dyn Client>) {
+        let mut source = ListWatch::new(
+            client,
+            ResourceScope::all(self.gvr.clone()),
+            ListWatchOptions::default(),
+        );
+        let mut retry = RETRY_MIN;
+        loop {
+            match source.next().await {
+                Ok(event) => {
+                    retry = RETRY_MIN;
+                    self.apply(event);
+                }
+                Err(status) => {
+                    tracing::warn!(resource = %self.gvr, error = %status, "list-watch failed");
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(RETRY_MAX);
+                }
+            }
+        }
+    }
+}
+
+/// The informers of one process: one per resource however many controllers ask for it.
+pub struct Informers {
+    client: Arc<dyn Client>,
+    informers: Mutex<BTreeMap<GroupVersionResource, Arc<Informer>>>,
+    // Holds at most one entry per resource.
+    start: mpsc::UnboundedSender<Arc<Informer>>,
+    pending: Mutex<Option<mpsc::UnboundedReceiver<Arc<Informer>>>>,
+}
+
+impl Informers {
+    #[must_use]
+    pub fn new(client: Arc<dyn Client>) -> Self {
+        let (start, pending) = mpsc::unbounded_channel();
+        Self {
+            client,
+            informers: Mutex::default(),
+            start,
+            pending: Mutex::new(Some(pending)),
+        }
+    }
+
+    /// The informer of a resource across all namespaces. It starts filling when [`Self::run`]
+    /// runs, or at once if that is already the case.
+    #[must_use]
+    pub fn informer(&self, gvr: &GroupVersionResource) -> Arc<Informer> {
+        let mut informers = self
+            .informers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(informer) = informers.get(gvr) {
+            return informer.clone();
+        }
+        let informer = Arc::new(Informer::new(gvr.clone()));
+        informers.insert(gvr.clone(), informer.clone());
+        // Fails only when `run` has returned, and then nothing is to be started.
+        let _ = self.start.send(informer.clone());
+        informer
+    }
+
+    /// Waits for every informer asked for so far.
+    pub async fn wait_synced(&self) {
+        let informers: Vec<Arc<Informer>> = self
+            .informers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for informer in informers {
+            informer.wait_synced().await;
+        }
+    }
+
+    /// Keeps the informers current until shutdown. Runs once; a second call returns at once.
+    pub async fn run(&self, mut shutdown: Shutdown) {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(mut pending) = pending else {
+            return;
+        };
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(informer) = pending.recv() => {
+                    let client = self.client.clone();
+                    tasks.spawn(async move { informer.run(client).await });
+                }
+                _ = shutdown.wait_for(|stop| *stop) => break,
+            }
+        }
+        tasks.shutdown().await;
+    }
+}

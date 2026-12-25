@@ -17,7 +17,7 @@ tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

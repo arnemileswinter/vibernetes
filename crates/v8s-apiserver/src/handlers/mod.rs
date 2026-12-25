@@ -516,11 +516,10 @@ impl Api {
                 if current(&options.resource_version) && current(&options.continue_token) {
                     registry.linearize().await?;
                 }
-                match registry.list(&scope, &options) {
+                match registry.list_served(&scope, &options).await {
                     Ok(list) => {
                         let meta = list_meta(&list);
-                        let items = registry.served_form(&resource, list.items).await?;
-                        rendering.list(items, &meta)
+                        rendering.list(list.items, &meta)
                     }
                     Err(status) => {
                         // An expired continue token is answered with one that still works.

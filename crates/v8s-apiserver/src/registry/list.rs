@@ -59,6 +59,8 @@ pub(super) struct Selection {
     fields: FieldSelector,
     /// A field selector names a field outside the metadata.
     decodes: bool,
+    /// Field selectors are left to [`Selection::matches_served`].
+    deferred: bool,
     strategy: StrategyRef,
 }
 
@@ -91,8 +93,30 @@ impl Selection {
             labels,
             fields,
             decodes,
+            deferred: false,
             strategy: info.strategy.clone(),
         })
+    }
+
+    /// Leaves the field selectors to [`Selection::matches_served`] when the fields they
+    /// name exist only in the served version of an object, which is had by asking
+    /// outside the process: [`Selection::matches`] then judges by labels alone. The
+    /// caller converts what matched and asks again.
+    pub fn defer_converted_fields(&mut self) {
+        let converted = self
+            .strategy
+            .conversion()
+            .is_some_and(|conversion| !conversion.serves_stored() && conversion.leaves_process());
+        self.deferred = self.decodes && converted;
+    }
+
+    pub fn defers(&self) -> bool {
+        self.deferred
+    }
+
+    /// Whether an object in its served version matches, field selectors included.
+    pub fn matches_served(&self, bytes: &[u8]) -> bool {
+        self.matches_form(bytes, true)
     }
 
     pub fn strategy(&self) -> &dyn Strategy {
@@ -110,6 +134,10 @@ impl Selection {
 
     /// Whether stored bytes match. Bytes that do not parse match nothing.
     pub fn matches(&self, bytes: &[u8]) -> bool {
+        self.matches_form(bytes, !self.deferred)
+    }
+
+    fn matches_form(&self, bytes: &[u8], fields: bool) -> bool {
         if self.is_everything() {
             return true;
         }
@@ -119,7 +147,7 @@ impl Selection {
         if !self.labels.matches(&meta.labels) {
             return false;
         }
-        if self.fields.is_empty() {
+        if self.fields.is_empty() || !fields {
             return true;
         }
         let object: Value = if self.decodes {
@@ -311,6 +339,43 @@ impl Registry {
         let selection = Selection::parse(&info, options)?;
         let mut list = self.select(&info, scope.namespace.as_deref(), &selection, options)?;
         convert::view_all(&*info.strategy, &mut list.items);
+        Ok(list)
+    }
+
+    /// [`Registry::list`] with every object in the served version, and with field
+    /// selectors judged on that version: a field of one version need not exist in the
+    /// version objects are stored in. A page may then hold fewer objects than `limit`.
+    ///
+    /// # Errors
+    /// As [`Registry::list`], or the conversion failed.
+    pub async fn list_served(
+        &self,
+        scope: &ResourceScope,
+        options: &ListOptions,
+    ) -> Result<List, Status> {
+        if self.aliased(&scope.gvr).is_some() {
+            return self.list(scope, options);
+        }
+        let info = self.resource(&scope.gvr)?;
+        validate(options, false)?;
+        let mut selection = Selection::parse(&info, options)?;
+        selection.defer_converted_fields();
+        let mut list = self.select(&info, scope.namespace.as_deref(), &selection, options)?;
+        convert::view_all(&*info.strategy, &mut list.items);
+        list.items = self
+            .served_form(&info, std::mem::take(&mut list.items))
+            .await?;
+        if selection.defers() {
+            let keep: Vec<bool> = list
+                .items
+                .iter()
+                .map(|item| selection.matches_served(item))
+                .collect();
+            let mut kept = keep.iter().copied();
+            list.items.retain(|_| kept.next().unwrap_or(false));
+            let mut kept = keep.iter().copied();
+            list.keys.retain(|_| kept.next().unwrap_or(false));
+        }
         Ok(list)
     }
 

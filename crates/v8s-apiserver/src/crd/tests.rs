@@ -1540,6 +1540,76 @@ async fn a_converter_translates_between_versions() {
 }
 
 #[tokio::test]
+async fn fields_of_the_served_version_select_among_converted_objects() {
+    let mut f = fixture().await;
+    let renaming = Arc::new(Renaming {
+        calls: Mutex::default(),
+    });
+    f.extensions = CustomResources::new(f.registry.clone())
+        .with_converters(Arc::new(Fixed(Arc::clone(&renaming))));
+    let mut definition = two_versions(&json!({"strategy": "Webhook", "webhook": {
+        "clientConfig": {"url": "https://example.com/convert"},
+        "conversionReviewVersions": ["v1"],
+    }}));
+    definition["spec"]["versions"][0]["selectableFields"] = json!([{"jsonPath": ".spec.v1"}]);
+    definition["spec"]["versions"][1]["selectableFields"] = json!([{"jsonPath": ".spec.v2"}]);
+    f.define(&definition).await;
+    for (name, value) in [("a", "x"), ("b", "y"), ("c", "x")] {
+        let body = json!({
+            "apiVersion": "example.com/v2",
+            "kind": "Gear",
+            "metadata": {"name": name},
+            "spec": {"v2": value},
+        });
+        f.create(&gears("v2"), &body).await.unwrap();
+    }
+
+    // Stored objects hold `spec.v1`; the selector names a field of the version asked for.
+    let options = ListOptions {
+        field_selector: Some("spec.v2=x".to_owned()),
+        ..ListOptions::default()
+    };
+    let list = f.registry.list_served(&gears("v2"), &options).await.unwrap();
+    let names: Vec<_> = list
+        .items
+        .iter()
+        .map(|item| parse(item)["metadata"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["a", "c"]);
+
+    let watching = ListOptions {
+        resource_version: Some("0".to_owned()),
+        ..options
+    };
+    let mut watch = f.registry.watch(&gears("v2"), &watching).unwrap();
+    for expected in ["a", "c"] {
+        let WatchEvent::Added(object) = watch.next().await.unwrap() else {
+            panic!("expected an object");
+        };
+        assert_eq!(parse(&object)["metadata"]["name"], expected);
+        assert_eq!(parse(&object)["spec"]["v2"], "x");
+    }
+    let body = json!({
+        "apiVersion": "example.com/v2",
+        "kind": "Gear",
+        "metadata": {"name": "d"},
+        "spec": {"v2": "y"},
+    });
+    f.create(&gears("v2"), &body).await.unwrap();
+    let body = json!({
+        "apiVersion": "example.com/v2",
+        "kind": "Gear",
+        "metadata": {"name": "e"},
+        "spec": {"v2": "x"},
+    });
+    f.create(&gears("v2"), &body).await.unwrap();
+    let WatchEvent::Added(object) = watch.next().await.unwrap() else {
+        panic!("expected the matching object");
+    };
+    assert_eq!(parse(&object)["metadata"]["name"], "e");
+}
+
+#[tokio::test]
 async fn webhook_conversion_fails_closed_without_a_way_to_call_it() {
     let f = fixture().await;
     f.define(&two_versions(&json!({"strategy": "Webhook", "webhook": {

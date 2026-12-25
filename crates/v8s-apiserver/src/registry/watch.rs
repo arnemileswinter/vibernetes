@@ -73,8 +73,15 @@ impl Watch {
     }
 
     async fn next_stored(&mut self) -> Option<WatchEvent> {
-        if let Some(object) = self.initial.next() {
-            return Some(self.served(WatchEvent::Added(object)).await);
+        while let Some(object) = self.initial.next() {
+            let event = self.served(WatchEvent::Added(object)).await;
+            if let WatchEvent::Added(served) = &event
+                && self.selection.defers()
+                && !self.selection.matches_served(served)
+            {
+                continue;
+            }
+            return Some(event);
         }
         if let Some(revision) = self.initial_end.take() {
             return Some(WatchEvent::Bookmark {
@@ -110,7 +117,11 @@ impl Watch {
                 self.live = None;
                 return None;
             };
-            if let Some(event) = self.translate(&event) {
+            if self.selection.defers() {
+                if let Some(event) = self.translate_served(&event).await {
+                    return Some(event);
+                }
+            } else if let Some(event) = self.translate(&event) {
                 return Some(self.served(event).await);
             }
         }
@@ -131,6 +142,35 @@ impl Watch {
         match convert::finish_one(strategy, stored).await {
             Ok(bytes) => wrap(bytes),
             Err(status) => WatchEvent::Error(status),
+        }
+    }
+
+    /// [`Watch::translate`] for a selector that is judged on the served version: both
+    /// states of the object are converted before they are compared with it.
+    async fn translate_served(&self, event: &Arc<Event>) -> Option<WatchEvent> {
+        let strategy = self.selection.strategy();
+        let mut forms = [None, None];
+        for (form, stored) in forms.iter_mut().zip([&event.previous, &event.current]) {
+            if let Some(stored) = stored {
+                match convert::finish_one(strategy, stored.bytes.clone()).await {
+                    Ok(served) => *form = Some(served),
+                    Err(status) => return Some(WatchEvent::Error(status)),
+                }
+            }
+        }
+        let [previous, current] = forms;
+        let matches = |bytes: &Bytes| self.selection.matches_served(bytes);
+        match (previous, current) {
+            (None, Some(current)) => matches(&current).then_some(WatchEvent::Added(current)),
+            (Some(previous), Some(current)) => match (matches(&previous), matches(&current)) {
+                (true, true) => Some(WatchEvent::Modified(current)),
+                (false, true) => Some(WatchEvent::Added(current)),
+                (true, false) => Some(WatchEvent::Deleted(restamp(&previous, event.revision))),
+                (false, false) => None,
+            },
+            (Some(previous), None) => matches(&previous)
+                .then(|| WatchEvent::Deleted(restamp(&previous, event.revision))),
+            (None, None) => None,
         }
     }
 
@@ -180,7 +220,8 @@ impl Registry {
         }
         let info = self.resource(&scope.gvr)?;
         validate(options, true)?;
-        let selection = Selection::parse(&info, options)?;
+        let mut selection = Selection::parse(&info, options)?;
+        selection.defer_converted_fields();
         let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
         let version = options.resource_version.as_deref().unwrap_or_default();
         let watch_list = options.send_initial_events == Some(true)

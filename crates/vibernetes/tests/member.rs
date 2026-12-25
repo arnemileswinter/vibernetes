@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_apiserver::pki::write_private;
-use v8s_store::{Config, Expect, Memory, Op, Store, TxnError};
+use v8s_store::{Config, Expect, Op, Redb, Store, TxnError};
 use vibernetes::member::{self, Member, Mode, Settings};
 
 struct Dir(PathBuf);
@@ -50,7 +50,7 @@ async fn start(settings: &Settings) -> Member {
     Member::start(
         prepared,
         settings,
-        Box::new(Memory::new()),
+        Box::new(Redb::open(&settings.dir.join("store.redb")).unwrap()),
         Config::default(),
         now,
     )
@@ -64,8 +64,15 @@ async fn start_again(settings: &Settings) -> Member {
     let mut last = String::new();
     for _ in 0..100 {
         let now = SystemTime::now();
+        let backend = match Redb::open(&settings.dir.join("store.redb")) {
+            Ok(backend) => Box::new(backend),
+            Err(error) => {
+                last = error.to_string();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let prepared = member::prepare(settings, now).await.unwrap();
-        let backend = Box::new(Memory::new());
         match Member::start(prepared, settings, backend, Config::default(), now).await {
             Ok(member) => return member,
             Err(error) => {

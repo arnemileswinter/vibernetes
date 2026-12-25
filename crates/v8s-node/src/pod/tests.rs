@@ -793,10 +793,11 @@ async fn failed_init_container_fails_a_pod_that_never_restarts() {
 #[tokio::test(start_paused = true)]
 async fn a_pull_that_fails_for_a_known_reason_says_so() {
     let cluster = Cluster::start();
-    cluster.runtime.fail_next(
-        "PullImage",
-        RuntimeError::new(ErrorKind::Other, "SignatureValidationFailed: no key fits"),
-    );
+    // The first back-off is over when the pod is looked at again.
+    for _ in 0..2 {
+        let error = RuntimeError::new(ErrorKind::Other, "SignatureValidationFailed: no key fits");
+        cluster.runtime.fail_next("PullImage", error);
+    }
     let spec = json!({"containers": [{"name": "a", "image": "registry.test/signed:1"}]});
     cluster.create_pod("signed", spec).await;
     let because = "image pull failed for registry.test/signed:1 because the signature \
@@ -2924,8 +2925,10 @@ async fn a_pod_the_runtime_does_not_stop_in_time_is_told_once() {
     let created = cluster.create_pod("hog", containers).await;
     cluster.wait_for("hog", "ready", is_ready).await;
     for _ in 0..4 {
-        let error = RuntimeError::new(ErrorKind::Other, "stuck");
-        cluster.runtime.fail_next("StopContainer", error);
+        for call in ["StopContainer", "StopPodSandbox"] {
+            let error = RuntimeError::new(ErrorKind::Other, "stuck");
+            cluster.runtime.fail_next(call, error);
+        }
     }
     let began = cluster.clock.unix_seconds();
     assert!(cluster.pods.terminate(

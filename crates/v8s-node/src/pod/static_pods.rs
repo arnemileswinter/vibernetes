@@ -2,13 +2,17 @@
 //! or without an API server. Each is shown in the API by a mirror pod the node creates.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Container, Pod, Probe, Toleration};
+use k8s_openapi::api::core::v1::{Pod, Toleration};
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde_json::{Value, json};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 use super::runtime_pod::{name, namespace, uid};
@@ -23,8 +27,16 @@ pub(crate) const CONFIG_MIRROR_ANNOTATION: &str = "kubernetes.io/config.mirror";
 const CONFIG_SEEN_ANNOTATION: &str = "kubernetes.io/config.seen";
 const FILE_SOURCE: &str = "file";
 
-/// How often the directory is looked at.
+/// Gives a pod the defaults of the API and says what is invalid about it. The node has
+/// no copy of either: whoever starts it hands them in.
+pub type StaticPodCheck = fn(&mut Value) -> Result<(), String>;
+
+/// How often the directory is looked at when changes in it cannot be waited for.
 const CHECK: Duration = Duration::from_secs(5);
+/// How often it is looked at anyway.
+const RECHECK: Duration = Duration::from_secs(20);
+/// How long a change is given to be complete.
+const SETTLE: Duration = Duration::from_millis(200);
 /// A manifest larger than this is not read.
 const MAX_MANIFEST: u64 = 10 * 1024 * 1024;
 
@@ -182,111 +194,14 @@ fn api_reference(pod: &Value) -> Option<&'static str> {
     None
 }
 
-fn default_probe(probe: Option<&mut Probe>) {
-    let Some(probe) = probe else { return };
-    probe.timeout_seconds.get_or_insert(1);
-    probe.period_seconds.get_or_insert(10);
-    probe.success_threshold.get_or_insert(1);
-    probe.failure_threshold.get_or_insert(3);
-    if let Some(http) = &mut probe.http_get {
-        http.scheme.get_or_insert_with(|| "HTTP".to_owned());
-        http.path.get_or_insert_with(|| "/".to_owned());
-    }
-}
-
-fn default_container(container: &mut Container, host_network: bool) {
-    container
-        .termination_message_path
-        .get_or_insert_with(|| "/dev/termination-log".to_owned());
-    container
-        .termination_message_policy
-        .get_or_insert_with(|| "File".to_owned());
-    if container.image_pull_policy.is_none() {
-        let image = container.image.as_deref().unwrap_or_default();
-        let last = image.rsplit('/').next().unwrap_or(image);
-        let latest = !image.contains('@') && (!last.contains(':') || image.ends_with(":latest"));
-        let policy = if latest { "Always" } else { "IfNotPresent" };
-        container.image_pull_policy = Some(policy.to_owned());
-    }
-    for port in container.ports.iter_mut().flatten() {
-        port.protocol.get_or_insert_with(|| "TCP".to_owned());
-        if host_network {
-            port.host_port.get_or_insert(port.container_port);
-        }
-    }
-    if let Some(resources) = &mut container.resources
-        && let Some(limits) = &resources.limits
-    {
-        let requests = resources.requests.get_or_insert_default();
-        for (resource, quantity) in limits {
-            requests
-                .entry(resource.clone())
-                .or_insert_with(|| quantity.clone());
-        }
-    }
-    default_probe(container.liveness_probe.as_mut());
-    default_probe(container.readiness_probe.as_mut());
-    default_probe(container.startup_probe.as_mut());
-}
-
-/// The defaults the API server would have set, as far as the node acts on them.
-fn default_spec(pod: &mut Pod) {
-    let spec = pod.spec.get_or_insert_default();
-    spec.restart_policy
-        .get_or_insert_with(|| "Always".to_owned());
-    spec.termination_grace_period_seconds.get_or_insert(30);
-    spec.dns_policy
-        .get_or_insert_with(|| "ClusterFirst".to_owned());
-    spec.scheduler_name
-        .get_or_insert_with(|| "default-scheduler".to_owned());
-    spec.security_context.get_or_insert_default();
-    spec.enable_service_links.get_or_insert(true);
-    let host_network = spec.host_network == Some(true);
-    for container in &mut spec.containers {
-        default_container(container, host_network);
-    }
-    for container in spec.init_containers.iter_mut().flatten() {
-        default_container(container, host_network);
-    }
-}
-
-/// What is wrong with the pod beyond what decoding it found, if anything.
-fn invalid(pod: &Pod) -> Option<String> {
-    let spec = pod.spec.as_ref()?;
-    if spec.containers.is_empty() {
-        return Some("spec.containers: Required value".to_owned());
-    }
-    if spec.ephemeral_containers.as_ref().is_some_and(|c| !c.is_empty()) {
-        return Some("spec.ephemeralContainers: Forbidden: cannot be set on create".to_owned());
-    }
-    let containers = spec
-        .containers
-        .iter()
-        .chain(spec.init_containers.iter().flatten());
-    let mut names = HashSet::new();
-    for container in containers {
-        if container.name.is_empty() {
-            return Some("spec.containers.name: Required value".to_owned());
-        }
-        if container.image.as_deref().unwrap_or_default().is_empty() {
-            return Some(format!(
-                "spec.containers[{}].image: Required value",
-                container.name
-            ));
-        }
-        if !names.insert(container.name.as_str()) {
-            return Some(format!(
-                "spec.containers[{}].name: Duplicate value",
-                container.name
-            ));
-        }
-    }
-    None
-}
-
 /// One pod of a manifest as the node runs it: named after the node, bound to it, with
 /// the hash of its manifest as its uid unless the manifest gives one.
-fn static_pod(mut object: Value, path: &Path, node_name: &str) -> Result<Pod, String> {
+fn static_pod(
+    mut object: Value,
+    path: &Path,
+    node_name: &str,
+    check: StaticPodCheck,
+) -> Result<Pod, String> {
     if object["kind"] != "Pod" || object["apiVersion"] != "v1" {
         return Err("not a v1 Pod".to_owned());
     }
@@ -318,10 +233,6 @@ fn static_pod(mut object: Value, path: &Path, node_name: &str) -> Result<Pod, St
     annotations.insert(CONFIG_HASH_ANNOTATION.to_owned(), pod_uid);
     annotations.insert(CONFIG_SOURCE_ANNOTATION.to_owned(), FILE_SOURCE.to_owned());
     annotations.remove(CONFIG_MIRROR_ANNOTATION);
-    default_spec(&mut pod);
-    if let Some(problem) = invalid(&pod) {
-        return Err(format!("invalid pod: {problem}"));
-    }
     let spec = pod.spec.get_or_insert_default();
     spec.node_name = Some(node_name.to_owned());
     // Node problems do not evict what the node runs for itself.
@@ -339,15 +250,22 @@ fn static_pod(mut object: Value, path: &Path, node_name: &str) -> Result<Pod, St
             ..Toleration::default()
         });
     }
-    Ok(pod)
+    let mut checked = serde_json::to_value(&pod).map_err(|error| error.to_string())?;
+    check(&mut checked).map_err(|problem| format!("invalid pod: {problem}"))?;
+    serde_json::from_value(checked).map_err(|error| error.to_string())
 }
 
 /// The pods of one manifest: a Pod, or a PodList of them. YAML or JSON.
-pub(crate) fn decode(text: &[u8], path: &Path, node_name: &str) -> Result<Vec<Pod>, String> {
+pub(crate) fn decode(
+    text: &[u8],
+    path: &Path,
+    node_name: &str,
+    check: StaticPodCheck,
+) -> Result<Vec<Pod>, String> {
     let mut object =
         v8s_api::patch::yaml::to_value(text).map_err(|error| format!("not YAML: {error}"))?;
     if object["kind"] != "PodList" {
-        return static_pod(object, path, node_name).map(|pod| vec![pod]);
+        return static_pod(object, path, node_name, check).map(|pod| vec![pod]);
     }
     let Some(Value::Array(items)) = object.get_mut("items").map(Value::take) else {
         return Ok(Vec::new());
@@ -357,7 +275,7 @@ pub(crate) fn decode(text: &[u8], path: &Path, node_name: &str) -> Result<Vec<Po
         .map(|mut item| {
             item["kind"] = json!("Pod");
             item["apiVersion"] = json!("v1");
-            static_pod(item, path, node_name)
+            static_pod(item, path, node_name, check)
         })
         .collect()
 }
@@ -379,16 +297,18 @@ struct Manifest {
 pub(crate) struct Manifests {
     dir: PathBuf,
     node_name: String,
+    check: StaticPodCheck,
     files: BTreeMap<PathBuf, Manifest>,
     /// When each pod was first seen, by uid.
     seen: HashMap<String, String>,
 }
 
 impl Manifests {
-    pub(crate) fn new(dir: PathBuf, node_name: &str) -> Self {
+    pub(crate) fn new(dir: PathBuf, node_name: &str, check: StaticPodCheck) -> Self {
         Self {
             dir,
             node_name: node_name.to_owned(),
+            check,
             files: BTreeMap::new(),
             seen: HashMap::new(),
         }
@@ -397,7 +317,7 @@ impl Manifests {
     fn read(&mut self, path: &Path, now: &str) -> Vec<Arc<Pod>> {
         let decoded = std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|text| decode(&text, path, &self.node_name));
+            .and_then(|text| decode(&text, path, &self.node_name, self.check));
         let pods = match decoded {
             Ok(pods) => pods,
             Err(error) => {
@@ -495,14 +415,65 @@ impl Manifests {
     }
 }
 
-/// Sends the pods of the directory whenever they change, and once at the start.
+/// The kernel's word that something in the directory changed.
+struct Notices(AsyncFd<OwnedFd>);
+
+impl Notices {
+    /// `None` when the directory cannot be watched: it is not there, or the kernel
+    /// has no watches left.
+    fn open(dir: &Path) -> Option<Self> {
+        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
+        let changes = WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::MODIFY
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::MOVED_FROM
+            | WatchFlags::MOVED_TO
+            | WatchFlags::ATTRIB
+            | WatchFlags::DELETE_SELF
+            | WatchFlags::MOVE_SELF
+            | WatchFlags::ONLYDIR;
+        inotify::add_watch(&watch, dir, changes).ok()?;
+        AsyncFd::with_interest(watch, Interest::READABLE)
+            .ok()
+            .map(Self)
+    }
+
+    /// Resolves at the next change, taking every notice there is; `false` when the
+    /// watch does not work any more.
+    async fn changed(&self) -> bool {
+        let Ok(mut ready) = self.0.readable().await else {
+            return false;
+        };
+        let mut notices = [0u8; 4096];
+        loop {
+            match rustix::io::read(self.0.get_ref(), &mut notices[..]) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(_) => return false,
+            }
+        }
+        ready.clear_ready();
+        true
+    }
+}
+
+/// Sends the pods of the directory whenever they change, and once at the start. A
+/// change is seen when the kernel tells of it, and by looking again every few seconds
+/// where it cannot.
 pub(crate) async fn watch(
     mut manifests: Manifests,
     clock: Clock,
     updates: mpsc::Sender<Vec<Arc<Pod>>>,
 ) {
     let mut first = true;
+    let mut notices = None;
     loop {
+        // Before the scan, so that no change falls between the two.
+        if notices.is_none() {
+            notices = Notices::open(&manifests.dir);
+        }
         let now = crate::api::time(clock.unix_seconds()).0.to_string();
         let scanned = tokio::task::spawn_blocking(move || {
             let changed = manifests.scan(&now);
@@ -516,7 +487,137 @@ pub(crate) async fn watch(
             return;
         }
         first = false;
-        tokio::time::sleep(CHECK).await;
+        let Some(watched) = &notices else {
+            tokio::time::sleep(CHECK).await;
+            continue;
+        };
+        // A watch that saw nothing is set up afresh: its directory may be another
+        // one by now.
+        match tokio::time::timeout(RECHECK, watched.changed()).await {
+            Ok(true) => tokio::time::sleep(SETTLE).await,
+            Ok(false) | Err(_) => notices = None,
+        }
+    }
+}
+
+/// A stand-in for the API server's defaults and checks in the tests of this crate, which
+/// cannot have the real ones.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::collections::HashSet;
+
+    use k8s_openapi::api::core::v1::{Container, Pod, Probe};
+    use serde_json::Value;
+
+    pub(crate) fn check(pod: &mut Value) -> Result<(), String> {
+        let mut typed: Pod = serde_json::from_value(pod.take()).map_err(|e| e.to_string())?;
+        default_spec(&mut typed);
+        if let Some(problem) = invalid(&typed) {
+            return Err(problem);
+        }
+        *pod = serde_json::to_value(&typed).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn default_probe(probe: Option<&mut Probe>) {
+        let Some(probe) = probe else { return };
+        probe.timeout_seconds.get_or_insert(1);
+        probe.period_seconds.get_or_insert(10);
+        probe.success_threshold.get_or_insert(1);
+        probe.failure_threshold.get_or_insert(3);
+        if let Some(http) = &mut probe.http_get {
+            http.scheme.get_or_insert_with(|| "HTTP".to_owned());
+            http.path.get_or_insert_with(|| "/".to_owned());
+        }
+    }
+
+    fn default_container(container: &mut Container, host_network: bool) {
+        container
+            .termination_message_path
+            .get_or_insert_with(|| "/dev/termination-log".to_owned());
+        container
+            .termination_message_policy
+            .get_or_insert_with(|| "File".to_owned());
+        if container.image_pull_policy.is_none() {
+            let image = container.image.as_deref().unwrap_or_default();
+            let last = image.rsplit('/').next().unwrap_or(image);
+            let latest = !image.contains('@') && (!last.contains(':') || image.ends_with(":latest"));
+            let policy = if latest { "Always" } else { "IfNotPresent" };
+            container.image_pull_policy = Some(policy.to_owned());
+        }
+        for port in container.ports.iter_mut().flatten() {
+            port.protocol.get_or_insert_with(|| "TCP".to_owned());
+            if host_network {
+                port.host_port.get_or_insert(port.container_port);
+            }
+        }
+        if let Some(resources) = &mut container.resources
+            && let Some(limits) = &resources.limits
+        {
+            let requests = resources.requests.get_or_insert_default();
+            for (resource, quantity) in limits {
+                requests
+                    .entry(resource.clone())
+                    .or_insert_with(|| quantity.clone());
+            }
+        }
+        default_probe(container.liveness_probe.as_mut());
+        default_probe(container.readiness_probe.as_mut());
+        default_probe(container.startup_probe.as_mut());
+    }
+
+    fn default_spec(pod: &mut Pod) {
+        let spec = pod.spec.get_or_insert_default();
+        spec.restart_policy
+            .get_or_insert_with(|| "Always".to_owned());
+        spec.termination_grace_period_seconds.get_or_insert(30);
+        spec.dns_policy
+            .get_or_insert_with(|| "ClusterFirst".to_owned());
+        spec.scheduler_name
+            .get_or_insert_with(|| "default-scheduler".to_owned());
+        spec.security_context.get_or_insert_default();
+        spec.enable_service_links.get_or_insert(true);
+        let host_network = spec.host_network == Some(true);
+        for container in &mut spec.containers {
+            default_container(container, host_network);
+        }
+        for container in spec.init_containers.iter_mut().flatten() {
+            default_container(container, host_network);
+        }
+    }
+
+    /// What is wrong with the pod beyond what decoding it found, if anything.
+    fn invalid(pod: &Pod) -> Option<String> {
+        let spec = pod.spec.as_ref()?;
+        if spec.containers.is_empty() {
+            return Some("spec.containers: Required value".to_owned());
+        }
+        if spec.ephemeral_containers.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Some("spec.ephemeralContainers: Forbidden: cannot be set on create".to_owned());
+        }
+        let containers = spec
+            .containers
+            .iter()
+            .chain(spec.init_containers.iter().flatten());
+        let mut names = HashSet::new();
+        for container in containers {
+            if container.name.is_empty() {
+                return Some("spec.containers.name: Required value".to_owned());
+            }
+            if container.image.as_deref().unwrap_or_default().is_empty() {
+                return Some(format!(
+                    "spec.containers[{}].image: Required value",
+                    container.name
+                ));
+            }
+            if !names.insert(container.name.as_str()) {
+                return Some(format!(
+                    "spec.containers[{}].name: Duplicate value",
+                    container.name
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -544,7 +645,12 @@ spec:
 ";
 
     fn one(text: &str) -> Result<Pod, String> {
-        decode(text.as_bytes(), Path::new("/etc/manifests/web.yaml"), "node-1")
+        decode(
+            text.as_bytes(),
+            Path::new("/etc/manifests/web.yaml"),
+            "node-1",
+            fixture::check,
+        )
             .map(|mut pods| pods.remove(0))
     }
 
@@ -588,9 +694,9 @@ spec:
         let changed = MANIFEST.replace("web:1.2", "web:1.3");
         assert_ne!(uid(&one(&changed).unwrap()), uid(&pod));
         let path = Path::new("/etc/manifests/web.yaml");
-        let elsewhere = decode(MANIFEST.as_bytes(), path, "node-2").unwrap();
+        let elsewhere = decode(MANIFEST.as_bytes(), path, "node-2", fixture::check).unwrap();
         assert_ne!(uid(&elsewhere[0]), uid(&pod));
-        let other_file = decode(MANIFEST.as_bytes(), Path::new("/other.yaml"), "node-1").unwrap();
+        let other_file = decode(MANIFEST.as_bytes(), Path::new("/other.yaml"), "node-1", fixture::check).unwrap();
         assert_ne!(uid(&other_file[0]), uid(&pod));
         let given = MANIFEST.replace("name: web\n", "name: web\n  uid: fixed\n");
         assert_eq!(uid(&one(&given).unwrap()), "fixed");
@@ -664,7 +770,7 @@ spec:
             {"metadata": {"name": "a"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}},
             {"metadata": {"name": "b", "namespace": "kube-system"},
              "spec": {"containers": [{"name": "c", "image": "busybox"}]}}]}"#;
-        let pods = decode(list.as_bytes(), Path::new("/list.json"), "n").unwrap();
+        let pods = decode(list.as_bytes(), Path::new("/list.json"), "n", fixture::check).unwrap();
         assert_eq!(key(&pods[0]), ("default".to_owned(), "a-n".to_owned()));
         assert_eq!(key(&pods[1]), ("kube-system".to_owned(), "b-n".to_owned()));
         assert_ne!(uid(&pods[0]), uid(&pods[1]));
@@ -711,7 +817,7 @@ spec:
     #[test]
     fn the_directory_is_followed() {
         let dir = scratch("followed");
-        let mut manifests = Manifests::new(dir.clone(), "node-1");
+        let mut manifests = Manifests::new(dir.clone(), "node-1", fixture::check);
         assert!(!manifests.scan("t0"), "a missing directory holds nothing");
         assert!(manifests.pods().is_empty());
 

@@ -4,6 +4,7 @@ use bytes::Bytes;
 
 use v8s_api::client::{BoxFuture, Client};
 
+use crate::pod::static_pods::StaticPodCheck;
 use crate::container_gc::ContainerGc;
 use crate::cri::Runtime;
 use crate::events::EventRecorder;
@@ -59,6 +60,7 @@ pub struct Agent<R> {
     machine: Machine,
     clock: Clock,
     sha256: Option<Sha256>,
+    static_pod_check: Option<StaticPodCheck>,
     pod_network: Option<Arc<PodNetwork>>,
     pod_view: Arc<PodView>,
     pods: Arc<PodDirectory>,
@@ -88,6 +90,7 @@ impl<R: Runtime> Agent<R> {
             machine,
             clock,
             sha256: None,
+            static_pod_check: None,
             pod_network: None,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
@@ -120,6 +123,13 @@ impl<R: Runtime> Agent<R> {
     #[must_use]
     pub fn with_pod_network(mut self, pod_network: Arc<PodNetwork>) -> Self {
         self.pod_network = Some(pod_network);
+        self
+    }
+
+    /// Enables static pods, which get the API's defaults and checks from `check`.
+    #[must_use]
+    pub fn with_static_pod_check(mut self, check: StaticPodCheck) -> Self {
+        self.static_pod_check = Some(check);
         self
     }
 
@@ -198,6 +208,7 @@ impl<R: Runtime> Agent<R> {
             self.sha256,
         );
         syncer.pod_network.clone_from(&self.pod_network);
+        syncer.static_pod_check = self.static_pod_check;
         syncer.shared_swap_bytes = swap::shared_bytes(&self.config, self.machine.swap_bytes);
         let syncer = Arc::new(syncer);
         health.await_cgroup_check();

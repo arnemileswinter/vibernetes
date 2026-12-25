@@ -96,6 +96,7 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_store::Op;
 
+pub use self::pod::default_and_validate as default_and_validate_pod;
 pub use self::service::{InvalidServiceNetwork, ServiceNetwork};
 use super::convert::Conversion;
 use super::resource::{ResourceInfo, StorageClass};

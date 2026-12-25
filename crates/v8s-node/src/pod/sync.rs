@@ -132,6 +132,8 @@ pub(crate) struct Syncer<R> {
     pub allocations: Allocations,
     /// Told about every sandbox that comes and goes, for the pod's host ports.
     pub pod_network: Option<Arc<PodNetwork>>,
+    /// The defaults and checks of the API for static pods; none, no static pods.
+    pub(crate) static_pod_check: Option<super::static_pods::StaticPodCheck>,
     pub dra: Arc<Dra>,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
@@ -206,6 +208,7 @@ impl<R: Runtime> Syncer<R> {
             clock,
             allocatable,
             pod_network: None,
+            static_pod_check: None,
             health,
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
             dns,

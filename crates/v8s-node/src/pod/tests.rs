@@ -221,7 +221,7 @@ impl Cluster {
             ephemeral_storage_bytes: 100 << 30,
             pods: 110,
         };
-        let syncer = Arc::new(Syncer::new(
+        let mut syncer = Syncer::new(
             self.runtime.clone(),
             client,
             events.clone(),
@@ -232,7 +232,9 @@ impl Cluster {
             Arc::new(RuntimeHealth::default()),
             None,
             None,
-        ));
+        );
+        syncer.static_pod_check = Some(crate::pod::static_pods::fixture::check);
+        let syncer = Arc::new(syncer);
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),
             events,

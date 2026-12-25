@@ -200,9 +200,14 @@ impl<R: Runtime> PodManager<R> {
         ));
         // Without a manifest directory the sender is kept and never used.
         let (static_sender, mut static_updates) = mpsc::channel(1);
-        let _no_manifests = match &syncer.config.pod_manifest_path {
-            Some(dir) => {
-                let manifests = Manifests::new(dir.clone(), &syncer.config.node_name);
+        let manifests = syncer
+            .config
+            .pod_manifest_path
+            .as_ref()
+            .zip(syncer.static_pod_check);
+        let _no_manifests = match manifests {
+            Some((dir, check)) => {
+                let manifests = Manifests::new(dir.clone(), &syncer.config.node_name, check);
                 let clock = syncer.clock;
                 self.tasks.spawn(async move {
                     static_pods::watch(manifests, clock, static_sender).await;

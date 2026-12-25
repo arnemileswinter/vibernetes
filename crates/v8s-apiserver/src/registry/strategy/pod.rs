@@ -463,6 +463,20 @@ fn validate_create(pod: &Value) -> ErrorList {
     errors
 }
 
+/// Gives a pod that does not come through the API, a node's static pod, the defaults
+/// and the checks of one that is created there.
+///
+/// # Errors
+/// What is invalid about the pod.
+pub fn default_and_validate(pod: &mut Value) -> Result<(), String> {
+    podspec::set_pod_defaults(pod);
+    merge_label_keys_into_selectors(pod);
+    default_pod_level_resources(pod);
+    let mut errors = crate::registry::objectmeta::validate(pod, true, Pod.name_validator());
+    errors.append(validate_create(pod));
+    errors.aggregate().map_or(Ok(()), Err)
+}
+
 impl Strategy for Pod {
     fn generation(&self) -> Generation {
         Generation::Fixed

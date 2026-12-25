@@ -215,7 +215,8 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
         Clock::system(),
     )
     .with_pod_network(network)
-    .with_sha256(v8s_crypto::digest::sha256);
+    .with_sha256(v8s_crypto::digest::sha256)
+    .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod);
     let mut metrics = Endpoints::new(&options.node_name, agent.metrics_source());
     let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
 

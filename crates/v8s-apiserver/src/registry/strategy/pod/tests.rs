@@ -809,3 +809,33 @@ fn table_rows_show_what_kubectl_shows() {
     let row = cells(json!({"spec": spec, "status": {"phase": "Failed", "reason": "Evicted"}}));
     assert_eq!(row[1], "Evicted");
 }
+
+#[test]
+fn pod_from_outside_the_api_gets_the_defaults_and_checks_of_a_create() {
+    let pod = |container: serde_json::Value| {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web-n1", "namespace": "default"},
+            "spec": {"nodeName": "n1", "containers": [container]},
+        })
+    };
+    let mut good = pod(serde_json::json!({"name": "main", "image": "busybox:1"}));
+    default_and_validate(&mut good).unwrap();
+    assert_eq!(good["spec"]["restartPolicy"], "Always");
+    assert_eq!(good["spec"]["dnsPolicy"], "ClusterFirst");
+    assert_eq!(
+        good["spec"]["containers"][0]["imagePullPolicy"],
+        "IfNotPresent"
+    );
+
+    let mut bad = pod(serde_json::json!({"name": "Main"}));
+    let problem = default_and_validate(&mut bad).unwrap_err();
+    assert!(problem.contains("spec.containers[0].name"), "{problem}");
+    assert!(problem.contains("spec.containers[0].image"), "{problem}");
+
+    let mut unnamed = pod(serde_json::json!({"name": "main", "image": "busybox:1"}));
+    unnamed["metadata"]["name"] = serde_json::json!("Not_A_Name");
+    let problem = default_and_validate(&mut unnamed).unwrap_err();
+    assert!(problem.contains("metadata.name"), "{problem}");
+}

@@ -123,7 +123,12 @@ async fn a_pods_containers_are_listed_with_what_is_their_own() {
     assert!(containers[0].cpu_ids.is_empty());
     // Which two is the CPU manager's matter; the system's CPU is not among them.
     assert_eq!(containers[1].cpu_ids.len(), 2);
-    assert!(containers[1].cpu_ids.iter().all(|cpu| (1..=3).contains(cpu)));
+    assert!(
+        containers[1]
+            .cpu_ids
+            .iter()
+            .all(|cpu| (1..=3).contains(cpu))
+    );
     assert_eq!(containers[1].memory.len(), 1);
     assert_eq!(containers[1].memory[0].memory_type, "memory");
     assert_eq!(containers[1].memory[0].size, 1 << 30);

@@ -587,6 +587,10 @@ impl<L: ServiceAccountLookup> TokenAuthenticator for TokenVerifier<L> {
             Err(error) => Err(error.into()),
         })
     }
+
+    fn is_meant(&self, token: &str) -> bool {
+        jwt::unverified_issuer(token).as_deref() == Some(&*self.issuer)
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -1259,6 +1263,17 @@ mod tests {
             ["api"]
         );
         assert!(verifier.verify(&legacy, Some(&vault), at(NOW)).is_err());
+    }
+
+    #[test]
+    fn tokens_that_name_this_issuer_are_meant_for_it() {
+        let fixture = Fixture::new();
+        let verifier = fixture.verifier(account());
+        for (issuer, meant) in [(ISSUER, true), ("https://other", false)] {
+            let token = fixture.forge(&serde_json::json!({"iss": issuer, "exp": 1}));
+            assert_eq!(verifier.is_meant(&token), meant, "{issuer}");
+        }
+        assert!(!verifier.is_meant("opaque"));
     }
 
     #[test]

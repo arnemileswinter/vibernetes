@@ -21,7 +21,7 @@ use self::configuration::Issuer;
 use self::distributed::Resolver;
 use self::provider::{Provider, is_signed};
 use self::token::{Candidate, Requirements};
-use super::{AuthnError, TokenAuthenticator, UserInfo};
+use super::{AuthnError, TokenAuthenticator, UserInfo, jwt};
 use crate::config_file::{ConfigError, Watched};
 use crate::settle::Asker;
 
@@ -261,6 +261,15 @@ impl TokenAuthenticator for JwtAuthenticators {
             None => Ok(None),
             Some(known) => known.authenticator.authenticate(candidate, now).map(Some),
         }
+    }
+
+    fn is_meant(&self, token: &str) -> bool {
+        let set = self.set();
+        !set.is_empty()
+            && jwt::unverified_issuer(token).is_some_and(|name| {
+                set.iter()
+                    .any(|known| known.authenticator.issuer == token::issuer(&name))
+            })
     }
 }
 

@@ -8,7 +8,7 @@ use v8s_api::value::Value;
 
 use super::selfsubjectreview::user_info;
 use super::{Context, Strategy};
-use crate::authn::mark_authenticated;
+use crate::authn::{mark_authenticated, may_see};
 
 pub struct TokenReview;
 
@@ -44,7 +44,7 @@ impl Strategy for TokenReview {
             .collect();
         let now = std::time::SystemTime::now();
         let mut outcome = Ok(None);
-        for authenticator in &tokens.authenticators {
+        for authenticator in may_see(&tokens.authenticators, token) {
             let asked = (!wanted.is_empty())
                 .then(|| authenticator.authenticate_for(token, &wanted, now))
                 .flatten();

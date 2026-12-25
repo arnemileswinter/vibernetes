@@ -78,6 +78,10 @@ impl<T: BootstrapTokens> TokenAuthenticator for BootstrapTokenAuthenticator<T> {
             ..UserInfo::default()
         }))
     }
+
+    fn is_meant(&self, token: &str) -> bool {
+        split(token).is_some()
+    }
 }
 
 /// `[a-z0-9]{6}\.[a-z0-9]{16}`

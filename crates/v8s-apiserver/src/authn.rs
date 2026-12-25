@@ -126,6 +126,29 @@ pub trait TokenAuthenticator: Send + Sync {
     ) -> Option<Result<Option<Reviewed>, AuthnError>> {
         None
     }
+
+    /// Whether the token says of itself that it is one for this authenticator, good or
+    /// not. Such a token is shown to no authenticator that passes tokens on.
+    fn is_meant(&self, _token: &str) -> bool {
+        false
+    }
+
+    /// Whether this authenticator shows tokens to another server.
+    fn passes_on(&self) -> bool {
+        false
+    }
+}
+
+/// Those of `authenticators` that may see the token, in order.
+pub(crate) fn may_see<'a>(
+    authenticators: &'a [Box<dyn TokenAuthenticator>],
+    token: &str,
+) -> impl Iterator<Item = &'a dyn TokenAuthenticator> {
+    let meant = authenticators.iter().any(|one| one.is_meant(token));
+    authenticators
+        .iter()
+        .map(|one| -> &'a dyn TokenAuthenticator { &**one })
+        .filter(move |one| !(meant && one.passes_on()))
 }
 
 /// A user and the audiences their token was found valid for.
@@ -226,6 +249,14 @@ impl<T: TokenAuthenticator + ?Sized> TokenAuthenticator for Arc<T> {
     ) -> Option<Result<Option<Reviewed>, AuthnError>> {
         (**self).authenticate_for(token, audiences, now)
     }
+
+    fn is_meant(&self, token: &str) -> bool {
+        (**self).is_meant(token)
+    }
+
+    fn passes_on(&self) -> bool {
+        (**self).passes_on()
+    }
 }
 
 /// The `Authorization: Bearer` header, checked against token authenticators in order.
@@ -245,7 +276,7 @@ impl Authenticator for BearerToken {
             return Ok(None);
         };
         let mut rejection = None;
-        for authenticator in &self.authenticators {
+        for authenticator in may_see(&self.authenticators, token) {
             match authenticator.authenticate_token(token, credentials.now) {
                 Ok(Some(user)) => return Ok(Some(user)),
                 Ok(None) => {}
@@ -305,6 +336,54 @@ mod tests {
                 Ok(_) => Ok(None),
                 Err(()) => Err(AuthnError::CertificateExpired),
             }
+        }
+    }
+
+    /// Knows every token it is shown.
+    struct Webhook;
+
+    impl TokenAuthenticator for Webhook {
+        fn authenticate_token(
+            &self,
+            _: &str,
+            _: SystemTime,
+        ) -> Result<Option<UserInfo>, AuthnError> {
+            Ok(Some(UserInfo::default()))
+        }
+
+        fn passes_on(&self) -> bool {
+            true
+        }
+    }
+
+    struct NoBootstrapTokens;
+
+    impl BootstrapTokens for NoBootstrapTokens {
+        fn get(&self, _: &str) -> Result<Option<BootstrapToken>, LookupError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn tokens_meant_for_this_server_are_shown_to_no_other() {
+        let authenticator = BearerToken::new(vec![
+            Box::new(BootstrapTokenAuthenticator::new(NoBootstrapTokens)),
+            Box::new(Arc::new(Webhook)),
+        ]);
+        for (token, known) in [
+            ("opaque", true),
+            ("abcdef.0123456789abcdef", false),
+            ("abcdef.0123456789abcde", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            let credentials = Credentials {
+                peer_certificate: None,
+                headers: &headers,
+                now: SystemTime::UNIX_EPOCH,
+            };
+            let user = authenticator.authenticate(&credentials);
+            assert_eq!(matches!(user, Ok(Some(_))), known, "{token}");
         }
     }
 

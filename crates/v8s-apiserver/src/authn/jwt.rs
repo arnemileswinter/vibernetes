@@ -40,6 +40,19 @@ pub(super) fn parse(token: &str) -> Option<Unverified<'_>> {
     })
 }
 
+/// Who issued the token by its own account, however malformed the rest of it is.
+pub(super) fn unverified_issuer(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Claims {
+        iss: String,
+    }
+    let payload = token.split('.').nth(1)?.trim_end_matches('=');
+    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&payload)
+        .ok()
+        .map(|claims: Claims| claims.iss)
+}
+
 /// Signs `payload` (a JSON object) with `key`, naming the key and its algorithm in the header.
 pub(super) fn sign(key: &PrivateKey, payload: &[u8]) -> Result<String, KeyError> {
     let header = format!(

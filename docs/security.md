@@ -135,6 +135,9 @@ None of this is on unless configured
 - **A token webhook** is trusted like the client CA: it may name any user and
   group, `system:masters` among them, as upstream. An answer holds for the
   cache time, so a revoked token works that much longer.
+- **What a token webhook sees.** Not every token nobody here accepts, as
+  upstream: one that names this cluster or a configured issuer as its issuer,
+  and one with the form of a bootstrap token, is never sent to it.
 - **An authorization file** replaces the chain Node, RBAC. A webhook in it can
   allow what RBAC does not, and with `failurePolicy: NoOpinion` its failure
   passes the decision on to the next authorizer. `system:masters` stays ahead of

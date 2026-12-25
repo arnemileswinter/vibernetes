@@ -236,6 +236,10 @@ impl TokenAuthenticator for WebhookTokenAuthenticator {
     ) -> Option<Result<Option<Reviewed>, AuthnError>> {
         Some(self.decide(token, audiences))
     }
+
+    fn passes_on(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

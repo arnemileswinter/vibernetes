@@ -14,6 +14,15 @@ const NOT_BEFORE_LEEWAY: Duration = Duration::from_secs(5 * 60);
 
 pub(super) type Claims = Map<String, Value>;
 
+/// The URL of an issuer by the name a token gives it.
+pub(super) fn issuer(name: &str) -> &str {
+    match name {
+        // What Google's issuer calls itself in some of its tokens.
+        "accounts.google.com" => "https://accounts.google.com",
+        name => name,
+    }
+}
+
 /// A token taken apart, with nothing verified but its form.
 pub(super) struct Candidate<'a> {
     pub token: Unverified<'a>,
@@ -28,11 +37,7 @@ impl<'a> Candidate<'a> {
     }
 
     pub fn issuer(&self) -> Option<&str> {
-        match self.claims.get("iss").and_then(Value::as_str) {
-            // What Google's issuer calls itself in some of its tokens.
-            Some("accounts.google.com") => Some("https://accounts.google.com"),
-            issuer => issuer,
-        }
+        self.claims.get("iss").and_then(Value::as_str).map(issuer)
     }
 }
 

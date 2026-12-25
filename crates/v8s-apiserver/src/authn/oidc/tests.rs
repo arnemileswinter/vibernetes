@@ -620,6 +620,19 @@ async fn the_issuer_of_the_flags() {
     );
 }
 
+#[tokio::test]
+async fn which_tokens_are_meant_for_an_issuer() {
+    let issuer = TestIssuer::start().await;
+    let authenticators = issuer.authenticators(json!({})).await;
+    let good = issuer.token(json!({}));
+    assert!(authenticators.is_meant(&good));
+    // A token that is refused may still be a secret.
+    assert!(authenticators.is_meant(&issuer.token(json!({"exp": 1}))));
+    assert!(authenticators.is_meant(&format!("{good}=")));
+    assert!(!authenticators.is_meant(&issuer.token(json!({"iss": "https://other"}))));
+    assert!(!authenticators.is_meant("opaque"));
+}
+
 #[test]
 fn googles_two_names() {
     use base64::Engine;

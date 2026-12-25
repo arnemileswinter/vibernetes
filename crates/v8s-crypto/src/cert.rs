@@ -548,7 +548,7 @@ const ID_KP_CLIENT_AUTH: &[u8] = &[43, 6, 1, 5, 5, 7, 3, 2];
 
 /// The authorities trusted for one purpose. A bundle holds several while an
 /// authority is being replaced.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustBundle {
     roots: Vec<CertificateDer<'static>>,
 }

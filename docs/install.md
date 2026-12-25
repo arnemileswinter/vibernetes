@@ -352,11 +352,13 @@ jwt:
 ```
 
 - Both configuration files are read again when their content changes. Content
-  that is not valid is logged and changes nothing. An issuer that is no longer
-  in the file is gone at once. A new or changed one counts from the moment it
-  is discovered, which is tried until it succeeds; until then a changed one
-  works as before. An authorization file that names a kubeconfig which cannot
-  be used is likewise tried again until it can be.
+  that is not valid is logged and changes nothing. Valid content of the
+  authentication file counts at once and as a whole: an issuer that is no
+  longer in it is gone, and changed audiences, rules and mappings apply to the
+  next token. A new issuer, which includes one with a changed `url`, works from
+  the moment it is discovered, which is tried until it succeeds. An
+  authorization file that names a kubeconfig which cannot be used is likewise
+  tried again until it can be; until then the authorizers stay as they were.
 - Replace these files in one step: write the new content beside the file and
   rename it over the old one (`mv`). A file written in place can be read half
   written, and half a list of issuers can be a valid one.

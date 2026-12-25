@@ -131,9 +131,14 @@ None of this is on unless configured
   expressions make it so; upstream leaves that to the validation rules.
 - **Withdrawn keys.** The keys of a configured issuer are fetched every ten
   minutes, and earlier for a token none of them verifies. While the issuer
-  cannot be reached the last ones stay good, for as long as that lasts. The
-  keys of an issuer that only the source of a claim named are dropped after ten
-  minutes.
+  cannot be reached the last ones stay good, for as long as that lasts, also
+  when its `discoveryURL` or `certificateAuthority` was changed meanwhile. To
+  drop them at once, take the issuer out of the file. A changed `url` makes it
+  another issuer, without any keys at first. The keys of an issuer that only the
+  source of a claim named are dropped after ten minutes.
+- **Changed rules.** New audiences, rules and mappings of an issuer
+  replace the old ones as soon as the file is read again, whether or not the
+  issuer can be reached.
 - **Groups from elsewhere.** A verified token can name a source for its groups
   instead of holding them. The source and its issuer must not be on this
   machine, at a link-local address or in the Service and pod ranges, unless

@@ -15,6 +15,11 @@ use crate::egress::Outside;
 use crate::remote::{Bearer, Remote};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Between attempts to discover an issuer.
+const RETRY_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+/// How often keys are fetched without a token asking for it, so that one an issuer
+/// withdrew stops being good.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_KEYS: usize = 256;
 
 /// Keys are fetched for a token no known key verifies: this often at once, and once more
@@ -107,6 +112,37 @@ impl Provider {
             }),
             fetching: tokio::sync::Mutex::new(()),
             waiting: Semaphore::new(MAX_WAITING),
+        }
+    }
+
+    /// Whether `other` is the same issuer, reached in the same way.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.issuer == other.issuer
+            && self.discovery_url == other.discovery_url
+            && self.trust == other.trust
+    }
+
+    /// Takes over the keys `other` has, for the time until the issuer is discovered.
+    pub fn begin_with_keys_of(&self, other: &Self) {
+        if let Some((generation, known)) = other.keys() {
+            let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+            keys.generation = generation;
+            keys.known = known;
+        }
+    }
+
+    /// Discovers the issuer, however often that takes, and then keeps its keys current.
+    pub async fn follow(self: Arc<Self>) {
+        let issuer = self.issuer.as_str();
+        while let Err(error) = self.initialize().await {
+            tracing::error!(issuer, %error, "a token issuer cannot be discovered");
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        }
+        loop {
+            tokio::time::sleep(REFRESH_INTERVAL).await;
+            if let Err(error) = self.fetch().await {
+                tracing::warn!(issuer, %error, "the keys of a token issuer cannot be fetched");
+            }
         }
     }
 

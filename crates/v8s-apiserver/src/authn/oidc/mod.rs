@@ -12,7 +12,7 @@ mod token;
 
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use http::Uri;
 use serde_json::Value;
@@ -29,14 +29,6 @@ use crate::settle::Asker;
 
 pub use self::configuration::OidcFlags;
 
-/// Between attempts to discover an issuer.
-const RETRY_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
-/// How often keys are fetched without a token asking for it, so that one an issuer
-/// withdrew stops being good.
-const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// How often it is looked whether the issuers of a new configuration are discovered.
-const ADOPT_INTERVAL: Duration = Duration::from_millis(200);
-
 fn refused(reason: &str) -> AuthnError {
     AuthnError::Refused(format!("oidc: {reason}"))
 }
@@ -46,18 +38,31 @@ fn host(url: &str) -> Option<String> {
     Some(host.trim_matches(['[', ']']).to_owned())
 }
 
+/// A configured issuer with the task that follows it, which ends with it.
+struct Followed {
+    provider: Arc<Provider>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Authenticates the tokens of one issuer.
 struct JwtAuthenticator {
     issuer: String,
     requirements: Requirements,
     mapping: claims::Mapping,
-    provider: Arc<Provider>,
+    followed: Arc<Followed>,
     resolver: Arc<Resolver>,
     asker: Asker,
 }
 
 impl JwtAuthenticator {
-    fn new(issuer: Issuer, outside: &Outside) -> Result<Self, ConfigError> {
+    /// `former` is what there was for the same URL. Only the keys of the issuer outlive it.
+    fn new(issuer: Issuer, outside: &Outside, former: Option<&Self>) -> Result<Self, ConfigError> {
         let Issuer {
             url,
             discovery_url,
@@ -77,29 +82,28 @@ impl JwtAuthenticator {
                 reason: e.to_string(),
             }
         })?;
+        let former = former.map(|former| &former.followed);
+        let followed = match former.filter(|former| former.provider.is_same(&provider)) {
+            Some(same) => Arc::clone(same),
+            None => {
+                if let Some(former) = former {
+                    provider.begin_with_keys_of(&former.provider);
+                }
+                let provider = Arc::new(provider);
+                Arc::new(Followed {
+                    task: tokio::spawn(Arc::clone(&provider).follow()),
+                    provider,
+                })
+            }
+        };
         Ok(Self {
             issuer: url,
             requirements,
             mapping,
-            provider: Arc::new(provider),
+            followed,
             resolver: Arc::new(resolver),
             asker: Asker::new(),
         })
-    }
-
-    /// Discovers the issuer, however often that takes, and then keeps its keys current.
-    async fn follow(self: Arc<Self>) {
-        let issuer = self.issuer.as_str();
-        while let Err(error) = self.provider.initialize().await {
-            tracing::error!(issuer, %error, "a token issuer cannot be discovered");
-            tokio::time::sleep(RETRY_INTERVAL).await;
-        }
-        loop {
-            tokio::time::sleep(REFRESH_INTERVAL).await;
-            if let Err(error) = self.provider.fetch().await {
-                tracing::warn!(issuer, %error, "the keys of a token issuer cannot be fetched");
-            }
-        }
     }
 
     fn check_signature(
@@ -108,6 +112,7 @@ impl JwtAuthenticator {
         now: SystemTime,
     ) -> Result<(), AuthnError> {
         let (generation, keys) = self
+            .followed
             .provider
             .keys()
             .ok_or_else(|| refused("authenticator not initialized"))?;
@@ -119,7 +124,7 @@ impl JwtAuthenticator {
             return Ok(());
         }
         let newer = self.asker.ask("keys", || {
-            let provider = Arc::clone(&self.provider);
+            let provider = Arc::clone(&self.followed.provider);
             async move { provider.newer(generation).await }
         });
         let keys = newer
@@ -164,53 +169,16 @@ impl JwtAuthenticator {
     }
 }
 
-/// An authenticator with the task that follows its issuer, which ends with it.
-struct Followed {
-    authenticator: Arc<JwtAuthenticator>,
-    task: JoinHandle<()>,
-}
+type Set = Arc<[JwtAuthenticator]>;
 
-impl Drop for Followed {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Followed {
-    fn is_discovered(&self) -> bool {
-        self.authenticator.provider.keys().is_some()
-    }
-}
-
-type Set = Arc<[Arc<Followed>]>;
-
-fn follow(issuers: Vec<Issuer>, outside: &Outside) -> Result<Set, ConfigError> {
-    let authenticators = issuers
+/// The authenticators of `issuers`, which take the place of `former`.
+fn follow(issuers: Vec<Issuer>, outside: &Outside, former: &Set) -> Result<Set, ConfigError> {
+    issuers
         .into_iter()
-        .map(|issuer| JwtAuthenticator::new(issuer, outside).map(Arc::new))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(authenticators
-        .into_iter()
-        .map(|authenticator| {
-            Arc::new(Followed {
-                task: tokio::spawn(Arc::clone(&authenticator).follow()),
-                authenticator,
-            })
+        .map(|issuer| {
+            let former = former.iter().find(|former| former.issuer == issuer.url);
+            JwtAuthenticator::new(issuer, outside, former)
         })
-        .collect())
-}
-
-/// `next`, with what `current` has for an issuer that is still to be discovered.
-fn merged(next: &Set, current: &Set) -> Set {
-    next.iter()
-        .map(|new| {
-            let issuer = &new.authenticator.issuer;
-            current
-                .iter()
-                .find(|old| !new.is_discovered() && old.authenticator.issuer == *issuer)
-                .unwrap_or(new)
-        })
-        .cloned()
         .collect()
 }
 
@@ -232,27 +200,12 @@ impl JwtAuthenticators {
         let Some(issuer) = flags.issuer(&[own_issuer.to_owned()])? else {
             return Ok(None);
         };
-        let set = follow(vec![issuer], outside)?;
+        let set = follow(vec![issuer], outside, &Set::default())?;
         Ok(Some(Arc::new(Self(RwLock::new(set)))))
     }
 
     fn set(&self) -> Set {
         Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Puts `next` in place, each issuer as soon as it is discovered; until then what was
-    /// there for it stays. Issuers that are not in `next` are gone at once. Does not end.
-    async fn adopt(&self, next: &Set) {
-        loop {
-            let merged = merged(next, &self.set());
-            *self.0.write().unwrap_or_else(PoisonError::into_inner) = merged;
-            if next.iter().all(|new| new.is_discovered()) {
-                break;
-            }
-            tokio::time::sleep(ADOPT_INTERVAL).await;
-        }
-        tracing::info!("the authentication configuration is in use");
-        std::future::pending().await
     }
 }
 
@@ -271,20 +224,18 @@ impl TokenAuthenticator for JwtAuthenticators {
         };
         let issued = set
             .iter()
-            .find(|known| candidate.issuer() == Some(known.authenticator.issuer.as_str()));
+            .find(|known| candidate.issuer() == Some(known.issuer.as_str()));
         match issued {
             None => Ok(None),
-            Some(known) => known.authenticator.authenticate(candidate, now).map(Some),
+            Some(known) => known.authenticate(candidate, now).map(Some),
         }
     }
 
     fn is_meant(&self, token: &str) -> bool {
         let set = self.set();
         !set.is_empty()
-            && jwt::unverified_issuer(token).is_some_and(|name| {
-                set.iter()
-                    .any(|known| known.authenticator.issuer == token::issuer(&name))
-            })
+            && jwt::unverified_issuer(token)
+                .is_some_and(|name| set.iter().any(|known| known.issuer == token::issuer(&name)))
     }
 }
 
@@ -308,7 +259,8 @@ impl AuthenticationConfig {
     ) -> Result<(Self, Arc<JwtAuthenticators>), ConfigError> {
         let file = Watched::open(path)?;
         let disallowed = vec![own_issuer.to_owned()];
-        let set = follow(configuration::parse(file.content(), &disallowed)?, &outside)?;
+        let issuers = configuration::parse(file.content(), &disallowed)?;
+        let set = follow(issuers, &outside, &Set::default())?;
         let current = Arc::new(JwtAuthenticators(RwLock::new(set)));
         let config = Self {
             file,
@@ -319,18 +271,24 @@ impl AuthenticationConfig {
         Ok((config, current))
     }
 
-    /// Takes over new content of the file whenever there is some. Content that is not
-    /// valid is logged and changes nothing.
+    /// Takes over new content of the file whenever there is some: at once and as a whole,
+    /// so that no token is judged by what the file no longer says. An issuer that is new
+    /// has no keys until it is discovered. Content that is not valid is logged and changes
+    /// nothing.
     pub async fn follow(mut self) {
-        let mut next = self.current.set();
         loop {
-            let content = tokio::select! {
-                content = self.file.changed() => content,
-                () = self.current.adopt(&next) => return,
-            };
-            let parsed = configuration::parse(content, &self.disallowed);
-            match parsed.and_then(|issuers| follow(issuers, &self.outside)) {
-                Ok(parsed) => next = parsed,
+            let content = self.file.changed().await;
+            let reloaded = configuration::parse(content, &self.disallowed)
+                .and_then(|issuers| follow(issuers, &self.outside, &self.current.set()));
+            match reloaded {
+                Ok(set) => {
+                    *self
+                        .current
+                        .0
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner) = set;
+                    tracing::info!("the authentication configuration was reloaded");
+                }
                 Err(error) => {
                     tracing::error!(%error, "the authentication configuration is not reloaded");
                 }

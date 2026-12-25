@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::json;
 use v8s_crypto::alg::KeyType;
@@ -12,6 +12,7 @@ use crate::remote::testing::{Server, temporary};
 use crate::settle::settled;
 
 const AUDIENCE: &str = "my-client";
+const WELL_KNOWN: &str = "/.well-known/openid-configuration";
 
 /// An issuer: a server with documents that can be exchanged, and a key.
 struct TestIssuer {
@@ -57,10 +58,7 @@ impl TestIssuer {
         let url = &self.server.url;
         let keys = KeySet::new([key.public_key().clone()]);
         let metadata = OpenIdMetadata::new(url, &format!("{url}/keys"), &keys).unwrap();
-        self.put(
-            "/.well-known/openid-configuration",
-            document(&metadata.configuration()),
-        );
+        self.put(WELL_KNOWN, document(&metadata.configuration()));
         self.put("/keys", document(&metadata.jwks()));
     }
 
@@ -129,7 +127,10 @@ impl TestIssuer {
 /// Waits until every issuer is discovered, for as long as `patience` lasts.
 async fn discovered(set: &Set, patience: Duration) -> bool {
     let all = async {
-        while !set.iter().all(|followed| followed.is_discovered()) {
+        while set
+            .iter()
+            .any(|known| known.followed.provider.keys().is_none())
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -586,7 +587,7 @@ async fn the_keys_of_an_issuer_a_claim_names_do_not_hold_for_ever() {
 async fn an_issuer_that_cannot_be_discovered() {
     let issuer = TestIssuer::start().await;
     issuer.put(
-        "/.well-known/openid-configuration",
+        WELL_KNOWN,
         json!({"issuer": "https://other", "jwks_uri": format!("{}/keys", issuer.server.url)}),
     );
     let path = temporary(&issuer.configuration(json!({})));
@@ -604,9 +605,7 @@ async fn an_issuer_that_cannot_be_discovered() {
 /// The names of the issuers in use.
 fn issuers(authenticators: &JwtAuthenticators) -> Vec<String> {
     let set = authenticators.set();
-    set.iter()
-        .map(|known| known.authenticator.issuer.clone())
-        .collect()
+    set.iter().map(|known| known.issuer.clone()).collect()
 }
 
 async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
@@ -622,8 +621,7 @@ async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 async fn a_reload_goes_on_until_its_issuers_are_discovered() {
     let (old, new) = (TestIssuer::start().await, TestIssuer::start().await);
-    let well_known = "/.well-known/openid-configuration";
-    let discovery = new.documents.lock().unwrap().remove(well_known).unwrap();
+    let discovery = new.documents.lock().unwrap().remove(WELL_KNOWN).unwrap();
     let path = temporary(&old.configuration(json!({})));
     let (config, authenticators) =
         AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
@@ -645,15 +643,117 @@ async fn a_reload_goes_on_until_its_issuers_are_discovered() {
     // Content that is not valid does not end the attempts.
     std::fs::write(&path, "jwt: 1").unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    new.put(well_known, discovery);
+    new.put(WELL_KNOWN, discovery);
     eventually("the new issuer is known", async || known(&new).await).await;
+    task.abort();
+}
 
-    // What is there for an issuer stays while its new configuration waits.
-    new.documents.lock().unwrap().remove(well_known);
-    let prefixed = json!({"claimMappings": {"username": {"claim": "username", "prefix": "a:"}}});
-    std::fs::write(&path, new.configuration(prefixed)).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(known(&new).await);
+/// Prefixes the user name, as a rule that tells the new settings from the old ones.
+fn prefixed() -> Value {
+    json!({"claimMappings": {"username": {"claim": "username", "prefix": "new:"}}})
+}
+
+#[tokio::test]
+async fn new_rules_count_at_once_and_with_the_known_keys() {
+    let issuer = TestIssuer::start().await;
+    let path = temporary(&issuer.configuration(json!({})));
+    let (config, authenticators) =
+        AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
+    assert!(discovered(&authenticators.set(), Duration::from_secs(20)).await);
+    let task = tokio::spawn(config.follow());
+    issuer.documents.lock().unwrap().clear();
+    let asked = issuer.server.received().len();
+    let good = issuer.token(json!({}));
+    let named =
+        async |name: &str| authenticate(&authenticators, &good).await == Ok(Some(user(name, &[])));
+    assert!(named("jane").await);
+
+    std::fs::write(&path, issuer.configuration(prefixed())).unwrap();
+    eventually("the new mapping counts", async || named("new:jane").await).await;
+
+    // An audience that is no longer accepted.
+    let mut narrow: Value = serde_json::from_str(&issuer.configuration(prefixed())).unwrap();
+    narrow["jwt"][0]["issuer"]["audiences"] = json!(["other-client"]);
+    std::fs::write(&path, narrow.to_string()).unwrap();
+    eventually("the old audience is refused", async || {
+        authenticate(&authenticators, &good).await.is_err()
+    })
+    .await;
+    let other = issuer.token(json!({"aud": "other-client"}));
+    let jane = Ok(Some(user("new:jane", &[])));
+    assert_eq!(authenticate(&authenticators, &other).await, jane);
+    assert_eq!(issuer.server.received().len(), asked, "nothing is fetched");
+    task.abort();
+}
+
+#[tokio::test]
+async fn new_rules_do_not_wait_for_a_new_way_to_the_issuer() {
+    let (issuer, stranger) = (TestIssuer::start().await, TestIssuer::start().await);
+    let moved = "/moved/openid-configuration";
+    let discovery = issuer.documents.lock().unwrap()[WELL_KNOWN].clone();
+    for (field, value) in [
+        ("discoveryURL", format!("{}{moved}", issuer.server.url)),
+        (
+            "certificateAuthority",
+            stranger.server.authority_pem.clone(),
+        ),
+    ] {
+        let path = temporary(&issuer.configuration(json!({})));
+        let (config, authenticators) =
+            AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
+        assert!(discovered(&authenticators.set(), Duration::from_secs(20)).await);
+        let task = tokio::spawn(config.follow());
+
+        let mut changed: Value = serde_json::from_str(&issuer.configuration(prefixed())).unwrap();
+        changed["jwt"][0]["issuer"][field] = json!(value);
+        std::fs::write(&path, changed.to_string()).unwrap();
+        let jane = Ok(Some(user("new:jane", &[])));
+        let good = issuer.token(json!({}));
+        eventually("the new mapping counts with the old keys", async || {
+            authenticate(&authenticators, &good).await == jane
+        })
+        .await;
+
+        // Keys that only the new way leads to are not known before it works.
+        let next = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+        let new = sign(&next, &issuer.claims(json!({})));
+        assert!(authenticate(&authenticators, &new).await.is_err());
+        if field == "discoveryURL" {
+            let old = issuer.documents.lock().unwrap()["/keys"].clone();
+            issuer.publish(&next);
+            issuer.put(moved, discovery.clone());
+            eventually("the issuer is discovered after all", async || {
+                authenticate(&authenticators, &new).await == jane
+            })
+            .await;
+            assert!(authenticate(&authenticators, &good).await.is_err());
+            issuer.put("/keys", old);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn another_url_is_another_issuer() {
+    let (old, new) = (TestIssuer::start().await, TestIssuer::start().await);
+    new.documents.lock().unwrap().clear();
+    let path = temporary(&old.configuration(json!({})));
+    let (config, authenticators) =
+        AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
+    assert!(discovered(&authenticators.set(), Duration::from_secs(20)).await);
+    let task = tokio::spawn(config.follow());
+    std::fs::write(&path, new.configuration(json!({}))).unwrap();
+    let only_new = [new.server.url.clone()];
+    eventually("the new issuer is in place", async || {
+        issuers(&authenticators) == only_new
+    })
+    .await;
+    let known = authenticate(&authenticators, &old.token(json!({}))).await;
+    assert_eq!(known, Ok(None));
+    // The keys of the old issuer are good for nothing the new one is said to have issued.
+    let borrowed = sign(&old.key, &new.claims(json!({})));
+    let refusal = authenticate(&authenticators, &borrowed).await.unwrap_err();
+    assert!(refusal.contains("not initialized"), "{refusal}");
     task.abort();
 }
 

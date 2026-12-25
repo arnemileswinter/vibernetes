@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -25,7 +25,7 @@ use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
-use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
+use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, write_private};
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
 use v8s_apiserver::sealer::KeyringSealer;
@@ -241,10 +241,31 @@ async fn own_node(
     let state_dir = options.data_dir.clone();
     let identity_dir = state_dir.join("agent");
     std::fs::create_dir_all(&identity_dir)?;
-    let serving = pki.issue_node_serving(&node_name, &node_ips, now)?;
     let file = identity_dir.join("kubelet-serving.pem");
-    let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
-    write_private(&file, pem.as_bytes())?;
+    let (name, ips) = (node_name.clone(), node_ips.clone());
+    let issue = |now: SystemTime| -> Result<(), Error> {
+        let serving = pki.issue_node_serving(&name, &ips, now)?;
+        let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
+        Ok(write_private(&file, pem.as_bytes())?)
+    };
+    issue(now)?;
+    // The node's API reads the file again when it changes.
+    let renew = async {
+        let mut wait = LEAF_LIFETIME.mul_f64(0.8);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = match issue(SystemTime::now()) {
+                Ok(()) => {
+                    info!("serving certificate of this server's node renewed");
+                    LEAF_LIFETIME.mul_f64(0.8)
+                }
+                Err(error) => {
+                    warn!(%error, "renewing the serving certificate of this server's node failed");
+                    Duration::from_secs(3600)
+                }
+            };
+        }
+    };
     let client = Arc::new(InProcess::node(registry, &node_name));
     info!(node = node_name, "this server is a node");
     let run = node::run(
@@ -260,13 +281,17 @@ async fn own_node(
             cluster_dns: Some(dns),
             kubelet_serving: Some(node::KubeletServing {
                 certificate: file.clone(),
-                key: file,
+                key: file.clone(),
                 client_trust: pki.cluster_ca().trust().clone(),
                 issued: Box::pin(std::future::ready(())),
             }),
         },
     );
-    run.await.map_err(|error| {
+    let ended = tokio::select! {
+        ended = run => ended,
+        () = renew => Ok(()),
+    };
+    ended.map_err(|error| {
         format!("this machine cannot be a node: {error}; --disable-agent runs without one").into()
     })
 }

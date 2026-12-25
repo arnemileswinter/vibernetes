@@ -58,6 +58,19 @@ pub fn restarts(task: &str) -> u64 {
     RESTARTS.with(&[task]).get()
 }
 
+static CONTROL_LOOPS_SYNCED: GaugeVec<0> = GaugeVec::new(
+    "v8s_control_loops_synced",
+    "1 while the controllers and the scheduler of this server run and have read the cluster, else 0.",
+    [],
+    1,
+    (),
+);
+
+/// Notes whether the control loops of this server run on the whole cluster state.
+pub fn control_loops_synced(synced: bool) {
+    CONTROL_LOOPS_SYNCED.get().set(f64::from(u8::from(synced)));
+}
+
 static SNAPSHOT_LAST_SUCCESS: GaugeVec<0> = GaugeVec::new(
     "v8s_snapshot_last_success_timestamp_seconds",
     "When this server last saved a scheduled snapshot, in seconds since 1970; 0 before the first.",
@@ -175,6 +188,7 @@ static FAMILIES: Group = Group(&[
     &AUTHORIZATION_ATTEMPTS,
     &PANICS,
     &RESTARTS,
+    &CONTROL_LOOPS_SYNCED,
     &SNAPSHOT_LAST_SUCCESS,
     &SNAPSHOT_FAILURES,
     &AUTHORIZATION_DURATION,

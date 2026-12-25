@@ -24,7 +24,7 @@ use v8s_apiserver::crd::webhook::WebhookConverters;
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
-use v8s_apiserver::health::HealthChecks;
+use v8s_apiserver::health::{self, HealthChecks};
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
@@ -359,13 +359,22 @@ fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
     Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
 }
 
+const READYZ: health::Endpoint = health::Endpoint::Readyz;
+/// How often a starting server looks whether it is ready.
+const READINESS_POLL: Duration = Duration::from_millis(200);
+
+/// Runs once, when `/readyz` passes for the first time since the start.
+fn on_first_ready() {
+    info!("ready: every readiness check passes");
+}
+
 /// Adds to readiness that the control loops of a leading server have read the cluster,
 /// under upstream's name for filled caches.
 fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync) -> HealthChecks {
     let sync = sync.clone();
     health.add(
         "informer-sync",
-        &[v8s_apiserver::health::Endpoint::Readyz],
+        &[health::Endpoint::Readyz],
         move || sync.check(),
     );
     health
@@ -753,7 +762,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Set when the server is asked to stop: it is not ready from then on.
     let leaving = Arc::new(AtomicBool::new(false));
     let health = health_checks(&registry, member.as_ref(), &leaving);
-    let informer_sync = controllers::InformerSync::new(leading.clone());
+    let (ready_once, first_ready) = watch::channel(false);
+    let informer_sync = controllers::InformerSync::new(leading.clone(), first_ready);
     let health = with_informer_sync(health, &informer_sync);
     let api = Api {
         authenticator: Chain::new(vec![
@@ -791,7 +801,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // leads. Asked to stop, it first takes itself out, so that clients are sent elsewhere,
     // and only then stops accepting.
     let readiness = health_checks(&registry, member.as_ref(), &leaving);
-    let readiness = with_informer_sync(readiness, &informer_sync);
+    let readiness = Arc::new(with_informer_sync(readiness, &informer_sync));
     let kubernetes = KubernetesService::new(
         Arc::new(InProcess::user(registry.clone(), "system:apiserver")),
         KubernetesServiceConfig {
@@ -802,11 +812,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
         },
     )
     .leaving_with(leaving.clone())
-    .ready_when(move || {
-        readiness
-            .results()
-            .iter()
-            .all(|(_, endpoint, healthy)| *healthy || *endpoint != "readyz")
+    .ready_when({
+        let readiness = readiness.clone();
+        move || readiness.passes(READYZ)
+    });
+    let becoming_ready = tokio::spawn(async move {
+        while !readiness.passes(READYZ) {
+            tokio::time::sleep(READINESS_POLL).await;
+        }
+        ready_once.send_replace(true);
+        on_first_ready();
     });
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
@@ -923,6 +938,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     scraping.abort();
     backups.abort();
+    becoming_ready.abort();
     if let Some(scheduled) = &scheduled_snapshots {
         scheduled.abort();
     }

@@ -260,8 +260,12 @@ kubectl top nodes
 - API server: `/healthz`, `/livez`, `/readyz`. All three check `ping`, `log`
   and `etcd`; `etcd` is the name upstream tools know and reads from the store.
   `/readyz` also checks `leader` on a replicated server (a leader is known),
-  `informer-sync` (on the server that leads, the controllers and the scheduler
-  have read the cluster) and `shutdown` (the server was not asked to stop). A server asked to stop
+  `informer-sync` (a server that starts as the leader is ready only once its
+  controllers and scheduler have read the cluster; a server that was ready
+  stays so when it takes over later, and `v8s_control_loops_synced` on
+  `/metrics` and the log line `the control loops have read the cluster` tell
+  when its loops are there) and `shutdown` (the server was not asked to stop).
+  The first time all of `/readyz` passes is logged as `ready`. A server asked to stop
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.

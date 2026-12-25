@@ -117,20 +117,27 @@ pub struct Settings {
 #[derive(Clone)]
 pub struct InformerSync {
     leading: watch::Receiver<bool>,
+    /// Whether this server has been ready since it started.
+    served: watch::Receiver<bool>,
     synced: Arc<AtomicBool>,
 }
 
 impl InformerSync {
-    pub fn new(leading: watch::Receiver<bool>) -> Self {
+    pub fn new(leading: watch::Receiver<bool>, served: watch::Receiver<bool>) -> Self {
         Self {
             leading,
+            served,
             synced: Arc::default(),
         }
     }
 
-    /// The readiness check. A server that does not lead runs no loops and passes.
+    /// The readiness check. A server that does not lead runs no loops and passes, and so
+    /// does one that was ready before: taking over the loops later takes no server out
+    /// of service.
     pub fn check(&self) -> Result<(), String> {
-        if *self.leading.borrow() && !self.synced.load(Ordering::Acquire) {
+        if *self.served.borrow() {
+            Ok(())
+        } else if *self.leading.borrow() && !self.synced.load(Ordering::Acquire) {
             Err("the control loops have not read the cluster state yet".to_owned())
         } else {
             Ok(())
@@ -147,11 +154,14 @@ impl InformerSync {
         controllers.await;
         if scheduler.wait_for(|synced| *synced).await.is_ok() {
             self.synced.store(true, Ordering::Release);
+            v8s_apiserver::metrics::control_loops_synced(true);
+            info!("the control loops have read the cluster");
         }
     }
 
     fn reset(&self) {
         self.synced.store(false, Ordering::Release);
+        v8s_apiserver::metrics::control_loops_synced(false);
     }
 }
 
@@ -948,7 +958,8 @@ mod tests {
     #[tokio::test]
     async fn a_leader_is_ready_once_controllers_and_scheduler_have_read_the_cluster() {
         let (leadership, leading) = watch::channel(false);
-        let sync = InformerSync::new(leading);
+        let (ready, served) = watch::channel(false);
+        let sync = InformerSync::new(leading, served);
         assert_eq!(sync.check(), Ok(()), "a follower runs no loops");
 
         leadership.send_replace(true);
@@ -968,10 +979,14 @@ mod tests {
         following.await.unwrap();
         assert_eq!(sync.check(), Ok(()));
 
-        // Leading again starts from nothing.
+        // Leading again starts from nothing,
         sync.reset();
         assert!(sync.check().is_err());
         leadership.send_replace(false);
+        assert_eq!(sync.check(), Ok(()));
+        // but takes a server that was ready before out of service no more.
+        ready.send_replace(true);
+        leadership.send_replace(true);
         assert_eq!(sync.check(), Ok(()));
     }
 }

@@ -81,6 +81,13 @@ impl HealthChecks {
         results
     }
 
+    /// Whether every check of `endpoint` passes.
+    #[must_use]
+    pub fn passes(&self, endpoint: Endpoint) -> bool {
+        let mut checks = self.checks.iter();
+        checks.all(|check| !check.endpoints.contains(&endpoint) || (check.probe)().is_ok())
+    }
+
     /// Answers a GET for `path`; `None` when the path is not a health path.
     pub fn respond(&self, path: &str, query: Option<&str>) -> Option<HealthResponse> {
         let mut segments = path.strip_prefix('/')?.splitn(2, '/');

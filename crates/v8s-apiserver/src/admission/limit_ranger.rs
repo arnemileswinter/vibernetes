@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
+use v8s_api::status::field::{NOT_LISTED, Reported};
 use v8s_api::value::{Map, Value};
 
 use super::{Operation, Outcome, Plugin, Request, by_name};
@@ -19,6 +20,29 @@ const AUDIT_ANNOTATION: &str = "limitranger.admission.k8s.io/limit-ranger";
 pub struct LimitRanger;
 
 type Resources = BTreeMap<String, Quantity>;
+
+/// What one LimitRange forbids, without the repetitions of containers that are alike and
+/// as far as [`Reported`] has room.
+#[derive(Default)]
+struct Errors {
+    texts: Vec<String>,
+    reported: Reported,
+}
+
+impl Errors {
+    fn add(&mut self, error: Option<String>) {
+        if let Some(error) = error
+            && self.texts.last() != Some(&error)
+            && self.reported.take(error.len())
+        {
+            self.texts.push(error);
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.reported.is_full()
+    }
+}
 
 fn resources(value: Option<&Value>) -> Resources {
     value
@@ -216,10 +240,10 @@ impl Usage {
     }
 
     /// The errors of one LimitRange item for this usage.
-    fn check(&self, item: &Value, kind: &str, old: Option<&Self>, errors: &mut Vec<String>) {
+    fn check(&self, item: &Value, kind: &str, old: Option<&Self>, errors: &mut Errors) {
         for (resource, enforced) in resources(item.get("min")) {
             if !self.unchanged(old, &resource) {
-                errors.extend(min_constraint(
+                errors.add(min_constraint(
                     kind,
                     &resource,
                     &enforced,
@@ -230,7 +254,7 @@ impl Usage {
         }
         for (resource, enforced) in resources(item.get("max")) {
             if !self.unchanged(old, &resource) {
-                errors.extend(max_constraint(
+                errors.add(max_constraint(
                     kind,
                     &resource,
                     &enforced,
@@ -241,7 +265,7 @@ impl Usage {
         }
         for (resource, enforced) in resources(item.get("maxLimitRequestRatio")) {
             if !self.unchanged(old, &resource) {
-                errors.extend(ratio_constraint(
+                errors.add(ratio_constraint(
                     kind,
                     &resource,
                     &enforced,
@@ -310,14 +334,20 @@ fn pod_usage(pod: &Value) -> Usage {
     }
 }
 
-fn validate_pod(range: &Value, pod: &Value, old: Option<&Value>, errors: &mut Vec<String>) {
+fn validate_pod(range: &Value, pod: &Value, old: Option<&Value>, errors: &mut Errors) {
     for item in list(range, "/spec/limits") {
+        if errors.is_full() {
+            return;
+        }
         match text(item, "/type") {
             "Container" => {
                 for kind in ["containers", "initContainers"] {
                     let pointer = format!("/spec/{kind}");
                     let before = old.map(|old| by_name(list(old, &pointer)));
                     for container in list(pod, &pointer) {
+                        if errors.is_full() {
+                            return;
+                        }
                         let before = before
                             .as_ref()
                             .and_then(|before| before.get(text(container, "/name")).copied())
@@ -340,7 +370,7 @@ fn validate_pod(range: &Value, pod: &Value, old: Option<&Value>, errors: &mut Ve
     }
 }
 
-fn validate_claim(range: &Value, claim: &Value, old: Option<&Value>, errors: &mut Vec<String>) {
+fn validate_claim(range: &Value, claim: &Value, old: Option<&Value>, errors: &mut Errors) {
     const KIND: &str = "PersistentVolumeClaim";
     let requests = resources(claim.pointer("/spec/resources/requests"));
     let before = old
@@ -351,12 +381,12 @@ fn validate_claim(range: &Value, claim: &Value, old: Option<&Value>, errors: &mu
         _ => false,
     };
     for item in list(range, "/spec/limits") {
-        if text(item, "/type") != KIND {
+        if errors.is_full() || text(item, "/type") != KIND {
             continue;
         }
         for (resource, enforced) in resources(item.get("min")) {
             if !unchanged(&resource) {
-                errors.extend(min_constraint(
+                errors.add(min_constraint(
                     KIND,
                     &resource,
                     &enforced,
@@ -367,7 +397,7 @@ fn validate_claim(range: &Value, claim: &Value, old: Option<&Value>, errors: &mu
         }
         for (resource, enforced) in resources(item.get("max")) {
             if !unchanged(&resource) {
-                errors.extend(max_request_constraint(
+                errors.add(max_request_constraint(
                     KIND, &resource, &enforced, &requests,
                 ));
             }
@@ -581,15 +611,16 @@ impl Plugin for LimitRanger {
         object: &Value,
         _outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        let mut errors = Vec::new();
         for range in ranges(request)? {
-            errors.clear();
+            let mut errors = Errors::default();
             match request.kind.kind.as_str() {
                 "Pod" => validate_pod(&range, object, request.old_object, &mut errors),
                 _ => validate_claim(&range, object, request.old_object, &mut errors),
             }
-            errors.dedup();
-            match errors.as_slice() {
+            if errors.is_full() {
+                errors.texts.push(NOT_LISTED.to_owned());
+            }
+            match errors.texts.as_slice() {
                 [] => {}
                 [one] => return Err(request.forbidden(object, one)),
                 many => {

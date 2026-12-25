@@ -62,9 +62,9 @@ fn range(kind: &str, resource: &str, min: &str, max: &str, ratio: &str) -> Value
 fn errors_of(range: &Value, pod: &Value) -> Vec<String> {
     let mut pod = pod.clone();
     mutate_pod(range, &mut pod);
-    let mut errors = Vec::new();
+    let mut errors = Errors::default();
     validate_pod(range, &pod, None, &mut errors);
-    errors
+    errors.texts
 }
 
 const CPU: &str = "cpu";
@@ -360,9 +360,9 @@ fn claims_are_held_to_their_storage_range() {
         |storage: &str| json!({"spec": {"resources": {"requests": one("storage", storage)}}});
     let range = range("PersistentVolumeClaim", "storage", "1Gi", "2Gi", "");
     let check = |claim: &Value, old: Option<&Value>| {
-        let mut errors = Vec::new();
+        let mut errors = Errors::default();
         validate_claim(&range, claim, old, &mut errors);
-        errors
+        errors.texts
     };
     assert!(check(&claim("1Gi"), None).is_empty());
     assert!(check(&claim("2Gi"), None).is_empty());
@@ -390,12 +390,28 @@ fn claims_are_held_to_their_storage_range() {
 fn resize_checks_only_what_changed() {
     let range = range("Container", CPU, "", "1", "");
     let old = pod(1, CPU, "2", "2");
-    let mut errors = Vec::new();
+    let mut errors = Errors::default();
     validate_pod(&range, &old, Some(&old), &mut errors);
-    assert!(errors.is_empty());
+    assert!(errors.texts.is_empty());
     validate_pod(&range, &pod(1, CPU, "3", "3"), Some(&old), &mut errors);
     assert_eq!(
-        errors,
+        errors.texts,
         ["maximum cpu usage per Container is 1, but limit is 3"]
     );
+}
+
+#[test]
+fn the_errors_of_many_containers_are_the_first_of_them() {
+    let pod = pod(5000, CPU, "", "");
+    let mut range = range("Container", CPU, "1", "2", "");
+    let texts = |range: &Value| {
+        let mut errors = Errors::default();
+        validate_pod(range, &pod, None, &mut errors);
+        errors.texts.len()
+    };
+    assert_eq!(texts(&range), Reported::MAX_COUNT);
+
+    // What is said of every container alike is said once.
+    range["spec"]["limits"][0]["max"] = json!({});
+    assert_eq!(texts(&range), 1);
 }

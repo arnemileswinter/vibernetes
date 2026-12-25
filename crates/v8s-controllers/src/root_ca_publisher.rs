@@ -56,6 +56,8 @@ fn encode(config_map: &ConfigMap) -> Result<Bytes, Status> {
 
 pub struct RootCaPublisher {
     client: Arc<dyn Client>,
+    /// Lists and watches what this controller follows itself.
+    follower: Arc<dyn Client>,
     namespaces: Arc<Informer>,
     /// Only the ConfigMaps called [`CONFIG_MAP_NAME`]: one per namespace.
     config_maps: Store<ObjectKey>,
@@ -70,6 +72,7 @@ impl RootCaPublisher {
     pub fn new(ctx: &Context, root_ca: watch::Receiver<Arc<str>>) -> Arc<Self> {
         let publisher = Arc::new(Self {
             client: ctx.client_for("root-ca-cert-publisher"),
+            follower: ctx.follower_for("root-ca-cert-publisher"),
             namespaces: ctx.informers.informer(&NAMESPACES),
             config_maps: Store::default(),
             root_ca,
@@ -100,7 +103,7 @@ impl RootCaPublisher {
         // leaves behind between two polls.
         let (changes, mut changed) = mpsc::channel(64);
         let source = ListWatch::new(
-            self.client.clone(),
+            self.follower.clone(),
             ResourceScope::all(CONFIG_MAPS),
             ListWatchOptions {
                 field_selector: Some(format!("metadata.name={CONFIG_MAP_NAME}")),

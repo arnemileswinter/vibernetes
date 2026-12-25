@@ -61,8 +61,19 @@ pub enum Error {
     Invalid(String),
 }
 
-/// Makes the client a controller acts through, from the name of its service account.
-pub type Accounts = Arc<dyn Fn(&'static str) -> Arc<dyn Client> + Send + Sync>;
+/// What a controller wants a client for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    /// Reading single objects and writing: as the controller's own service account.
+    Act,
+    /// Listing and watching a resource to follow it: as the process itself, like the
+    /// shared informers, since the role of a controller's account covers what it writes
+    /// and not what it follows.
+    Follow,
+}
+
+/// Makes the clients of a controller, from the name of its service account.
+pub type Accounts = Arc<dyn Fn(&'static str, Purpose) -> Arc<dyn Client> + Send + Sync>;
 
 /// What the controllers of one process share.
 pub struct Context {
@@ -108,7 +119,17 @@ impl Context {
     #[must_use]
     pub fn client_for(&self, account: &'static str) -> Arc<dyn Client> {
         match &self.accounts {
-            Some(accounts) => accounts(account),
+            Some(accounts) => accounts(account, Purpose::Act),
+            None => self.client.clone(),
+        }
+    }
+
+    /// The client the controller of `account` starts its own lists and watches with,
+    /// where the shared informers do not serve it.
+    #[must_use]
+    pub fn follower_for(&self, account: &'static str) -> Arc<dyn Client> {
+        match &self.accounts {
+            Some(accounts) => accounts(account, Purpose::Follow),
             None => self.client.clone(),
         }
     }

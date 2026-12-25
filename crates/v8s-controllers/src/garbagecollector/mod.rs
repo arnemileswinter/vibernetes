@@ -116,6 +116,8 @@ fn metadata_patch(object: &Object, changes: Value) -> Patch {
 
 pub struct GarbageCollector {
     client: Arc<dyn Client>,
+    /// Lists and watches what this controller follows itself.
+    follower: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
     recorder: EventRecorder,
     state: Mutex<State>,
@@ -130,6 +132,7 @@ impl GarbageCollector {
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
         Arc::new(Self {
             client: ctx.client_for("generic-garbage-collector"),
+            follower: ctx.follower_for("generic-garbage-collector"),
             discovery,
             recorder: ctx.recorder(COMPONENT),
             state: Mutex::default(),
@@ -240,7 +243,7 @@ impl GarbageCollector {
 
     async fn monitor(&self, resource: GroupVersionResource, kind: Arc<Kind>) {
         let mut source = ListWatch::new(
-            self.client.clone(),
+            self.follower.clone(),
             ResourceScope::all(resource.clone()),
             ListWatchOptions::default(),
         );

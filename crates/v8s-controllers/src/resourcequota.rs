@@ -174,6 +174,8 @@ impl ClaimLookup for CachedClaims {
 
 pub struct ResourceQuotaController {
     client: Arc<dyn Client>,
+    /// Lists and watches what this controller follows itself.
+    follower: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
     clock: Arc<dyn Clock>,
     informers: Arc<Informers>,
@@ -214,8 +216,10 @@ impl ResourceQuotaController {
     #[must_use]
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
         let client = ctx.client_for("resourcequota-controller");
+        let follower = ctx.follower_for("resourcequota-controller");
         let controller = Arc::new(Self {
-            own_informers: Arc::new(Informers::new(client.clone())),
+            own_informers: Arc::new(Informers::new(follower.clone())),
+            follower,
             claim_lookup: Arc::new(CachedClaims {
                 classes: ctx.informers.informer(&DEVICE_CLASSES),
                 pods: ctx.informers.informer(&PODS),
@@ -410,7 +414,7 @@ impl ResourceQuotaController {
     async fn monitor(self: Arc<Self>, resource: ApiResource) {
         let evaluator = self.evaluator(&resource);
         let mut source = ListWatch::new(
-            self.client.clone(),
+            self.follower.clone(),
             ResourceScope::all(resource.gvr.clone()),
             ListWatchOptions::default(),
         );

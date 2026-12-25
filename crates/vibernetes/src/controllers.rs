@@ -2,7 +2,7 @@
 //! while this server leads, and keep nothing between terms: all they know is derived from
 //! the API again when a term starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,7 +37,7 @@ use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
 use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
 use v8s_controllers::framework::{
-    Accounts, Context, Reconciler, Shutdown, SystemClock, run_workers,
+    Accounts, Context, Purpose, Reconciler, Shutdown, SystemClock, run_workers,
 };
 use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
@@ -327,11 +327,68 @@ impl AccountToken {
 /// The client of one identity among the control loops: the registry itself for what this
 /// server stores, and the server's HTTP endpoint for what an extension API server serves.
 struct Routed {
+    /// Who the requests are made as, for what is told about them.
+    identity: String,
     local: InProcess,
-    /// None for the controller manager itself, which is no service account and reaches
-    /// nothing an extension API server serves.
-    remote: Option<AccountToken>,
+    /// None for the controller manager and the scheduler themselves, which are no service
+    /// accounts and reach nothing an extension API server serves.
+    remote: Option<Arc<AccountToken>>,
     aggregator: Arc<Aggregator>,
+    refusals: Arc<Refusals>,
+}
+
+/// What the control loops asked for and were refused. A loop that may not do what it is
+/// written to do is a fault in the default policy, and it would otherwise only show as
+/// something that never happens.
+#[derive(Default)]
+struct Refusals(Mutex<BTreeSet<Refusal>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Refusal {
+    identity: String,
+    verb: &'static str,
+    resource: String,
+}
+
+impl Refusals {
+    /// Tells each kind of request the authorizer refused once: the loops retry, and the
+    /// kinds are few.
+    fn note(
+        &self,
+        identity: &str,
+        verb: &'static str,
+        gvr: &GroupVersionResource,
+        status: &Status,
+    ) {
+        // Admission refuses with the same status, such as in a namespace that is ending;
+        // only the authorizer names who could not do what.
+        if !status.is_forbidden()
+            || !status
+                .message
+                .contains(&format!("User {identity:?} cannot "))
+        {
+            return;
+        }
+        let refusal = Refusal {
+            identity: identity.to_owned(),
+            verb,
+            resource: gvr.to_string(),
+        };
+        let new = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(refusal);
+        if new {
+            warn!(identity, verb, resource = %gvr, error = %status, "a control loop was refused");
+        }
+    }
+
+    #[cfg(test)]
+    fn seen(&self) -> Vec<Refusal> {
+        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.iter().cloned().collect()
+    }
 }
 
 impl Routed {
@@ -342,7 +399,8 @@ impl Routed {
             Some(Route::Remote(_)) => match &self.remote {
                 Some(account) => account.client().await.map(Some),
                 None => Err(Status::internal_error(format_args!(
-                    "{CONTROLLER_MANAGER} itself reaches no extension API server"
+                    "{} itself reaches no extension API server",
+                    self.identity
                 ))),
             },
             Some(Route::Local) | None => Ok(None),
@@ -351,22 +409,26 @@ impl Routed {
 }
 
 macro_rules! routed {
-    ($self:ident, $gvr:expr, $client:ident => $call:expr) => {
+    ($self:ident, $verb:literal, $gvr:expr, $client:ident => $call:expr) => {
         Box::pin(async move {
-            match $self.remote($gvr).await? {
+            let result = match $self.remote($gvr).await? {
                 Some($client) => $call.await,
                 None => {
                     let $client = &$self.local;
                     $call.await
                 }
+            };
+            if let Err(status) = &result {
+                $self.refusals.note(&$self.identity, $verb, $gvr, status);
             }
+            result
         })
     };
 }
 
 impl Client for Routed {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object, Status>> {
-        routed!(self, &target.gvr, client => client.get(target))
+        routed!(self, "get", &target.gvr, client => client.get(target))
     }
 
     fn list<'a>(
@@ -374,7 +436,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList, Status>> {
-        routed!(self, &scope.gvr, client => client.list(scope, options))
+        routed!(self, "list", &scope.gvr, client => client.list(scope, options))
     }
 
     fn watch<'a>(
@@ -382,7 +444,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream, Status>> {
-        routed!(self, &scope.gvr, client => client.watch(scope, options))
+        routed!(self, "watch", &scope.gvr, client => client.watch(scope, options))
     }
 
     fn list_metadata<'a>(
@@ -390,7 +452,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList, Status>> {
-        routed!(self, &scope.gvr, client => client.list_metadata(scope, options))
+        routed!(self, "list", &scope.gvr, client => client.list_metadata(scope, options))
     }
 
     fn watch_metadata<'a>(
@@ -398,7 +460,7 @@ impl Client for Routed {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream, Status>> {
-        routed!(self, &scope.gvr, client => client.watch_metadata(scope, options))
+        routed!(self, "watch", &scope.gvr, client => client.watch_metadata(scope, options))
     }
 
     fn create<'a>(
@@ -407,7 +469,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        routed!(self, &scope.gvr, client => client.create(scope, body, options))
+        routed!(self, "create", &scope.gvr, client => client.create(scope, body, options))
     }
 
     fn create_subresource<'a>(
@@ -416,7 +478,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes, Status>> {
-        routed!(self, &target.gvr, client => client.create_subresource(target, body, options))
+        routed!(self, "create", &target.gvr, client => client.create_subresource(target, body, options))
     }
 
     fn update<'a>(
@@ -425,7 +487,7 @@ impl Client for Routed {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        routed!(self, &target.gvr, client => client.update(target, body, options))
+        routed!(self, "update", &target.gvr, client => client.update(target, body, options))
     }
 
     fn patch<'a>(
@@ -434,7 +496,7 @@ impl Client for Routed {
         patch: Patch,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object, Status>> {
-        routed!(self, &target.gvr, client => client.patch(target, patch, options))
+        routed!(self, "patch", &target.gvr, client => client.patch(target, patch, options))
     }
 
     fn delete<'a>(
@@ -442,7 +504,7 @@ impl Client for Routed {
         target: &'a ResourceRef,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>, Status>> {
-        routed!(self, &target.gvr, client => client.delete(target, options))
+        routed!(self, "delete", &target.gvr, client => client.delete(target, options))
     }
 
     fn delete_collection<'a>(
@@ -451,30 +513,51 @@ impl Client for Routed {
         selection: &'a ListOptions,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        routed!(self, &scope.gvr, client => client.delete_collection(scope, selection, options))
+        routed!(self, "deletecollection", &scope.gvr, client => client.delete_collection(scope, selection, options))
     }
 }
 
-/// Gives each controller the client of its own service account, one per account, so
-/// that controllers sharing an account share its token.
-fn accounts(settings: &Settings) -> Accounts {
+/// Gives each controller its clients, one of a kind per account, so that controllers
+/// sharing an account share its token. What a controller does it does as its own service
+/// account. What it follows it reads as the controller manager, as the shared informers
+/// do, except what an extension API server serves: that is reached only with the token
+/// of the controller's own account.
+fn accounts(settings: &Settings, refusals: &Arc<Refusals>) -> Accounts {
+    let refusals = refusals.clone();
     let registry = settings.registry.clone();
     let aggregator = settings.aggregator.clone();
     let endpoint = settings.endpoint.clone();
     let manager = Arc::new(InProcess::user(registry.clone(), CONTROLLER_MANAGER));
-    let made: Mutex<HashMap<&'static str, Arc<dyn Client>>> = Mutex::default();
-    Arc::new(move |account| {
+    let tokens: Mutex<HashMap<&'static str, Arc<AccountToken>>> = Mutex::default();
+    let made: Mutex<HashMap<(&'static str, Purpose), Arc<dyn Client>>> = Mutex::default();
+    Arc::new(move |account, purpose| {
         let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
-        let client = made.entry(account).or_insert_with(|| {
-            let client: Arc<dyn Client> = Arc::new(Routed {
-                local: InProcess::service_account(registry.clone(), ACCOUNT_NAMESPACE, account),
-                remote: Some(AccountToken {
+        let client = made.entry((account, purpose)).or_insert_with(|| {
+            let mut tokens = tokens.lock().unwrap_or_else(PoisonError::into_inner);
+            let token = tokens.entry(account).or_insert_with(|| {
+                Arc::new(AccountToken {
                     manager: manager.clone(),
                     account,
                     endpoint: endpoint.clone(),
                     held: tokio::sync::Mutex::new(None),
-                }),
+                })
+            });
+            let (identity, local) = match purpose {
+                Purpose::Act => (
+                    format!("system:serviceaccount:{ACCOUNT_NAMESPACE}:{account}"),
+                    InProcess::service_account(registry.clone(), ACCOUNT_NAMESPACE, account),
+                ),
+                Purpose::Follow => (
+                    CONTROLLER_MANAGER.to_owned(),
+                    InProcess::user(registry.clone(), CONTROLLER_MANAGER),
+                ),
+            };
+            let client: Arc<dyn Client> = Arc::new(Routed {
+                identity,
+                local,
+                remote: Some(token.clone()),
                 aggregator: aggregator.clone(),
+                refusals: refusals.clone(),
             });
             client
         });
@@ -574,17 +657,20 @@ fn start(
     settings: &Settings,
     root_ca: &watch::Sender<Arc<str>>,
     stop: &Shutdown,
+    refusals: &Arc<Refusals>,
 ) -> Result<JoinSet<Ended>, IpamError> {
     let registry = &settings.registry;
     let manager: Arc<dyn Client> = Arc::new(Routed {
+        identity: CONTROLLER_MANAGER.to_owned(),
         local: InProcess::user(registry.clone(), CONTROLLER_MANAGER),
         remote: None,
         aggregator: settings.aggregator.clone(),
+        refusals: refusals.clone(),
     });
     let ctx = Arc::new(Context::with_accounts(
         manager,
         Arc::new(SystemClock),
-        accounts(settings),
+        accounts(settings, refusals),
     ));
     let discovery: Arc<dyn Discovery> = Arc::new(Served {
         registry: registry.clone(),
@@ -689,7 +775,13 @@ fn start(
         tokens.run(stop.clone()),
     );
 
-    let scheduler: Arc<dyn Client> = Arc::new(InProcess::user(registry.clone(), SCHEDULER));
+    let scheduler: Arc<dyn Client> = Arc::new(Routed {
+        identity: SCHEDULER.to_owned(),
+        local: InProcess::user(registry.clone(), SCHEDULER),
+        remote: None,
+        aggregator: settings.aggregator.clone(),
+        refusals: refusals.clone(),
+    });
     let scheduling = v8s_scheduler::Config::default();
     let (informers, scheduler_synced) = (ctx.informers.clone(), scheduling.synced.subscribe());
     let (sync, mut stopped) = (settings.informer_sync.clone(), stop.clone());
@@ -784,13 +876,14 @@ enum Over {
 /// work in order.
 pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Result<(), Error> {
     let (root_ca, _) = watch::channel(settings.root_ca.clone());
+    let refusals = Arc::default();
     let mut wait = supervise::RESTART_MIN;
     loop {
         if leading.wait_for(|leading| *leading).await.is_err() {
             return Ok(());
         }
         let (stop, stopped) = watch::channel(false);
-        let mut tasks = start(&settings, &root_ca, &stopped)?;
+        let mut tasks = start(&settings, &root_ca, &stopped, &refusals)?;
         info!(loops = tasks.len(), "leading: control loops started");
         report_leading(true);
         let started = Instant::now();
@@ -845,7 +938,7 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -910,6 +1003,335 @@ mod tests {
             "approve",
             "kubernetes.io/kube-apiserver-client"
         ));
+    }
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What the control loops of a server are started with, over an empty cluster that
+    /// holds the default policy and nothing else.
+    fn bootstrapped(registry: &Registry, scratch: &Scratch) -> Settings {
+        use v8s_apiserver::egress::EndpointResolver;
+        use v8s_apiserver::pki::PkiConfig;
+
+        let now = std::time::SystemTime::now();
+        let pki = Pki::load_or_create(
+            PkiConfig {
+                dir: scratch.0.join("pki"),
+                key_type: v8s_crypto::alg::KeyType::DEFAULT,
+                cluster_domain: "cluster.local".into(),
+                service_ip: "10.43.0.1".parse().unwrap(),
+                dns_names: vec!["localhost".into()],
+                ip_addresses: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+        let shared = Arc::new(registry.clone());
+        let aggregator = Arc::new(Aggregator::new(
+            shared.clone(),
+            Arc::new(EndpointResolver::new(shared)),
+            pki.issue_front_proxy_client(now).unwrap(),
+        ));
+        let (leading, served) = (watch::channel(true).1, watch::channel(false).1);
+        Settings {
+            registry: registry.clone(),
+            resource_metrics: ResourceMetrics::new(registry.clone()),
+            aggregator,
+            endpoint: Endpoint {
+                server: Server::parse("https://127.0.0.1:6443", None).unwrap(),
+                trust: pki.server_ca().trust().clone(),
+            },
+            service_cidrs: vec!["10.43.0.0/16".parse().unwrap()],
+            cluster_cidrs: vec!["10.42.0.0/16".parse().unwrap()],
+            root_ca: pki.server_ca().trust_pem().into(),
+            pki: Arc::new(pki),
+            api_server_names: vec!["localhost".into()],
+            informer_sync: InformerSync::new(leading, served),
+        }
+    }
+
+    async fn made(admin: &InProcess, group: &str, version: &str, resource: &str, body: &Value) {
+        let gvr = GroupVersionResource::new(group, version, resource);
+        let scope = match body["metadata"]["namespace"].as_str() {
+            Some(namespace) => ResourceScope::namespaced(gvr, namespace),
+            None => ResourceScope::all(gvr),
+        };
+        let body = Bytes::from(serde_json::to_vec(body).unwrap());
+        admin
+            .create(&scope, body, &WriteOptions::default())
+            .await
+            .unwrap_or_else(|status| panic!("create {resource}: {status}"));
+    }
+
+    async fn exists(admin: &InProcess, resource: &str, namespace: &str, name: &str) -> bool {
+        let gvr = GroupVersionResource::new("", "v1", resource);
+        let target = if namespace.is_empty() {
+            ResourceRef::cluster(gvr, name)
+        } else {
+            ResourceRef::namespaced(gvr, namespace, name)
+        };
+        admin.get(&target).await.is_ok()
+    }
+
+    async fn some(admin: &InProcess, group: &str, resource: &str, namespace: &str) -> bool {
+        let gvr = GroupVersionResource::new(group, "v1", resource);
+        let scope = ResourceScope::namespaced(gvr, namespace);
+        let listed = admin.list(&scope, &ListOptions::default()).await.unwrap();
+        !listed.items.is_empty()
+    }
+
+    /// Waits for `done`, and tells what the loops were refused when it does not come:
+    /// that is the likeliest reason.
+    async fn eventually<F, Fut>(what: &str, refusals: &Refusals, done: F)
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for _ in 0..600 {
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{what} did not happen; refused: {:#?}", refusals.seen());
+    }
+
+    fn template() -> Value {
+        json!({
+            "metadata": {"labels": {"app": "loops"}},
+            "spec": {"containers": [{
+                "name": "main",
+                "image": "registry.example/loops:1",
+                "resources": {"requests": {"cpu": "10m"}},
+            }]},
+        })
+    }
+
+    /// The default policy and the control loops are written apart, so only running them
+    /// together shows a loop whose identity may not do what the loop does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_default_policy_allows_the_control_loops_what_they_do() {
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("v8s-control-loops-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let config = Registry::store_config(v8s_store::Config::default());
+        let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        registry.bootstrap().await.unwrap();
+        let settings = bootstrapped(&registry, &scratch);
+        let refusals = Arc::<Refusals>::default();
+        let (root_ca, _) = watch::channel(settings.root_ca.clone());
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = start(&settings, &root_ca, &stopped, &refusals).unwrap();
+        let admin = InProcess::new(registry.clone(), "system:test");
+        let selector = json!({"matchLabels": {"app": "loops"}});
+
+        made(
+            &admin,
+            "",
+            "v1",
+            "namespaces",
+            &json!({"metadata": {"name": "loops"}}),
+        )
+        .await;
+        let template = template();
+        made(
+            &admin,
+            "",
+            "v1",
+            "resourcequotas",
+            &json!({
+                "metadata": {"name": "loops", "namespace": "loops"},
+                "spec": {"hard": {"pods": "10", "count/deployments.apps": "10"}},
+            }),
+        )
+        .await;
+        made(
+            &admin,
+            "",
+            "v1",
+            "services",
+            &json!({
+                "metadata": {"name": "loops", "namespace": "loops"},
+                "spec": {"selector": {"app": "loops"}, "ports": [{"port": 80}]},
+            }),
+        )
+        .await;
+        made(
+            &admin,
+            "apps",
+            "v1",
+            "deployments",
+            &json!({
+                "metadata": {"name": "loops", "namespace": "loops"},
+                "spec": {"replicas": 1, "selector": selector, "template": template},
+            }),
+        )
+        .await;
+        made(
+            &admin,
+            "apps",
+            "v1",
+            "statefulsets",
+            &json!({
+                "metadata": {"name": "stateful", "namespace": "loops"},
+                "spec": {
+                    "replicas": 1,
+                    "serviceName": "loops",
+                    "selector": selector,
+                    "template": template,
+                },
+            }),
+        )
+        .await;
+        let mut once = template.clone();
+        once["spec"]["restartPolicy"] = json!("Never");
+        once["metadata"] = json!({});
+        made(
+            &admin,
+            "batch",
+            "v1",
+            "jobs",
+            &json!({
+                "metadata": {"name": "once", "namespace": "loops"},
+                "spec": {"template": once},
+            }),
+        )
+        .await;
+        made(
+            &admin,
+            "batch",
+            "v1",
+            "cronjobs",
+            &json!({
+                "metadata": {"name": "often", "namespace": "loops"},
+                "spec": {"schedule": "* * * * *", "jobTemplate": {"spec": {"template": once}}},
+            }),
+        )
+        .await;
+        made(
+            &admin,
+            "policy",
+            "v1",
+            "poddisruptionbudgets",
+            &json!({
+                "metadata": {"name": "loops", "namespace": "loops"},
+                "spec": {"minAvailable": 1, "selector": selector},
+            }),
+        )
+        .await;
+        made(&admin, "autoscaling", "v2", "horizontalpodautoscalers", &json!({
+            "metadata": {"name": "loops", "namespace": "loops"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "loops"},
+                "minReplicas": 1,
+                "maxReplicas": 2,
+                "metrics": [{"type": "Resource", "resource": {
+                    "name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": 50},
+                }}],
+            },
+        }))
+        .await;
+
+        eventually("publishing the root CA", &refusals, || {
+            exists(&admin, "configmaps", "loops", "kube-root-ca.crt")
+        })
+        .await;
+        eventually("the default service account", &refusals, || {
+            exists(&admin, "serviceaccounts", "loops", "default")
+        })
+        .await;
+        eventually("a ReplicaSet of the Deployment", &refusals, || {
+            some(&admin, "apps", "replicasets", "loops")
+        })
+        .await;
+        eventually("the pods of the workloads", &refusals, || async {
+            let pods =
+                ResourceScope::namespaced(GroupVersionResource::new("", "v1", "pods"), "loops");
+            let listed = admin.list(&pods, &ListOptions::default()).await.unwrap();
+            listed.items.len() >= 3
+        })
+        .await;
+        eventually("an EndpointSlice of the Service", &refusals, || {
+            some(&admin, "discovery.k8s.io", "endpointslices", "loops")
+        })
+        .await;
+        eventually("the use of the quota", &refusals, || async {
+            let quota = GroupVersionResource::new("", "v1", "resourcequotas");
+            let target = ResourceRef::namespaced(quota, "loops", "loops");
+            let stored = admin.get(&target).await.unwrap();
+            let stored: Value = serde_json::from_slice(&stored.bytes).unwrap();
+            stored["status"]["used"]["pods"].is_string()
+        })
+        .await;
+
+        let namespace =
+            ResourceRef::cluster(GroupVersionResource::new("", "v1", "namespaces"), "loops");
+        admin
+            .delete(&namespace, &DeleteOptions::default())
+            .await
+            .unwrap();
+        eventually("the end of the namespace", &refusals, || async {
+            !exists(&admin, "namespaces", "", "loops").await
+        })
+        .await;
+
+        made(
+            &admin,
+            "",
+            "v1",
+            "namespaces",
+            &json!({"metadata": {"name": "daemons"}}),
+        )
+        .await;
+        made(
+            &admin,
+            "",
+            "v1",
+            "nodes",
+            &json!({"metadata": {"name": "node-1"}}),
+        )
+        .await;
+        made(
+            &admin,
+            "apps",
+            "v1",
+            "daemonsets",
+            &json!({
+                "metadata": {"name": "daemon", "namespace": "daemons"},
+                "spec": {"selector": selector, "template": template},
+            }),
+        )
+        .await;
+        eventually("a pod range for the node", &refusals, || async {
+            let node = ResourceRef::cluster(GroupVersionResource::new("", "v1", "nodes"), "node-1");
+            let stored = admin.get(&node).await.unwrap();
+            let stored: Value = serde_json::from_slice(&stored.bytes).unwrap();
+            stored["spec"]["podCIDR"].is_string()
+        })
+        .await;
+        eventually("the pod of the DaemonSet", &refusals, || {
+            some(&admin, "", "pods", "daemons")
+        })
+        .await;
+
+        // The loops that had nothing to wait for above get to make their first requests.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stop.send_replace(true);
+        assert!(stopped_within(&mut tasks, STOP_DEADLINE).await);
+        assert_eq!(
+            refusals.seen(),
+            Vec::new(),
+            "requests the default policy refuses"
+        );
     }
 
     #[tokio::test]

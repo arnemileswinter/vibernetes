@@ -242,7 +242,8 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 ///
 /// The channel's capacity is the bound on undelivered changes. When it is full the reflector
 /// waits, stops reading its watch, and the server eventually closes the watch; the reflector
-/// then catches up by listing. Failures are retried with exponential backoff.
+/// then catches up by listing. Failures are logged and retried with exponential backoff, so
+/// that a list that is refused is not waited for in silence.
 ///
 /// Returns when the receiver is dropped.
 pub async fn reflect<K: Ord + Clone>(
@@ -268,7 +269,12 @@ pub async fn reflect<K: Ord + Clone>(
             Ok(ListWatchEvent::Replace(objects)) => store.replace(objects),
             Ok(ListWatchEvent::Apply(object)) => vec![store.apply(object)],
             Ok(ListWatchEvent::Delete(object)) => store.delete(&object).into_iter().collect(),
-            Err(_) => {
+            Err(status) => {
+                tracing::warn!(
+                    resource = %source.scope().gvr,
+                    error = %status,
+                    "list-watch failed"
+                );
                 if tokio::time::timeout(retry, changes.closed()).await.is_ok() {
                     return;
                 }

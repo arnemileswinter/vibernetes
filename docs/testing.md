@@ -182,6 +182,23 @@ containers of each QoS class, huge pages included, before and after
 and checks that no slice stays of 50 deleted pods or of pods that went while no
 agent ran.
 
+## Node
+
+`nix/tests/node-check` runs against the cluster of `vm up`, a server and an
+agent, and shows what the agent gets from the kernel under its real unit. It
+prints a row per step and ends at the first that fails:
+
+| Step | What it shows |
+| --- | --- |
+| `kernel-log` | the agent has the kernel log open, for reading only, and no `CAP_SYSLOG` |
+| `system-oom` | a process the kernel killed for want of memory is a `SystemOOM` event on the node |
+| `secret-not-swapped` | the tmpfs of a Secret is mounted with `noswap` |
+| `iscsi-target` | the server offers a disk |
+| `iscsi-volume` | the agent logs in, formats and mounts the disk, logs out after the pod, and a second pod finds the data |
+
+It has the kernel kill a process of its own on the agent. It removes what it
+made; `--keep` leaves it. It has not been run yet.
+
 ## Network
 
 `nix/tests/vm network-check` proves the agent's network on the kernels of the

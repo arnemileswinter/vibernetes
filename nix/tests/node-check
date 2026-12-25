@@ -1,0 +1,201 @@
+#!/usr/bin/env -S python3 -B
+"""What the node agent needs of the kernel, under its real unit, on the machines of `nix/tests/vm up`.
+
+Kills a process of its own for want of memory and has the server offer the
+agent a disk over iSCSI. Prints one row per step and exits non-zero at the
+first that fails. See docs/testing.md.
+"""
+
+from harness import Failed, Kubectl, main, nodes, vm, wait
+
+BUSYBOX = (
+    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
+)
+NAMESPACE = "node-check"
+NODE = "agent"
+UNIT = "vibernetes.service"
+CAP_SYSLOG = 34
+O_WRONLY_OR_RDWR = 0o3
+O_NONBLOCK = 0o4000
+O_CLOEXEC = 0o2000000
+
+VICTIM = "node-check-oom"
+VICTIM_KB = 60000
+
+TARGET = "iqn.2003-01.org.linux-iscsi.server:node-check"
+DISK = "/var/lib/node-check.img"
+WRITTEN = "written once"
+
+kubectl = Kubectl()
+
+
+def pod(name, volume, mount):
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "spec": {
+            "nodeSelector": {"kubernetes.io/hostname": NODE},
+            "terminationGracePeriodSeconds": 1,
+            "securityContext": {"fsGroup": 2000},
+            "containers": [
+                {
+                    "name": "main",
+                    "image": BUSYBOX,
+                    "command": ["sleep", "infinity"],
+                    "securityContext": {"runAsUser": 1000},
+                    "volumeMounts": [{"name": "volume", "mountPath": mount}],
+                }
+            ],
+            "volumes": [{"name": "volume", **volume}],
+        },
+    }
+
+
+def ready(name):
+    def condition():
+        conditions = kubectl.get("-n", NAMESPACE, "pod", name)["status"].get("conditions", [])
+        return any(c["type"] == "Ready" and c["status"] == "True" for c in conditions)
+
+    try:
+        wait(f"pod {name} is ready", condition, 240)
+    except Failed as failed:
+        of_pod = f"involvedObject.name={name},type=Warning"
+        events = kubectl.get("-n", NAMESPACE, "events", "--field-selector", of_pod)["items"]
+        said = "; ".join(event["message"] for event in events[-3:])
+        raise Failed(f"{failed}; events: {said or 'none'}") from failed
+
+
+def in_pod(name, command):
+    return kubectl("-n", NAMESPACE, "exec", name, "--", "sh", "-c", command)
+
+
+def delete_pod(name):
+    kubectl("-n", NAMESPACE, "delete", "pod", name, "--wait=true", "--timeout=60s", timeout=90)
+
+
+def kernel_log():
+    """The agent holds the kernel log open for reading and has no right to open it."""
+    for node in nodes():
+        pid = vm(node, f"systemctl show -P MainPID {UNIT}").strip()
+        bounding = int(vm(node, f"grep CapBnd /proc/{pid}/status").split()[1], 16)
+        if bounding & 1 << CAP_SYSLOG:
+            raise Failed(f"{node}: the unit has CAP_SYSLOG")
+        if vm(node, "cat /proc/sys/kernel/dmesg_restrict").strip() != "1":
+            raise Failed(f"{node}: this kernel lets everybody open its log, which proves nothing")
+        found = vm(node, f"cd /proc/{pid}/fd; for f in *; do [ \"$(readlink $f)\" = /dev/kmsg ] && echo $f; done; true")
+        numbers = found.split()
+        if len(numbers) != 1:
+            raise Failed(f"{node}: the agent has the kernel log open {len(numbers)} times")
+        flags = int(vm(node, f"grep flags: /proc/{pid}/fdinfo/{numbers[0]}").split()[1], 8)
+        if flags & O_WRONLY_OR_RDWR or not flags & O_NONBLOCK or not flags & O_CLOEXEC:
+            raise Failed(f"{node}: the kernel log is open with flags {flags:o}")
+        vm(node, f"! journalctl _PID={pid} | grep 'the kernel log cannot be read'")
+
+
+def system_oom():
+    """A process killed because the machine is out of memory is an event on the node."""
+    # Holds 64 MiB and is the first the kernel takes.
+    vm(
+        NODE,
+        f"systemd-run --quiet --collect --unit={VICTIM} -p OOMScoreAdjust=1000 --setenv=PATH=\"$PATH\" "
+        "\"$(command -v sh)\" -c 'cat /dev/zero | tail -c 64M >/dev/null'",
+    )
+    large = (
+        f"for p in $(cat /sys/fs/cgroup/system.slice/{VICTIM}.service/cgroup.procs); do "
+        f"awk -v p=$p '/^VmRSS:/ && $2 > {VICTIM_KB} {{ print p }}' /proc/$p/status; done"
+    )
+    pid = wait("the victim is large", lambda: vm(NODE, large).strip(), 60, 1)
+    # What the kernel does when no memory is left, without waiting for that.
+    vm(NODE, "echo f >/proc/sysrq-trigger")
+    wait("the kernel kills the victim", lambda: vm(NODE, f"[ -e /proc/{pid} ] || echo gone").strip(), 30, 1)
+
+    def told():
+        selector = f"reason=SystemOOM,involvedObject.kind=Node,involvedObject.name={NODE}"
+        events = kubectl.get("events", "--all-namespaces", "--field-selector", selector)["items"]
+        return [event for event in events if event["message"].endswith(f"pid: {pid}")]
+
+    event = wait("the node has an event about it", told, 60)[0]
+    if event["type"] != "Warning":
+        raise Failed(f"the event is of type {event['type']}")
+    return event["message"]
+
+
+def secret_not_swapped():
+    """The tmpfs of a Secret is mounted so that nothing in it gets to a swap device."""
+    kubectl.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE, "labels": {"pod-security.kubernetes.io/enforce": "baseline"}},
+        }
+    )
+    kubectl.apply(
+        {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "secret", "namespace": NAMESPACE},
+            "stringData": {"key": WRITTEN},
+        },
+        pod("secret", {"secret": {"secretName": "secret"}}, "/secret"),
+    )
+    ready("secret")
+    if in_pod("secret", "cat /secret/key") != WRITTEN:
+        raise Failed("the pod does not find the Secret")
+    uid = kubectl.get("-n", NAMESPACE, "pod", "secret")["metadata"]["uid"]
+    mount = f"/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~secret/volume"
+    type_, options = vm(NODE, f"findmnt -n -o FSTYPE,OPTIONS --mountpoint '{mount}'").split()
+    if type_ != "tmpfs" or "noswap" not in options.split(","):
+        raise Failed(f"{mount} is {type_} with {options}")
+    delete_pod("secret")
+    return options
+
+
+def iscsi_target():
+    """The server offers a disk of 256 MiB to whoever asks."""
+    vm("server", f"targetcli clearconfig confirm=True && rm -f {DISK}")
+    for command in (
+        f"/backstores/fileio create node-check {DISK} 256M",
+        f"/iscsi create {TARGET}",
+        f"/iscsi/{TARGET}/tpg1/luns create /backstores/fileio/node-check",
+        f"/iscsi/{TARGET}/tpg1 set attribute authentication=0 demo_mode_write_protect=0"
+        " generate_node_acls=1 cache_dynamic_acls=1",
+    ):
+        vm("server", f"targetcli {command}")
+
+
+def iscsi_volume():
+    """The agent brings the disk in, formats and mounts it, and gives it back; the data stays."""
+    addresses = kubectl.get("node", "server")["status"]["addresses"]
+    server = next(a["address"] for a in addresses if a["type"] == "InternalIP")
+    disk = {"iscsi": {"targetPortal": f"{server}:3260", "iqn": TARGET, "lun": 0, "fsType": "ext4"}}
+    kubectl.apply(pod("writer", disk, "/data"))
+    ready("writer")
+    in_pod("writer", f"echo '{WRITTEN}' >/data/file && sync")
+    source = in_pod("writer", "grep ' /data ' /proc/mounts").split()
+    if source[2] != "ext4":
+        raise Failed(f"/data is {source[2]}")
+    delete_pod("writer")
+    logged_out = "iscsiadm --mode session >/dev/null 2>&1 || echo none"
+    wait("the agent logs out", lambda: vm(NODE, logged_out).strip(), 60)
+    kubectl.apply(pod("reader", disk, "/data"))
+    ready("reader")
+    if in_pod("reader", "cat /data/file").strip() != WRITTEN:
+        raise Failed("the second pod does not find the data")
+    delete_pod("reader")
+    wait("the agent logs out again", lambda: vm(NODE, logged_out).strip(), 60)
+    return source[0]
+
+
+def cleanup():
+    vm(NODE, f"systemctl stop {VICTIM}.service 2>/dev/null || true")
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=120s", timeout=130)
+    vm("server", f"targetcli clearconfig confirm=True && rm -f {DISK}")
+
+
+main(
+    __doc__.splitlines()[0],
+    [kernel_log, system_oom, secret_not_swapped, iscsi_target, iscsi_volume],
+    cleanup,
+)

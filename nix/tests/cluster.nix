@@ -21,6 +21,8 @@
 let
   replicated = servers > 1;
   emulated = agentSystem != null;
+  # The server offers the agent disks over iSCSI, for nix/tests/node-check.
+  storageNetwork = dev && !replicated && !emulated;
   joiners = map (n: "server${toString n}") (lib.range 2 servers);
 
   # nix/tests/vm knows these numbers.
@@ -263,6 +265,8 @@ in
         tokenFile = "/etc/vibernetes-token";
         clusterInit = replicated;
       };
+      services.target.enable = storageNetwork;
+      networking.firewall.allowedTCPPorts = lib.optional storageNetwork 3260;
       # With a mode of its own it is a file, not a link into the store.
       environment.etc.vibernetes-token = {
         text = tokenText;
@@ -303,6 +307,10 @@ in
         serverUrl = "https://server:6443";
         nodeIp = config.networking.primaryIPAddress;
         tokenFile = joinToken;
+      };
+      services.openiscsi = lib.mkIf storageNetwork {
+        enable = true;
+        name = "iqn.2003-01.org.linux-iscsi.agent:node-check";
       };
       systemd.services.vibernetes.unitConfig.ConditionPathExists = joinToken;
       virtualisation = {
@@ -421,6 +429,7 @@ in
               bounding = m.succeed(f"grep CapBnd /proc/{pid}/status").split()[1]
               assert int(bounding, 16) == held, f"CapBnd is {bounding}"
               m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
+              m.succeed(f"ls -l /proc/{pid}/fd | grep -q /dev/kmsg")
     ''
     + ''
 

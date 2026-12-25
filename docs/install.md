@@ -22,7 +22,7 @@ Every machine, server or agent, runs a node unless the server has
 | Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth`; for pods with bandwidth annotations also `ifb`, `sch_tbf`, `sch_ingress`, `cls_u32` and `act_mirred`, which the kernel loads on demand |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |
 | Container runtime | containerd serving CRI `runtime.v1` on `/run/containerd/containerd.sock` (`--cri-socket` names another path), with crun as the OCI runtime |
-| CNI plugins | `ptp`, `host-local` and `bandwidth` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd), in the directory containerd's `bin_dirs` names |
+| CNI plugins | `ptp`, `host-local` and `bandwidth` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd, unless it runs with `use_internal_loopback`), executable in a directory that containerd's `bin_dirs` names. All of them are needed whatever the pods ask for: the agent looks when it starts and every 30 s, and while one is missing the node is NotReady with a reason that names it and the directories. The NixOS module provides them |
 | On `PATH` of the unit | `nft` (nftables), `mount` (util-linux), `systemctl` |
 | User | root |
 

@@ -2,8 +2,8 @@
 # the reference; this unit carries the same settings.
 #
 # Needs: the binary at /usr/local/bin/vibernetes; containerd 2 with the CRI
-# plugin, crun or runc, and the CNI plugins ptp, host-local, loopback and
-# portmap, with the CRI CNI conf_dir set to /var/lib/vibernetes/cni/net.d;
+# plugin, crun or runc, and the CNI plugins ptp, host-local, bandwidth and
+# loopback, with the CRI CNI conf_dir set to /var/lib/vibernetes/cni/net.d;
 # nft and mount on PATH; the kernel modules overlay, nf_tables, nf_conntrack,
 # nf_nat, wireguard and veth; sysctl vm.overcommit_memory=1.
 #

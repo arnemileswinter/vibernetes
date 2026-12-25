@@ -449,7 +449,9 @@ usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
 
 - containerd does not read the CNI directory the agent writes:
   `conf_dir` in containerd's configuration must be `<state directory>/cni/net.d`,
-  and `bin_dirs` must hold `ptp`, `host-local` and `bandwidth`.
+  and `bin_dirs` must hold `ptp`, `host-local`, `bandwidth` and `loopback`. A
+  plugin that is not there is named in the reason of the node's `Ready`
+  condition (`no executable CNI plugin …`).
 - The agent runs with another state directory than containerd reads the CNI
   configuration from: `--data-dir` defaults to `/var/lib/vibernetes`.
 - containerd is not at `/run/containerd/containerd.sock`: pass `--cri-socket`.

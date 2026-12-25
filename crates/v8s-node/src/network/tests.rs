@@ -9,6 +9,7 @@ use super::mesh::fake::FakeKernel;
 use super::nft::fake::Recorded;
 use super::*;
 use crate::Clock;
+use crate::cri::CniPlugins;
 use crate::cri::fake::FakeRuntime;
 
 struct FixedSecret(Result<MeshSecret, String>);
@@ -279,6 +280,43 @@ async fn a_single_node_needs_no_wireguard_and_a_mesh_without_it_is_not_ready() {
 
     f.kernel.state().wireguard_missing = false;
     assert!(f.sync().await);
+}
+
+#[tokio::test]
+async fn the_node_is_not_ready_while_a_cni_plugin_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture("plugins", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let (first, second) = (f.dir.join("bin1"), f.dir.join("bin2"));
+    let install = |dir: &std::path::Path, plugin: &str, mode| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(plugin), "").unwrap();
+        std::fs::set_permissions(dir.join(plugin), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    install(&first, "ptp", 0o755);
+    install(&second, "host-local", 0o755);
+    install(&second, "bandwidth", 0o644);
+    f.runtime.set_cni_plugins(CniPlugins {
+        dirs: vec![first.clone(), second.clone()],
+        loopback: true,
+    });
+    assert!(!f.sync().await);
+    assert_eq!(
+        f.network.not_ready().unwrap(),
+        format!(
+            "no executable CNI plugin bandwidth, loopback in {}, {}, where the container \
+             runtime looks for it",
+            first.display(),
+            second.display()
+        )
+    );
+    // The pods that are there keep their network.
+    assert_eq!(f.network.pod_cidrs().len(), 1);
+
+    install(&second, "bandwidth", 0o755);
+    install(&first, "loopback", 0o755);
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
 }
 
 #[tokio::test]

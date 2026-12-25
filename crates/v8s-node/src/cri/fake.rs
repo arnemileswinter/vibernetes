@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::v1::{ContainerEventType, ContainerState, NamespaceMode, PodSandboxState};
-use super::{ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
+use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
 use crate::Clock;
 
 /// Exit code of a container that ended on SIGTERM.
@@ -89,6 +89,7 @@ struct State {
     sandbox_stats: Vec<v1::PodSandboxStats>,
     runtime_handlers: Vec<v1::RuntimeHandler>,
     runtime_features: Option<v1::RuntimeFeatures>,
+    cni_plugins: Option<CniPlugins>,
 }
 
 pub struct FakeRuntime {
@@ -297,6 +298,11 @@ impl FakeRuntime {
         self.state().runtime_features = Some(features);
     }
 
+    /// Where the runtime looks for CNI plugins; it does not tell until this is called.
+    pub fn set_cni_plugins(&self, plugins: CniPlugins) {
+        self.state().cni_plugins = Some(plugins);
+    }
+
     pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
         self.state().sandbox_stats = stats;
     }
@@ -477,6 +483,10 @@ impl Runtime for FakeRuntime {
 
     async fn runtime_features(&self) -> Result<Option<v1::RuntimeFeatures>> {
         Ok(self.state().runtime_features)
+    }
+
+    async fn cni_plugins(&self) -> Result<Option<CniPlugins>> {
+        Ok(self.state().cni_plugins.clone())
     }
 
     async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {

@@ -17,6 +17,7 @@ mod mtu;
 mod netlink;
 mod nft;
 mod peers;
+mod plugins;
 mod policy;
 mod secret;
 mod teardown;
@@ -153,6 +154,8 @@ pub enum NetworkError {
     Kernel(std::io::Error),
     #[error("{0}")]
     Mtu(String),
+    #[error("{0}")]
+    MissingPlugins(String),
     #[error("writing the CNI configuration: {0}")]
     Conflist(std::io::Error),
     #[error("listing pod sandboxes: {0}")]
@@ -791,11 +794,27 @@ impl PodNetwork {
                 }
             })
             .collect();
-        let mut status = self.status();
-        status.pod_cidrs = pod_cidrs;
-        status.peers = peers;
-        status.rekey_at = rekey_at;
-        Ok(())
+        {
+            let mut status = self.status();
+            status.pod_cidrs = pod_cidrs;
+            status.peers = peers;
+            status.rekey_at = rekey_at;
+        }
+        Self::check_plugins(runtime).await
+    }
+
+    /// Fails when no pod could get its interfaces for want of a CNI plugin. A runtime that
+    /// does not answer is not ready for that reason already.
+    async fn check_plugins<R: Runtime>(runtime: &R) -> Result<(), NetworkError> {
+        match runtime.cni_plugins().await {
+            Ok(Some(plugins)) => plugins::missing(&plugins)
+                .map_or(Ok(()), |missing| Err(NetworkError::MissingPlugins(missing))),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                tracing::debug!(%error, "the runtime does not tell where its CNI plugins are");
+                Ok(())
+            }
+        }
     }
 
     /// One pass; records the outcome as the network's readiness.

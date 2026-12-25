@@ -1,11 +1,13 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::Deserialize;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
 use super::v1::image_service_client::ImageServiceClient;
 use super::v1::runtime_service_client::RuntimeServiceClient;
-use super::{ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
+use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
 
 /// Deadline of an ordinary call.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -78,6 +80,36 @@ where
     }
 }
 
+/// The part of its configuration containerd tells in a verbose status.
+#[derive(Deserialize)]
+struct Configuration {
+    cni: CniConfiguration,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CniConfiguration {
+    #[serde(default)]
+    bin_dirs: Option<Vec<PathBuf>>,
+    /// The older name, for a single directory.
+    #[serde(default)]
+    bin_dir: Option<PathBuf>,
+    #[serde(default)]
+    use_internal_loopback: bool,
+}
+
+fn cni_plugins(configuration: &str) -> Option<CniPlugins> {
+    let cni = serde_json::from_str::<Configuration>(configuration)
+        .ok()?
+        .cni;
+    let mut dirs = cni.bin_dirs.unwrap_or_default();
+    dirs.extend(cni.bin_dir.filter(|dir| !dir.as_os_str().is_empty()));
+    (!dirs.is_empty()).then_some(CniPlugins {
+        dirs,
+        loopback: !cni.use_internal_loopback,
+    })
+}
+
 fn whole_seconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }
@@ -112,6 +144,16 @@ impl Runtime for GrpcRuntime {
         let request = v1::StatusRequest { verbose: false };
         let response = call(request, REQUEST_TIMEOUT, async |r| client.status(r).await).await?;
         Ok(response.features)
+    }
+
+    async fn cni_plugins(&self) -> Result<Option<CniPlugins>> {
+        let mut client = self.runtime.clone();
+        let request = v1::StatusRequest { verbose: true };
+        let response = call(request, REQUEST_TIMEOUT, async |r| client.status(r).await).await?;
+        Ok(response
+            .info
+            .get("config")
+            .and_then(|text| cni_plugins(text)))
     }
 
     async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {
@@ -503,6 +545,37 @@ impl crate::kubelet_api::StreamingRuntime for GrpcRuntime {
         match self.container_status(container_id).await {
             Ok(status) => status.state == v1::ContainerState::ContainerRunning as i32,
             Err(error) => error.kind == ErrorKind::Unavailable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn containerd_tells_where_it_looks_for_cni_plugins() {
+        let plugins = |dirs: &[&str], loopback| {
+            Some(CniPlugins {
+                dirs: dirs.iter().map(PathBuf::from).collect(),
+                loopback,
+            })
+        };
+        let cases = [
+            (
+                r#"{"cni": {"binDir": "", "binDirs": ["/a", "/b"], "useInternalLoopback": true}, "x": 1}"#,
+                plugins(&["/a", "/b"], false),
+            ),
+            (
+                r#"{"cni": {"binDir": "/opt/cni/bin", "binDirs": null, "confDir": "/etc"}}"#,
+                plugins(&["/opt/cni/bin"], true),
+            ),
+            (r#"{"cni": {"binDir": ""}}"#, None),
+            (r#"{"runtime": "another"}"#, None),
+            ("", None),
+        ];
+        for (configuration, expected) in cases {
+            assert_eq!(cni_plugins(configuration), expected, "{configuration}");
         }
     }
 }

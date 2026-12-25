@@ -6,6 +6,7 @@ pub mod fake;
 mod grpc;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -68,6 +69,14 @@ pub type Result<T, E = RuntimeError> = std::result::Result<T, E>;
 /// goes away; the caller reconnects and relists.
 pub type ContainerEvents = Pin<Box<dyn Stream<Item = Result<v1::ContainerEventResponse>> + Send>>;
 
+/// Where the runtime looks for CNI plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CniPlugins {
+    pub dirs: Vec<PathBuf>,
+    /// Whether it needs the plugin `loopback` for the loopback interface of a sandbox.
+    pub loopback: bool,
+}
+
 /// The runtime and image services of CRI, restricted to the calls the agent makes.
 pub trait Runtime: Send + Sync + 'static {
     fn version(&self) -> impl Future<Output = Result<v1::VersionResponse>> + Send;
@@ -84,6 +93,11 @@ pub trait Runtime: Send + Sync + 'static {
 
     /// What the runtime supports as a whole, `None` when it does not tell.
     fn runtime_features(&self) -> impl Future<Output = Result<Option<v1::RuntimeFeatures>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Where the runtime looks for CNI plugins, `None` when it does not tell.
+    fn cni_plugins(&self) -> impl Future<Output = Result<Option<CniPlugins>>> + Send {
         async { Ok(None) }
     }
 

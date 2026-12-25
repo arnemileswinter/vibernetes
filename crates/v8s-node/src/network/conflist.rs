@@ -9,6 +9,11 @@ use super::cidr::{Cidr, Family};
 
 pub(crate) const FILE_NAME: &str = "10-vibernetes.conflist";
 const NETWORK_NAME: &str = "vibernetes";
+const LINK: &str = "ptp";
+const ADDRESSES: &str = "host-local";
+const LIMITS: &str = "bandwidth";
+/// The plugins the configuration names.
+pub(crate) const PLUGINS: [&str; 3] = [LINK, ADDRESSES, LIMITS];
 
 /// The CNI network of this node: every pod gets a routed point-to-point link and an address
 /// from the node's pod CIDR. The runtime adds the loopback interface itself, and hands the
@@ -47,17 +52,17 @@ impl Conflist<'_> {
             "cniVersion": "1.0.0",
             "name": NETWORK_NAME,
             "plugins": [{
-                "type": "ptp",
+                "type": LINK,
                 "mtu": self.mtu,
                 "ipMasq": false,
                 "ipam": {
-                    "type": "host-local",
+                    "type": ADDRESSES,
                     "dataDir": self.ipam_dir,
                     "ranges": ranges,
                     "routes": routes,
                 },
             }, {
-                "type": "bandwidth",
+                "type": LIMITS,
                 "capabilities": { "bandwidth": true },
             }],
         });

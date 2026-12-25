@@ -43,7 +43,7 @@ use crate::resource_managers::{NodeReserved, ResourceManagers};
 use crate::slices::{SliceError, Slices};
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager, recursive_read_only};
-use crate::{Clock, Config};
+use crate::{Clock, Config, sys};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -178,6 +178,16 @@ fn find_spec<'a>(pod: &'a Pod, name: &str) -> Option<(&'a Container, Kind)> {
                 .map(|c| (c, Kind::Init)),
         )
         .find(|(c, _)| c.name == name)
+}
+
+async fn remove_logs(dir: PathBuf) {
+    let logs = dir.clone();
+    let removed = tokio::task::spawn_blocking(move || sys::remove_tree(&logs)).await;
+    if let Err(error) = removed.unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, dir = %dir.display(), "removing the logs of a pod failed");
+    }
 }
 
 fn is_host_network(pod: &Pod) -> bool {
@@ -589,16 +599,14 @@ impl<R: Runtime> Syncer<R> {
             }
         }
         match log_dir {
-            Some(dir) => {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+            Some(dir) => remove_logs(dir.to_owned()).await,
             // Without the pod, its log directory is the one that ends in its uid.
             None => {
                 let suffix = format!("_{pod_uid}");
                 let logs = std::fs::read_dir(&self.config.pod_logs_dir);
                 for entry in logs.into_iter().flatten().flatten() {
                     if entry.file_name().to_string_lossy().ends_with(&suffix) {
-                        let _ = std::fs::remove_dir_all(entry.path());
+                        remove_logs(entry.path()).await;
                     }
                 }
             }

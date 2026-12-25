@@ -83,7 +83,7 @@ fn remove_mounts(config: &Config, remove_data: bool, report: &mut TeardownReport
     if !remove_data {
         return;
     }
-    let mut remove = |dir: &Path| match std::fs::remove_dir_all(dir) {
+    let mut remove = |dir: &Path| match sys::remove_tree(dir) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => report
             .failures
             .push(format!("removing {}: {error}", dir.display())),

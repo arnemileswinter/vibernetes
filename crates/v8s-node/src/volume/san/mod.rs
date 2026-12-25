@@ -433,7 +433,7 @@ impl Slot {
         };
         match std::fs::remove_dir(&mount) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => std::fs::remove_dir_all(&self.dir),
+            _ => sys::remove_tree(&self.dir),
         }
         .map_err(io_error("removing the directory of the disk"))
     }

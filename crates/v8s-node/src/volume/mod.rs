@@ -1358,7 +1358,7 @@ async fn remove_with_mounts(dir: PathBuf) -> Result<(), VolumeError> {
     }
     sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
     // A pod can leave any number of files behind.
-    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+    tokio::task::spawn_blocking(move || sys::remove_tree(&dir))
         .await
         .unwrap_or_else(|error| Err(std::io::Error::other(error)))
         .map_err(io_error("removing the pod's directory"))

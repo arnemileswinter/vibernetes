@@ -82,7 +82,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         .into());
     }
     if options.remove_data {
-        match std::fs::remove_dir_all(&options.data_dir) {
+        match v8s_node::remove_tree(&options.data_dir) {
             Ok(()) => println!("removed {}", options.data_dir.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {

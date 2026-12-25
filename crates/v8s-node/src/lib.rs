@@ -52,5 +52,6 @@ pub use resource_managers::{
 };
 pub use shutdown::{NodeShutdown, machine_is_stopping};
 pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};
+pub use sys::remove_tree;
 pub use teardown::{TeardownReport, teardown};
 pub use volume::csi::Sha256;

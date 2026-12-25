@@ -1190,6 +1190,8 @@ a node yet.
    failed and exits with an error then; run it again.
 3. `vibernetes uninstall --remove-data` also deletes `/var/lib/kubelet`,
    `/var/log/pods` and, when nothing failed, the state directory (`--data-dir`).
+   A directory in which something is still mounted stays as it is, and the error
+   names the mount: unmount it first.
 4. Remove the unit files. Remove containerd's images and its configuration if
    nothing else uses it. The Node object stays in the cluster until it is
    deleted there.

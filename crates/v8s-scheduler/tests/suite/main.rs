@@ -5,6 +5,7 @@
     reason = "test helpers fail by panicking and take JSON literals by value"
 )]
 
+mod end_to_end;
 mod fit_error;
 mod inter_pod_affinity;
 mod node_affinity;

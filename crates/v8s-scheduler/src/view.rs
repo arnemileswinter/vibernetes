@@ -332,3 +332,41 @@ pub struct ContainerImage {
     #[serde(deserialize_with = "nullable")]
     pub size_bytes: i64,
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PodDisruptionBudget {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: PdbSpec,
+    #[serde(deserialize_with = "nullable")]
+    pub status: PdbStatus,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PdbSpec {
+    pub selector: Option<LabelSelector>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PdbStatus {
+    #[serde(deserialize_with = "nullable")]
+    pub disruptions_allowed: i32,
+    #[serde(deserialize_with = "nullable")]
+    pub disrupted_pods: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PersistentVolumeClaim {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: ClaimSpec,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClaimSpec {
+    #[serde(deserialize_with = "nullable")]
+    pub volume_name: String,
+}

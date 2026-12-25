@@ -592,6 +592,14 @@ impl NodeInfo {
             .map(|i| self.images[i].1)
     }
 
+    /// Takes over the pods of the node's previous state.
+    pub(crate) fn adopt_pods(&mut self, previous: &Self) {
+        self.pods.clone_from(&previous.pods);
+        self.requested = previous.requested.clone();
+        self.non_zero_milli_cpu = previous.non_zero_milli_cpu;
+        self.non_zero_memory = previous.non_zero_memory;
+    }
+
     pub fn add_pod(&mut self, pod: Arc<PodInfo>) {
         self.requested.add(&pod.requests.requests);
         self.non_zero_milli_cpu += pod.requests.non_zero_milli_cpu;

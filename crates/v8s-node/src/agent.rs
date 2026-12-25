@@ -253,7 +253,8 @@ impl<R: Runtime> Agent<R> {
         };
         let csi = syncer.volumes.csi();
         let dra = syncer.dra.clone();
-        let plugin_handlers: [&dyn PluginHandler; 1] = [&dra];
+        let devices = syncer.devices.clone();
+        let plugin_handlers: [&dyn PluginHandler; 2] = [&dra, &devices];
         let volumes_in_use = syncer.volumes.in_use();
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),
@@ -317,11 +318,13 @@ impl<R: Runtime> Agent<R> {
             alerts,
             events,
         )
-        .with_volumes_in_use(volumes_in_use);
+        .with_volumes_in_use(volumes_in_use)
+        .with_devices(devices.clone());
         let restartable = async {
             tokio::join!(
                 supervision::restarting("CSI plugin registration", || csi.run(&plugin_handlers)),
                 supervision::restarting("dynamic resources", || dra.run()),
+                supervision::restarting("device plugins", || devices.run()),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()

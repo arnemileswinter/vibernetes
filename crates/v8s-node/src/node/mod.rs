@@ -27,6 +27,7 @@ use crate::pod::declared_features;
 use crate::Clock;
 use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
+use crate::devices::DeviceManager;
 use crate::cri::{self, Runtime, v1};
 use crate::events::{self, EventRecorder};
 use crate::eviction::{Pressure, Signal};
@@ -353,6 +354,7 @@ pub struct NodeLifecycle<R> {
     node_uid: String,
     last_report: Option<Instant>,
     volumes_in_use: Option<Arc<VolumesInUse>>,
+    devices: Option<Arc<DeviceManager>>,
 }
 
 impl<R: Runtime> NodeLifecycle<R> {
@@ -386,7 +388,15 @@ impl<R: Runtime> NodeLifecycle<R> {
             node_uid: String::new(),
             last_report: None,
             volumes_in_use: None,
+            devices: None,
         }
+    }
+
+    /// Reports the devices of these plugins as the node's capacity of their resources.
+    #[must_use]
+    pub(crate) fn with_devices(mut self, devices: Arc<DeviceManager>) -> Self {
+        self.devices = Some(devices);
+        self
     }
 
     /// Reports these volumes as in use in the node status.
@@ -728,6 +738,18 @@ impl<R: Runtime> NodeLifecycle<R> {
             return Err(Status::internal_error("node status is not an object"));
         };
         keep_extended_resources(owned, &before);
+        // The resources of device plugins are the agent's own: what it counts replaces
+        // whatever the node said before.
+        for device in self.devices.iter().flat_map(|devices| devices.capacity()) {
+            for (list, amount) in [
+                ("capacity", device.capacity),
+                ("allocatable", device.allocatable),
+            ] {
+                if let Some(list) = owned.get_mut(list).and_then(Value::as_object_mut) {
+                    list.insert(device.resource.clone(), amount.to_string().into());
+                }
+            }
+        }
         // Conditions of other writers stay; ours replace their previous versions in place.
         let mut merged: Vec<Value> = before
             .get("conditions")
@@ -875,7 +897,7 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 }
 
-fn is_extended_resource(name: &str) -> bool {
+pub(crate) fn is_extended_resource(name: &str) -> bool {
     name.contains('/') && !name.contains("kubernetes.io/") && !name.starts_with("requests.")
 }
 

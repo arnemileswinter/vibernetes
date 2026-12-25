@@ -30,6 +30,7 @@ use v8s_api::client::{BoxFuture, Client, DeleteOptions, ListOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 
 use self::checkpoint::Device;
+pub(crate) use self::checkpoint::write_atomically;
 use self::claim::{Claim, base_request, claim_of, claims_of, extended_resource_requests};
 use self::claim_info::{ClaimInfo, ClaimInfoCache, SKIP_PREPARE, SKIP_UNPREPARE};
 use self::health::{DeviceHealth, HealthCache};

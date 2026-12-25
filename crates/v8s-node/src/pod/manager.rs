@@ -607,11 +607,21 @@ impl<R: Runtime> PodManager<R> {
             }
             return Admission::Waiting(grace_seconds);
         }
-        admitted
+        let rejection = admitted
             .err()
             .or_else(|| crate::shutdown::admit(&self.shared.alerts))
-            .or_else(|| crate::eviction::admit(pod, &self.shared.alerts))
-            .map_or(Admission::Admitted, Admission::Rejected)
+            .or_else(|| crate::eviction::admit(pod, &self.shared.alerts));
+        if let Some(rejection) = rejection {
+            return Admission::Rejected(rejection);
+        }
+        let active: Vec<&str> = running.iter().map(|other| uid(other)).collect();
+        let allocated = syncer.devices.admit(pod, &active).await;
+        allocated.err().map_or(Admission::Admitted, |error| {
+            Admission::Rejected(Rejection {
+                reason: "UnexpectedAdmissionError".to_owned(),
+                message: format!("Allocate failed due to {error}, which is unexpected"),
+            })
+        })
     }
 
     /// Grants the pod the resources it asks for if they differ from those it holds and

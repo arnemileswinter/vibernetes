@@ -131,7 +131,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<ClaimInfoState>, CheckpointErro
 }
 
 /// Replaces the file at `path` so that a crash leaves either the old or the new content.
-pub(super) fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let staging = path.with_extension("tmp");

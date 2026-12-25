@@ -5,6 +5,7 @@ mod api;
 mod clock;
 mod config;
 mod container_gc;
+mod devices;
 pub mod cri;
 mod dra;
 mod events;

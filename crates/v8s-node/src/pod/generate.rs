@@ -149,8 +149,10 @@ pub(crate) struct ContainerInputs<'a> {
     pub volume_mounts: Vec<v1::Mount>,
     /// The block volumes of the pod this container uses as devices.
     pub devices: Vec<v1::Device>,
-    /// The CDI devices its resource claims give this container.
+    /// The CDI devices its resource claims and device plugins give this container.
     pub cdi_devices: Vec<String>,
+    /// What device plugins want the runtime to see on this container.
+    pub annotations: Vec<(String, String)>,
     /// The pod's hosts file, when the agent manages one.
     pub hosts_file: Option<&'a Path>,
     /// The host file the container's termination message is written to.
@@ -228,7 +230,7 @@ pub(crate) fn container_config(
     };
     let mut labels = pod_labels(pod);
     labels.insert(CONTAINER_NAME_LABEL.to_owned(), container.name.clone());
-    let annotations = HashMap::from([
+    let mut annotations = HashMap::from([
         (
             HASH_ANNOTATION.to_owned(),
             format!("{:x}", container_hash(container)),
@@ -253,6 +255,12 @@ pub(crate) fn container_config(
             termination_grace_seconds(pod).to_string(),
         ),
     ]);
+    // The agent's own annotations win over a plugin's of the same name.
+    for (key, value) in &inputs.annotations {
+        annotations
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
     let security_context = container_security_context(
         pod,
         container,

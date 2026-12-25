@@ -1,6 +1,7 @@
 //! Generates the gRPC bindings from the vendored protocol files: CRI, CSI, the kubelet's
-//! plugin registration and its DRA plugin APIs. The agent is a client of all of them;
-//! servers exist for tests only.
+//! plugin registration, its DRA and device plugin APIs and its pod resources API. The
+//! agent is a client of the runtime and the plugins and serves the registration of
+//! device plugins and the pod resources; other servers exist for tests only.
 
 const CRI: &str = "../../vendor/cri/v1.38.0";
 const CSI: &str = "../../vendor/csi/v1.14.0";
@@ -43,5 +44,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_transport(false)
         .server_mod_attribute(".", "#[cfg(test)]")
         .compile_protos(&dra, &[KUBELET.to_owned()])?;
+    // The device plugin and pod resources packages are called `v1beta1` and `v1`, as
+    // others are; each gets a directory of its own. The agent serves the registration
+    // of device plugins and the pod resources; the other servers are for tests.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    for (name, file) in [
+        ("deviceplugin", "deviceplugin/v1beta1/api.proto"),
+        ("podresources", "podresources/v1/api.proto"),
+    ] {
+        let file = format!("{KUBELET}/{file}");
+        println!("cargo::rerun-if-changed={file}");
+        let out = out_dir.join(name);
+        std::fs::create_dir_all(&out)?;
+        tonic_prost_build::configure()
+            .build_client(false)
+            .build_transport(false)
+            .out_dir(&out)
+            .compile_protos(&[file], &[KUBELET.to_owned()])?;
+    }
     Ok(())
 }

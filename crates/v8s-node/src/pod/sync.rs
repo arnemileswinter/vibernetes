@@ -31,6 +31,7 @@ use super::status::StartFailure;
 use super::userns::{self, UserNamespaces};
 use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
+use crate::devices::DeviceManager;
 use crate::dra::Dra;
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
 use crate::network::{NetworkError, PodNetwork};
@@ -135,6 +136,7 @@ pub(crate) struct Syncer<R> {
     /// The defaults and checks of the API for static pods; none, no static pods.
     pub(crate) static_pod_check: Option<super::static_pods::StaticPodCheck>,
     pub dra: Arc<Dra>,
+    pub devices: Arc<DeviceManager>,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
@@ -193,6 +195,7 @@ impl<R: Runtime> Syncer<R> {
             user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone(), &config),
             dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
+            devices: DeviceManager::new(&config.root_dir),
             volumes: VolumeManager::new(
                 client.clone(),
                 clock,
@@ -988,10 +991,23 @@ impl<R: Runtime> Syncer<R> {
             .volumes
             .container_devices(container, volumes)
             .map_err(|e| config_error(e.to_string()))?;
-        let cdi_devices = self
+        let mut cdi_devices = self
             .dra
             .container_devices(pod, container)
             .map_err(|e| config_error(e.to_string()))?;
+        let plugged = self
+            .devices
+            .container_devices(pod, container)
+            .map_err(config_error)?;
+        self.devices
+            .pre_start(pod, container)
+            .await
+            .map_err(config_error)?;
+        let (mut env, mut volume_mounts, mut devices) = (env, volume_mounts, devices);
+        env.extend(plugged.envs);
+        volume_mounts.extend(plugged.mounts);
+        devices.extend(plugged.devices);
+        cdi_devices.extend(plugged.cdi_devices);
         let mut config = generate::container_config(ContainerInputs {
             pod,
             container,
@@ -1001,6 +1017,7 @@ impl<R: Runtime> Syncer<R> {
             volume_mounts,
             devices,
             cdi_devices,
+            annotations: plugged.annotations,
             hosts_file: hosts_file.as_deref(),
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,

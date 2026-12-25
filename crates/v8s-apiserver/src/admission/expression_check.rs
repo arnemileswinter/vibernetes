@@ -357,4 +357,138 @@ mod tests {
             assert!(refused.contains(problem), "{expression}: {refused}");
         }
     }
+
+    /// The expressions of the policies and match conditions in upstream's end-to-end,
+    /// integration and benchmark tests (v1.38), and of the policies it ships for node
+    /// agents.
+    #[test]
+    fn the_expressions_of_real_policies_are_accepted() {
+        let mut variables: Vec<(&str, ResultType)> = Vec::new();
+        for (name, expression) in [
+            ("replicas", "object.spec.replicas"),
+            ("oddReplicas", "variables.replicas % 2 == 1"),
+            ("containers", "object.spec.containers"),
+            ("images", "variables.containers.map(c, c.image)"),
+            (
+                "userNodeName",
+                "request.userInfo.extra[?'authentication.kubernetes.io/node-name'][0].orValue('')",
+            ),
+            (
+                "objectNodeName",
+                "(request.operation == 'DELETE' ? oldObject : object).?metadata.name.orValue('')",
+            ),
+        ] {
+            let site = ExpressionSite {
+                variables: &variables,
+                ..site(ExpressionUse::Variable)
+            };
+            let result = check_expression(&site, expression).unwrap();
+            variables.push((name, result));
+        }
+        let policies: [(ExpressionUse, &[&str]); 6] = [
+            (
+                ExpressionUse::Validation,
+                &[
+                    r#"object.spec.replicas > 1"#,
+                    r#"object.spec.replicas > '1'"#,
+                    r#"object.spec.maxRetries < 10"#,
+                    r#"variables.replicas % 2 == 1"#,
+                    r#"variables.replicas > 1"#,
+                    r#"variables.oddReplicas"#,
+                    r#"(has(params.metadata) && has(params.metadata.name) && object.metadata.name.startsWith(params.metadata.name)) || object.metadata.name.endsWith('k8s')"#,
+                    r#"(params != null && object.metadata.name.endsWith(params.metadata.name))"#,
+                    r#"namespaceObject == null"#,
+                    r#"params.data.autofail != 'true' && (params.data.conditional == 'false' || object.metadata.name.startsWith(params.data.check))"#,
+                    r#"object.metadata.name.startsWith(params.kind.lowerAscii())"#,
+                    r#"object.metadata.name.startsWith(params.data['prefix'])"#,
+                    r#"[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].all(x, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].all(y, int('1'.find('[0-9]*')) < 100))"#,
+                    r#"authorizer.group('apps').resource('deployments').subresource('status').namespace('test').name('backend').check('create').allowed()"#,
+                    r#"authorizer.requestResource.check('test').reason() == authorizer.requestResource.check('test').reason()"#,
+                    r#"authorizer.requestResource.subresource('a').check('test').reason() == '1'"#,
+                    r#"!has(object.metadata.labels) || !('deny-me' in object.metadata.labels)"#,
+                    r#"size(variables.containers) <= 200"#,
+                    r#"variables.containers.all(c, c.image.startsWith('registry.k8s.io/'))"#,
+                    r#"variables.containers.all(c, has(c.resources) && has(c.resources.requests) && 'memory' in c.resources.requests)"#,
+                    r#"!variables.images.exists(i, i.endsWith(':latest'))"#,
+                    r#"object.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')"#,
+                    r#"variables.userNodeName != """#,
+                    r#"variables.userNodeName == variables.objectNodeName"#,
+                ],
+            ),
+            (
+                ExpressionUse::MatchCondition,
+                &[
+                    r#"object.nonExistentProperty == 'someval'"#,
+                    r#"oldObject == null"#,
+                    r#"!(request.resource.group == 'coordination.k8s.io' && request.resource.resource == 'leases')"#,
+                    r#"!('system:nodes' in request.userInfo.groups)"#,
+                    r#"!authorizer.group('admissionregistration.k8s.io').resource('validatingwebhookconfigurations').name('my-webhook.example.com').check('breakglass').allowed()"#,
+                    r#"params.data.enabled == 'true'"#,
+                    r#"request.userInfo.username == 'system:apiserver' && 'system:masters' in request.userInfo.groups"#,
+                    r#"object == null || !has(object.metadata) || !has(object.metadata.annotations) || object.metadata.annotations.skipMatch != "yes""#,
+                    r#"object.metadata.?labels["environment"] == optional.of("test")"#,
+                    r#"object.?metadata.labels["environment"].orValue("") == "production""#,
+                ],
+            ),
+            (
+                ExpressionUse::MessageExpression,
+                &[
+                    r#"'wants replicas > 1, got ' + object.spec.replicas"#,
+                    r#"'pod has ' + string(size(variables.containers)) + ' containers, more than 200'"#,
+                    r#""this user running on node '"+variables.userNodeName+"' may not modify " + (variables.objectNodeName == "" ?"cluster resourceslices" : "resourceslices on node '"+variables.objectNodeName+"'")"#,
+                ],
+            ),
+            (
+                ExpressionUse::AuditAnnotation,
+                &[
+                    r#"'object name: ' + object.metadata.name"#,
+                    r#"null"#,
+                    r#"string(params.metadata.name)"#,
+                    r#"string(size(variables.containers))"#,
+                ],
+            ),
+            (
+                ExpressionUse::ApplyConfiguration,
+                &[
+                    r#"Object{}"#,
+                    r#"Object{spec: Object.spec{replicas: object.spec.replicas + 100}}"#,
+                    r#"Object{metadata: Object.metadata{annotations: {"mutated-by": "admission-policy"}}}"#,
+                    r#"Object{metadata: Object.metadata{finalizers: object.metadata.finalizers + Object.metadata{finalizers: ["finalizer.k8s.io/new"]}.finalizers}}"#,
+                    r#"Object{metadata: Object.metadata{annotations: {params.data["key"]: params.data["value"]}}}"#,
+                    r#"Object{metadata: Object.metadata{annotations: params.data}}"#,
+                    r#"Object{metadata: Object.metadata{annotations: {?"foo": optional.of(string(int(object.metadata.annotations["foo"]) + 1)), "firstApplied": "true"}}}"#,
+                    r#"Object{spec: Object.spec{containers: object.spec.containers + [Object.spec.containers{name: "sidecar", image: "busybox:1.36"}]}}"#,
+                    r#"Object{status: Object.status{conditions: [Object.status.conditions{type: "NamespaceDeletionContentFailure", message: "mutated"}]}}"#,
+                    r#"Object{spec: Object.spec{foods: Object.spec{foods: ["eucalyptus"]}.foods + object.spec.foods}}"#,
+                    r#"Object{spec: Object.spec{replicas: object.spec.replicas + int(params.data['key'])}}"#,
+                    r#"Object{metadata: Object.metadata{labels: {"policy1": string(int(object.?metadata.labels["count"].orValue("1")) + 1)}}}"#,
+                ],
+            ),
+            (
+                ExpressionUse::JsonPatch,
+                &[
+                    r#"[JSONPatch{op: "add", path: "/subsets/0/addresses", value: [Object.subsets.addresses{ip: "10.0.0.1"}]}]"#,
+                    r#"[JSONPatch{op: "add", path: "/subsets/0/addresses", value: object.subsets[0].notReadyAddresses + [Object.subsets.addresses{ip: "10.0.0.1"}, Object.subsets.addresses{ip: "10.0.0.2"}]}]"#,
+                    r#"[JSONPatch{op: "add", path: "/subsets/0/addresses", value: [Object.subsets.addresses{ip: "10.0.0.1"}] + object.subsets[0].notReadyAddresses}]"#,
+                    r#"[JSONPatch{op: "add", path: "/metadata/labels/added", value: object.metadata.labels.all(k, k != "invalid") ? "true" : "false"}]"#,
+                    r#"[JSONPatch{op: "test", path: "/metadata/annotations", value: {"foo1": variables.oddReplicas}}, JSONPatch{op: "add", path: "/a", value: variables.images},]"#,
+                    r#"[JSONPatch{op: "add", path: "/spec/diet/secondary", value: "eucalyptus"}, JSONPatch{op: "replace", path: "/spec/diet/dailyKg", value: "25"}]"#,
+                    r#"[JSONPatch{op: "add", path: "/spec/habitat", value: Object.spec.habitat{name: "mountain", protected: true}}]"#,
+                    r#"[JSONPatch{op: "replace", path: "/spec/replicas", value: authorizer.group('').resource('endpoints').check('create').allowed() ? 10 : 0}]"#,
+                    r#"[JSONPatch{op: "add", path: "/metadata/labels", value: {"empty": string(Object{} == Object{}), "set": string(has(Object{field: "x"}.field)), "value": Object{field: "x"}.field}}]"#,
+                    r#"[JSONPatch{op: "replace", path: "/spec/template/spec/containers", value: object.spec.template.spec.containers.map(c, Object.spec.template.spec.containers{name: c.name, image: c.image})}]"#,
+                ],
+            ),
+        ];
+        for (usage, expressions) in policies {
+            let site = ExpressionSite {
+                has_params: true,
+                variables: &variables,
+                ..site(usage)
+            };
+            for expression in expressions {
+                assert!(check(&site, expression).is_ok(), "{expression}");
+            }
+        }
+    }
 }

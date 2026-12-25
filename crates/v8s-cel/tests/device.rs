@@ -27,7 +27,10 @@ fn device() -> Device {
 
 fn eval(expression: &str) -> Result<bool, String> {
     let program = env().compile(expression).map_err(|e| e.message)?;
-    device().matches(&program).map_err(|e| e.to_string())
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    device()
+        .matches(&program, deadline)
+        .map_err(|e| e.to_string())
 }
 
 #[test]

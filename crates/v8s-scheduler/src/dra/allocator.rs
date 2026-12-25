@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use v8s_api::quantity::Quantity;
 
@@ -29,6 +30,9 @@ pub const MAX_DEVICES_PER_CLAIM: usize = 32;
 /// Steps of the search one node may take for one pod. The search is exponential in the
 /// worst case; a pod that needs more is treated as one whose allocation timed out.
 pub const MAX_STEPS: u64 = 2_000_000;
+
+/// Time the allocation of one pod's claims on one node has, selectors included.
+const FILTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The feature a node declares when it can skip driver calls for a device.
 pub const OPTIONAL_NODE_OPERATIONS: &str = "DRAOptionalNodeOperations";
 
@@ -314,6 +318,7 @@ enum Step {
 
 struct Attempt<'a, 'b> {
     allocator: &'b Allocator<'a>,
+    deadline: Instant,
     node: Node<'b>,
     claims: &'b [&'a ClaimSpec],
     pools: Vec<Pool<'a>>,
@@ -382,6 +387,7 @@ impl<'a> Allocator<'a> {
         let budget = self.steps.get().saturating_add(MAX_STEPS);
         let mut attempt = Attempt {
             allocator: self,
+            deadline: Instant::now() + FILTER_TIMEOUT,
             node,
             claims,
             pools: pools::gather(self.slices, node.info),
@@ -648,7 +654,7 @@ impl<'a> Attempt<'a, '_> {
             match candidate
                 .device
                 .cel(&candidate.slice.driver)
-                .matches(program)
+                .matches(program, self.deadline)
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
@@ -750,7 +756,7 @@ impl<'a> Attempt<'a, '_> {
     ) -> Result<Step> {
         let steps = self.allocator.steps.get() + 1;
         self.allocator.steps.set(steps);
-        if steps > budget {
+        if steps > budget || Instant::now() >= self.deadline {
             return Err(AllocateError::TimedOut);
         }
         let Some(claim) = self.claims.get(at.claim).copied() else {

@@ -4,6 +4,7 @@
 //! reads as an empty map, so `device.attributes["other.example"].x` fails on `x`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use v8s_api::quantity::Quantity;
 
@@ -120,11 +121,13 @@ impl Device {
         entry(&mut self.capacity, domain, name, value);
     }
 
-    /// Whether the selector accepts the device.
+    /// Whether the selector accepts the device. The evaluation ends at `deadline`:
+    /// that of the allocation it is part of.
     ///
     /// # Errors
-    /// The expression's own error, a result that is not a boolean, or the cost limit.
-    pub fn matches(self, selector: &Program) -> Result<bool, EvalError> {
+    /// The expression's own error, a result that is not a boolean, the cost limit or
+    /// the deadline.
+    pub fn matches(self, selector: &Program, deadline: Instant) -> Result<bool, EvalError> {
         let device: MapValue = [
             ("driver", Value::String(self.driver)),
             (
@@ -138,7 +141,7 @@ impl Device {
         .map(|(name, value)| (Key::String(Arc::from(name)), value))
         .collect();
         let activation = Activation::new().bind(DEVICE, Value::map(device));
-        let mut budget = Budget::new(SELECTOR_COST_LIMIT);
+        let mut budget = Budget::new(SELECTOR_COST_LIMIT).with_deadline(deadline);
         match selector.eval(&activation, &mut budget)? {
             Value::Bool(matches) => Ok(matches),
             other => Err(EvalError::new(format!(

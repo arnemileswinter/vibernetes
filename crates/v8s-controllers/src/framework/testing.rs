@@ -20,7 +20,7 @@ use v8s_api::client::{
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
-use super::resource::{EVENTS, PODS};
+use super::resource::{EVENTS, PODS, SUBJECT_ACCESS_REVIEWS};
 use super::{Clock, Context, Reconciler, run_workers};
 
 /// 2026-01-01T00:00:00Z plus the time tokio has been running; with tokio's time paused it
@@ -53,7 +53,11 @@ struct Faulty {
     inner: Arc<FakeClient>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
+    access: Arc<Mutex<AccessRule>>,
 }
+
+/// Decides a SubjectAccessReview from its spec.
+pub(crate) type AccessRule = Box<dyn Fn(&Value) -> bool + Send>;
 
 impl Client for Faulty {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
@@ -86,6 +90,13 @@ impl Client for Faulty {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
+        if scope.gvr == SUBJECT_ACCESS_REVIEWS {
+            let mut review: Value = serde_json::from_slice(&body).unwrap();
+            let allowed = (self.access.lock().unwrap())(&review["spec"]);
+            review["status"] = json!({"allowed": allowed});
+            let object = Object::from_bytes(review.to_string().into()).unwrap();
+            return Box::pin(std::future::ready(Ok(object)));
+        }
         let failing = self.failing_creates.lock().unwrap().clone();
         match failing {
             Some((gvr, status)) if gvr == scope.gvr => Box::pin(std::future::ready(Err(status))),
@@ -143,6 +154,7 @@ pub(crate) struct Harness {
     pub(crate) client: Arc<FakeClient>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
+    access: Arc<Mutex<AccessRule>>,
     pub(crate) ctx: Arc<Context>,
     shutdown: watch::Sender<bool>,
     tasks: JoinSet<()>,
@@ -162,10 +174,12 @@ impl Harness {
         let client = Arc::new(FakeClient::new());
         let failing_creates = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
+        let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
         let faulty = Arc::new(Faulty {
             inner: client.clone(),
             failing_creates: failing_creates.clone(),
             scales: scales.clone(),
+            access: access.clone(),
         });
         let ctx = Arc::new(Context::new(faulty, Arc::new(FakeClock::new())));
         let (shutdown, stop) = watch::channel(false);
@@ -176,6 +190,7 @@ impl Harness {
             client,
             failing_creates,
             scales,
+            access,
             ctx,
             shutdown,
             tasks,
@@ -191,6 +206,14 @@ impl Harness {
             2,
             self.shutdown.subscribe(),
         ));
+    }
+
+    /// Runs a task that ends at shutdown, such as a controller with its own loop.
+    pub(crate) fn spawn<F>(&mut self, task: impl FnOnce(super::Shutdown) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(task(self.shutdown.subscribe()));
     }
 
     /// Makes the controllers' creates of `gvr` fail with `status`, or work again.
@@ -211,6 +234,11 @@ impl Harness {
             .lock()
             .unwrap()
             .push((owner.subresource("scale"), scale));
+    }
+
+    /// Answers SubjectAccessReviews, which are denied unless a rule says otherwise.
+    pub(crate) fn allow_access(&self, rule: impl Fn(&Value) -> bool + Send + 'static) {
+        *self.access.lock().unwrap() = Box::new(rule);
     }
 
     pub(crate) fn now(&self) -> Timestamp {

@@ -1,0 +1,474 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::certificates::testing::{CLIENT_USAGES, FakePki, SERVING_USAGES, csr, node_request};
+use crate::framework::testing::Harness;
+
+const BOOTSTRAPPER: &str = "system:bootstrap:abcdef";
+const BOOTSTRAPPERS: &[&str] = &["system:bootstrappers", "system:authenticated"];
+const NODES: &[&str] = &["system:nodes", "system:authenticated"];
+
+fn start() -> Harness {
+    let mut h = Harness::new();
+    let reserved = vec!["kubernetes".to_owned(), "10.43.0.1".to_owned()];
+    h.start(CsrApprovingController::new(
+        &h.ctx,
+        Arc::new(FakePki),
+        reserved,
+    ));
+    h
+}
+
+/// Grants the listed (user, subresource) pairs and records every review asked for.
+fn grant(h: &Harness, granted: &'static [(&'static str, &'static str)]) -> Arc<Mutex<Vec<Value>>> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let record = asked.clone();
+    h.allow_access(move |spec| {
+        record.lock().unwrap().push(spec.clone());
+        let attributes = &spec["resourceAttributes"];
+        granted.iter().any(|(user, subresource)| {
+            spec["user"] == *user && attributes["subresource"] == *subresource
+        })
+    });
+    asked
+}
+
+async fn approval(h: &Harness, name: &str) -> Option<String> {
+    let csr: CertificateSigningRequest = h.get(&CERTIFICATE_SIGNING_REQUESTS, "", name).await;
+    let conditions = certificates::conditions(&csr);
+    assert!(conditions.len() <= 1, "{conditions:?}");
+    conditions.first().map(|condition| {
+        assert_eq!(condition.type_, "Approved");
+        assert_eq!(condition.status, "True");
+        assert_eq!(condition.reason.as_deref(), Some("AutoApproved"));
+        condition.message.clone().unwrap()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrapper_gets_a_node_client_certificate_approved() {
+    let h = start();
+    let asked = grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    let mut request = csr(
+        "node-csr-1",
+        KUBE_APISERVER_CLIENT_KUBELET,
+        BOOTSTRAPPER,
+        BOOTSTRAPPERS,
+        &node_request("n1"),
+        CLIENT_USAGES,
+    );
+    request["spec"]["uid"] = json!("uid-1");
+    request["spec"]["extra"] = json!({"scopes": ["a", "b"]});
+    h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    h.settle().await;
+    assert_eq!(
+        approval(&h, "node-csr-1").await.as_deref(),
+        Some("Auto approving kubelet client certificate after SubjectAccessReview.")
+    );
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [json!({
+            "user": BOOTSTRAPPER, "uid": "uid-1", "groups": BOOTSTRAPPERS,
+            "extra": {"scopes": ["a", "b"]},
+            "resourceAttributes": {
+                "group": "certificates.k8s.io", "resource": "certificatesigningrequests",
+                "verb": "create", "subresource": "nodeclient", "version": "*",
+            },
+        })]
+    );
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_gets_its_own_renewal_approved() {
+    let h = start();
+    let asked = grant(
+        &h,
+        &[
+            ("system:node:n1", "selfnodeclient"),
+            ("system:node:n3", "nodeclient"),
+        ],
+    );
+    let renewal = |name: &str, user: &str, node: &str| {
+        csr(
+            name,
+            KUBE_APISERVER_CLIENT_KUBELET,
+            user,
+            NODES,
+            &node_request(node),
+            CLIENT_USAGES,
+        )
+    };
+    h.create(
+        &CERTIFICATE_SIGNING_REQUESTS,
+        "",
+        &renewal("own", "system:node:n1", "n1"),
+    )
+    .await;
+    // A node asking for another node's identity is not renewing.
+    h.create(
+        &CERTIFICATE_SIGNING_REQUESTS,
+        "",
+        &renewal("other", "system:node:n1", "n2"),
+    )
+    .await;
+    // Without the permission to renew, the one to bootstrap still counts.
+    h.create(
+        &CERTIFICATE_SIGNING_REQUESTS,
+        "",
+        &renewal("fallback", "system:node:n3", "n3"),
+    )
+    .await;
+    h.settle().await;
+    assert_eq!(
+        approval(&h, "own").await.as_deref(),
+        Some("Auto approving self kubelet client certificate after SubjectAccessReview.")
+    );
+    assert_eq!(approval(&h, "other").await, None);
+    assert_eq!(
+        approval(&h, "fallback").await.as_deref(),
+        Some("Auto approving kubelet client certificate after SubjectAccessReview.")
+    );
+    let subresources = |user: &str| -> Vec<String> {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|spec| spec["user"] == user)
+            .map(|spec| {
+                spec["resourceAttributes"]["subresource"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        subresources("system:node:n3")[..2],
+        ["selfnodeclient", "nodeclient"]
+    );
+    assert!(subresources("system:node:n1").contains(&"selfnodeclient".to_owned()));
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_is_approved_once_the_permission_is_granted() {
+    let h = start();
+    grant(&h, &[]);
+    let request = csr(
+        "node-csr-1",
+        KUBE_APISERVER_CLIENT_KUBELET,
+        BOOTSTRAPPER,
+        BOOTSTRAPPERS,
+        &node_request("n1"),
+        CLIENT_USAGES,
+    );
+    h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    h.settle().await;
+    assert_eq!(approval(&h, "node-csr-1").await, None);
+    grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    h.advance(Duration::from_secs(1200)).await;
+    assert!(approval(&h, "node-csr-1").await.is_some());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_not_a_kubelet_client_request_is_not_reviewed() {
+    let h = start();
+    let asked = grant(
+        &h,
+        &[
+            (BOOTSTRAPPER, "nodeclient"),
+            (BOOTSTRAPPER, "selfnodeclient"),
+        ],
+    );
+    let good = node_request("n1");
+    let mut wrong_organization = good.clone();
+    wrong_organization.organizations = vec!["system:masters".to_owned()];
+    let mut wrong_name = good.clone();
+    wrong_name.common_name = "admin".to_owned();
+    let mut with_names = good.clone();
+    with_names.dns_names = vec!["n1".to_owned()];
+    let cases = [
+        (
+            "signer",
+            "kubernetes.io/kube-apiserver-client",
+            &good,
+            CLIENT_USAGES,
+        ),
+        (
+            "legacy",
+            "kubernetes.io/legacy-unknown",
+            &good,
+            CLIENT_USAGES,
+        ),
+        (
+            "organization",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            &wrong_organization,
+            CLIENT_USAGES,
+        ),
+        (
+            "name",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            &wrong_name,
+            CLIENT_USAGES,
+        ),
+        (
+            "names",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            &with_names,
+            CLIENT_USAGES,
+        ),
+        (
+            "usages",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            &good,
+            SERVING_USAGES,
+        ),
+    ];
+    for (name, signer, request, usages) in cases {
+        let request = csr(name, signer, BOOTSTRAPPER, BOOTSTRAPPERS, request, usages);
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    // Decided or issued requests are left alone too.
+    for (name, status) in [
+        (
+            "approved",
+            json!({"conditions": [{"type": "Approved", "status": "True"}]}),
+        ),
+        (
+            "denied",
+            json!({"conditions": [{"type": "Denied", "status": "True"}]}),
+        ),
+        ("issued", json!({"certificate": "Y2VydA=="})),
+    ] {
+        let mut request = csr(
+            name,
+            KUBE_APISERVER_CLIENT_KUBELET,
+            BOOTSTRAPPER,
+            BOOTSTRAPPERS,
+            &good,
+            CLIENT_USAGES,
+        );
+        request["status"] = status.clone();
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    assert!(asked.lock().unwrap().is_empty());
+    for (name, ..) in cases {
+        assert_eq!(approval(&h, name).await, None, "{name}");
+    }
+    let denied: Value = h.get(&CERTIFICATE_SIGNING_REQUESTS, "", "denied").await;
+    assert_eq!(denied["status"]["conditions"].as_array().unwrap().len(), 1);
+    h.stop().await;
+}
+
+fn node(name: &str, addresses: &[(&str, &str)]) -> Value {
+    let addresses: Vec<Value> = addresses
+        .iter()
+        .map(|(kind, address)| json!({"type": kind, "address": address}))
+        .collect();
+    json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+           "status": {"addresses": addresses}})
+}
+
+fn serving_request(node: &str, dns: &[&str], ips: &[&str]) -> Request {
+    Request {
+        dns_names: dns.iter().map(ToString::to_string).collect(),
+        ip_addresses: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+        ..node_request(node)
+    }
+}
+
+#[test]
+fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
+    let names = |name: &str, addresses: &[(&str, &str)]| NodeNames {
+        name: name.to_owned(),
+        addresses: addresses
+            .iter()
+            .map(|(kind, address)| NodeAddress {
+                kind: (*kind).to_owned(),
+                address: (*address).to_owned(),
+            })
+            .collect(),
+    };
+    let nodes = [
+        names(
+            "n1",
+            &[
+                ("InternalIP", "10.0.0.1"),
+                ("ExternalIP", "2001:db8::1"),
+                ("Hostname", "n1.example"),
+                ("InternalDNS", "n1.internal"),
+                // Claims that must not help.
+                ("Hostname", "n2"),
+                ("InternalIP", "10.0.0.2"),
+                ("InternalIP", "10.43.0.1"),
+                ("Hostname", "kubernetes"),
+                ("InternalIP", "10.9.9.9"),
+            ],
+        ),
+        names(
+            "n2",
+            &[("InternalIP", "10.0.0.2"), ("Hostname", "10.9.9.9")],
+        ),
+    ];
+    let reserved = ["kubernetes".to_owned(), "10.43.0.1".to_owned()];
+    let check = |dns: &[&str], ips: &[&str]| {
+        serving_names_are_the_nodes("n1", &serving_request("n1", dns, ips), &nodes, &reserved)
+    };
+    assert_eq!(check(&["n1"], &[]), Ok(()));
+    assert_eq!(
+        check(
+            &["n1", "n1.example", "n1.internal"],
+            &["10.0.0.1", "2001:db8:0::1"]
+        ),
+        Ok(())
+    );
+    assert_eq!(check(&[], &["10.0.0.1"]), Ok(()));
+
+    for (dns, ips, expected) in [
+        (&["n3"][..], &[][..], "not a name of node"),
+        (&["n1", "evil.example"], &[], "not a name of node"),
+        (&[], &["10.0.0.3"], "not an address of node"),
+        // An address is not a DNS name and the other way round.
+        (&["10.0.0.1"], &[], "not a name of node"),
+        (&["n2"], &[], "belongs to node \"n2\""),
+        (&[], &["10.0.0.2"], "belongs to node \"n2\""),
+        (&[], &["10.9.9.9"], "belongs to node \"n2\""),
+        (&["kubernetes"], &[], "name of the API server"),
+        (&[], &["10.43.0.1"], "name of the API server"),
+    ] {
+        let error = check(dns, ips).unwrap_err();
+        assert!(error.contains(expected), "{dns:?} {ips:?}: {error}");
+    }
+    let unregistered = serving_names_are_the_nodes(
+        "n9",
+        &serving_request("n9", &["n9"], &[]),
+        &nodes,
+        &reserved,
+    );
+    assert!(unregistered.unwrap_err().contains("not registered"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_gets_a_serving_certificate_for_its_own_names_only() {
+    let h = start();
+    let asked = grant(&h, &[]);
+    h.create(
+        &crate::framework::resource::NODES,
+        "",
+        &node("n1", &[("InternalIP", "10.0.0.1"), ("Hostname", "n1")]),
+    )
+    .await;
+    h.create(
+        &crate::framework::resource::NODES,
+        "",
+        &node("n2", &[("InternalIP", "10.0.0.2")]),
+    )
+    .await;
+    let own = serving_request("n1", &["n1"], &["10.0.0.1"]);
+    let cases = [
+        (
+            "own",
+            "system:node:n1",
+            NODES,
+            own.clone(),
+            SERVING_USAGES,
+            true,
+        ),
+        (
+            "with-rsa",
+            "system:node:n1",
+            NODES,
+            own.clone(),
+            &["digital signature", "key encipherment", "server auth"][..],
+            true,
+        ),
+        (
+            "foreign-name",
+            "system:node:n1",
+            NODES,
+            serving_request("n1", &["n2"], &[]),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "foreign-address",
+            "system:node:n1",
+            NODES,
+            serving_request("n1", &[], &["10.0.0.2"]),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "unknown-address",
+            "system:node:n1",
+            NODES,
+            serving_request("n1", &[], &["10.0.0.9"]),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "for-another",
+            "system:node:n2",
+            NODES,
+            own.clone(),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "bootstrapper",
+            BOOTSTRAPPER,
+            BOOTSTRAPPERS,
+            own.clone(),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "no-group",
+            "system:node:n1",
+            &["system:authenticated"][..],
+            own.clone(),
+            SERVING_USAGES,
+            false,
+        ),
+        (
+            "client-usages",
+            "system:node:n1",
+            NODES,
+            own.clone(),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "unregistered",
+            "system:node:n3",
+            NODES,
+            serving_request("n3", &["n3"], &[]),
+            SERVING_USAGES,
+            false,
+        ),
+    ];
+    for (name, user, groups, request, usages, _) in &cases {
+        let request = csr(name, KUBELET_SERVING, user, groups, request, usages);
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    for (name, .., approved) in &cases {
+        let message = approval(&h, name).await;
+        assert_eq!(message.is_some(), *approved, "{name}: {message:?}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+
+    // The node registers, and its waiting request is looked at again.
+    h.create(&crate::framework::resource::NODES, "", &node("n3", &[]))
+        .await;
+    h.settle().await;
+    assert!(approval(&h, "unregistered").await.is_some());
+    h.stop().await;
+}

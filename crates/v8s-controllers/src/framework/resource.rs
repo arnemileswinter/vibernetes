@@ -32,3 +32,8 @@ pub static CSI_DRIVERS: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "csidrivers");
 pub static VOLUME_ATTACHMENTS: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattachments");
+pub static SECRETS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "secrets");
+pub static CERTIFICATE_SIGNING_REQUESTS: GroupVersionResource =
+    GroupVersionResource::from_static("certificates.k8s.io", "v1", "certificatesigningrequests");
+pub static SUBJECT_ACCESS_REVIEWS: GroupVersionResource =
+    GroupVersionResource::from_static("authorization.k8s.io", "v1", "subjectaccessreviews");

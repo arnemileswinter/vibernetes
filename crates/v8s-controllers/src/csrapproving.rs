@@ -1,0 +1,350 @@
+//! CSR approver: approves the certification requests of joining and rotating kubelets.
+//!
+//! Client certificates (`kubernetes.io/kube-apiserver-client-kubelet`) are approved when
+//! the request has the shape of a kubelet's and a SubjectAccessReview grants the requester
+//! `create` on `certificatesigningrequests/selfnodeclient` (a node renewing its own
+//! certificate) or `certificatesigningrequests/nodeclient` (a bootstrapper).
+//!
+//! Serving certificates (`kubernetes.io/kubelet-serving`) are approved only when all of
+//! this holds, and are otherwise left for an administrator:
+//!
+//! - the requester is the node itself: user `system:node:<name>` in group `system:nodes`,
+//!   asking for that same subject;
+//! - the request has the shape of a kubelet serving request (server auth, DNS or IP names
+//!   only);
+//! - every name asked for is the node's name or an address recorded on its Node object;
+//! - no name asked for is the name or an address of another Node or one of the API
+//!   server's own names, whatever the node's object claims.
+
+use std::net::IpAddr;
+use std::sync::{Arc, Weak};
+
+use bytes::Bytes;
+use k8s_openapi::api::certificates::v1::CertificateSigningRequest;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use v8s_api::client::cache::{Change, ObjectKey};
+use v8s_api::client::queue::WorkQueue;
+use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+
+use crate::certificates::{
+    self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING, NODE_USER_PREFIX, Pki,
+    Request,
+};
+use crate::framework::resource::{CERTIFICATE_SIGNING_REQUESTS, NODES, SUBJECT_ACCESS_REVIEWS};
+use crate::framework::{Context, Error, Informer, Reconciler};
+
+const NODES_GROUP: &str = "system:nodes";
+
+#[derive(Deserialize, Default)]
+struct Node {
+    #[serde(default)]
+    status: NodeStatus,
+}
+
+#[derive(Deserialize, Default)]
+struct NodeStatus {
+    #[serde(default)]
+    addresses: Option<Vec<NodeAddress>>,
+}
+
+#[derive(Deserialize)]
+struct NodeAddress {
+    #[serde(rename = "type")]
+    kind: String,
+    address: String,
+}
+
+/// A node's name and what its object records as its addresses.
+struct NodeNames {
+    name: String,
+    addresses: Vec<NodeAddress>,
+}
+
+impl NodeNames {
+    fn of(node: &Object) -> Self {
+        Self {
+            name: node.meta.name.to_string(),
+            addresses: node
+                .decode::<Node>()
+                .unwrap_or_default()
+                .status
+                .addresses
+                .unwrap_or_default(),
+        }
+    }
+
+    fn has_dns(&self, name: &str) -> bool {
+        self.name == name
+            || self.addresses.iter().any(|a| {
+                matches!(&*a.kind, "Hostname" | "InternalDNS" | "ExternalDNS") && a.address == name
+            })
+    }
+
+    fn has_ip(&self, ip: IpAddr) -> bool {
+        self.addresses
+            .iter()
+            .any(|a| matches!(&*a.kind, "InternalIP" | "ExternalIP") && a.address.parse() == Ok(ip))
+    }
+
+    /// Whether the text or address is this node's in any role.
+    fn claims(&self, name: &str) -> bool {
+        let ip: Option<IpAddr> = name.parse().ok();
+        self.name == name
+            || self
+                .addresses
+                .iter()
+                .any(|a| a.address == name || (ip.is_some() && a.address.parse().ok() == ip))
+    }
+}
+
+/// The serving rule's last two conditions: the names are the node's, and nobody else's.
+fn serving_names_are_the_nodes(
+    node_name: &str,
+    request: &Request,
+    nodes: &[NodeNames],
+    reserved: &[String],
+) -> Result<(), String> {
+    let own = nodes
+        .iter()
+        .find(|node| node.name == node_name)
+        .ok_or_else(|| format!("node {node_name:?} is not registered"))?;
+    let requested = request
+        .dns_names
+        .iter()
+        .cloned()
+        .chain(request.ip_addresses.iter().map(ToString::to_string));
+    for name in &request.dns_names {
+        if !own.has_dns(name) {
+            return Err(format!("{name:?} is not a name of node {node_name:?}"));
+        }
+    }
+    for ip in &request.ip_addresses {
+        if !own.has_ip(*ip) {
+            return Err(format!("{ip} is not an address of node {node_name:?}"));
+        }
+    }
+    for name in requested {
+        if let Some(other) = nodes
+            .iter()
+            .find(|node| node.name != node_name && node.claims(&name))
+        {
+            return Err(format!("{name:?} belongs to node {:?}", other.name));
+        }
+        let ip: Option<IpAddr> = name.parse().ok();
+        if reserved
+            .iter()
+            .any(|r| *r == name || (ip.is_some() && r.parse().ok() == ip))
+        {
+            return Err(format!("{name:?} is a name of the API server"));
+        }
+    }
+    Ok(())
+}
+
+/// The node a serving request is for, if the requester is that node asking for itself.
+fn serving_requester<'a>(csr: &'a CertificateSigningRequest, request: &Request) -> Option<&'a str> {
+    let username = csr.spec.username.as_deref()?;
+    let node = username
+        .strip_prefix(NODE_USER_PREFIX)
+        .filter(|n| !n.is_empty())?;
+    let in_group = csr
+        .spec
+        .groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|group| group == NODES_GROUP);
+    (in_group && request.common_name == username).then_some(node)
+}
+
+pub struct CsrApprovingController {
+    client: Arc<dyn Client>,
+    requests: Arc<Informer>,
+    nodes: Arc<Informer>,
+    pki: Arc<dyn Pki>,
+    /// Names and addresses of the API server, which no node's certificate may carry.
+    reserved: Vec<String>,
+    queue: WorkQueue<ObjectKey>,
+}
+
+impl CsrApprovingController {
+    #[must_use]
+    pub fn new(ctx: &Context, pki: Arc<dyn Pki>, api_server_names: Vec<String>) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            requests: ctx.informers.informer(&CERTIFICATE_SIGNING_REQUESTS),
+            nodes: ctx.informers.informer(&NODES),
+            pki,
+            reserved: api_server_names,
+            queue: WorkQueue::default(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.requests.on_change(move |change| {
+            if let Some(controller) = weak.upgrade()
+                && let Change::Added { key, .. } | Change::Updated { key, .. } = change
+            {
+                controller.queue.add(key.clone());
+            }
+        });
+        // A serving request may arrive before the node's addresses are recorded.
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.nodes.on_change(move |change| {
+            if let Some(controller) = weak.upgrade()
+                && let Change::Added { key, .. } | Change::Updated { key, .. } = change
+            {
+                let user = format!("{NODE_USER_PREFIX}{}", key.name);
+                for request in controller.requests.list() {
+                    let pending = request
+                        .decode::<CertificateSigningRequest>()
+                        .is_ok_and(|csr| {
+                            csr.spec.signer_name == KUBELET_SERVING
+                                && csr.spec.username.as_deref() == Some(&user)
+                                && certificates::conditions(&csr).is_empty()
+                        });
+                    if pending {
+                        controller.queue.add(ObjectKey {
+                            namespace: String::new().into(),
+                            name: request.meta.name.clone(),
+                        });
+                    }
+                }
+            }
+        });
+        controller
+    }
+
+    async fn is_authorized(
+        &self,
+        csr: &CertificateSigningRequest,
+        subresource: &str,
+    ) -> Result<bool, Error> {
+        let review = json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SubjectAccessReview",
+            "spec": {
+                "user": csr.spec.username,
+                "uid": csr.spec.uid,
+                "groups": csr.spec.groups,
+                "extra": csr.spec.extra,
+                "resourceAttributes": {
+                    "group": "certificates.k8s.io",
+                    "resource": "certificatesigningrequests",
+                    "verb": "create",
+                    "subresource": subresource,
+                    "version": "*",
+                },
+            },
+        });
+        let answer = self
+            .client
+            .create(
+                &ResourceScope::all(SUBJECT_ACCESS_REVIEWS.clone()),
+                Bytes::from(review.to_string()),
+                &WriteOptions::default(),
+            )
+            .await?;
+        let answer: Value = answer.decode()?;
+        Ok(answer["status"]["allowed"] == true)
+    }
+
+    async fn approve(&self, cached: &Object, message: &str) -> Result<(), Error> {
+        let mut body: Value = cached.decode()?;
+        let condition = json!({
+            "type": APPROVED, "status": "True", "reason": "AutoApproved", "message": message,
+        });
+        match body["status"]["conditions"].as_array_mut() {
+            Some(conditions) => conditions.push(condition),
+            None => body["status"] = json!({"conditions": [condition]}),
+        }
+        let target = ResourceRef::cluster(CERTIFICATE_SIGNING_REQUESTS.clone(), &*cached.meta.name)
+            .subresource("approval");
+        self.client
+            .update(
+                &target,
+                Bytes::from(body.to_string()),
+                &WriteOptions::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn sync_request(&self, key: &ObjectKey) -> Result<(), Error> {
+        let Some(cached) = self.requests.get_key(key) else {
+            return Ok(());
+        };
+        let csr: CertificateSigningRequest = cached.decode()?;
+        if !certificates::certificate(&csr).is_empty()
+            || certificates::has_condition(&csr, APPROVED)
+            || certificates::has_condition(&csr, DENIED)
+        {
+            return Ok(());
+        }
+        let name = &key.name;
+        let request = self
+            .pki
+            .inspect(&csr.spec.request.0)
+            .map_err(|e| Error::Invalid(format!("unable to parse csr {name:?}: {e}")))?;
+        let usages = certificates::usages(&csr);
+
+        if csr.spec.signer_name == KUBE_APISERVER_CLIENT_KUBELET
+            && certificates::validate_kubelet_client(&request, usages).is_ok()
+        {
+            let mut tried = Vec::new();
+            if csr.spec.username.as_deref() == Some(&request.common_name) {
+                tried.push("selfnodeclient");
+                if self.is_authorized(&csr, "selfnodeclient").await? {
+                    let message = "Auto approving self kubelet client certificate after \
+                                   SubjectAccessReview.";
+                    return self.approve(&cached, message).await;
+                }
+            }
+            tried.push("nodeclient");
+            if self.is_authorized(&csr, "nodeclient").await? {
+                let message =
+                    "Auto approving kubelet client certificate after SubjectAccessReview.";
+                return self.approve(&cached, message).await;
+            }
+            // Tried again later: the permission may yet be granted.
+            return Err(Error::Invalid(format!(
+                "recognized csr {name:?} as {tried:?} but subject access review was not approved"
+            )));
+        }
+
+        if csr.spec.signer_name == KUBELET_SERVING
+            && let Some(node) = serving_requester(&csr, &request)
+            && certificates::validate_kubelet_serving(&request, usages).is_ok()
+        {
+            let nodes: Vec<NodeNames> = self.nodes.list().iter().map(NodeNames::of).collect();
+            return match serving_names_are_the_nodes(node, &request, &nodes, &self.reserved) {
+                Ok(()) => {
+                    let message = "Auto approving kubelet serving certificate requested by the \
+                                   node for its own name and addresses.";
+                    self.approve(&cached, message).await
+                }
+                Err(reason) => Err(Error::Invalid(format!(
+                    "csr {name:?} is not approved automatically: {reason}"
+                ))),
+            };
+        }
+        Ok(())
+    }
+}
+
+impl Reconciler for CsrApprovingController {
+    fn name(&self) -> &'static str {
+        "csrapproving"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(self.sync_request(key))
+    }
+}
+
+#[cfg(test)]
+mod tests;

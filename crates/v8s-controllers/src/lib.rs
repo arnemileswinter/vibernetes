@@ -1,9 +1,14 @@
 //! Built-in controllers.
 
 pub mod attachdetach;
+pub mod bootstrap_token_cleaner;
+pub mod certificates;
 pub mod cidr;
 pub mod clusterroleaggregation;
 pub mod cronjob;
+pub mod csrapproving;
+pub mod csrcleaner;
+pub mod csrsigning;
 pub mod daemonset;
 pub mod deployment;
 pub mod discovery;

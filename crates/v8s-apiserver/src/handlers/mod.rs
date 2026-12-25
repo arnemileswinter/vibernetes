@@ -1406,7 +1406,8 @@ mod tests {
         let whole = ["a".repeat(4000), "b\"".to_owned()];
         let headers = warning_headers(&whole);
         assert_eq!(headers.len(), 2);
-        assert_eq!((headers[0].len(), &headers[1]), (4008, "299 - \"b\\\"\""));
+        assert_eq!(headers[0].len(), 4008);
+        assert_eq!(headers[1], "299 - \"b\\\"\"");
 
         let headers = warning_headers(&vec!["a".repeat(5000); 100]);
         assert_eq!(headers.len(), 16);

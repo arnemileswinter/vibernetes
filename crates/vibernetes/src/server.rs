@@ -787,6 +787,10 @@ fn health_checks(
 
 /// The node this machine is, on the server's own registry: no join, no connection. Without
 /// one it never ends. It starts when the name is the server's own, as `named` tells.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the server's shared parts, wired once"
+)]
 async fn own_node(
     options: &Options,
     mut named: watch::Receiver<bool>,

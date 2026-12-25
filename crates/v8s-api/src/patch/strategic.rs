@@ -5,9 +5,11 @@
 //!
 //! Equality of values is that of decoded JSON: `1` and `1.0` differ.
 
+use std::cmp::Ordering;
+
 use serde_json::{Map, Value};
 
-use crate::gofmt::{print_value, quote, type_name};
+use crate::gofmt::{FloatStyle, float, print_value, quote, type_name};
 use crate::schema::{Kind, Schema};
 
 type Object = Map<String, Value>;
@@ -71,6 +73,7 @@ fn bad_patch_type(directive: &Value, patch: &Object) -> StrategicPatchError {
 struct Meta<'a> {
     merge: bool,
     replace: bool,
+    retain_keys: bool,
     merge_key: &'a str,
 }
 
@@ -112,6 +115,7 @@ fn lookup_struct<'a>(schema: Schema<'a>, key: &str) -> Result<(Schema<'a>, Meta<
     let meta = Meta {
         merge: field.patch_merge(),
         replace: field.patch_replace(),
+        retain_keys: field.patch_retain_keys(),
         merge_key: field.patch_merge_key().unwrap_or_default(),
     };
     Ok((field.schema(), meta))
@@ -149,6 +153,10 @@ enum ElementKind {
 }
 
 fn element_kind(lists: &[&[Value]]) -> Result<ElementKind> {
+    element_kind_by(lists, type_name)
+}
+
+fn element_kind_by(lists: &[&[Value]], name: fn(&Value) -> &'static str) -> Result<ElementKind> {
     let mut found: Option<&Value> = None;
     for element in lists.iter().copied().flatten() {
         match found {
@@ -158,7 +166,7 @@ fn element_kind(lists: &[&[Value]]) -> Result<ElementKind> {
                 }
                 found = Some(element);
             }
-            Some(first) if type_name(first) != type_name(element) => {
+            Some(first) if name(first) != name(element) => {
                 let lists: Vec<Value> = lists.iter().map(|l| Value::Array(l.to_vec())).collect();
                 return Err(Other(format!(
                     "list element types are not identical: {}",
@@ -171,7 +179,7 @@ fn element_kind(lists: &[&[Value]]) -> Result<ElementKind> {
     match found {
         None => Err(Other("no elements in any of the given slices".to_owned())),
         Some(Value::Object(_)) => Ok(ElementKind::Map),
-        Some(other) => Ok(ElementKind::Scalar(type_name(other))),
+        Some(other) => Ok(ElementKind::Scalar(name(other))),
     }
 }
 
@@ -184,6 +192,325 @@ fn element_kind(lists: &[&[Value]]) -> Result<ElementKind> {
 /// merge key, or changes a value in a way the schema has no rule for.
 pub fn apply(original: &Object, patch: Object, schema: Schema<'_>) -> Result<Object> {
     merge_map(original.clone(), patch, schema)
+}
+
+/// The strategic merge patch that turns `original` into `modified`, both
+/// objects of the type `schema` describes. Numbers are compared by value:
+/// `1` and `1.0` are equal.
+///
+/// # Errors
+///
+/// A list merged by key has an element without the key, a merged list has
+/// elements of several types or lists as elements, or a changed value sits
+/// where the schema has no field.
+pub fn diff(original: &Object, modified: &Object, schema: Schema<'_>) -> Result<Object> {
+    diff_maps(original, modified, schema, false)
+}
+
+/// The type of a value when every number is a float.
+fn loose_type(value: &Value) -> &'static str {
+    match value {
+        Value::Number(_) => "float64",
+        other => type_name(other),
+    }
+}
+
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(l), Value::Number(r)) => l.as_f64() == r.as_f64(),
+        (Value::Array(l), Value::Array(r)) => {
+            l.len() == r.len() && l.iter().zip(r).all(|(l, r)| same(l, r))
+        }
+        (Value::Object(l), Value::Object(r)) => {
+            l.len() == r.len()
+                && l.iter()
+                    .all(|(key, l)| r.get(key).is_some_and(|r| same(l, r)))
+        }
+        _ => left == right,
+    }
+}
+
+/// What a value sorts by.
+fn shown(value: &Value) -> String {
+    match value.as_f64() {
+        Some(number) => float(number, FloatStyle::Print),
+        None => print_value(value),
+    }
+}
+
+fn diff_maps(
+    original: &Object,
+    modified: &Object,
+    schema: Schema<'_>,
+    retain: bool,
+) -> Result<Object> {
+    let mut patch = Object::new();
+    let mut retained = Vec::new();
+    for (key, new) in modified {
+        if retain && !new.is_null() {
+            retained.push(Value::String(key.clone()));
+        }
+        let Some(old) = original.get(key) else {
+            patch.insert(key.clone(), new.clone());
+            continue;
+        };
+        if key == DIRECTIVE {
+            if !old.is_string() || !new.is_string() {
+                return Err(Other(format!("invalid value for special key: {DIRECTIVE}")));
+            }
+            if old != new {
+                patch.insert(key.clone(), new.clone());
+            }
+            continue;
+        }
+        match (old, new) {
+            (Value::Object(old), Value::Object(new)) => {
+                diff_map_field(key, old, new, &mut patch, schema)?;
+            }
+            (Value::Array(old), Value::Array(new)) => {
+                diff_list_field(key, old, new, &mut patch, schema)?;
+            }
+            _ if loose_type(old) != loose_type(new) || !same(old, new) => {
+                patch.insert(key.clone(), new.clone());
+            }
+            _ => {}
+        }
+    }
+    for key in original.keys() {
+        if !modified.contains_key(key) {
+            patch.insert(key.clone(), Value::Null);
+        }
+    }
+    if !retained.is_empty() && !patch.is_empty() {
+        patch.insert(RETAIN_KEYS.to_owned(), Value::Array(retained));
+    }
+    Ok(patch)
+}
+
+fn diff_map_field(
+    key: &str,
+    old: &Object,
+    new: &Object,
+    patch: &mut Object,
+    schema: Schema<'_>,
+) -> Result<()> {
+    let (field, meta) = match lookup_struct(schema, key) {
+        Ok(found) => found,
+        Err(_) if same_maps(old, new) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.replace {
+        patch.insert(key.to_owned(), Value::Object(new.clone()));
+        return Ok(());
+    }
+    let changes = diff_maps(old, new, field, meta.retain_keys)?;
+    if !changes.is_empty() {
+        patch.insert(key.to_owned(), Value::Object(changes));
+    }
+    Ok(())
+}
+
+fn same_maps(left: &Object, right: &Object) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(key, l)| right.get(key).is_some_and(|r| same(l, r)))
+}
+
+fn same_lists(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same(l, r))
+}
+
+fn diff_list_field(
+    key: &str,
+    old: &[Value],
+    new: &[Value],
+    patch: &mut Object,
+    schema: Schema<'_>,
+) -> Result<()> {
+    let (items, meta) = match lookup_slice(schema, key) {
+        Ok(found) => found,
+        Err(_) if same_lists(old, new) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.merge {
+        if !same_lists(old, new) {
+            patch.insert(key.to_owned(), Value::Array(new.to_vec()));
+        }
+        return Ok(());
+    }
+    let lists = diff_lists(old, new, items, meta)?;
+    for (name, list) in [
+        (key.to_owned(), lists.changed),
+        (format!("{DELETE_FROM_PRIMITIVE_LIST}/{key}"), lists.deleted),
+        (format!("{SET_ELEMENT_ORDER}/{key}"), lists.order),
+    ] {
+        if !list.is_empty() {
+            patch.insert(name, Value::Array(list));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ListDiff {
+    changed: Vec<Value>,
+    deleted: Vec<Value>,
+    order: Vec<Value>,
+}
+
+fn diff_lists(old: &[Value], new: &[Value], items: Schema<'_>, meta: Meta<'_>) -> Result<ListDiff> {
+    if old.is_empty() {
+        return Ok(ListDiff {
+            changed: new.to_vec(),
+            ..ListDiff::default()
+        });
+    }
+    let kind = element_kind_by(&[old, new], loose_type)?;
+    let merge_key = meta.merge_key;
+    if kind == ElementKind::Map {
+        let (changed, deletes) = diff_lists_of_maps(old, new, items, meta)?;
+        let mut changed = normalize_order(changed, new, merge_key, kind)?;
+        let mut order_same = old.len() == new.len();
+        for (old, new) in old.iter().zip(new) {
+            if !order_same {
+                break;
+            }
+            order_same = merge_key_equal(old, new, merge_key)?;
+        }
+        changed.extend(deletes);
+        let order = if changed.is_empty() && order_same {
+            Vec::new()
+        } else {
+            new.iter()
+                .map(|element| {
+                    let key = element.get(merge_key).cloned().unwrap_or(Value::Null);
+                    Value::Object(Object::from_iter([(merge_key.to_owned(), key)]))
+                })
+                .collect()
+        };
+        return Ok(ListDiff {
+            changed,
+            deleted: Vec::new(),
+            order,
+        });
+    }
+    let mut old_sorted = old.to_vec();
+    old_sorted.sort_by_cached_key(shown);
+    let (added, deleted) = diff_sorted_scalars(&old_sorted, new);
+    let changed = normalize_order(added, new, merge_key, kind)?;
+    let order = if deleted.is_empty() && same_lists(&old_sorted, new) {
+        Vec::new()
+    } else {
+        new.to_vec()
+    };
+    Ok(ListDiff {
+        changed,
+        deleted,
+        order,
+    })
+}
+
+/// The elements only `new` has and, once each, those only `old` has.
+fn diff_sorted_scalars(old: &[Value], new: &[Value]) -> (Vec<Value>, Vec<Value>) {
+    let mut new = new.to_vec();
+    new.sort_by_cached_key(shown);
+    let (mut added, mut deleted) = (Vec::new(), Vec::new());
+    let (mut old, mut new) = (old.iter().peekable(), new.into_iter().peekable());
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(old), Some(new)) => shown(old).cmp(&shown(new)),
+        };
+        match order {
+            Ordering::Equal => {
+                old.next();
+                new.next();
+            }
+            Ordering::Less => deleted.extend(old.next().cloned()),
+            Ordering::Greater => added.extend(new.next()),
+        }
+    }
+    let unique = deduplicate(&mut deleted);
+    deleted.truncate(unique);
+    (added, deleted)
+}
+
+/// The elements of a list in the order the reference implementation walks
+/// them: by merge key as text, elements with the same key last first.
+fn sorted_by_key<'v>(list: &'v [Value], merge_key: &str) -> Vec<(String, &'v Value)> {
+    let mut sorted: Vec<(String, &Value)> = list
+        .iter()
+        .rev()
+        .map(|element| {
+            (
+                shown(element.get(merge_key).unwrap_or(&Value::Null)),
+                element,
+            )
+        })
+        .collect();
+    sorted.sort_by(|(left, _), (right, _)| left.cmp(right));
+    sorted
+}
+
+fn keyed<'v>(element: &'v Value, merge_key: &str) -> Result<(&'v Object, &'v Value)> {
+    let Value::Object(members) = element else {
+        return Err(bad_arg_type(MAP_TYPE, element));
+    };
+    let key = members
+        .get(merge_key)
+        .ok_or_else(|| no_merge_key(members, merge_key))?;
+    Ok((members, key))
+}
+
+/// The changed and added elements, and a delete directive for each removed
+/// one.
+fn diff_lists_of_maps(
+    old: &[Value],
+    new: &[Value],
+    items: Schema<'_>,
+    meta: Meta<'_>,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let merge_key = meta.merge_key;
+    let (old, new) = (sorted_by_key(old, merge_key), sorted_by_key(new, merge_key));
+    let (mut changed, mut deletes) = (Vec::new(), Vec::new());
+    let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
+    loop {
+        let old_keyed = old.peek().map(|(_, e)| keyed(e, merge_key)).transpose()?;
+        let new_keyed = new.peek().map(|(_, e)| keyed(e, merge_key)).transpose()?;
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((old, _)), Some((new, _))) => old.cmp(new),
+        };
+        match (order, old_keyed, new_keyed) {
+            (Ordering::Equal, Some((old_element, _)), Some((new_element, key))) => {
+                let mut changes = diff_maps(old_element, new_element, items, meta.retain_keys)?;
+                if !changes.is_empty() {
+                    changes.insert(merge_key.to_owned(), key.clone());
+                    changed.push(Value::Object(changes));
+                }
+                old.next();
+                new.next();
+            }
+            (Ordering::Greater, _, Some((new_element, _))) => {
+                changed.push(Value::Object(new_element.clone()));
+                new.next();
+            }
+            (_, Some((_, key)), _) => {
+                deletes.push(Value::Object(Object::from_iter([
+                    (merge_key.to_owned(), key.clone()),
+                    (DIRECTIVE.to_owned(), Value::from("delete")),
+                ])));
+                old.next();
+            }
+            _ => break,
+        }
+    }
+    Ok((changed, deletes))
 }
 
 fn merge_map(mut original: Object, mut patch: Object, schema: Schema<'_>) -> Result<Object> {
@@ -868,7 +1195,7 @@ mod tests {
             let schema = schema(&case.type_name);
             let got = match function {
                 "apply" => apply(&case.a, case.b.clone(), schema.root()),
-                _ => unreachable!(),
+                _ => diff(&case.a, &case.b, schema.root()),
             };
             let want = match (&case.out, &case.error) {
                 (Some(out), _) => Ok(out.clone()),
@@ -909,6 +1236,20 @@ mod tests {
             include_str!("testdata/strategic_patch_random.json"),
             "apply",
             226,
+        );
+    }
+
+    #[test]
+    fn reference_diff_cases() {
+        run(include_str!("testdata/strategic_patch.json"), "diff", 101);
+    }
+
+    #[test]
+    fn reference_diff_random_cases() {
+        run(
+            include_str!("testdata/strategic_patch_random.json"),
+            "diff",
+            100,
         );
     }
 

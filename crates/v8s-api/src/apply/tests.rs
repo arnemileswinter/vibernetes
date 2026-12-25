@@ -4,12 +4,14 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::set::Set;
 use super::typed;
 use super::types::{TypeRef, test};
 use super::update::{ConvertError, Converter, Managers, Typed, UpdateError, Updater, VersionedSet};
+use crate::schema::Tables;
+use crate::status::field::NOT_LISTED;
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -396,4 +398,30 @@ fn reference_operations() {
             ("validate", 407),
         ]
     );
+}
+
+#[test]
+fn many_errors_and_long_lists_stay_cheap() {
+    let schema = Tables::builtin().kind("", "v1", "ConfigMap").unwrap();
+    let ty = TypeRef::object(schema);
+    let object = |finalizers: Vec<String>| json!({"metadata": {"finalizers": finalizers}});
+    let names = |range: std::ops::Range<u32>| object(range.map(|i| format!("a/{i}")).collect());
+
+    // Looking each element up among all before it would take billions of comparisons.
+    let (old, new) = (names(0..200_000), names(1..200_001));
+    let found = typed::compare(ty, &old, &new).unwrap();
+    assert_eq!(
+        (
+            found.removed.size(),
+            found.modified.size(),
+            found.added.size()
+        ),
+        (1, 0, 1)
+    );
+    assert_eq!(typed::field_set(ty, &old).unwrap().size(), 200_000);
+
+    let repeated = object(vec!["a/b".to_owned(); 200_000]);
+    let errors = typed::validate(ty, &repeated, false).unwrap_err();
+    assert_eq!(errors.0.len(), 100);
+    assert!(errors.to_string().ends_with(NOT_LISTED));
 }

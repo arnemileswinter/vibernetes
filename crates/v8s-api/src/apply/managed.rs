@@ -924,6 +924,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn conflicts_below_a_long_key_are_bounded() {
+        let fields = FieldManager::new(None, "v1", "Test");
+        let now = Time::from_unix(1_767_225_600);
+        let status = |key: usize| {
+            let config = |value: u32| {
+                let below: Map<String, Value> =
+                    (0..1000).map(|i| (format!("f{i}"), value.into())).collect();
+                json!({"apiVersion": "v1", "kind": "Test", "k".repeat(key): below})
+            };
+            let live = fields.apply(None, &config(1), "a", false, now).unwrap();
+            fields
+                .apply(Some(&live), &config(2), "b", false, now)
+                .unwrap_err()
+        };
+        assert_eq!(status(10).details.unwrap().causes.len(), 1000);
+        let refused = status(20 << 10);
+        assert_eq!((refused.code, refused.details), (500, None));
+        assert!(
+            refused.message.contains("too many fields"),
+            "{}",
+            refused.message.len()
+        );
+    }
+
     /// Every version has the same schema.
     struct SameSchema<'a>(Schema<'a>);
 

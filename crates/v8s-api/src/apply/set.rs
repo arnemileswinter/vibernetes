@@ -92,6 +92,14 @@ impl Set {
         }
     }
 
+    /// Adds `element` itself, if it is a member, and the paths of `below` below it.
+    pub(crate) fn insert_node(&mut self, element: &PathElement, is_member: bool, below: Set) {
+        if is_member {
+            self.members.insert(element.clone());
+        }
+        self.insert_child(element, below);
+    }
+
     fn with_child(mut self, element: &PathElement, child: Set) -> Self {
         if !child.is_empty() {
             self.children.insert(element.clone(), child);

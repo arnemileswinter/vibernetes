@@ -14,7 +14,7 @@ use crate::schema::Schema;
 use crate::status::field::{self, ErrorList, Path};
 use crate::status::{Reason, Status, StatusCause, StatusDetails};
 use crate::time::Time;
-use crate::value::{MAX_DEPTH, height};
+use crate::value::{MAX_DEPTH, MAX_PATH_BYTES, height, paths_fit};
 
 pub const JSON_PATCH: &str = "application/json-patch+json";
 pub const MERGE_PATCH: &str = "application/merge-patch+json";
@@ -306,6 +306,11 @@ pub fn apply_patch(
         }
         Err(e) => return Err(undecodable(format!("error converting YAML to JSON: {e}"))),
     };
+    if !paths_fit(&patch, MAX_PATH_BYTES) {
+        return Err(undecodable(
+            "too many fields are below long keys".to_owned(),
+        ));
+    }
     let object = options.fields.apply(
         current,
         &patch,

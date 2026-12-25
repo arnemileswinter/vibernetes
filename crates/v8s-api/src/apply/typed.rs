@@ -12,6 +12,7 @@ use super::path::{PathElement, compare_values};
 use super::set::Set;
 use super::types::{Atom, ListAtom, MapAtom, Scalar, TypeRef};
 use crate::gofmt::{print_value, quote, type_name};
+use crate::status::field::NOT_LISTED;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidationError {
@@ -29,7 +30,8 @@ impl fmt::Display for ValidationError {
     }
 }
 
-/// One or more errors; never empty where it is an `Err`.
+/// One or more errors, the first of them if there are many; never empty where it is an
+/// `Err`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ValidationErrors(pub Vec<ValidationError>);
 
@@ -42,11 +44,23 @@ impl fmt::Display for ValidationErrors {
         for error in &self.0 {
             write!(f, "\n  {error}")?;
         }
+        if self.0.len() >= MAX_ERRORS {
+            write!(f, "\n  {NOT_LISTED}")?;
+        }
         Ok(())
     }
 }
 
 type Errors = Vec<ValidationError>;
+
+/// With so many errors a walk ends.
+const MAX_ERRORS: usize = 100;
+
+/// Adds `more` to `errors`; whether that is enough to end the walk.
+fn add(errors: &mut Errors, more: Errors) -> bool {
+    errors.extend(more);
+    errors.len() >= MAX_ERRORS
+}
 
 fn error(message: impl Into<String>) -> Errors {
     vec![ValidationError {
@@ -255,10 +269,10 @@ fn validate_node(ty: TypeRef<'_>, value: &Value, allow_duplicates: bool) -> Erro
                 if list.associative && !observed.insert(element.clone()) && !allow_duplicates {
                     errors.extend(error(format!("duplicate entries for key {element}")));
                 }
-                errors.extend(prefixed(
-                    validate_node(list.elem, child, allow_duplicates),
-                    &element,
-                ));
+                let more = validate_node(list.elem, child, allow_duplicates);
+                if add(&mut errors, prefixed(more, &element)) {
+                    break;
+                }
             }
             errors
         }
@@ -272,10 +286,10 @@ fn validate_node(ty: TypeRef<'_>, value: &Value, allow_duplicates: bool) -> Erro
                     errors.extend(prefixed(error("field not declared in schema"), &element));
                     return errors;
                 }
-                errors.extend(prefixed(
-                    validate_node(child_type, child, allow_duplicates),
-                    &element,
-                ));
+                let more = validate_node(child_type, child, allow_duplicates);
+                if add(&mut errors, prefixed(more, &element)) {
+                    break;
+                }
             }
             errors
         }
@@ -288,25 +302,21 @@ fn validate_node(ty: TypeRef<'_>, value: &Value, allow_duplicates: bool) -> Erro
 /// undeclared entry of a map.
 pub(crate) fn field_set(ty: TypeRef<'_>, value: &Value) -> Result<Set, ValidationErrors> {
     let mut set = Set::new();
-    let errors = field_set_node(ty, value, &mut Vec::new(), &mut set);
+    let (_, errors) = field_set_node(ty, value, &mut set);
     finish(set, errors)
 }
 
-fn field_set_node(
-    ty: TypeRef<'_>,
-    value: &Value,
-    path: &mut Vec<PathElement>,
-    set: &mut Set,
-) -> Errors {
+/// Adds the fields below `value` to `set`; the flag says whether `value` is set as a whole.
+fn field_set_node(ty: TypeRef<'_>, value: &Value, set: &mut Set) -> (bool, Errors) {
     let resolved = match resolve(ty, Some(value)) {
         Ok(resolved) => resolved,
-        Err(errors) => return errors,
+        Err(errors) => return (false, errors),
     };
     let mut errors = Vec::new();
     match (resolved, value) {
-        (Resolved::Scalar(_), _) => set.insert(path),
-        (Resolved::List(list), _) if !list.associative => set.insert(path),
-        (Resolved::Map(map), _) if map.atomic => set.insert(path),
+        (Resolved::Scalar(_), _) => return (true, errors),
+        (Resolved::List(list), _) if !list.associative => return (true, errors),
+        (Resolved::Map(map), _) if map.atomic => return (true, errors),
         (Resolved::List(list), Value::Array(items)) => {
             let elements: Vec<Option<PathElement>> = items
                 .iter()
@@ -316,39 +326,40 @@ fn field_set_node(
             let mut duplicates = BTreeSet::new();
             for element in elements.iter().flatten() {
                 if !seen.insert(element) && duplicates.insert(element) {
-                    path.push(element.clone());
-                    set.insert(path);
-                    path.pop();
+                    set.insert(std::slice::from_ref(element));
                 }
             }
             for (element, child) in elements.iter().zip(items) {
                 let Some(element) = element.as_ref().filter(|e| !duplicates.contains(e)) else {
                     continue;
                 };
-                path.push(element.clone());
-                errors.extend(field_set_node(list.elem, child, path, set));
-                set.insert(path);
-                path.pop();
+                let mut below = Set::new();
+                let (_, more) = field_set_node(list.elem, child, &mut below);
+                set.insert_node(element, true, below);
+                if add(&mut errors, more) {
+                    break;
+                }
             }
         }
         (Resolved::Map(map), Value::Object(members)) => {
             for (key, child) in members {
-                path.push(PathElement::field(key));
-                errors.extend(field_set_node(map.child(key), child, path, set));
+                let mut below = Set::new();
+                let (whole, more) = field_set_node(map.child(key), child, &mut below);
                 let empty = match child {
                     Value::Null => true,
                     Value::Object(members) => members.is_empty(),
                     _ => false,
                 };
-                if empty || map.field(key).is_none() {
-                    set.insert(path);
+                let is_member = whole || empty || map.field(key).is_none();
+                set.insert_node(&PathElement::field(key), is_member, below);
+                if add(&mut errors, more) {
+                    break;
                 }
-                path.pop();
             }
         }
         _ => {}
     }
-    errors
+    (false, errors)
 }
 
 fn as_list(value: Option<&Value>) -> Option<&Vec<Value>> {
@@ -420,13 +431,20 @@ fn index_list<'v>(
         let element = match list_element(list, child) {
             Ok(element) => element,
             Err(reason) => {
-                errors.extend(error(format!("element {at}: {reason}")));
+                if add(errors, error(format!("element {at}: {reason}"))) {
+                    break;
+                }
                 continue;
             }
         };
         match indexed.values.get_mut(&element) {
             Some(_) if !allow_duplicates => {
-                errors.extend(error(format!("duplicate entries for key {element}")));
+                if add(
+                    errors,
+                    error(format!("duplicate entries for key {element}")),
+                ) {
+                    break;
+                }
                 continue;
             }
             Some(found) => *found = &NULL,
@@ -505,9 +523,11 @@ fn merge_as(
                     left.and_then(|m| m.get(key)),
                     right.and_then(|m| m.get(key)),
                 );
-                errors.extend(prefixed(more, &PathElement::field(key)));
                 if let Some(child) = child {
                     out.insert(key.clone(), child);
+                }
+                if add(&mut errors, prefixed(more, &PathElement::field(key))) {
+                    break;
                 }
             }
             ((!out.is_empty()).then_some(Value::Object(out)), errors)
@@ -616,21 +636,33 @@ pub(crate) fn compare(
     rhs: &Value,
 ) -> Result<Comparison, ValidationErrors> {
     let mut walk = Compare {
-        path: Vec::new(),
+        depth: 0,
+        whole: Whole::default(),
         comparison: Comparison::default(),
     };
     let errors = walk.node(ty, Some(lhs), Some(rhs));
     finish(walk.comparison, errors)
 }
 
+/// How a value differs as a whole.
+#[derive(Default)]
+struct Whole {
+    removed: bool,
+    modified: bool,
+    added: bool,
+}
+
+/// The walk is at one pair of values: it holds what differs below them and how they
+/// differ themselves.
 struct Compare {
-    path: Vec<PathElement>,
+    depth: usize,
+    whole: Whole,
     comparison: Comparison,
 }
 
 impl Compare {
     fn node(&mut self, ty: TypeRef<'_>, lhs: Option<&Value>, rhs: Option<&Value>) -> Errors {
-        if !self.path.is_empty()
+        if self.depth > 0
             && let (Some(lhs), Some(rhs)) = (lhs, rhs)
             && values_equal(lhs, rhs)
             && ty.resolve().is_some()
@@ -649,9 +681,9 @@ impl Compare {
         errors.extend(more);
         if !leaf {
             if lhs.is_none() {
-                self.comparison.added.insert(&self.path);
+                self.whole.added = true;
             } else if rhs.is_none() {
-                self.comparison.removed.insert(&self.path);
+                self.whole.removed = true;
             }
         }
         errors
@@ -659,11 +691,11 @@ impl Compare {
 
     fn leaf(&mut self, lhs: Option<&Value>, rhs: Option<&Value>) -> (Errors, bool) {
         match (lhs, rhs) {
-            (None, _) => self.comparison.added.insert(&self.path),
-            (_, None) => self.comparison.removed.insert(&self.path),
+            (None, _) => self.whole.added = true,
+            (_, None) => self.whole.removed = true,
             (Some(lhs), Some(rhs)) => {
                 if !values_equal(lhs, rhs) {
-                    self.comparison.modified.insert(&self.path);
+                    self.whole.modified = true;
                 }
             }
         }
@@ -677,16 +709,26 @@ impl Compare {
         lhs: Option<&Value>,
         rhs: Option<&Value>,
     ) -> Errors {
-        self.path.push(element.clone());
+        let above = std::mem::take(&mut self.comparison);
+        let whole_above = std::mem::take(&mut self.whole);
+        self.depth += 1;
         let errors = self.node(ty, lhs, rhs);
-        self.path.pop();
+        self.depth -= 1;
+        let below = std::mem::replace(&mut self.comparison, above);
+        let whole = std::mem::replace(&mut self.whole, whole_above);
+        let found = &mut self.comparison;
+        found
+            .removed
+            .insert_node(element, whole.removed, below.removed);
+        found
+            .modified
+            .insert_node(element, whole.modified, below.modified);
+        found.added.insert_node(element, whole.added, below.added);
         prefixed(errors, element)
     }
 
     fn mark(&mut self, element: &PathElement, pick: fn(&mut Comparison) -> &mut Set) {
-        self.path.push(element.clone());
-        pick(&mut self.comparison).insert(&self.path);
-        self.path.pop();
+        pick(&mut self.comparison).insert(std::slice::from_ref(element));
     }
 
     /// Returns the errors and whether the node was compared as a whole.
@@ -724,12 +766,15 @@ impl Compare {
                     .collect();
                 let mut errors = Vec::new();
                 for key in keys {
-                    errors.extend(self.child(
+                    let more = self.child(
                         &PathElement::field(key),
                         map.child(key),
                         left.and_then(|m| m.get(key)),
                         right.and_then(|m| m.get(key)),
-                    ));
+                    );
+                    if add(&mut errors, more) {
+                        break;
+                    }
                 }
                 (errors, false)
             }
@@ -744,25 +789,34 @@ impl Compare {
     ) -> Errors {
         let mut errors = Vec::new();
         let mut order: Vec<PathElement> = Vec::new();
-        let mut group = |items: Option<&Vec<Value>>, order: &mut Vec<PathElement>| {
+        let mut group = |items: Option<&Vec<Value>>,
+                         seen: &BTreeMap<PathElement, Vec<Value>>,
+                         order: &mut Vec<PathElement>| {
             let mut values: BTreeMap<PathElement, Vec<Value>> = BTreeMap::new();
             for (at, child) in items.into_iter().flatten().enumerate() {
                 match list_element(list, child) {
                     Ok(element) => {
-                        if !order.contains(&element) {
+                        if !seen.contains_key(&element) && !values.contains_key(&element) {
                             order.push(element.clone());
                         }
                         values.entry(element).or_default().push(child.clone());
                     }
-                    Err(reason) => errors.extend(error(format!("element {at}: {reason}"))),
+                    Err(reason) => {
+                        if add(&mut errors, error(format!("element {at}: {reason}"))) {
+                            break;
+                        }
+                    }
                 }
             }
             values
         };
-        let left = group(lhs, &mut order);
-        let right = group(rhs, &mut order);
+        let left = group(lhs, &BTreeMap::new(), &mut order);
+        let right = group(rhs, &left, &mut order);
 
         for element in &order {
+            if errors.len() >= MAX_ERRORS {
+                break;
+            }
             let l = left.get(element).map_or(&[][..], Vec::as_slice);
             let r = right.get(element).map_or(&[][..], Vec::as_slice);
             match (l.len(), r.len()) {
@@ -969,8 +1023,11 @@ impl Reconcile {
             };
             let below = set.child(element);
             self.path.push(element.clone());
-            errors.extend(self.node(ty, below, is_member && below.is_none()));
+            let more = self.node(ty, below, is_member && below.is_none());
             self.path.pop();
+            if add(&mut errors, more) {
+                break;
+            }
         }
         errors
     }

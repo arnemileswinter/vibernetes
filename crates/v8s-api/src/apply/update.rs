@@ -75,6 +75,9 @@ pub(crate) struct Updater<'u, 'a> {
 
 type Result<T> = std::result::Result<T, UpdateError>;
 
+/// The most bytes the paths of the conflicts of one apply may have together.
+const MAX_CONFLICT_BYTES: usize = 16 * 1024 * 1024;
+
 fn failed<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> UpdateError {
     move |error| UpdateError::Failed(format!("{what}: {error}"))
 }
@@ -116,6 +119,7 @@ impl<'a> Updater<'_, 'a> {
         let mut versions = BTreeMap::new();
         versions.insert(version.to_owned(), self.compare(old, new, version)?);
         let mut conflicts = Vec::new();
+        let mut room = Some(MAX_CONFLICT_BYTES);
         let mut obsolete = Vec::new();
 
         for (manager, owned) in &mut managers {
@@ -147,11 +151,19 @@ impl<'a> Updater<'_, 'a> {
                 .intersection(&comparison.modified.union(&comparison.added));
             if !force {
                 conflict.for_each_path(&mut |path| {
-                    conflicts.push(Conflict {
-                        manager: manager.clone(),
-                        path: path.to_vec(),
-                    });
+                    room = room.and_then(|room| room.checked_sub(path_string(path).len()));
+                    if room.is_some() {
+                        conflicts.push(Conflict {
+                            manager: manager.clone(),
+                            path: path.to_vec(),
+                        });
+                    }
                 });
+                if room.is_none() {
+                    return Err(UpdateError::Failed(
+                        "the apply conflicts with other managers in too many fields".to_owned(),
+                    ));
+                }
             }
             owned.set = owned
                 .set

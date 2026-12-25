@@ -58,7 +58,9 @@ reads `V8S_ROLE` and `V8S_FLAGS` from `/etc/vibernetes/env`
 ([README](../README.md#any-linux)). Do not add options that give the unit a
 private mount namespace (`ProtectSystem`, `ProtectHome`, `PrivateTmp`,
 `ReadWritePaths`) or `RestrictSUIDSGID`: the agent mounts pod volumes that
-containerd must see and sets the setgid bit on volume directories.
+containerd must see and sets the setgid bit on volume directories. For a server
+with `--disable-agent`, which does neither, `dist/server-only.conf` adds them.
+What the unit may do is in [security.md § The systemd unit](security.md#the-systemd-unit).
 
 ### NixOS module
 
@@ -70,6 +72,8 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | --- | --- | --- |
 | `enable`, `package` | both | |
 | `role` | both | `server` (default) or `agent` |
+| `disableAgent` | server | `--disable-agent`; no containerd, no kernel modules, no node ports in the firewall, and a unit with far fewer rights ([security](security.md#the-systemd-unit)) |
+| `slice.enable`, `slice.cpuWeight`, `slice.ioWeight`, `slice.memoryLow` | both | run the unit in `vibernetes.slice` beside the pods, with these shares; see [One small machine](#one-small-machine) |
 | `dataDir` | both | `--data-dir`, default `/var/lib/vibernetes` |
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
@@ -114,6 +118,24 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
   firewall on is not tested; the test cluster runs with the firewall off.
+
+### One small machine
+
+On a single board that runs the control plane and pods, both compete for the
+CPU and for the one disk, and a store that waits for its disk makes the API
+slow. `slice.enable` moves the unit out of `system.slice` into
+`vibernetes.slice`, on the same level as `kubepods.slice`, which holds all pods:
+
+- `cpuWeight` (500) and `ioWeight` (500) are shares under contention only. All pods
+  together weigh about 39 for each CPU of the machine, `system.slice` 100. The I/O weight has an effect only with the
+  scheduler `bfq` (`services.udev.extraRules` sets it) or with iocost.
+- `memoryLow` (300M on a server, 100M on an agent) is what the kernel leaves
+  the unit while it finds memory elsewhere. It reserves nothing: name the same
+  amount in `kubeReserved`, so that pods are not given it.
+
+On other distributions write the same into `vibernetes.slice` and set
+`Slice=vibernetes.slice` in a drop-in of the unit. The effect has not been
+measured.
 
 ## Ports
 

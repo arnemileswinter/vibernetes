@@ -179,6 +179,30 @@ to nobody else. Using the token deletes the digest and records the new server's 
 lets in one server, through any of the servers it names. At most 16 tokens wait at a time. A snapshot holds the digests
 that waited when it was taken; none of them is good for longer than its hour.
 
+## The systemd unit
+
+The NixOS module and `dist/vibernetes.service` run the binary as root with
+these limits:
+
+| Limit | On a node | On a server with `--disable-agent` |
+| --- | --- | --- |
+| Capabilities | `CAP_SYS_ADMIN` (mounts), `CAP_NET_ADMIN` (pod network, nftables), `CAP_NET_BIND_SERVICE`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID` and `CAP_DAC_OVERRIDE` (volume files) | `CAP_NET_BIND_SERVICE` |
+| System calls | systemd's `@system-service` and `@mount`; no kernel modules, no `bpf`, no `ptrace`, no clock, no reboot | `@system-service` without `@privileged` and `@resources` |
+| Socket families | Unix, IPv4, IPv6, netlink | the same |
+| Filesystem | the host's | read-only but for the data directory and the snapshot directory; no `/home`, no `/dev` beyond the pseudo devices, own `/tmp` |
+| Kernel settings, cgroups, other processes | reachable | read-only, read-only, hidden |
+| Sockets of containerd, D-Bus and systemd | reachable | hidden |
+
+Both: no new privileges, no new namespaces, no memory both writable and
+executable, no realtime scheduling, native system calls only.
+
+On a node these limits stop mistakes and simple exploits, not somebody who has
+taken over the process: `CAP_SYS_ADMIN` and containerd's socket are each as good
+as root on the machine, and a kubelet can do without neither. A server that is
+to be kept apart from pods runs with `--disable-agent`. It stays root without
+capabilities, not a user of its own, as the commands that work on a stopped
+server's data directory run as root and leave files behind that it must read.
+
 ## Control sockets
 
 `vibernetes member` and `vibernetes snapshot save` reach the running server through Unix sockets under `control/` in the

@@ -28,11 +28,9 @@ let
   notFromPods = ''iifname != "${meshInterface}" iifgroup != ${podLinkGroup}'';
   podHostPortList = lib.concatMapStringsSep "," toString cfg.podHostPorts;
 
-  # The node agent mounts pod volumes that containerd must see, so the unit
-  # stays in the host mount namespace: no option that implies a private one
-  # (ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, ProtectKernelLogs,
-  # ...). It sets the setgid bit on fsGroup volume directories, so
-  # RestrictSUIDSGID is out as well.
+  runsNode = cfg.role == "agent" || !cfg.disableAgent;
+
+  # dist/vibernetes.service and dist/server-only.conf carry the same settings.
   hardening = {
     NoNewPrivileges = true;
     ProtectClock = true;
@@ -40,7 +38,70 @@ let
     LockPersonality = true;
     MemoryDenyWriteExecute = true;
     RestrictRealtime = true;
+    # Namespaces are containerd's work.
+    RestrictNamespaces = true;
     SystemCallArchitectures = "native";
+    # A refused call is an error the caller can name, not the end of the process.
+    SystemCallErrorNumber = "EPERM";
+    # Netlink is also how the C library learns which IP families there are.
+    RestrictAddressFamilies = [
+      "AF_UNIX"
+      "AF_INET"
+      "AF_INET6"
+      "AF_NETLINK"
+    ];
+  }
+  // (if runsNode then nodeHardening else serverHardening);
+
+  # The node agent mounts pod volumes that containerd must see, so the unit
+  # stays in the host mount namespace: no option that implies a private one
+  # (ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, ProtectKernelLogs,
+  # ProtectKernelModules, ...). It sets the setgid bit on fsGroup volume
+  # directories, so RestrictSUIDSGID is out as well.
+  nodeHardening = {
+    CapabilityBoundingSet = [
+      "CAP_SYS_ADMIN" # mount and unmount volumes
+      "CAP_NET_ADMIN" # links, routes, WireGuard, nftables, conntrack
+      "CAP_NET_BIND_SERVICE" # a --secure-port below 1024, NFS mounts
+      "CAP_CHOWN" # fsGroup, files of projected volumes
+      "CAP_FOWNER" # modes of volume files that belong to a pod's user
+      "CAP_FSETID" # setgid on directories of a group that is not root's
+      "CAP_DAC_OVERRIDE" # volumes and logs that belong to pods
+    ];
+    SystemCallFilter = [
+      "@system-service"
+      "@mount"
+    ];
+  };
+
+  # A server that is no node only listens, and writes its own directories.
+  serverHardening = {
+    CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+    SystemCallFilter = [
+      "@system-service"
+      "~@privileged @resources"
+    ];
+    ProtectSystem = "strict";
+    ReadWritePaths = [
+      cfg.dataDir
+    ]
+    ++ lib.optional (cfg.snapshots.directory != null) "-${cfg.snapshots.directory}";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectControlGroups = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectProc = "invisible";
+    RestrictSUIDSGID = true;
+    RemoveIPC = true;
+    # Whoever is root is obeyed on these sockets, with or without capabilities.
+    InaccessiblePaths = [
+      "-/run/containerd"
+      "-/run/dbus"
+      "-/run/systemd/private"
+    ];
   };
 in
 {
@@ -66,6 +127,58 @@ in
       ];
       default = "server";
       description = "`server` runs the control plane and a node agent; `agent` runs a worker node only.";
+    };
+
+    disableAgent = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run the control plane only: this server is no node and runs no pods.
+        The unit then has no rights on the machine beyond its own directories,
+        and containerd is not set up. Files the options name must be readable
+        for root by their mode.
+      '';
+    };
+
+    slice = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Run the unit in a slice of its own, `vibernetes.slice`, beside that
+          of the pods instead of inside system.slice, with the weights below.
+          For machines on which pods and the control plane compete, such as a
+          single board with one disk.
+        '';
+      };
+
+      cpuWeight = lib.mkOption {
+        type = lib.types.ints.between 1 10000;
+        default = 500;
+        description = ''
+          Share of the CPU when it is contended. All pods together weigh about
+          39 for each CPU of the machine, system.slice 100.
+        '';
+      };
+
+      ioWeight = lib.mkOption {
+        type = lib.types.ints.between 1 10000;
+        default = 500;
+        description = ''
+          Share of the disk when it is contended; pods and system.slice weigh
+          100. Has an effect only with the I/O scheduler bfq or with iocost.
+        '';
+      };
+
+      memoryLow = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = if cfg.role == "server" then "300M" else "100M";
+        defaultText = lib.literalExpression ''if config.services.vibernetes.role == "server" then "300M" else "100M"'';
+        description = ''
+          Memory of the unit the kernel takes back only when nothing else is
+          left. Not a reservation: keep pods off it with kubeReserved.
+        '';
+      };
     };
 
     dataDir = lib.mkOption {
@@ -632,10 +745,11 @@ in
             && cfg.joinTokenFile == null
             && cfg.advertiseAddress == null
             && cfg.tlsSans == [ ]
+            && !cfg.disableAgent
             && !cfg.disableCoredns
             && cfg.corednsImage == null
           );
-        message = "services.vibernetes: clusterInit, join, joinTokenFile, advertiseAddress, tlsSans, disableCoredns and corednsImage are for role server.";
+        message = "services.vibernetes: clusterInit, join, joinTokenFile, advertiseAddress, tlsSans, disableAgent, disableCoredns and corednsImage are for role server.";
       }
       {
         assertion = cfg.role == "agent" || (cfg.serverUrl == null && cfg.caCertHash == null);
@@ -651,12 +765,23 @@ in
 
     systemd.tmpfiles.rules = [
       "d ${cfg.dataDir} 0700 root root -"
+    ]
+    ++ lib.optionals runsNode [
       "d ${cfg.dataDir}/cni 0700 root root -"
       "d ${cniConfDir} 0700 root root -"
       "d /var/lib/kubelet 0700 root root -"
     ];
 
-    boot.kernelModules = [
+    systemd.slices.vibernetes = lib.mkIf cfg.slice.enable {
+      description = "Vibernetes";
+      sliceConfig = {
+        CPUWeight = cfg.slice.cpuWeight;
+        IOWeight = cfg.slice.ioWeight;
+        MemoryLow = lib.mkIf (cfg.slice.memoryLow != null) cfg.slice.memoryLow;
+      };
+    };
+
+    boot.kernelModules = lib.mkIf runsNode [
       "overlay"
       "nf_tables"
       "nf_conntrack"
@@ -665,26 +790,27 @@ in
       "veth"
     ];
 
-    boot.kernel.sysctl = {
-      "net.ipv4.ip_forward" = 1;
-      "vm.overcommit_memory" = 1;
-    }
-    // lib.listToAttrs (
-      map (interface: {
-        name = "net.ipv6.conf.${interface}.accept_ra";
-        value = 2;
-      }) cfg.routerAdvertisementsOn
-    );
+    boot.kernel.sysctl =
+      lib.optionalAttrs runsNode {
+        "net.ipv4.ip_forward" = 1;
+        "vm.overcommit_memory" = 1;
+      }
+      // lib.listToAttrs (
+        map (interface: {
+          name = "net.ipv6.conf.${interface}.accept_ra";
+          value = 2;
+        }) cfg.routerAdvertisementsOn
+      );
 
     networking.firewall = lib.mkIf cfg.openFirewall (
       {
-        allowedUDPPorts = [ cfg.wireguardPort ];
+        allowedUDPPorts = lib.optional runsNode cfg.wireguardPort;
         allowedTCPPorts = lib.optional (cfg.role == "server") 6443;
         # A node port with endpoints is forwarded and never meets the input rules;
         # these admit the health check ports, which the agent itself listens on, and
         # let a node port without endpoints be refused instead of dropped.
-        allowedTCPPortRanges = [ cfg.nodePortRange ];
-        allowedUDPPortRanges = [ cfg.nodePortRange ];
+        allowedTCPPortRanges = lib.optional runsNode cfg.nodePortRange;
+        allowedUDPPortRanges = lib.optional runsNode cfg.nodePortRange;
         interfaces.${meshInterface}.allowedTCPPorts = cfg.podHostPorts;
       }
       // (
@@ -694,7 +820,7 @@ in
               lib.optionalString (cfg.podHostPorts != [ ]) ''
                 iifgroup ${podLinkGroup} tcp dport { ${podHostPortList} } accept comment "from pods"
               ''
-              + ''
+              + lib.optionalString runsNode ''
                 ${
                   lib.optionalString (!cfg.podsReachKubelet) "${notFromPods} "
                 }tcp dport 10250 accept comment "kubelet"
@@ -719,7 +845,7 @@ in
               lib.optionalString (cfg.podHostPorts != [ ]) ''
                 ip46tables -A nixos-fw -m devgroup --src-group ${podLinkGroup} -p tcp -m multiport --dports ${podHostPortList} -j nixos-fw-accept
               ''
-              + ''
+              + lib.optionalString runsNode ''
                 ${lib.concatMapStrings
                   (fromPods: ''
                     ip46tables -A nixos-fw ${fromPods} -p tcp -m multiport --dports ${
@@ -761,7 +887,7 @@ in
 
     # Both roles run a node agent, which drives containerd over CRI. The agent
     # writes the CNI configuration into cniConfDir once it knows its pod CIDR.
-    virtualisation.containerd = {
+    virtualisation.containerd = lib.mkIf runsNode {
       enable = true;
       settings = {
         version = lib.mkForce 4;
@@ -788,11 +914,9 @@ in
       description = "Vibernetes ${cfg.role}";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
-      requires = [ "containerd.service" ];
-      after = [
-        "network-online.target"
-        "containerd.service"
-      ];
+      requires = lib.optional runsNode "containerd.service";
+      after = [ "network-online.target" ] ++ lib.optional runsNode "containerd.service";
+      unitConfig.RequiresMountsFor = [ cfg.dataDir ];
       # nft programs the pod network and Services; mount attaches volumes, and the rest
       # brings in and formats disks of a storage network.
       path = [
@@ -848,6 +972,7 @@ in
             ++ lib.optional cfg.clusterInit "--cluster-init"
             ++ flag "join" cfg.join
             ++ flag "join-token-file" cfg.joinTokenFile
+            ++ lib.optional cfg.disableAgent "--disable-agent"
             ++ lib.optional cfg.disableCoredns "--disable-coredns"
             ++ (
               if cfg.snapshots.enable then
@@ -882,13 +1007,14 @@ in
         Environment = "MALLOC_TRIM_THRESHOLD_=131072";
 
         # Pods live in their own cgroups and outlive a restart of the agent.
-        Delegate = true;
-        KillMode = "process";
+        Delegate = runsNode;
+        KillMode = if runsNode then "process" else "control-group";
         # Above the time a node takes to stop its pods when the machine goes down.
         TimeoutStopSec = 60;
         TasksMax = "infinity";
         LimitNOFILE = 1048576;
         OOMScoreAdjust = -999;
+        Slice = lib.mkIf cfg.slice.enable "vibernetes.slice";
       }
       // hardening;
     };

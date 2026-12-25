@@ -349,7 +349,7 @@ async fn a_leader_cut_off_from_the_majority_steps_down_and_vouches_for_nothing()
     ));
     let vouched = tokio::time::timeout(Duration::from_secs(30), servers[old].node.read_barrier());
     assert!(!matches!(vouched.await, Ok(Ok(_))));
-    assert_eq!(servers[old].applied(), [before.clone()]);
+    assert_eq!(servers[old].applied(), std::slice::from_ref(&before));
 
     wire.heal();
     within(

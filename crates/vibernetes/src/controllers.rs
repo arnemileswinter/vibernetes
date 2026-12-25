@@ -45,6 +45,7 @@ use v8s_controllers::serviceaccount_token::{
 };
 use v8s_controllers::servicecidr::ServiceCidrController;
 use v8s_controllers::storage;
+use v8s_controllers::storageversionmigration::StorageVersionMigrationController;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
 use v8s_controllers::validatingadmissionpolicy_status::{
@@ -242,6 +243,7 @@ fn start(
         root_ca_publisher.clone(),
         ServiceAccountController::new(&ctx),
         ServiceCidrController::new(&ctx),
+        StorageVersionMigrationController::new(&ctx, discovery.clone()),
         TtlAfterFinishedController::new(&ctx),
     ];
 

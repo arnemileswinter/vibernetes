@@ -40,6 +40,7 @@ pub mod serviceaccount_token;
 pub mod servicecidr;
 pub mod statefulset;
 pub mod storage;
+pub mod storageversionmigration;
 pub mod tainteviction;
 pub mod ttlafterfinished;
 pub mod vac_protection;

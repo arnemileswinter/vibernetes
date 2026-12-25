@@ -1283,14 +1283,14 @@ struct Cluster {
 }
 
 impl ClaimLookup for Cluster {
-    fn device_classes(&self) -> Vec<Vec<u8>> {
-        vec![
+    fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError> {
+        Ok(vec![
             bytes(&json!({
                 "metadata": {"name": "gpu"},
                 "spec": {"extendedResourceName": "example.com/gpu"},
             })),
             bytes(&json!({"metadata": {"name": "plain"}, "spec": {}})),
-        ]
+        ])
     }
 
     fn pod(&self, _namespace: &str, name: &str) -> Option<Vec<u8>> {
@@ -1298,8 +1298,31 @@ impl ClaimLookup for Cluster {
         pod.map(bytes)
     }
 
-    fn claims(&self, _namespace: &str) -> Vec<Vec<u8>> {
-        self.claims.iter().map(bytes).collect()
+    fn claims(&self, _namespace: &str) -> Result<Vec<Vec<u8>>, LookupError> {
+        Ok(self.claims.iter().map(bytes).collect())
+    }
+}
+
+/// [`Cluster`] of which some lists cannot be read.
+struct Unreadable {
+    cluster: Cluster,
+    classes: bool,
+}
+
+impl ClaimLookup for Unreadable {
+    fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError> {
+        if self.classes {
+            return Err(LookupError("no classes".into()));
+        }
+        self.cluster.device_classes()
+    }
+
+    fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>> {
+        self.cluster.pod(namespace, name)
+    }
+
+    fn claims(&self, _namespace: &str) -> Result<Vec<Vec<u8>>, LookupError> {
+        Err(LookupError("no claims".into()))
     }
 }
 
@@ -1444,4 +1467,46 @@ fn what_the_pod_is_charged_is_not_charged_to_its_claim_again() {
     replaced["metadata"]["uid"] = json!("another");
     let stranger = claims_in(cluster(replaced));
     assert_usage("a pod of another uid", &usage(&stranger, &first), &in_full);
+}
+
+#[test]
+fn a_claim_whose_classes_cannot_be_read_is_not_let_past_the_quota() {
+    let claims =
+        evaluator("resource.k8s.io", "resourceclaims").with_claim_lookup(Arc::new(Unreadable {
+            cluster: Cluster::default(),
+            classes: true,
+        }));
+    let hard = names(&["requests.example.com/gpu", "requests.cpu"]);
+    assert_eq!(
+        claims.matching_resources(&hard),
+        names(&["requests.example.com/gpu"])
+    );
+    let claim = claim_for("a", "gpu", 2, None, "2026-01-01T00:00:00Z");
+    assert!(matches!(
+        claims.usage(&bytes(&claim), NOW),
+        Err(EvaluatorError::Lookup(_))
+    ));
+}
+
+#[test]
+fn a_claim_is_charged_in_full_when_the_other_claims_cannot_be_read() {
+    let claim = claim_for("first", "gpu", 2, Some("p"), "2026-01-01T00:00:00Z");
+    let claims =
+        evaluator("resource.k8s.io", "resourceclaims").with_claim_lookup(Arc::new(Unreadable {
+            cluster: Cluster {
+                pods: vec![gpu_pod("p", 2, None)],
+                claims: vec![claim.clone()],
+            },
+            classes: false,
+        }));
+    assert_usage(
+        "a claim that may not be the pod's oldest",
+        &usage(&claims, &claim),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("gpu.deviceclass.resource.k8s.io/devices", "2"),
+            ("requests.deviceclass.resource.kubernetes.io/gpu", "2"),
+            ("requests.example.com/gpu", "2"),
+        ],
+    );
 }

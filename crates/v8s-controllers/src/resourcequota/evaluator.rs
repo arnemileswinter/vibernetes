@@ -69,7 +69,14 @@ pub enum EvaluatorError {
     Selector(String),
     #[error("must specify {0}")]
     MissingResources(String),
+    #[error("looking up what a ResourceClaim is charged by: {0}")]
+    Lookup(#[from] LookupError),
 }
+
+/// A [`ClaimLookup`] could not read what it was asked for.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct LookupError(pub String);
 
 fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, EvaluatorError> {
     serde_json::from_slice(bytes).map_err(|e| EvaluatorError::Decode(e.to_string()))
@@ -317,11 +324,19 @@ impl Quota {
 /// extended resources was made for, which is charged the same devices as requests.
 pub trait ClaimLookup: Send + Sync {
     /// Every DeviceClass, as JSON.
-    fn device_classes(&self) -> Vec<Vec<u8>>;
-    /// The pod of this name, as JSON.
+    ///
+    /// # Errors
+    /// When the classes cannot be read. A claim is then not charged at all rather than
+    /// charged without the names its classes give.
+    fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError>;
+    /// The pod of this name, as JSON; none also when it cannot be read.
     fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>>;
     /// The ResourceClaims of the namespace, as JSON.
-    fn claims(&self, namespace: &str) -> Vec<Vec<u8>>;
+    ///
+    /// # Errors
+    /// When the claims cannot be read. A claim is then charged in full, without regard to
+    /// what its pod is charged already.
+    fn claims(&self, namespace: &str) -> Result<Vec<Vec<u8>>, LookupError>;
 }
 
 /// The lookup of an evaluator, if it has one. Evaluators compare by what they charge.
@@ -343,31 +358,36 @@ impl PartialEq for Lookup {
 impl Eq for Lookup {}
 
 impl Lookup {
-    fn classes(&self) -> Vec<serde_json::Value> {
-        let classes = self.0.iter().flat_map(|lookup| lookup.device_classes());
-        classes
-            .filter_map(|class| serde_json::from_slice(&class).ok())
-            .collect()
+    fn classes(&self) -> Result<Vec<serde_json::Value>, LookupError> {
+        let Some(lookup) = &self.0 else {
+            return Ok(Vec::new());
+        };
+        let classes = lookup.device_classes()?;
+        Ok(classes
+            .iter()
+            .filter_map(|class| serde_json::from_slice(class).ok())
+            .collect())
     }
 
     /// The extended resource name the class gives its devices, if it names one.
-    fn extended_resource(&self, class: &str) -> Option<String> {
-        self.classes()
+    fn extended_resource(&self, class: &str) -> Result<Option<String>, LookupError> {
+        Ok(self
+            .classes()?
             .iter()
             .find(|found| found["metadata"]["name"] == class)
             .and_then(|found| found["spec"]["extendedResourceName"].as_str())
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
+            .map(str::to_owned))
     }
 
     /// Whether devices of some class go by this extended resource name: the name a class
     /// gives, or the implicit name of a class that exists.
-    fn has_extended_resource(&self, resource: &str) -> bool {
+    fn has_extended_resource(&self, resource: &str) -> Result<bool, LookupError> {
         let implicit = resource.strip_prefix(DEVICE_CLASS_PREFIX);
-        self.classes().iter().any(|class| match implicit {
+        Ok(self.classes()?.iter().any(|class| match implicit {
             Some(name) => class["metadata"]["name"] == name,
             None => class["spec"]["extendedResourceName"] == resource,
-        })
+        }))
     }
 
     /// What the pod is charged that `claim` was made for, if the claim carries the pod's
@@ -389,7 +409,7 @@ impl Lookup {
         };
         match &fields["status"]["extendedResourceClaimStatus"] {
             serde_json::Value::Null => {
-                let older = lookup.claims(namespace).iter().any(|other| {
+                let older = lookup.claims(namespace).ok()?.iter().any(|other| {
                     let Ok(other) = serde_json::from_slice::<serde_json::Value>(other) else {
                         return false;
                     };
@@ -474,25 +494,32 @@ impl Evaluator {
 
     /// Whether ResourceClaims are charged under the quota name of an extended resource:
     /// `requests.` and the implicit name of a class that also gives an explicit one, or
-    /// `requests.` and a name devices of some class go by.
+    /// `requests.` and a name devices of some class go by. While the classes cannot be
+    /// read every such name may be one: the usage then fails instead of leaving it out.
     fn charges_extended_resource(&self, name: &str) -> bool {
         let Some(requested) = name.strip_prefix(REQUESTS_PREFIX) else {
             return false;
         };
-        if let Some(class) = requested.strip_prefix(DEVICE_CLASS_PREFIX)
-            && self.lookup.extended_resource(class).is_some()
-        {
-            return true;
+        if let Some(class) = requested.strip_prefix(DEVICE_CLASS_PREFIX) {
+            match self.lookup.extended_resource(class) {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => {}
+            }
         }
-        is_extended_resource_name_for_quota(name) && self.lookup.has_extended_resource(requested)
+        is_extended_resource_name_for_quota(name)
+            && self.lookup.has_extended_resource(requested).unwrap_or(true)
     }
 
     /// What the devices of a claim are charged as extended resources, beyond what the
     /// pod the claim was made for is charged for the same names already.
-    fn extended_usage(&self, devices: &ResourceList, pod: Option<ResourceList>) -> ResourceList {
+    fn extended_usage(
+        &self,
+        devices: &ResourceList,
+        pod: Option<ResourceList>,
+    ) -> Result<ResourceList, LookupError> {
         let mut extended = ResourceList::new();
         if self.lookup.0.is_none() {
-            return extended;
+            return Ok(extended);
         }
         for (name, quantity) in devices {
             let Some(class) = name.strip_suffix(DEVICES_PER_CLASS_SUFFIX) else {
@@ -503,7 +530,7 @@ impl Evaluator {
             }
             let implicit = format!("{REQUESTS_PREFIX}{DEVICE_CLASS_PREFIX}{class}");
             extended.insert(implicit, quantity.clone());
-            if let Some(resource) = self.lookup.extended_resource(class) {
+            if let Some(resource) = self.lookup.extended_resource(class)? {
                 extended.insert(format!("{REQUESTS_PREFIX}{resource}"), quantity.clone());
             }
         }
@@ -511,10 +538,10 @@ impl Evaluator {
             &extended,
             &mask(&pod.unwrap_or_default(), &resource_names(&extended)),
         );
-        beyond_pod
+        Ok(beyond_pod
             .into_iter()
             .filter(|(_, quantity)| quantity.sign() > 0)
-            .collect()
+            .collect())
     }
 
     #[must_use]
@@ -596,7 +623,8 @@ impl Evaluator {
     /// has passed at `now`, is charged its count only.
     ///
     /// # Errors
-    /// When the object does not decode as its resource.
+    /// When the object does not decode as its resource, or what a ResourceClaim is charged
+    /// by cannot be looked up.
     pub fn usage(&self, object: &[u8], now: Time) -> Result<ResourceList, EvaluatorError> {
         match self.kind {
             Kind::Pods => Ok(pod_usage(&decode(object)?, now)),
@@ -608,7 +636,7 @@ impl Evaluator {
             Kind::ResourceClaims => {
                 let claim: serde_json::Value = decode(object)?;
                 let mut devices = device_usage(&claim);
-                let extended = self.extended_usage(&devices, self.lookup.pod_usage(&claim, now));
+                let extended = self.extended_usage(&devices, self.lookup.pod_usage(&claim, now))?;
                 devices.extend(extended);
                 Ok(add(&self.count_usage(), &devices))
             }

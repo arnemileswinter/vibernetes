@@ -25,8 +25,9 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 
 use self::evaluator::{
-    ClaimLookup, Evaluator, EvaluatorError, Quota, QuotaStatus, ResourceList, ScopeRequirement,
-    add, difference, equals, intersection, limited_resources, mask, resource_names,
+    ClaimLookup, Evaluator, EvaluatorError, LookupError, Quota, QuotaStatus, ResourceList,
+    ScopeRequirement, add, difference, equals, intersection, limited_resources, mask,
+    resource_names,
 };
 use crate::discovery::{ApiResource, Discovery, Verbs};
 use crate::framework::{Clock, Context, Error, Informer, Informers, Reconciler, Shutdown};
@@ -159,16 +160,16 @@ fn bytes_of(objects: &[Object]) -> Vec<Vec<u8>> {
 }
 
 impl ClaimLookup for CachedClaims {
-    fn device_classes(&self) -> Vec<Vec<u8>> {
-        bytes_of(&self.classes.list())
+    fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError> {
+        Ok(bytes_of(&self.classes.list()))
     }
 
     fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>> {
         self.pods.get(namespace, name).map(|pod| pod.bytes.to_vec())
     }
 
-    fn claims(&self, namespace: &str) -> Vec<Vec<u8>> {
-        bytes_of(&self.claims.in_namespace(namespace))
+    fn claims(&self, namespace: &str) -> Result<Vec<Vec<u8>>, LookupError> {
+        Ok(bytes_of(&self.claims.in_namespace(namespace)))
     }
 }
 

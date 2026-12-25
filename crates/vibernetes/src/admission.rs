@@ -15,7 +15,7 @@ use v8s_apiserver::admission::{
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::{ListOptions, Registry};
-use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, Quota};
+use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, LookupError, Quota};
 
 /// The chain of built-in plugins for `registry`.
 pub fn chain(registry: &Registry, allow_service_external_ips: bool) -> Chain {
@@ -32,19 +32,25 @@ pub fn chain(registry: &Registry, allow_service_external_ips: bool) -> Chain {
 struct Stored(Registry);
 
 impl Stored {
-    fn list(&self, resource: GroupVersionResource, namespace: Option<&str>) -> Vec<Vec<u8>> {
+    fn list(
+        &self,
+        resource: GroupVersionResource,
+        namespace: Option<&str>,
+    ) -> Result<Vec<Vec<u8>>, LookupError> {
         let scope = ResourceScope {
             gvr: resource,
             namespace: namespace.map(Into::into),
         };
-        let listed = self.0.list(&scope, &ListOptions::default());
-        let items = listed.map(|list| list.items).unwrap_or_default();
-        items.iter().map(|item| item.to_vec()).collect()
+        let listed = self
+            .0
+            .list(&scope, &ListOptions::default())
+            .map_err(|status| LookupError(status.message))?;
+        Ok(listed.items.iter().map(|item| item.to_vec()).collect())
     }
 }
 
 impl ClaimLookup for Stored {
-    fn device_classes(&self) -> Vec<Vec<u8>> {
+    fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError> {
         let classes = GroupVersionResource::from_static("resource.k8s.io", "v1", "deviceclasses");
         self.list(classes, None)
     }
@@ -58,7 +64,7 @@ impl ClaimLookup for Stored {
         Some(pod.to_vec())
     }
 
-    fn claims(&self, namespace: &str) -> Vec<Vec<u8>> {
+    fn claims(&self, namespace: &str) -> Result<Vec<Vec<u8>>, LookupError> {
         let claims = GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
         self.list(claims, Some(namespace))
     }
@@ -192,16 +198,16 @@ mod tests {
     struct NoClaims;
 
     impl ClaimLookup for NoClaims {
-        fn device_classes(&self) -> Vec<Vec<u8>> {
-            Vec::new()
+        fn device_classes(&self) -> Result<Vec<Vec<u8>>, LookupError> {
+            Ok(Vec::new())
         }
 
         fn pod(&self, _: &str, _: &str) -> Option<Vec<u8>> {
             None
         }
 
-        fn claims(&self, _: &str) -> Vec<Vec<u8>> {
-            Vec::new()
+        fn claims(&self, _: &str) -> Result<Vec<Vec<u8>>, LookupError> {
+            Ok(Vec::new())
         }
     }
 

@@ -27,6 +27,23 @@ pub const LEGACY_UNKNOWN: &str = "kubernetes.io/legacy-unknown";
 /// read the cluster with.
 pub const NODE_NETWORK_CLIENT: &str = "vibernetes.io/node-network-client";
 
+/// The signers whose requests the approver decides. The role of the certificate
+/// controller must allow `approve` for each.
+pub const APPROVED_SIGNERS: [&str; 3] = [
+    KUBE_APISERVER_CLIENT_KUBELET,
+    KUBELET_SERVING,
+    NODE_NETWORK_CLIENT,
+];
+/// The signers the signing controller issues for. The role of the certificate controller
+/// must allow `sign` for each.
+pub const SIGNED_SIGNERS: [&str; 5] = [
+    KUBE_APISERVER_CLIENT,
+    KUBE_APISERVER_CLIENT_KUBELET,
+    KUBELET_SERVING,
+    LEGACY_UNKNOWN,
+    NODE_NETWORK_CLIENT,
+];
+
 pub(crate) const APPROVED: &str = "Approved";
 pub(crate) const DENIED: &str = "Denied";
 pub(crate) const FAILED: &str = "Failed";

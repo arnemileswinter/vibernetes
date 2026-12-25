@@ -112,15 +112,7 @@ impl CsrSigningController {
             return Ok(());
         }
         let signer_name = csr.spec.signer_name.as_str();
-        if ![
-            KUBE_APISERVER_CLIENT,
-            KUBE_APISERVER_CLIENT_KUBELET,
-            KUBELET_SERVING,
-            LEGACY_UNKNOWN,
-            NODE_NETWORK_CLIENT,
-        ]
-        .contains(&signer_name)
-        {
+        if !certificates::SIGNED_SIGNERS.contains(&signer_name) {
             return Ok(());
         }
         let name = &key.name;

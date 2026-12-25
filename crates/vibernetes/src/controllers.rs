@@ -849,6 +849,69 @@ mod tests {
 
     use super::*;
 
+    /// Whether the default policy allows the certificate controller `verb` for `signer`,
+    /// asked as admission asks.
+    fn certificate_controller_may(registry: &Registry, verb: &str, signer: &str) -> bool {
+        use v8s_apiserver::authz::{Attributes, Authorizer};
+
+        let user = v8s_apiserver::registry::UserInfo {
+            name: format!("system:serviceaccount:{ACCOUNT_NAMESPACE}:certificate-controller"),
+            groups: vec![
+                "system:serviceaccounts".to_owned(),
+                format!("system:serviceaccounts:{ACCOUNT_NAMESPACE}"),
+                "system:authenticated".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let attributes = Attributes {
+            user: &user,
+            verb,
+            is_resource_request: true,
+            path: "",
+            namespace: "",
+            api_group: "certificates.k8s.io",
+            api_version: "*",
+            resource: "signers",
+            subresource: "",
+            name: signer,
+            field_selector: "",
+            label_selector: "",
+        };
+        registry.authorizer().authorize(&attributes).is_allowed()
+    }
+
+    #[tokio::test]
+    async fn the_certificate_controller_may_decide_and_sign_for_every_signer_it_handles() {
+        use v8s_controllers::certificates::{APPROVED_SIGNERS, SIGNED_SIGNERS};
+
+        let config = Registry::store_config(v8s_store::Config::default());
+        let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        registry.bootstrap().await.unwrap();
+        for signer in APPROVED_SIGNERS {
+            assert!(
+                certificate_controller_may(&registry, "approve", signer),
+                "approve {signer}"
+            );
+        }
+        for signer in SIGNED_SIGNERS {
+            assert!(
+                certificate_controller_may(&registry, "sign", signer),
+                "sign {signer}"
+            );
+        }
+        assert!(!certificate_controller_may(
+            &registry,
+            "sign",
+            "example.com/other"
+        ));
+        assert!(!certificate_controller_may(
+            &registry,
+            "approve",
+            "kubernetes.io/kube-apiserver-client"
+        ));
+    }
+
     #[tokio::test]
     async fn loops_that_end_when_told_are_waited_for() {
         let (stop, stopped) = watch::channel(false);

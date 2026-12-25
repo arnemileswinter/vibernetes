@@ -313,6 +313,7 @@ impl CsrApprovingController {
         if !certificates::certificate(&csr).is_empty()
             || certificates::has_condition(&csr, APPROVED)
             || certificates::has_condition(&csr, DENIED)
+            || !certificates::APPROVED_SIGNERS.contains(&csr.spec.signer_name.as_str())
         {
             return Ok(());
         }

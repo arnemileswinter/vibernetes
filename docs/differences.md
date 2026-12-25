@@ -134,6 +134,8 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | Keys and signatures | ECDSA P-384: authorities, certificates, service-account tokens (`ES384`) |
 | Service range | `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
 | Pod range | `10.42.0.0/16` |
+| IP families | one or both, chosen by the ranges given; the `kubernetes` Service and cluster DNS have one address, in the primary family |
+| Pods to node ports | pods reach the kubelet (10250), consensus and WireGuard ports of no node; `--allow-pods-to-kubelet` opens 10250 |
 | Node ports | 30000-32767 (`--service-node-port-range`) |
 | Service proxy | nftables only, table `v8s-proxy`; no iptables or IPVS mode |
 | Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |

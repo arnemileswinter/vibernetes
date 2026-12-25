@@ -75,7 +75,8 @@ in
       description = ''
         Address of this machine in the cluster. Unset, the binary takes the
         address of the interface the default route leaves through. Never a
-        loopback address.
+        loopback address. In a cluster of both IP families, one address of
+        each, separated by a comma, the primary family first.
       '';
     };
 
@@ -155,6 +156,34 @@ in
       description = ''
         File holding the token a server joins a control plane with: a copy of
         `<dataDir>/join-token` of a member. Required with `join`.
+      '';
+    };
+
+    clusterCidr = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "10.42.0.0/16"
+        "fd00:42::/48"
+      ];
+      description = ''
+        Address ranges of pods: one, or one of each IP family, the primary
+        family first. The same on every server and agent. Empty, the binary's
+        default 10.42.0.0/16 applies.
+      '';
+    };
+
+    serviceCidr = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "10.43.0.0/16"
+        "fd00:43::/112"
+      ];
+      description = ''
+        Address ranges of Services on a server: one, or one of each IP family,
+        the primary family first. Empty, the binary's default 10.43.0.0/16
+        applies.
       '';
     };
 
@@ -518,6 +547,10 @@ in
         message = "services.vibernetes.snapshots: an agent has no state to save; snapshots are for role server.";
       }
       {
+        assertion = lib.length cfg.clusterCidr <= 2 && lib.length cfg.serviceCidr <= 2;
+        message = "services.vibernetes: clusterCidr and serviceCidr take one range, or one of each IP family.";
+      }
+      {
         assertion = !(cfg.clusterInit && cfg.join != null);
         message = "services.vibernetes: clusterInit and join exclude each other.";
       }
@@ -720,6 +753,7 @@ in
           ++ flag "topology-manager-scope" cfg.topologyManagerScope
           ++ flag "reserved-cpus" cfg.reservedCpus
           ++ map (reserved: "--reserved-memory=${reserved}") cfg.reservedMemory
+          ++ map (range: "--cluster-cidr=${range}") cfg.clusterCidr
           ++ lib.optional cfg.podsReachKubelet "--allow-pods-to-kubelet"
           ++ lib.optionals (cfg.role == "server") (
             [
@@ -727,6 +761,7 @@ in
               "--service-node-port-range=${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}"
             ]
             ++ flag "advertise-address" cfg.advertiseAddress
+            ++ map (range: "--service-cluster-ip-range=${range}") cfg.serviceCidr
             ++ map (san: "--tls-san=${san}") cfg.tlsSans
             ++ lib.optional cfg.clusterInit "--cluster-init"
             ++ flag "join" cfg.join

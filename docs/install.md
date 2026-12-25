@@ -73,6 +73,9 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
+| `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
+| `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
+| `podsReachKubelet` | both | `--allow-pods-to-kubelet`; see [security](security.md#what-pods-reach-on-nodes) |
 | `systemReserved`, `kubeReserved` | both | `--system-reserved`, `--kube-reserved` |
 | `cpuManagerPolicy`, `cpuManagerPolicyOptions`, `reservedCpus` | both | `--cpu-manager-policy`, `--cpu-manager-policy-options`, `--reserved-cpus` |
 | `memoryManagerPolicy`, `reservedMemory` | both | `--memory-manager-policy`, `--reserved-memory` (one per list entry) |
@@ -93,7 +96,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 `openFirewall` opens:
 
 - UDP `wireguardPort`;
-- TCP 10250, not from pods;
+- TCP 10250, not from pods unless `podsReachKubelet`;
 - TCP and UDP 30000-32767, the node ports and their health checks;
 - on a server TCP 6443;
 - on a server TCP `clusterPort`, not from pods, and from the addresses in
@@ -116,7 +119,7 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 | --- | --- | --- | --- | --- |
 | 6443 | TCP, TLS 1.3 | servers, `--bind-address` (default `0.0.0.0`) | kubectl, agents, pods, extension API servers | `--secure-port` |
 | 6444 | TCP, TLS 1.3 | servers started with `--cluster-init` or `--join`, `--bind-address` | the other servers | `--cluster-port` |
-| 10250 | TCP, TLS 1.3, client certificate | every node, all addresses of the node IP's family | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers | none |
+| 10250 | TCP, TLS 1.3, client certificate | every node, all addresses; IPv4 only on a node without an IPv6 address | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
 | 51820 | UDP, WireGuard | every node | every other node | `agent --wireguard-port`; none on a server |
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
@@ -182,8 +185,9 @@ kubeconfig for another address or another user.
 | --- | --- | --- |
 | `--node-name` | host name, lower case | name of this machine's Node |
 | `--disable-agent` | off | control plane only; the machine is no node and runs no pods |
-| `--service-cluster-ip-range` | `10.43.0.0/16` | Service addresses; the first is the `kubernetes` Service |
-| `--cluster-cidr` | `10.42.0.0/16` | Pod addresses |
+| `--service-cluster-ip-range` | `10.43.0.0/16` | Service addresses; the first is the `kubernetes` Service. One range or two, see [IPv4 and IPv6](#ipv4-and-ipv6) |
+| `--cluster-cidr` | `10.42.0.0/16` | Pod addresses, likewise |
+| `--allow-pods-to-kubelet` | off | pods of this node reach port 10250 of every node; see [security](security.md#what-pods-reach-on-nodes) |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
@@ -203,6 +207,36 @@ The cheapest cluster for a look at the API, without root or containerd:
 vibernetes server --ephemeral-store --disable-agent --data-dir=/tmp/v8s
 kubectl --kubeconfig=/tmp/v8s/admin.kubeconfig get namespaces
 ```
+
+### IPv4 and IPv6
+
+A cluster has one IP family or both. `--service-cluster-ip-range`,
+`--cluster-cidr` and `--node-ip` each take one value, or two of different
+families separated by a comma or given twice. The first names the primary
+family: the `kubernetes` Service, cluster DNS and a pod's `status.podIP` are
+in it.
+
+```
+vibernetes server --node-ip=192.0.2.10,2001:db8::10 \
+    --cluster-cidr=10.42.0.0/16,fd00:42::/48 \
+    --service-cluster-ip-range=10.43.0.0/16,fd00:43::/112
+```
+
+- Every node gets a pod range of each family (a /24 and a /64), every pod an
+  address of each, and the mesh carries both through one tunnel, whose
+  endpoint is the node's first address.
+- Services follow `spec.ipFamilyPolicy` as upstream: `SingleStack` (default)
+  in the primary family, `PreferDualStack` and `RequireDualStack` in both. On
+  a cluster of one family `RequireDualStack` is refused.
+- An IPv6 Service range is no wider than a /64.
+- An agent takes the same `--cluster-cidr` values as the servers and an
+  address of each family in `--node-ip`.
+- A range cannot be added to a running cluster by changing the flags alone:
+  nodes keep the pod ranges they have. Add nodes anew after the change.
+- A host that learns its IPv6 default route from router advertisements stops
+  accepting them once IPv6 forwarding is on, which a node with an IPv6 pod
+  range turns on. Set `net.ipv6.conf.<uplink>.accept_ra=2` or configure the
+  route statically.
 
 ## Adding an agent
 

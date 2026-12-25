@@ -1061,8 +1061,8 @@ mod registry {
             .filter(|info| {
                 catalog
                     .served(&info.gvr.group, &info.gvr.resource)
-                    .map(|s| &s.gvr)
-                    != Some(&info.gvr)
+                    .map(|s| s.gvr.clone())
+                    != Some(info.gvr.clone())
             })
             .map(|info| info.gvr.to_string())
             .collect();

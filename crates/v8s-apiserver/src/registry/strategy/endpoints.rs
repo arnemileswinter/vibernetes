@@ -322,7 +322,7 @@ mod tests {
         let gvr = v8s_api::ident::GroupVersionResource::from_static("", "v1", "endpoints");
         let ctx = Context {
             registry: &registry,
-            info: registry.resource(&gvr).unwrap(),
+            info: &registry.resource(&gvr).unwrap(),
             user: &user,
             subresource: None,
             now: v8s_api::time::Time::from_unix(0),

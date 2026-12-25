@@ -25,6 +25,11 @@ pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorizatio
 /// forwarding and the node proxy all arrive there under the server's own name.
 pub const KUBELET_CLIENT_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:kube-apiserver-kubelet-api-admin"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:kubelet-api-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"system:kube-apiserver"}]}"#;
 
+/// The service proxy and the pod network run inside the node agent, under the node's
+/// identity: every node reads what the proxy reads, which includes all Nodes, the peers
+/// of the pod network.
+pub const NODE_PROXIER_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:node-proxier"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-proxier"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}"#;
+
 /// What lets nodes join and keep their certificates: holders of a bootstrap token may
 /// file certificate signing requests and have a node client certificate approved, and
 /// nodes may have the renewal of their own approved. Nothing else is granted to a token.
@@ -99,6 +104,7 @@ impl Policy {
         for extra in [
             ADMIN_CLUSTER_ROLE_BINDING,
             KUBELET_CLIENT_CLUSTER_ROLE_BINDING,
+            NODE_PROXIER_CLUSTER_ROLE_BINDING,
         ] {
             cluster_role_bindings.push(serde_json::from_str::<Object>(extra)?.binding());
         }
@@ -163,6 +169,7 @@ impl RuleSource for Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authz::node::{NodeAuthorizer, NodeGraph, NodeObject};
     use crate::authz::rbac::Rbac;
     use crate::authz::testing::{path, resource, user};
     use crate::authz::{Attributes, Authorizer};
@@ -177,7 +184,7 @@ mod tests {
             .count();
         assert_eq!(cluster_roles, 32);
         assert_eq!(policy.roles.len() - cluster_roles, 7);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2 + 3);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 3 + 3);
         assert_eq!(
             policy
                 .role_bindings
@@ -214,6 +221,157 @@ mod tests {
             );
         }
         assert!(policy.node_rules().unwrap().len() > 10);
+    }
+
+    struct NoRelations;
+
+    impl NodeGraph for NoRelations {
+        fn is_related(&self, _: &str, _: NodeObject, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    /// verb, group, resource, subresource, namespace, name, field selector
+    type Call = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    #[test]
+    fn a_node_may_do_what_its_agent_pod_network_and_proxy_do() {
+        let policy = Policy::load().unwrap();
+        let node = NodeAuthorizer::new(NoRelations, policy.node_rules().unwrap());
+        let rbac = Rbac::new(policy);
+        let n1 = user("system:node:n1", &["system:nodes", "system:authenticated"]);
+        let allowed = |call: Call| {
+            let (verb, group, res, subresource, namespace, name, field_selector) = call;
+            let attributes = Attributes {
+                subresource,
+                namespace,
+                name,
+                field_selector,
+                ..resource(&n1, verb, group, res)
+            };
+            node.authorize(&attributes).is_allowed() || rbac.authorize(&attributes).is_allowed()
+        };
+        let csrs = "certificatesigningrequests";
+        let own_pods = "spec.nodeName=n1";
+        let calls: &[Call] = &[
+            ("create", "", "nodes", "", "", "", ""),
+            ("get", "", "nodes", "", "", "n1", ""),
+            ("patch", "", "nodes", "", "", "n1", ""),
+            ("patch", "", "nodes", "status", "", "n1", ""),
+            ("list", "", "nodes", "", "", "", ""),
+            ("watch", "", "nodes", "", "", "", ""),
+            ("watch", "", "nodes", "", "", "n1", "metadata.name=n1"),
+            ("list", "", "pods", "", "", "", own_pods),
+            ("watch", "", "pods", "", "", "", own_pods),
+            ("patch", "", "pods", "status", "ns", "p", ""),
+            ("delete", "", "pods", "", "ns", "p", ""),
+            ("create", "", "events", "", "ns", "", ""),
+            ("patch", "", "events", "", "ns", "e", ""),
+            ("list", "", "services", "", "", "", ""),
+            ("watch", "", "services", "", "", "", ""),
+            ("list", "discovery.k8s.io", "endpointslices", "", "", "", ""),
+            (
+                "watch",
+                "discovery.k8s.io",
+                "endpointslices",
+                "",
+                "",
+                "",
+                "",
+            ),
+            ("list", "networking.k8s.io", "servicecidrs", "", "", "", ""),
+            ("watch", "networking.k8s.io", "servicecidrs", "", "", "", ""),
+            ("list", "node.k8s.io", "runtimeclasses", "", "", "", ""),
+            ("watch", "storage.k8s.io", "csidrivers", "", "", "", ""),
+            ("create", "storage.k8s.io", "csinodes", "", "", "", ""),
+            ("update", "storage.k8s.io", "csinodes", "", "", "n1", ""),
+            (
+                "list",
+                "certificates.k8s.io",
+                "clustertrustbundles",
+                "",
+                "",
+                "",
+                "",
+            ),
+            (
+                "create",
+                "coordination.k8s.io",
+                "leases",
+                "",
+                "kube-node-lease",
+                "",
+                "",
+            ),
+            (
+                "update",
+                "coordination.k8s.io",
+                "leases",
+                "",
+                "kube-node-lease",
+                "n1",
+                "",
+            ),
+            ("create", "certificates.k8s.io", csrs, "", "", "", ""),
+            ("get", "certificates.k8s.io", csrs, "", "", "node-csr-1", ""),
+            ("watch", "certificates.k8s.io", csrs, "", "", "", ""),
+            (
+                "create",
+                "authentication.k8s.io",
+                "tokenreviews",
+                "",
+                "",
+                "",
+                "",
+            ),
+            (
+                "create",
+                "authorization.k8s.io",
+                "subjectaccessreviews",
+                "",
+                "",
+                "",
+                "",
+            ),
+        ];
+        for call in calls {
+            assert!(allowed(*call), "{call:?}");
+        }
+        let refused: &[Call] = &[
+            ("delete", "", "nodes", "", "", "n2", ""),
+            ("list", "", "secrets", "", "", "", ""),
+            ("get", "", "secrets", "", "kube-system", "mesh", ""),
+            (
+                "update",
+                "coordination.k8s.io",
+                "leases",
+                "",
+                "kube-node-lease",
+                "n2",
+                "",
+            ),
+            (
+                "update",
+                "certificates.k8s.io",
+                csrs,
+                "approval",
+                "",
+                "node-csr-1",
+                "",
+            ),
+            ("create", "", "pods", "exec", "ns", "p", ""),
+        ];
+        for call in refused {
+            assert!(!allowed(*call), "{call:?}");
+        }
     }
 
     #[test]

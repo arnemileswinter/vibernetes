@@ -62,6 +62,10 @@ impl Registry {
         let extra_bindings = [
             parse("clusterrolebindings", ADMIN_CLUSTER_ROLE_BINDING)?,
             parse("clusterrolebindings", KUBELET_CLIENT_CLUSTER_ROLE_BINDING)?,
+            parse(
+                "clusterrolebindings",
+                bootstrap_policy::NODE_PROXIER_CLUSTER_ROLE_BINDING,
+            )?,
         ];
         for (resource, list) in lists {
             let list: Value = parse(resource, list)?;

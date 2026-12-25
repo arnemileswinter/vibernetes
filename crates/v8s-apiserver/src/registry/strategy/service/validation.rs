@@ -13,8 +13,6 @@ use super::{
     externally_accessible, health_check_node_port, is_headless, kind, needs_health_check, spec,
 };
 
-const TOPOLOGY_HINTS: &str = "service.kubernetes.io/topology-aware-hints";
-const TOPOLOGY_MODE: &str = "service.kubernetes.io/topology-mode";
 const SOURCE_RANGES: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
 const MAX_CLIENT_IP_AFFINITY_SECONDS: i64 = 86400;
 pub(in super::super) const PROTOCOLS: [&str; 3] = ["SCTP", "TCP", "UDP"];
@@ -375,14 +373,13 @@ fn internal_traffic_policy(service: &Value) -> ErrorList {
 }
 
 fn traffic_distribution(service: &Value) -> ErrorList {
-    const SUPPORTED: [&str; 3] = ["PreferClose", "PreferSameZone", "PreferSameNode"];
+    const SUPPORTED: [&str; 2] = ["PreferSameZone", "PreferSameNode"];
+    let path = Path::new("spec").child("trafficDistribution");
     match access::opt_string(spec(service), "trafficDistribution") {
-        Some(value) if !SUPPORTED.contains(&value) => Error::not_supported(
-            &Path::new("spec").child("trafficDistribution"),
-            value,
-            &SUPPORTED,
-        )
-        .into(),
+        Some(value @ "PreferClose") => Error::invalid(&path, value, "use PreferSameZone").into(),
+        Some(value) if !SUPPORTED.contains(&value) => {
+            Error::not_supported(&path, value, &SUPPORTED).into()
+        }
         _ => ErrorList::new(),
     }
 }
@@ -443,20 +440,6 @@ fn source_ranges(service: &Value, old: Option<&Value>) -> ErrorList {
 
 fn service(service: &Value, old: Option<&Value>) -> ErrorList {
     let mut errors = ErrorList::new();
-    let annotations = service.pointer("/metadata/annotations");
-    let annotation = |key: &str| annotations.and_then(|a| access::opt_string(a, key));
-    if let (Some(mode), Some(hints)) = (annotation(TOPOLOGY_MODE), annotation(TOPOLOGY_HINTS))
-        && mode != hints
-    {
-        errors.push(Error::invalid(
-            &Path::new("metadata")
-                .child("annotations")
-                .key(TOPOLOGY_MODE),
-            mode,
-            format!("must match annotations[{TOPOLOGY_HINTS}] when both are specified"),
-        ));
-    }
-
     let spec_path = Path::new("spec");
     let spec = spec(service);
     let kind = kind(service);

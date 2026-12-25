@@ -762,28 +762,14 @@ fn create_validation_as_upstream() {
             1,
         ),
         (
-            "topology annotations that disagree",
-            |s| {
-                s["metadata"]["annotations"]["service.kubernetes.io/topology-aware-hints"] =
-                    "original".into();
-                s["metadata"]["annotations"]["service.kubernetes.io/topology-mode"] =
-                    "different".into();
-            },
-            1,
-        ),
-        (
-            "topology annotations that agree",
-            |s| {
-                s["metadata"]["annotations"]["service.kubernetes.io/topology-aware-hints"] =
-                    "same".into();
-                s["metadata"]["annotations"]["service.kubernetes.io/topology-mode"] = "same".into();
-            },
-            0,
-        ),
-        (
             "valid trafficDistribution",
-            |s| s["spec"]["trafficDistribution"] = "PreferClose".into(),
+            |s| s["spec"]["trafficDistribution"] = "PreferSameZone".into(),
             0,
+        ),
+        (
+            "trafficDistribution PreferClose",
+            |s| s["spec"]["trafficDistribution"] = "PreferClose".into(),
+            1,
         ),
         (
             "valid trafficDistribution PreferSameNode",
@@ -1238,6 +1224,23 @@ impl Fixture {
         let key = format!("/core/servicenodeports/{port}");
         self.registry.store().get(key.as_bytes()).is_some()
     }
+}
+
+#[test]
+fn the_former_topology_annotation_is_warned_of() {
+    let annotated = |key: &str| {
+        let mut service = valid();
+        service["metadata"]["annotations"] = json!({key: "Auto"});
+        super::warnings(&service)
+    };
+    assert_eq!(
+        annotated("service.kubernetes.io/topology-aware-hints"),
+        [
+            "metadata.annotations[service.kubernetes.io/topology-aware-hints]: has no effect; \
+             use service.kubernetes.io/topology-mode"
+        ]
+    );
+    assert!(annotated("service.kubernetes.io/topology-mode").is_empty());
 }
 
 #[tokio::test]

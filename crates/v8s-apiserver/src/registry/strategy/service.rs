@@ -18,6 +18,7 @@ pub use self::allocation::{InvalidServiceNetwork, ServiceNetwork};
 pub(super) use self::validation::{PROTOCOLS, endpoint_ip};
 use super::access::{self, default_to, remove, set};
 use super::{AGE_COLUMN, Column, Context, Effects, Generation, NAME_COLUMN, Strategy};
+use crate::registry::objectmeta::metadata;
 
 pub struct Service;
 
@@ -294,6 +295,17 @@ fn drop_type_dependent_fields(object: &mut Value, old: &Value) {
     }
 }
 
+fn warnings(object: &Value) -> Vec<String> {
+    const HINTS: &str = "service.kubernetes.io/topology-aware-hints";
+    let annotations = metadata(object).get("annotations");
+    if annotations.is_none_or(|annotations| annotations.get(HINTS).is_none()) {
+        return Vec::new();
+    }
+    vec![format!(
+        "metadata.annotations[{HINTS}]: has no effect; use service.kubernetes.io/topology-mode"
+    )]
+}
+
 fn external_ip(object: &Value) -> String {
     let spec = spec(object);
     match kind(object) {
@@ -491,6 +503,13 @@ impl Strategy for Service {
         } else {
             validation::validate_update(object, old)
         }
+    }
+
+    fn warnings(&self, ctx: &Context<'_>, object: &Value, _old: Option<&Value>) -> Vec<String> {
+        if ctx.subresource.is_some() {
+            return Vec::new();
+        }
+        warnings(object)
     }
 
     fn side_effects(

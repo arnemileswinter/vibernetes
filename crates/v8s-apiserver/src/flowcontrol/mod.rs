@@ -12,6 +12,7 @@
 
 mod allocation;
 pub mod config;
+mod dump;
 mod estimator;
 mod metrics;
 mod queueset;
@@ -90,10 +91,29 @@ impl Flow {
     }
 }
 
+/// A request as it came in.
+#[derive(Debug)]
+struct Asked {
+    schema: Arc<str>,
+    /// Tells the flows of the schema apart.
+    flow: String,
+    user: String,
+    info: RequestInfo,
+    arrived: Instant,
+}
+
+/// What became of the requests of a level.
+#[derive(Debug, Default)]
+struct Totals {
+    dispatched: u64,
+    rejected: u64,
+    cancelled: u64,
+}
+
 /// A request waiting in a queue.
 #[derive(Debug)]
 struct Waiting {
-    schema: Arc<str>,
+    asked: Arc<Asked>,
     grant: oneshot::Sender<Grant>,
 }
 
@@ -109,6 +129,9 @@ struct Level {
     /// The most seats one request of the level takes.
     max_seats: usize,
     demand: Demand,
+    /// The requests that run, by the ids of their grants.
+    running: BTreeMap<u64, (Arc<Asked>, Grant)>,
+    totals: Totals,
     /// No stored object describes the level any more; it goes when it is idle.
     quiescing: bool,
 }
@@ -181,10 +204,13 @@ impl Drop for Pending {
             return;
         };
         if let Some((_, dispatched)) = level.queues.cancel(now, self.id) {
+            level.totals.rejected += 1;
+            level.totals.cancelled += 1;
             IN_QUEUE.with(&self.flow.labels()).dec();
             deliver(&self.flow.level, level, dispatched, now);
         } else if let Ok(grant) = self.grant.try_recv() {
             // The seat came while the request was giving up: it goes to the next.
+            level.running.remove(&grant.id);
             let dispatched = level.queues.forgo(now, grant);
             deliver(&self.flow.level, level, dispatched, now);
         }
@@ -255,15 +281,22 @@ fn too_busy() -> Status {
 /// Hands out the seats the level just gave to waiting requests.
 fn deliver(name: &str, level: &mut Level, mut dispatched: Vec<(Waiting, Grant)>, now: Instant) {
     while let Some((waiting, grant)) = dispatched.pop() {
-        IN_QUEUE.with(&[name, &*waiting.schema]).dec();
+        IN_QUEUE.with(&[name, &*waiting.asked.schema]).dec();
         if let Err(grant) = waiting.grant.send(grant) {
             // Nobody waits for the seat any more: it goes to the next.
             dispatched.extend(level.queues.forgo(now, grant));
+        } else {
+            level.run(waiting.asked, grant);
         }
     }
 }
 
 impl Level {
+    fn run(&mut self, asked: Arc<Asked>, grant: Grant) {
+        self.totals.dispatched += 1;
+        self.running.insert(grant.id, (asked, grant));
+    }
+
     fn note_demand(&mut self, name: &str, now: Instant) {
         self.demand.set(now, self.queues.demand());
         EXECUTING_SEATS
@@ -320,6 +353,8 @@ impl State {
                     floor: lower,
                     max_seats,
                     demand: Demand::new(now),
+                    running: BTreeMap::new(),
+                    totals: Totals::default(),
                     quiescing: false,
                 };
                 self.levels.insert(name.clone(), level);
@@ -422,14 +457,16 @@ impl State {
         flow: &Flow,
         hash: u64,
         work: Work,
+        asked: Asked,
         grant: oneshot::Sender<Grant>,
-        now: Instant,
     ) -> Started {
+        let now = asked.arrived;
+        let asked = Arc::new(asked);
         let Some(level) = self.levels.get_mut(&flow.level) else {
             return Started::Rejected("concurrency-limit");
         };
         let waiting = Waiting {
-            schema: flow.schema.clone(),
+            asked: asked.clone(),
             grant,
         };
         let work = work.narrowed(level.max_seats);
@@ -437,7 +474,10 @@ impl State {
             .with(&flow.labels())
             .observe(seats(work.seats()));
         let started = match level.queues.start(now, hash, work, waiting) {
-            Start::Execute(grant) => Started::Execute(grant),
+            Start::Execute(grant) => {
+                level.run(asked, grant);
+                Started::Execute(grant)
+            }
             Start::Rejected(_) if matches!(level.queues.response(), Response::Queue { .. }) => {
                 Started::Rejected("queue-full")
             }
@@ -455,6 +495,9 @@ impl State {
                 Started::Enqueued(id)
             }
         };
+        if matches!(started, Started::Rejected(_)) {
+            level.totals.rejected += 1;
+        }
         level.note_demand(&flow.level, now);
         started
     }
@@ -504,6 +547,7 @@ impl Shared {
         let mut state = self.lock();
         if let Some(level) = state.levels.get_mut(&flow.level) {
             level.queues.end(now, &grant);
+            level.running.remove(&grant.id);
         }
         // Outside a runtime nothing can come back later: the seats are free at once.
         let Some(runtime) = Handle::try_current().ok().filter(|_| !linger.is_zero()) else {
@@ -570,15 +614,23 @@ impl FlowControl {
             schema: schema.name.clone(),
             watch,
         };
-        let hash = flow_hash(&schema.name, schema.flow(info, user));
+        let distinguisher = schema.flow(info, user);
+        let hash = flow_hash(&schema.name, distinguisher);
         let work = work();
         let (sender, receiver) = oneshot::channel();
         let arrived = Instant::now();
+        let asked = Asked {
+            schema: flow.schema.clone(),
+            flow: distinguisher.to_owned(),
+            user: user.name.clone(),
+            info: info.clone(),
+            arrived,
+        };
         let started = {
             let mut state = shared.lock();
             state.follow(configuration, shared.server_limit, arrived);
             state.adjust_when_due(arrived);
-            state.start(&flow, hash, work, sender, arrived)
+            state.start(&flow, hash, work, asked, sender)
         };
         let waited = |executed: &str| {
             WAIT_DURATION

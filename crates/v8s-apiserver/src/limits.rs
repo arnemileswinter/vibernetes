@@ -147,6 +147,12 @@ impl RequestLimits {
         self.flow.admit(configuration, info, user, work).await
     }
 
+    /// The page about the requests in flight at `path`, if there is one.
+    #[must_use]
+    pub fn dump(&self, path: &str, details: bool) -> Option<String> {
+        self.flow.dump(path, details)
+    }
+
     /// Sets memory aside for the body of a request before it is read: its declared
     /// length, or the largest body allowed when none is declared. Waits for room at
     /// most as long as a request may take.

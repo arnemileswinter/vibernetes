@@ -424,3 +424,50 @@ async fn seats_for_the_watches_a_write_wakes_are_held_after_it_ended() {
     tokio::time::sleep(Duration::from_millis(2)).await;
     assert_eq!(executing(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_runs_and_what_waits_can_be_looked_at() {
+    const PAGES: &str = "/debug/api_priority_and_fairness/";
+    let flow = FlowControl::new(2, TIMEOUT);
+    let configuration = tenants(&queue(1, 1));
+    let jane = user("jane", &["tenants", "system:authenticated"]);
+    let list = pods();
+    let admit = || flow.admit(&configuration, &list, &jane, || Work::ONE);
+    let dump = |page: &str| flow.dump(&format!("{PAGES}{page}"), true).unwrap();
+    let row = |page: &str| -> Vec<String> {
+        let table = dump(page);
+        let row = table.lines().find(|line| line.starts_with("small,"));
+        let cells = row.unwrap().split(',');
+        cells.map(|cell| cell.trim().to_owned()).collect()
+    };
+
+    let seat = admit().await.1.unwrap();
+    let mut waits = Box::pin(admit());
+    assert!(timeout(MOMENT, &mut waits).await.is_err());
+    assert!(admit().await.1.is_err());
+
+    let level = ["small", "1", "false", "false", "1", "1", "1", "1", "0", "0"];
+    assert_eq!(row("dump_priority_levels"), level);
+    assert_eq!(row("dump_queues")[..5], ["small", "0", "1", "1", "1"]);
+    let requests = dump("dump_requests");
+    let mine: Vec<Vec<&str>> = requests
+        .lines()
+        .filter(|line| line.starts_with("small,"))
+        .map(|line| line.split(',').map(str::trim).collect())
+        .collect();
+    assert_eq!(mine.len(), 2, "{requests}");
+    assert_eq!(mine[0][..5], ["small", "tenants", "0", "0", "jane"]);
+    assert_eq!(mine[0][9], "0001-01-01T00:00:00Z");
+    assert_eq!(mine[1][2..4], ["0", "-1"]);
+    let path = "/api/v1/namespaces/default/pods";
+    let asked = ["jane", "list", path, "default", "", "v1", "pods", ""];
+    assert_eq!(mine[1][10..], asked);
+
+    drop(waits);
+    drop(seat);
+    let level = ["small", "0", "true", "false", "0", "0", "1", "2", "0", "1"];
+    assert_eq!(row("dump_priority_levels"), level);
+    let plain = flow.dump(&format!("{PAGES}dump_requests"), false).unwrap();
+    assert!(!plain.contains("UserName"));
+    assert!(flow.dump(&format!("{PAGES}other"), false).is_none());
+}

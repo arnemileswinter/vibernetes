@@ -29,3 +29,4 @@ pub mod serve;
 pub mod streaming;
 pub mod tls;
 pub mod version;
+pub mod zpages;

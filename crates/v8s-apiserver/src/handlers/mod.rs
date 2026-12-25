@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{
-    ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use http::request::Parts;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
@@ -49,6 +50,7 @@ use crate::flowcontrol;
 use crate::health::HealthChecks;
 use crate::limits::{self, RequestLimits};
 use crate::openapi::OpenApi;
+use crate::query;
 use crate::registry::{
     Cursor, Deleted, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue,
     not_served,
@@ -61,6 +63,7 @@ use crate::serve::{
 };
 use crate::streaming::Streaming;
 use crate::version;
+use crate::zpages::Process;
 
 const TEXT: &str = "text/plain; charset=utf-8";
 /// A watch without `timeoutSeconds` ends after this long, plus up to as much again so
@@ -96,6 +99,8 @@ pub struct Api {
     pub metrics: Option<crate::metrics::Endpoint>,
     /// Without it `metrics.k8s.io` is not served.
     pub resource_metrics: Option<ResourceMetrics>,
+    /// What `/statusz` and `/flagz` show.
+    pub process: Process,
     /// Bounds on requests in flight, their duration and their bodies.
     pub limits: RequestLimits,
 }
@@ -585,6 +590,20 @@ impl Api {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
             return Ok(response(code, TEXT, full(health.body)));
+        }
+        let accept = parts.headers.get(ACCEPT).and_then(|v| v.to_str().ok());
+        if let Some(page) = self.process.respond(path, accept) {
+            let code = StatusCode::from_u16(page.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = response(code, page.content_type, full(page.body));
+            if let Some(text) = page.warning.as_deref().and_then(warning) {
+                response.headers_mut().append(&WARNING, text);
+            }
+            return Ok(response);
+        }
+        let mut details = query::values(query.unwrap_or_default(), "includeRequestDetails");
+        let details = details.next().is_some_and(|value| !value.is_empty());
+        if let Some(page) = self.limits.dump(path, details) {
+            return Ok(response(StatusCode::OK, TEXT, full(page)));
         }
         let metrics = self.metrics.as_ref();
         if let Some(found) = metrics.and_then(|m| m.respond(path, &parts.headers, &self.health)) {

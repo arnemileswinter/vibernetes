@@ -373,6 +373,8 @@ kubectl top nodes
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.
+- `/statusz` and `/flagz` of the API server and of the node show the version, the
+  uptime and the flags the process was given, for `system:monitoring`.
   `vibernetes_certificate_authority_expiration_seconds{authority="cluster"}`
   and `{authority="front-proxy"}` are the seconds until the certificate of
   that authority ends, 0 once it has; a server sets them at start and every
@@ -403,7 +405,10 @@ kubectl top nodes
   of its priority level or is answered 429 with `Retry-After: 1`. Responses
   name the schema and the level in `X-Kubernetes-PF-FlowSchema-UID` and
   `X-Kubernetes-PF-PriorityLevel-UID`; `apiserver_flowcontrol_*` on `/metrics`
-  shows seats, queues and refusals per level. A list takes one seat per 100
+  shows seats, queues and refusals per level, and
+  `kubectl get --raw /debug/api_priority_and_fairness/dump_requests?includeRequestDetails=1`
+  (also `dump_queues`, `dump_priority_levels`) what runs and waits now, for
+  cluster administrators. A list takes one seat per 100
   objects it goes through, a write holds one seat per 10 watches that see its
   change for 5 ms after it ended, both up to 10 seats; everything else takes
   one. Long-running requests are not counted, a watch only while it starts;

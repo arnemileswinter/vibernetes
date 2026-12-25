@@ -20,8 +20,10 @@ const ESTIMATED_SERVICE: f64 = 0.003;
 /// A seat held by a running request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Grant {
+    /// Names the request among those of its level.
+    pub(super) id: u64,
     /// The queue the request was dispatched from; none when the level does not queue.
-    queue: Option<usize>,
+    pub(super) queue: Option<usize>,
     pub(super) started: Instant,
     /// The work as it was fitted to the level's seats.
     pub(super) work: Work,
@@ -99,6 +101,15 @@ pub(super) struct QueueSet<T> {
     waiting: usize,
     waiting_seats: usize,
     next_id: u64,
+}
+
+/// A queue as it stands at one moment.
+pub(super) struct Standing<'a, T> {
+    pub(super) waiting: Vec<(&'a T, Work)>,
+    pub(super) seats_in_use: usize,
+    pub(super) next_dispatch: f64,
+    /// What the waiting requests are taken to cost, in seat-seconds.
+    pub(super) work: f64,
 }
 
 /// What a request is taken to cost before it has run, in seat-seconds.
@@ -199,6 +210,19 @@ impl<T> QueueSet<T> {
         self.demand() == 0
     }
 
+    pub(super) fn standing(&self) -> impl Iterator<Item = Standing<'_, T>> {
+        self.queues.iter().map(|queue| Standing {
+            waiting: (queue.waiting.iter())
+                .map(|waiter| (&waiter.request, waiter.work))
+                .collect(),
+            seats_in_use: queue.executing,
+            next_dispatch: queue.next_dispatch,
+            work: (queue.waiting.iter())
+                .map(|waiter| estimated(&waiter.work))
+                .sum(),
+        })
+    }
+
     fn sync(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.synced).as_secs_f64();
         self.synced = now;
@@ -246,6 +270,8 @@ impl<T> QueueSet<T> {
     /// Takes in a request of the flow with the given hash.
     pub(super) fn start(&mut self, now: Instant, hash: u64, work: Work, request: T) -> Start<T> {
         self.sync(now);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         let Response::Queue {
             hand_size,
             queue_length_limit,
@@ -257,6 +283,7 @@ impl<T> QueueSet<T> {
             }
             self.executing += work.seats();
             return Start::Execute(Grant {
+                id,
                 queue: None,
                 started: now,
                 work,
@@ -268,8 +295,6 @@ impl<T> QueueSet<T> {
         if !self.has_room(work.seats()) && full {
             return Start::Rejected(request);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
         let arrival = self.virtual_time;
         let queue = &mut self.queues[index];
         if queue.is_idle() {
@@ -333,6 +358,7 @@ impl<T> QueueSet<T> {
             self.waiting_seats -= asked;
             self.executing += work.seats();
             let grant = Grant {
+                id: waiter.id,
                 queue: Some(index),
                 started: now,
                 work,

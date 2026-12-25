@@ -732,8 +732,14 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             Route::Pods => pod_list(&self.host.pods()),
             Route::RunningPods => pod_list(&self.host.running_pods()),
             Route::Configz => self.configz(),
-            Route::Statusz => zpages::statusz(self.settings.started, accept(request.headers())),
-            Route::Flagz => zpages::flagz(&self.settings.flags, accept(request.headers())),
+            Route::Statusz => {
+                let started = self.settings.started;
+                zpages::answer(zpages::KUBELET.statusz(started, accept(request.headers())))
+            }
+            Route::Flagz => {
+                let flags = &self.settings.flags;
+                zpages::answer(zpages::KUBELET.flagz(flags, accept(request.headers())))
+            }
             Route::SystemLogs(target) => match &self.settings.system_logs {
                 Some(root) => system_logs::serve(root, target).await,
                 None => text(

@@ -37,6 +37,7 @@ use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
+use v8s_apiserver::zpages::Process;
 use v8s_client::{JoinToken, Server};
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::kubernetes_service::{
@@ -1024,6 +1025,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         health,
         aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),
+        process: Process {
+            started: SystemTime::now(),
+            flags: crate::flags::given(),
+        },
         limits: RequestLimits::new(&v8s_apiserver::limits::Config {
             max_requests_inflight: options.max_requests_inflight,
             max_mutating_requests_inflight: options.max_mutating_requests_inflight,

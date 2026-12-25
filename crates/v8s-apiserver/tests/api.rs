@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ use v8s_apiserver::pki::{LeafSpec, Pki, Usage};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
+use v8s_apiserver::zpages::Process;
 use v8s_crypto::alg::KeyType;
 use v8s_store::{Backend, BackendError, Batch, Config, Expect, Memory, Op, Record, Store};
 
@@ -135,6 +137,10 @@ async fn server_auditing(
         health: HealthChecks::default(),
         aggregator: None,
         encodings: Encodings::default(),
+        process: Process {
+            started: now,
+            flags: BTreeMap::from([("bind-address".to_owned(), "::".to_owned())]),
+        },
         limits,
         join_attempts: JoinAttempts::default(),
         openid: OpenIdMetadata::new(
@@ -786,6 +792,36 @@ async fn an_object_that_cannot_be_read_is_deleted_by_who_may() {
         admin.get(&format!("{CONFIGMAPS}/whole")).await.status,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn the_server_tells_who_may_know_about_itself_and_its_requests() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "nobodies"))).await;
+    let dump = "/debug/api_priority_and_fairness";
+    for (path, tells) in [
+        ("/statusz".to_owned(), "\napiserver statusz\n"),
+        ("/flagz".to_owned(), "\nbind-address=::\n"),
+        (format!("{dump}/dump_priority_levels"), "\ncatch-all, "),
+        (format!("{dump}/dump_queues"), "PriorityLevelName, "),
+        (
+            format!("{dump}/dump_requests?includeRequestDetails=1"),
+            "/dump_requests, ",
+        ),
+    ] {
+        let reply = admin.get(&path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        let page = String::from_utf8(reply.body.to_vec()).unwrap();
+        assert!(page.contains(tells), "{page}");
+        assert_eq!(eve.get(&path).await.status, StatusCode::FORBIDDEN);
+    }
+    let accept = [(
+        "accept",
+        "application/json;v=v1beta1;g=config.k8s.io;as=Statusz",
+    )];
+    let reply = admin.call(Method::GET, "/statusz", &accept, "").await;
+    assert_eq!(reply.json()["kind"], "Statusz");
 }
 
 #[tokio::test]

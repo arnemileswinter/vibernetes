@@ -29,9 +29,13 @@ pub struct Redb {
 
 impl Redb {
     pub fn open(path: &Path) -> Result<Self, BackendError> {
-        let db = Database::builder()
-            .set_cache_size(CACHE_BYTES)
-            .create(path)
+        // The engine gives up on a damaged page of its own tables by
+        // panicking: that is a refusal like any other.
+        let opening = std::panic::AssertUnwindSafe(|| {
+            Database::builder().set_cache_size(CACHE_BYTES).create(path)
+        });
+        let db = std::panic::catch_unwind(opening)
+            .map_err(|_| BackendError::new("the store file is damaged"))?
             .map_err(error)?;
         let txn = db.begin_write().map_err(error)?;
         {
@@ -100,6 +104,12 @@ impl Backend for Redb {
             Durability::Immediate
         };
         txn.set_durability(durability).map_err(error)?;
+        // A batch that must last by itself is all there is of the write it
+        // answers: in two phases, the repair after a kill refuses a damaged
+        // file instead of going back to the commit before. Where a log
+        // holds the writes, going back is harmless: the position goes back
+        // with the state, and the log is applied again from there.
+        txn.set_two_phase_commit(!batch.relaxed);
         {
             let mut keys = txn.open_table(KEYS).map_err(error)?;
             let mut meta = txn.open_table(META).map_err(error)?;
@@ -182,5 +192,81 @@ mod tests {
         assert!(refused.contains("format 2"), "{refused}");
         assert!(refused.contains("later version"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn garbled(relaxed: bool) -> (usize, Vec<(usize, usize, u64)>) {
+        let name = format!("v8s-store-garbled-{relaxed}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store");
+        let mut store = Redb::open(&path).unwrap();
+        for n in 1..=40u64 {
+            let record = Record {
+                key: Bytes::from(format!("/key/{n:03}")),
+                value: Bytes::from(vec![7; 3000]),
+                create_revision: n,
+                mod_revision: n,
+                ttl: None,
+            };
+            store
+                .apply(&Batch {
+                    puts: vec![record],
+                    ceiling: Some(n),
+                    position: relaxed.then_some(n),
+                    relaxed,
+                    ..Batch::default()
+                })
+                .unwrap();
+            if relaxed {
+                store.sync().unwrap();
+            }
+        }
+        // The file as a kill leaves it: read while the store is open.
+        let bytes = std::fs::read(&path).unwrap();
+        let copy = dir.join("copy");
+        let (mut refused, mut short) = (0, Vec::new());
+        for page in 0..bytes.len() / 4096 {
+            let mut damaged = bytes.clone();
+            for byte in &mut damaged[page * 4096..(page + 1) * 4096] {
+                *byte = !*byte;
+            }
+            std::fs::write(&copy, &damaged).unwrap();
+            let read = Redb::open(&copy).and_then(|mut store| {
+                let mut records = 0;
+                store.load(&mut |_| records += 1)?;
+                Ok((records, store.position()?))
+            });
+            match read {
+                Ok((40, _)) => {}
+                Ok((records, position)) => short.push((page, records, position)),
+                Err(_) => refused += 1,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (refused, short)
+    }
+
+    /// A store without a log answers for every write by itself: a damaged
+    /// file is refused, never opened one write short.
+    #[test]
+    fn a_garbled_page_never_costs_a_store_without_a_log_a_write() {
+        let (refused, short) = garbled(false);
+        assert!(
+            short.is_empty(),
+            "opened without what was written: {short:?}"
+        );
+        assert!(refused > 0, "no page mattered");
+    }
+
+    /// A store behind a log may open on the state before the last one, but
+    /// then says so: its position is that of the state it holds.
+    #[test]
+    fn a_garbled_page_takes_a_store_with_a_log_back_with_its_position() {
+        let (refused, short) = garbled(true);
+        assert!(refused > 0, "no page mattered");
+        for (page, records, position) in short {
+            assert_eq!(records as u64, position, "page {page}");
+        }
     }
 }

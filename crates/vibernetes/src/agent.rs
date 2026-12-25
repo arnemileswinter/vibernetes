@@ -212,6 +212,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 .unwrap_or_else(|| PathBuf::from(node::DEFAULT_CRI_SOCKET)),
             cluster_cidrs,
             wireguard_port: options.wireguard_port,
+            cluster_port: None,
             mtu: options.mtu,
             cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
                 address,

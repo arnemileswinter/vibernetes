@@ -37,6 +37,8 @@ pub struct Options {
     /// The ranges of all pods of the cluster.
     pub cluster_cidrs: Vec<Cidr>,
     pub wireguard_port: Option<u16>,
+    /// The consensus port, when this machine has one other than the default.
+    pub cluster_port: Option<u16>,
     pub mtu: Option<u32>,
     /// How pods resolve names; without it the node asks the cluster.
     pub cluster_dns: Option<cluster_dns::Settings>,
@@ -118,6 +120,9 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     network.key_file = options.state_dir.join("network/wireguard.key");
     if let Some(port) = options.wireguard_port {
         network.wireguard_port = port;
+    }
+    if let Some(port) = options.cluster_port {
+        network.closed_to_pods = vec![port];
     }
     network.mtu = options.mtu;
     let network = Arc::new(PodNetwork::new(network)?);

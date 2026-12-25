@@ -58,7 +58,7 @@ pub struct Rejected {
 /// cluster itself.
 fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
     let within = |nets: &[Cidr]| nets.iter().any(|net| net.contains(ip));
-    if state.service_cidrs.values().any(|nets| within(nets)) {
+    if state.service_cidrs.values().any(|nets| within(&nets[..])) {
         Some("is inside a Service CIDR")
     } else if state
         .services
@@ -66,8 +66,8 @@ fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
         .any(|service| service.cluster_ips.contains(&ip))
     {
         Some("is the cluster IP of a Service")
-    } else if within(&state.node.pod_cidrs)
-        || state.nodes.values().any(|node| within(&node.pod_cidrs))
+    } else if within(&state.node.pod_cidrs[..])
+        || state.nodes.values().any(|node| within(&node.pod_cidrs[..]))
     {
         Some("is inside a pod CIDR")
     } else if state

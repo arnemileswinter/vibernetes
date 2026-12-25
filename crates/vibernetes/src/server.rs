@@ -376,6 +376,7 @@ async fn own_node(
             cri_socket: options.cri_socket.clone(),
             cluster_cidrs: vec![cluster_cidr.to_string().parse()?],
             wireguard_port: None,
+            cluster_port: Some(options.cluster_port),
             mtu: None,
             cluster_dns: Some(dns),
             kubelet_serving: Some(node::KubeletServing {

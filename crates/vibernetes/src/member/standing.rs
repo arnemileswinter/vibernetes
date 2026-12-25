@@ -8,11 +8,11 @@ use std::time::SystemTime;
 
 use v8s_apiserver::pki::retired::{Retired, of_secret};
 use v8s_consensus::tls::Question;
-use v8s_consensus::{KeyPin, NodeId, net};
+use v8s_consensus::{KeyPin, NodeId};
 use v8s_store::{Expect, Op, Range};
 
 use super::{
-    ADMITTED, Admission, Error, PKI, admitted, encode_welcome, expiry, hex, secret_text,
+    ADMITTED, Admission, Error, PKI, admitted, counts, encode_welcome, end_from, hex, secret_text,
     shared_files, turned_away, unhex, unix,
 };
 
@@ -107,7 +107,7 @@ pub(super) async fn admit(
     let record = admitted(node);
     let pin = hex(&key.0);
     if let Some(held) = admitting.store.get(&record)
-        && expiry(&held.bytes) > now
+        && counts(&held.bytes, now)
         && held.bytes.split(|byte| *byte == b' ').nth(1) != Some(pin.as_bytes())
     {
         turned_away("the id it chose is that of another server that is joining");
@@ -118,7 +118,7 @@ pub(super) async fn admit(
         tracing::warn!("cannot read what a joining server needs");
         return None;
     };
-    let until = now + i64::try_from(net::ADMISSION.as_secs()).unwrap_or(i64::MAX);
+    let until = end_from(now);
     let earlier = admitting.store.range(Range {
         prefix: ADMITTED,
         after: None,
@@ -129,7 +129,7 @@ pub(super) async fn admit(
         .ok()?
         .items
         .into_iter()
-        .filter(|item| expiry(&item.value.bytes) <= now && item.key != record)
+        .filter(|item| !counts(&item.value.bytes, now) && item.key != record)
         .map(|item| Op::Delete {
             key: item.key,
             last: None,

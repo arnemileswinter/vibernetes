@@ -306,8 +306,8 @@ Every key, certificate and sealed value names its algorithm and key, and verific
 
 `vibernetes member remove <id>` ends the server's part in the control plane: the other servers close its connections and
 refuse its certificate, because its id is no longer in the configuration. Ids are random and never reused. Every server
-that a join token let in and that is not a member yet loses that at the same time, because the removed one may have had
-it let in; it has to ask again.
+that a join token let in and that is not a member yet loses that at the same time, and every one-time token that waits to
+be used ends, because the removed one may have made it: make a new one for a server that is to join.
 
 Where the servers have a standing join token, replace its file on the servers that stay, and only then remove the member:
 with the old file it is let in again as a new one.
@@ -341,7 +341,8 @@ stops for it:
    snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
    plane with a new peer authority and a new key of this server. The first start makes the cluster authorities and the service-account
    signing key anew. The old sealing key opens nothing in the restored state.
-   The restored state holds no token a node could join with (`vibernetes token create`).
+   The restored state holds no token a node or a server could join with (`vibernetes token create`, `vibernetes member
+   token`).
    It lists in `pki/retired` the digests of the server authorities and of the tokens from files that the old control plane
    had in use, the kubelet authority among them. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
    was handed out and never used is not in the list, nor is anything in a snapshot of a version that kept no such digests.
@@ -366,8 +367,10 @@ rewritten. There is no replacement of these keys in a running control plane.
 replicated state, with the time it stops being good (one hour). The token names the authority the new server is to trust
 and the pinned keys of the servers that were members when it was made; the new server shows the secret to one of those and
 to nobody else. Using the token deletes the digest and records the new server's id and key pin in one commit, so a token
-lets in one server, through any of the servers it names. At most 16 tokens wait at a time. A snapshot holds the digests
-that waited when it was taken; none of them is good for longer than its hour.
+lets in one server, through any of the servers it names. At most 16 tokens wait at a time. No server takes a token that
+says it is good for longer than an hour from now. Removing a server ends every token that waits. A snapshot holds the
+digests that waited when it was taken: an ordinary restore brings back those whose hour is not over, one with `--new-keys`
+none.
 
 A standing token (`vibernetes member standing-token`, the same `--join-token-file` on every server) is for hosts declared
 before the control plane exists. Both servers prove over the TLS connection that they hold its 256-bit secret, bound to

@@ -25,10 +25,11 @@ use v8s_consensus::{
 };
 use v8s_crypto::alg::Aead;
 use v8s_crypto::seal::{Keyring, SealingKey};
-use v8s_store::{Config, Expect, Op, Range, Redb, Store};
+use v8s_store::{Config, Redb, Store};
 
 use crate::declared;
-use crate::member::{ControlSocket, private_dir};
+use crate::erase::erase;
+use crate::member::{ControlSocket, end_admissions, private_dir};
 use crate::replica;
 use crate::supervise;
 
@@ -240,23 +241,8 @@ pub async fn restore(dir: &Path, file: &Path, store: &Store) -> Result<(), Error
 
 async fn forget_join_tokens(store: &Store) -> Result<(), Error> {
     let prefix = Registry::bootstrap_token_keys().ok_or("no Secrets are served")?;
-    let tokens = store
-        .range(Range {
-            prefix: &prefix,
-            ..Range::default()
-        })
-        .map_err(|error| error.to_string())?;
-    let ops = tokens.items.into_iter().map(|token| Op::Delete {
-        key: token.key,
-        last: None,
-        revision_at: None,
-        expect: Expect::Any,
-    });
-    let ops: Vec<Op> = ops.collect();
-    if !ops.is_empty() {
-        store.commit(ops).await?;
-    }
-    Ok(())
+    erase(store, &prefix).await?;
+    end_admissions(store).await
 }
 
 /// Where [`restore_with_new_keys`] works, under the data directory.
@@ -283,8 +269,8 @@ fn sealing_key(path: &Path, id: &str) -> Result<SealingKey, Error> {
 ///
 /// Every credential the snapshot remembers from a file ([`declared`]) goes into the list
 /// of what the new control plane never takes again; returns how many there are. The
-/// tokens nodes join with are left out of the state: the one who has the lost server has
-/// them, and anybody else needs a new one with the hash of the new authority. Every node
+/// tokens nodes and servers join with are left out of the state: the one who has the lost
+/// server has them, and anybody else needs a new one with the new authority. Every node
 /// name is open for the machine that joins next; the revoked ones stay revoked.
 pub async fn restore_with_new_keys(
     file: &Path,

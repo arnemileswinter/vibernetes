@@ -305,6 +305,19 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
         ttl: None,
     };
     store.commit(vec![put]).await.unwrap();
+    // What lets servers in: a token, and one that was let in.
+    let admissions = ["token/00", "admitted/0000000000000001"]
+        .map(|name| Bytes::from(format!("vibernetes/join/{name}")));
+    for key in &admissions {
+        let put = Op::Put {
+            key: key.clone(),
+            value: Bytes::from_static(b"99999999999 00"),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        store.commit(vec![put]).await.unwrap();
+    }
     let serving = backup::serve(&from.0, store.clone(), None).unwrap();
     let file = files.0.join("state.snap");
     save(&from.0, &file).await;
@@ -330,8 +343,10 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     assert_ne!(std::fs::read(&new_key).unwrap(), [7; 32]);
     let rekeyed = to.0.join(backup::REKEYING).join(backup::REKEYED_STORE);
     let restored = at(&rekeyed, key(&new_key)).unwrap();
-    // A token a node could join with does not come along.
-    assert!(restored.get(&token).is_none());
+    // A token a node or a server could join with does not come along.
+    for key in [&token, &admissions[0], &admissions[1]] {
+        assert!(restored.get(key).is_none(), "{key:?}");
+    }
     // What is sealed reads differently under the new key; the keys and revisions stay.
     let dump = restored.dump().await.unwrap();
     assert_eq!(dump.entries.len(), original.entries.len());

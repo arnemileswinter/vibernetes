@@ -405,6 +405,85 @@ async fn a_server_that_was_given_the_authority_joins_no_other_cluster() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_a_removed_server_made_let_nobody_in() {
+    let (one, two, three) = (
+        Dir::new("minted-one"),
+        Dir::new("minted-two"),
+        Dir::new("minted-three"),
+    );
+    std::fs::create_dir_all(one.0.join("pki")).unwrap();
+    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    let first = settings(&one.0, Mode::Init);
+    let founder = start(&first).await;
+    founder.settled().await;
+    let ask = async |dir: &Dir, request: &str| {
+        let (dir, request) = (dir.0.clone(), request.to_owned());
+        tokio::task::spawn_blocking(move || member::ask(&dir, &request))
+            .await
+            .unwrap()
+            .map_err(|error| error.to_string())
+    };
+    let token = one.0.join("handed-over");
+    let made = ask(&one, "token").await.unwrap();
+    write_private(&token, made.as_bytes()).unwrap();
+    let join = |dir: &Dir, token: &Path| {
+        let mode = Mode::Join {
+            seed: first.advertise.to_string(),
+            token: token.to_owned(),
+            authority: None,
+        };
+        settings(&dir.0, mode)
+    };
+    let stolen = start(&join(&two, &token)).await;
+    votes(&stolen).await;
+
+    // On the server that will be removed: a token, and one that says it is good for ever.
+    let kept = one.0.join("kept");
+    let made = ask(&two, "token").await.unwrap();
+    write_private(&kept, made.as_bytes()).unwrap();
+    let record = stolen.store.range(tokens()).unwrap().items.remove(0);
+    let lasting = |ends: String| Op::Put {
+        key: record.key.clone(),
+        value: ends.into(),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    let for_ever = lasting(i64::MAX.to_string());
+    stolen.store.commit(vec![for_ever]).await.unwrap();
+    holds(
+        &founder.store,
+        std::str::from_utf8(&record.key).unwrap(),
+        &i64::MAX.to_string(),
+    )
+    .await;
+    let thief = join(&three, &kept);
+    let refused = member::prepare(&thief, SystemTime::now()).await;
+    assert!(refused.is_err(), "a token without an end let a server in");
+
+    // As it was made it is good, until the server is removed.
+    let as_made = String::from_utf8(record.value.bytes.to_vec()).unwrap();
+    stolen.store.commit(vec![lasting(as_made)]).await.unwrap();
+    let id = stolen.node.status().await.unwrap().id;
+    while !*founder.leading.borrow() {
+        let _ = stolen.node.transfer_leadership(None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let removed = ask(&one, &format!("remove {id:016x}")).await;
+    assert_eq!(removed.unwrap(), format!("removed {id:016x}\n"));
+    let joins = v8s_store::Range {
+        prefix: b"vibernetes/join/",
+        ..tokens()
+    };
+    assert!(founder.store.range(joins).unwrap().items.is_empty());
+    let refused = member::prepare(&thief, SystemTime::now()).await;
+    assert!(refused.is_err(), "a token of the removed server let one in");
+    assert!(!three.0.join("sealing.key").exists());
+    stolen.shutdown().await;
+    founder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     let (one, two) = (Dir::new("hour-one"), Dir::new("hour-two"));
     std::fs::create_dir_all(one.0.join("pki")).unwrap();

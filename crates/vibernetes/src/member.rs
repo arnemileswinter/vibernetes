@@ -19,7 +19,7 @@
 //! to change, is removed and joins anew.
 //!
 //! The servers keep of a token only its SHA-384, in the replicated state,
-//! until it is used or an hour has passed. [`standing`] is the other way in,
+//! until it is used, an hour has passed or a member is removed. [`standing`] is the other way in,
 //! for servers declared before the control plane exists.
 
 use std::io::{ErrorKind, Read, Write};
@@ -50,6 +50,7 @@ use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Valid
 use v8s_crypto::key::PrivateKey;
 use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 
+use crate::erase::erase;
 use crate::panics::critical;
 use crate::supervise;
 use crate::{forward, renewal, replica};
@@ -83,8 +84,12 @@ const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
 const CONTROL: &str = "control/members.sock";
 const CONTROL_REQUEST: u64 = 64;
-/// How long a join token lets a server in; it does so once.
-const TOKEN_LIFE: Duration = Duration::from_secs(3600);
+/// How long a join token lets a server in, and how long that one may then ask to become a
+/// member: no record under [`JOINS`] counts for longer, whoever wrote it.
+const LIFE: i64 = net::ADMISSION.as_secs().cast_signed();
+/// How far the clocks of two servers may be apart: a record is written to end that much
+/// earlier, so that it counts at once on a server whose clock is behind.
+const CLOCKS_APART: i64 = 60;
 
 pub enum Mode {
     /// Start a new cluster with this server as its only member.
@@ -141,6 +146,17 @@ fn expiry(value: &[u8]) -> i64 {
     let time = value.split(|byte| *byte == b' ').next().unwrap_or_default();
     let time = std::str::from_utf8(time).ok();
     time.and_then(|time| time.parse().ok()).unwrap_or(0)
+}
+
+/// Whether a record under [`JOINS`] with this value counts at `now`.
+fn counts(value: &[u8], now: i64) -> bool {
+    let ends = expiry(value);
+    now < ends && ends <= now.saturating_add(LIFE)
+}
+
+/// When a record under [`JOINS`] that is written at `now` ends.
+fn end_from(now: i64) -> i64 {
+    now + LIFE - CLOCKS_APART
 }
 
 /// A random id that is not zero, which stands for "none" on the wire.
@@ -350,7 +366,7 @@ impl Token {
         let mut ops = Vec::new();
         let mut waiting = 0;
         for item in kept.items {
-            if expiry(&item.value.bytes) <= now {
+            if !counts(&item.value.bytes, now) {
                 ops.push(Op::Delete {
                     key: item.key,
                     last: None,
@@ -373,10 +389,9 @@ impl Token {
             authority: read(&dir.join(PEER_CA))?,
             members,
         };
-        let expires = now + i64::try_from(TOKEN_LIFE.as_secs()).unwrap_or(i64::MAX);
         ops.push(Op::Put {
             key: Self::stored(&token.secret),
-            value: expires.to_string().into(),
+            value: end_from(now).to_string().into(),
             revision_at: None,
             expect: Expect::Absent,
             ttl: None,
@@ -824,8 +839,8 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
         turned_away("no such join token");
         return None;
     };
-    if expiry(&token.bytes) <= now {
-        turned_away("the join token is older than it may be");
+    if !counts(&token.bytes, now) {
+        turned_away("the join token has ended, or says it lasts longer than any may");
         return None;
     }
     let members = admitting.node.status().await?.membership;
@@ -835,7 +850,7 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
     }
     // What let the same server in earlier and has ended does not stand in its way.
     if let Some(ended) = admitting.store.get(&admitted(node))
-        && expiry(&ended.bytes) <= now
+        && !counts(&ended.bytes, now)
     {
         let forget = Op::Delete {
             key: admitted(node),
@@ -850,7 +865,7 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
         warn!("cannot read what a joining server needs");
         return None;
     };
-    let until = now + i64::try_from(net::ADMISSION.as_secs()).unwrap_or(i64::MAX);
+    let until = end_from(now);
     let spent = vec![
         Op::Delete {
             key: stored,
@@ -913,36 +928,16 @@ fn readmit(net: &Net<Tls>, store: &Store) {
         let key = value.split(|byte| *byte == b' ').nth(1);
         let key = key.and_then(|key| std::str::from_utf8(key).ok());
         let key = key.and_then(unhex).and_then(|key| key.try_into().ok());
-        if let (Some(node), Some(key), true) = (node, key, expiry(value) > now) {
+        if let (Some(node), Some(key), true) = (node, key, counts(value, now)) {
             net.admit(node, KeyPin(key));
         }
     }
 }
 
-/// Takes back every word that lets a server which is no member yet ask to become one.
-async fn end_admissions(store: &Store) -> Result<(), Error> {
-    let kept = store
-        .range(Range {
-            prefix: ADMITTED,
-            after: None,
-            revision: None,
-            limit: 0,
-        })
-        .map_err(|error| error.to_string())?;
-    let forgotten: Vec<Op> = kept
-        .items
-        .into_iter()
-        .map(|item| Op::Delete {
-            key: item.key,
-            last: None,
-            revision_at: None,
-            expect: Expect::Any,
-        })
-        .collect();
-    if !forgotten.is_empty() {
-        store.commit(forgotten).await?;
-    }
-    Ok(())
+/// Takes back every word that lets a server which is no member yet ask to become one, and
+/// every token that would let in another.
+pub(crate) async fn end_admissions(store: &Store) -> Result<(), Error> {
+    erase(store, JOINS).await
 }
 
 async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
@@ -976,20 +971,22 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
         .strip_prefix("remove ")
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
-    // Whoever has the removed server may have had others let in with a token it held: no
-    // server that starts after this lets one of them ask to be added. The running ones
-    // forget them with the change of the configuration.
+    // Whoever has the removed server may have made tokens on it and had others let in: no
+    // token made before this lets a server in, and no server that starts after this lets
+    // one that was let in ask to be added. The running ones forget those with the change of
+    // the configuration.
     if let Err(error) = end_admissions(store).await {
         return Err(format!("the admissions could not be ended: {error}"));
     }
     match node.remove(id).await {
-        Ok(()) => {
-            // Those that were let in meanwhile.
-            if let Err(error) = end_admissions(store).await {
-                warn!(%error, "servers that were let in during the removal stay admitted");
-            }
-            Ok(format!("removed {id:016x}\n"))
-        }
+        // Once more: until now the removed server could write.
+        Ok(()) => match end_admissions(store).await {
+            Ok(()) => Ok(format!("removed {id:016x}\n")),
+            Err(error) => Err(format!(
+                "removed {id:016x}, but the join tokens it may have made since are still good \
+                 for up to an hour: {error}; run the same command again to end them"
+            )),
+        },
         Err(ChangeError::NotLeader { .. }) => {
             Err("leadership is moving to another server; ask again".to_owned())
         }
@@ -1415,6 +1412,17 @@ mod tests {
         assert_eq!(expiry(b"1700000000"), 1_700_000_000);
         assert_eq!(expiry(b"1700000000 abcd"), 1_700_000_000);
         assert_eq!(expiry(b"soon"), 0);
+    }
+
+    #[test]
+    fn no_record_of_a_join_counts_for_longer_than_an_hour() {
+        let now = 1_700_000_000;
+        let ends = |at: i64| counts(format!("{at} abcd").as_bytes(), now);
+        assert!(ends(end_from(now)) && ends(now + 1) && ends(now + 3600));
+        for at in [now + 3601, i64::MAX, now, now - 1, 0, i64::MIN] {
+            assert!(!ends(at), "{at}");
+        }
+        assert!(!counts(b"soon", now));
     }
 
     #[test]

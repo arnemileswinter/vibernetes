@@ -691,10 +691,10 @@ fresh token. It gets its name back, since it still has its key.
 takes connections and does not take the token. Its log says why, at
 `a server asked to join and was not let in`:
 
-- `no such join token`: a one-time token that was used already or is of another
-  control plane. Run `vibernetes member token` on a member and copy the new
+- `no such join token`: a one-time token that was used already, that a `member
+  remove` ended, or that is of another control plane. Run `vibernetes member token` on a member and copy the new
   file.
-- `the join token is older than it may be`: the same.
+- `the join token has ended, or says it lasts longer than any may`: the same.
 - `its standing join token is not this server's`, `this server's
   --join-token-file holds no standing join token`: the two servers were not
   started with the same file.

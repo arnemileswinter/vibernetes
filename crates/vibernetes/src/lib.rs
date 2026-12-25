@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod declared;
+mod erase;
 pub mod forward;
 pub mod identity;
 pub mod member;

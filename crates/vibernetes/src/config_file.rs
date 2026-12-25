@@ -125,7 +125,7 @@ mod tests {
     struct Options {
         port: u16,
         names: Vec<String>,
-        on: bool,
+        ready: bool,
     }
 
     fn read(file: &str, args: &[&str]) -> Result<Options, FlagError> {
@@ -138,7 +138,7 @@ mod tests {
             match flag.name() {
                 "port" => options.port = flag.parse()?,
                 "name" => options.names.push(flag.value()?),
-                "on" => options.on = flag.switch()?,
+                "ready" => options.ready = flag.switch()?,
                 _ => return Err(flag.unknown()),
             }
             Ok(())
@@ -149,14 +149,14 @@ mod tests {
 
     #[test]
     fn keys_are_flags_and_lists_repeat_them() {
-        let file = "# a node\n---\nport: 7000\nname:\n  - a\n  - b=c\n  - '7'\non: true\n";
+        let file = "# a node\n---\nport: 7000\nname:\n  - a\n  - b=c\n  - '7'\nready: true\n";
         let options = read(file, &[]).unwrap();
         assert_eq!(
             options,
             Options {
                 port: 7000,
                 names: vec!["a".to_owned(), "b=c".to_owned(), "7".to_owned()],
-                on: true,
+                ready: true,
             }
         );
         assert_eq!(read("name: one\n", &[]).unwrap().names, ["one"]);
@@ -171,14 +171,14 @@ mod tests {
 
     #[test]
     fn the_command_line_counts_instead_of_the_file() {
-        let file = "port: 7000\nname: [a, b]\non: true\n";
-        let options = read(file, &["--name", "c", "--on=false"]).unwrap();
+        let file = "port: 7000\nname: [a, b]\nready: true\n";
+        let options = read(file, &["--name", "c", "--ready=false"]).unwrap();
         assert_eq!(
             options,
             Options {
                 port: 7000,
                 names: vec!["c".to_owned()],
-                on: false,
+                ready: false,
             }
         );
     }

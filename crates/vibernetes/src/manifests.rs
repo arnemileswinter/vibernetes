@@ -1163,8 +1163,8 @@ spec:
 apiVersion: v1
 kind: List
 items:
-  - {apiVersion: v1, kind: Namespace, metadata: {name: n}}
-  - {apiVersion: apps/v1, kind: Deployment, metadata: {name: d, namespace: n}}
+  - {apiVersion: v1, kind: Namespace, metadata: {name: space}}
+  - {apiVersion: apps/v1, kind: Deployment, metadata: {name: d, namespace: space}}
 ---
 # nothing
 ---
@@ -1185,8 +1185,8 @@ items:
         assert_eq!(
             named,
             [
-                ("", "Namespace", None, "n"),
-                ("apps", "Deployment", Some("n"), "d"),
+                ("", "Namespace", None, "space"),
+                ("apps", "Deployment", Some("space"), "d"),
                 ("", "ConfigMap", None, "c"),
             ]
         );

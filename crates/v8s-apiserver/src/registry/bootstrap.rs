@@ -73,13 +73,6 @@ impl Registry {
                 "clusterrolebindings",
                 parse("clusterrolebindings", KUBELET_CLIENT_CLUSTER_ROLE_BINDING)?,
             ),
-            (
-                "clusterrolebindings",
-                parse(
-                    "clusterrolebindings",
-                    bootstrap_policy::NODE_PROXIER_CLUSTER_ROLE_BINDING,
-                )?,
-            ),
         ];
         for (resource, list) in lists {
             objects.extend(items(resource, list)?.map(|object| (resource, object)));

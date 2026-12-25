@@ -17,10 +17,13 @@ pub const NAMESPACE_ROLES: &str = include_str!("bootstrap_policy/namespace-roles
 pub const NAMESPACE_ROLE_BINDINGS: &str =
     include_str!("bootstrap_policy/namespace-role-bindings.json");
 
-/// What every node's agent needs beyond the upstream policy to build the pod network, as
-/// one list of roles and bindings of both scopes: reading all pods, namespaces and network
-/// policies to enforce the policies, and reading the Secret `kube-system/vibernetes-mesh`
-/// that the preshared keys of the node-to-node tunnels are derived from.
+/// What the network identity of a node, `system:node-network:<node>` in the group
+/// `system:node-networks`, may do, as one list of roles and bindings of both scopes. The
+/// service proxy and the pod network of a node read the whole cluster where the node
+/// itself may read only what belongs to it: all pods, namespaces, network policies,
+/// services, endpoint slices, service ranges and nodes, and the Secret
+/// `kube-system/vibernetes-mesh` that the preshared keys of the node-to-node tunnels are
+/// derived from. It writes nothing but events.
 pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
 
 /// Makes the holders of the administrator certificate cluster administrators
@@ -30,11 +33,6 @@ pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorizatio
 /// Lets the API server use the kubelet API of every node: logs, exec, attach, port
 /// forwarding and the node proxy all arrive there under the server's own name.
 pub const KUBELET_CLIENT_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:kube-apiserver-kubelet-api-admin"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:kubelet-api-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"system:kube-apiserver"}]}"#;
-
-/// The service proxy and the pod network run inside the node agent, under the node's
-/// identity: every node reads what the proxy reads, which includes all Nodes, the peers
-/// of the pod network.
-pub const NODE_PROXIER_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:node-proxier"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-proxier"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}"#;
 
 /// What lets nodes join and keep their certificates: holders of a bootstrap token may
 /// file certificate signing requests and have a node client certificate approved, and
@@ -112,7 +110,6 @@ impl Policy {
         for extra in [
             ADMIN_CLUSTER_ROLE_BINDING,
             KUBELET_CLIENT_CLUSTER_ROLE_BINDING,
-            NODE_PROXIER_CLUSTER_ROLE_BINDING,
         ] {
             cluster_role_bindings.push(serde_json::from_str::<Object>(extra)?.binding());
         }
@@ -203,7 +200,7 @@ mod tests {
             .count();
         assert_eq!(cluster_roles, 32 + 1);
         assert_eq!(policy.roles.len() - cluster_roles, 7 + 1);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 3 + 3 + 1);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2 + 3 + 1);
         assert_eq!(
             policy
                 .role_bindings
@@ -262,7 +259,7 @@ mod tests {
     );
 
     #[test]
-    fn a_node_may_do_what_its_agent_pod_network_and_proxy_do() {
+    fn a_node_may_do_what_its_agent_does_and_not_what_its_network_identity_does() {
         let policy = Policy::load().unwrap();
         let node = NodeAuthorizer::new(NoRelations, policy.node_rules().unwrap());
         let rbac = Rbac::new(policy);
@@ -285,8 +282,6 @@ mod tests {
             ("get", "", "nodes", "", "", "n1", ""),
             ("patch", "", "nodes", "", "", "n1", ""),
             ("patch", "", "nodes", "status", "", "n1", ""),
-            ("list", "", "nodes", "", "", "", ""),
-            ("watch", "", "nodes", "", "", "", ""),
             ("watch", "", "nodes", "", "", "n1", "metadata.name=n1"),
             ("list", "", "pods", "", "", "", own_pods),
             ("watch", "", "pods", "", "", "", own_pods),
@@ -296,18 +291,6 @@ mod tests {
             ("patch", "", "events", "", "ns", "e", ""),
             ("list", "", "services", "", "", "", ""),
             ("watch", "", "services", "", "", "", ""),
-            ("list", "discovery.k8s.io", "endpointslices", "", "", "", ""),
-            (
-                "watch",
-                "discovery.k8s.io",
-                "endpointslices",
-                "",
-                "",
-                "",
-                "",
-            ),
-            ("list", "networking.k8s.io", "servicecidrs", "", "", "", ""),
-            ("watch", "networking.k8s.io", "servicecidrs", "", "", "", ""),
             ("list", "node.k8s.io", "runtimeclasses", "", "", "", ""),
             ("watch", "storage.k8s.io", "csidrivers", "", "", "", ""),
             ("create", "storage.k8s.io", "csinodes", "", "", "", ""),
@@ -367,7 +350,21 @@ mod tests {
         let refused: &[Call] = &[
             ("delete", "", "nodes", "", "", "n2", ""),
             ("list", "", "secrets", "", "", "", ""),
-            ("get", "", "secrets", "", "kube-system", "mesh", ""),
+            ("get", "", "secrets", "", "kube-system", "vibernetes-mesh", ""),
+            // The whole cluster is read under the node's network identity, not as the node.
+            ("list", "", "nodes", "", "", "", ""),
+            ("watch", "", "pods", "", "", "", ""),
+            ("list", "discovery.k8s.io", "endpointslices", "", "", "", ""),
+            ("list", "networking.k8s.io", "servicecidrs", "", "", "", ""),
+            (
+                "list",
+                "networking.k8s.io",
+                "networkpolicies",
+                "",
+                "",
+                "",
+                "",
+            ),
             (
                 "update",
                 "coordination.k8s.io",
@@ -394,54 +391,96 @@ mod tests {
     }
 
     #[test]
-    fn nodes_read_what_the_pod_network_needs_and_no_more() {
-        let rbac = Rbac::new(Policy::load().unwrap());
-        let node = user("system:node:n1", &["system:nodes", "system:authenticated"]);
-        for (group, kind) in [
+    fn the_network_identity_of_a_node_reads_what_proxy_and_pod_network_need_and_no_more() {
+        let policy = Policy::load().unwrap();
+        let node_rules = NodeAuthorizer::new(NoRelations, policy.node_rules().unwrap());
+        let rbac = Rbac::new(policy);
+        let network = user(
+            "system:node-network:n1",
+            &["system:node-networks", "system:authenticated"],
+        );
+        // The node authorizer has no opinion on it: it is not a node.
+        let allowed = |attributes: &Attributes<'_>| {
+            node_rules.authorize(attributes).is_allowed()
+                || rbac.authorize(attributes).is_allowed()
+        };
+        let read = [
             ("", "pods"),
             ("", "namespaces"),
+            ("", "nodes"),
+            ("", "services"),
+            ("discovery.k8s.io", "endpointslices"),
             ("networking.k8s.io", "networkpolicies"),
-        ] {
+            ("networking.k8s.io", "servicecidrs"),
+        ];
+        for (group, kind) in read {
             for verb in ["list", "watch"] {
                 assert!(
-                    rbac.authorize(&resource(&node, verb, group, kind))
-                        .is_allowed(),
+                    allowed(&resource(&network, verb, group, kind)),
                     "{verb} {kind}"
                 );
             }
-            for verb in ["create", "update", "patch", "delete"] {
+            for verb in ["create", "update", "patch", "delete", "deletecollection"] {
                 assert!(
-                    !rbac
-                        .authorize(&resource(&node, verb, group, kind))
-                        .is_allowed(),
+                    !allowed(&resource(&network, verb, group, kind)),
                     "{verb} {kind}"
                 );
             }
         }
+        for (subresource, verb) in [("status", "patch"), ("exec", "create"), ("binding", "create")]
+        {
+            let pod = Attributes {
+                subresource,
+                namespace: "ns",
+                name: "p",
+                ..resource(&network, verb, "", "pods")
+            };
+            assert!(!allowed(&pod), "{verb} pods/{subresource}");
+        }
+        for group in ["", "events.k8s.io"] {
+            let event = Attributes {
+                namespace: "ns",
+                ..resource(&network, "create", group, "events")
+            };
+            assert!(allowed(&event), "{group}");
+        }
+
         let secret = |verb, namespace, name| Attributes {
             namespace,
             name,
-            ..resource(&node, verb, "", "secrets")
+            ..resource(&network, verb, "", "secrets")
         };
-        assert!(
-            rbac.authorize(&secret("get", "kube-system", "vibernetes-mesh"))
-                .is_allowed()
-        );
+        assert!(allowed(&secret("get", "kube-system", "vibernetes-mesh")));
         for other in [
             secret("get", "kube-system", "other"),
             secret("get", "default", "vibernetes-mesh"),
             secret("list", "kube-system", ""),
+            secret("list", "", ""),
             secret("watch", "kube-system", "vibernetes-mesh"),
             secret("update", "kube-system", "vibernetes-mesh"),
+            secret("delete", "kube-system", "vibernetes-mesh"),
         ] {
-            assert!(!rbac.authorize(&other).is_allowed());
+            assert!(!allowed(&other), "{} {}/{}", other.verb, other.namespace, other.name);
         }
+        for (verb, group, kind) in [
+            ("list", "", "configmaps"),
+            ("get", "", "serviceaccounts"),
+            ("create", "certificates.k8s.io", "certificatesigningrequests"),
+            ("create", "authorization.k8s.io", "subjectaccessreviews"),
+            ("patch", "", "nodes"),
+            ("update", "coordination.k8s.io", "leases"),
+        ] {
+            assert!(
+                !allowed(&resource(&network, verb, group, kind)),
+                "{verb} {kind}"
+            );
+        }
+
+        // Neither the group alone nor the name alone carries the node's own rights.
         let stranger = user("someone", &["system:authenticated"]);
-        assert!(
-            !rbac
-                .authorize(&resource(&stranger, "list", "", "pods"))
-                .is_allowed()
-        );
+        assert!(!allowed(&resource(&stranger, "list", "", "pods")));
+        let renamed = user("system:node-network:n1", &["system:authenticated"]);
+        assert!(!allowed(&resource(&renamed, "list", "", "pods")));
     }
 
     /// What a node may do it may do as `system:node:<name>`, through the node

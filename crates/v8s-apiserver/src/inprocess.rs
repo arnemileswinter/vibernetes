@@ -50,6 +50,23 @@ impl InProcess {
             },
         }
     }
+
+    /// A client acting as the network identity of the node `node_name`: what the service
+    /// proxy and the pod network of a server that is a node itself read the cluster with.
+    #[must_use]
+    pub fn node_network(registry: Registry, node_name: &str) -> Self {
+        Self {
+            registry,
+            user: UserInfo {
+                name: format!("system:node-network:{node_name}"),
+                groups: vec![
+                    "system:node-networks".to_owned(),
+                    AUTHENTICATED_GROUP.to_owned(),
+                ],
+                ..UserInfo::default()
+            },
+        }
+    }
 }
 
 fn object(bytes: Bytes) -> Result<Object> {

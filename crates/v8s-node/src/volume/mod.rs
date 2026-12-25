@@ -992,14 +992,15 @@ impl VolumeManager {
             volumes.meter(&volume.name, None, meter);
             return Ok(MountedVolume {
                 path: published.path,
-                read_only: false,
+                read_only: source.read_only == Some(true),
                 block: false,
                 relabel: published.relabel,
             });
         }
         if let Some(source) = &volume.nfs {
             let path = volumes_dir.join(nfs::PLUGIN_DIR).join(&volume.name);
-            let options = if source.read_only == Some(true) {
+            let read_only = source.read_only == Some(true);
+            let options = if read_only {
                 vec!["ro".to_owned()]
             } else {
                 Vec::new()
@@ -1008,7 +1009,7 @@ impl VolumeManager {
             volumes.meter(&volume.name, None, Meter::Filesystem(path.clone()));
             return Ok(MountedVolume {
                 path,
-                read_only: false,
+                read_only,
                 block: false,
                 relabel: false,
             });

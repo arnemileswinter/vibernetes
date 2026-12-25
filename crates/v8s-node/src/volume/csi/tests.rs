@@ -16,7 +16,9 @@ use super::v1::volume_capability::AccessType;
 use super::v1::volume_capability::access_mode::Mode;
 use super::*;
 use crate::api::{CSI_NODES, PERSISTENT_VOLUME_CLAIMS, PODS};
+use crate::node::Allocatable;
 use crate::pod::tests::Api;
+use crate::volume::VolumeManager;
 use v8s_api::client::Patch;
 
 const DRIVER: &str = "csi.example.com";
@@ -1233,6 +1235,53 @@ async fn an_inline_volume_lives_and_ends_with_its_pod() {
     node.csi.tear_down_pod(uid(&pod)).await.unwrap();
     assert_eq!(driver.take_names(), ["unpublish"]);
     assert!(!mounted.path.exists());
+}
+
+#[tokio::test]
+async fn containers_cannot_write_to_a_read_only_inline_volume() {
+    let mut node = Node::new().await;
+    let volumes = VolumeManager::new(
+        node.api.clone(),
+        Clock::starting_at(1_700_000_000),
+        node.root.clone(),
+        NODE,
+        Vec::new(),
+        Allocatable {
+            cpu_millis: 4000,
+            memory_bytes: 4 << 30,
+            ephemeral_storage_bytes: 100 << 30,
+            pods: 110,
+        },
+        Some(digest),
+    );
+    node.csi = volumes.csi();
+    serve(&node.socket("driver.sock"), FakeDriver::new(&[]));
+    node.register().await;
+    node.csi_driver(json!({"volumeLifecycleModes": ["Ephemeral"]}))
+        .await;
+    let mut pod = node.pod("p", json!({})).await;
+    pod.spec = serde_json::from_value(json!({
+        "volumes": [
+            {"name": "fixed", "csi": {"driver": DRIVER, "readOnly": true}},
+            {"name": "scratch", "csi": {"driver": DRIVER}},
+        ],
+        "containers": [{"name": "a", "image": "busybox:1", "volumeMounts": [
+            {"name": "fixed", "mountPath": "/fixed"},
+            {"name": "scratch", "mountPath": "/scratch"},
+        ]}],
+    }))
+    .unwrap();
+
+    let mounted = volumes.set_up(&pod).await.unwrap();
+    let container = &pod.spec.as_ref().unwrap().containers[0];
+    let mounts = volumes
+        .container_mounts(&pod, container, &[], &mounted, &BTreeMap::new())
+        .unwrap();
+    let read_only: Vec<_> = mounts
+        .iter()
+        .map(|mount| (mount.container_path.as_str(), mount.readonly))
+        .collect();
+    assert_eq!(read_only, [("/fixed", true), ("/scratch", false)]);
 }
 
 #[tokio::test]

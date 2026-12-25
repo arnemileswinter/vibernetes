@@ -102,6 +102,9 @@ impl ValidatingAdmissionWebhook {
                             .push((format!("{}/{key}", hook.name), value));
                     }
                     outcome.warnings.extend(verdict.warnings);
+                    if let Some(status) = verdict.refusal {
+                        refusal.get_or_insert(status);
+                    }
                 }
                 Err(Failure::Calling(_)) if hook.fail_open => {
                     outcome.audit_annotations.push((

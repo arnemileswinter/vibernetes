@@ -86,6 +86,9 @@ async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLim
     registry.bootstrap().await.unwrap();
     registry.set_admission(Arc::new(admission::Chain::new(vec![
         admission::Step::sync(admission::NamespaceLifecycle),
+        admission::Step::sync(admission::PodSecurity::new(
+            admission::PodSecurityConfiguration::default(),
+        )),
     ])));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -633,6 +636,49 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no audit event for {uri}");
+    }
+}
+
+#[tokio::test]
+async fn what_admission_notes_is_in_the_audit_record() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let namespace = json!({"metadata": {"name": "strict", "labels": {
+        "pod-security.kubernetes.io/enforce": "baseline",
+        "pod-security.kubernetes.io/audit": "restricted",
+        "pod-security.kubernetes.io/warn": "restricted",
+    }}});
+    let made = client.post("/api/v1/namespaces", &namespace).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    let pods = "/api/v1/namespaces/strict/pods";
+    let pod = |host_network: bool| {
+        json!({"metadata": {"name": "p"}, "spec": {
+            "hostNetwork": host_network,
+            "containers": [{"name": "c", "image": "example.com/c"}],
+        }})
+    };
+    let refused = format!("{pods}?refused");
+    let allowed = format!("{pods}?allowed");
+    for (path, host_network, code) in [
+        (&refused, true, StatusCode::FORBIDDEN),
+        (&allowed, false, StatusCode::CREATED),
+    ] {
+        let reply = client.post(path, &pod(host_network)).await;
+        assert_eq!(reply.status, code, "{:?}", reply.body);
+        let event = server.audited(path).await;
+        assert_eq!(event["responseStatus"]["code"], code.as_u16());
+        let annotations = &event["annotations"];
+        assert_eq!(
+            annotations["pod-security.kubernetes.io/enforce-policy"],
+            "baseline:latest"
+        );
+        let violations = &annotations["pod-security.kubernetes.io/audit-violations"];
+        assert!(
+            violations
+                .as_str()
+                .is_some_and(|text| text.starts_with("would violate PodSecurity")),
+            "{annotations}"
+        );
     }
 }
 

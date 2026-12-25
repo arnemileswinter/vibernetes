@@ -57,6 +57,7 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
     GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
 };
+use v8s_api::meta::validation::is_qualified_name;
 use v8s_api::schema::{prune, prune_metadata};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
@@ -95,6 +96,7 @@ pub use self::validating_admission_webhook::ValidatingAdmissionWebhook;
 pub use self::webhook_client::{Connection, Dialer, Target};
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
+use crate::remarks;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -340,6 +342,8 @@ pub struct Outcome {
     /// One entry per `Warning` header.
     pub warnings: Vec<String>,
     pub audit_annotations: Vec<(String, String)>,
+    /// How many of the annotations are in the audit record.
+    published: usize,
     /// A webhook or policy changed the object: it must be defaulted again, and the
     /// built-in plugins see it once more.
     pub mutated_externally: bool,
@@ -347,6 +351,30 @@ pub struct Outcome {
     pub reinvocation: bool,
     pub(super) webhooks: mutating_admission_webhook::Reinvocation,
     pub(super) policies: mutating_admission_policy::Reinvocation,
+}
+
+impl Outcome {
+    /// Puts what the plugins noted into the audit record of the request, refused or not.
+    /// The client of a refused request gets its warnings from here: there is no result
+    /// that carries them.
+    fn publish(&mut self, refused: bool) {
+        for (key, value) in &self.audit_annotations[self.published..] {
+            if key.contains('/') && is_qualified_name(key).is_empty() {
+                remarks::annotate(key, value);
+            } else {
+                tracing::warn!(
+                    key,
+                    "an audit annotation is dropped: its key is not a prefix and a name"
+                );
+            }
+        }
+        self.published = self.audit_annotations.len();
+        if refused {
+            for warning in &self.warnings {
+                remarks::warn(warning);
+            }
+        }
+    }
 }
 
 /// A plugin that decides from the request and the registry's state alone.
@@ -530,12 +558,27 @@ impl Chain {
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        self.mutate(request, object, outcome).await?;
-        if outcome.mutated_externally {
+        let mut result = self.mutate(request, object, outcome).await;
+        if result.is_ok() && outcome.mutated_externally {
             outcome.reinvocation = true;
-            let again = self.mutate(request, object, outcome).await;
+            result = self.mutate(request, object, outcome).await;
             outcome.reinvocation = false;
-            again?;
+        }
+        outcome.publish(result.is_err());
+        result
+    }
+
+    async fn check(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        for step in &self.steps {
+            match step {
+                Step::Sync(plugin) => plugin.validate(request, object, outcome)?,
+                Step::Async(plugin) => plugin.validate(request, object, outcome).await?,
+            }
         }
         Ok(())
     }
@@ -550,12 +593,8 @@ impl Chain {
         object: &Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        for step in &self.steps {
-            match step {
-                Step::Sync(plugin) => plugin.validate(request, object, outcome)?,
-                Step::Async(plugin) => plugin.validate(request, object, outcome).await?,
-            }
-        }
-        Ok(())
+        let result = self.check(request, object, outcome).await;
+        outcome.publish(result.is_err());
+        result
     }
 }

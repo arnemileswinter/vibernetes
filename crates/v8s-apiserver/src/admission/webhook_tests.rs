@@ -387,6 +387,41 @@ async fn a_refusal_carries_the_webhooks_message_and_code() {
 }
 
 #[tokio::test]
+async fn what_a_refusing_webhook_adds_reaches_the_audit_record_and_the_client() {
+    let server = Server::start(
+        Duration::ZERO,
+        Arc::new(|_, _| {
+            json!({
+                "allowed": false,
+                "warnings": ["think again"],
+                "auditAnnotations": {"key": "value", "a/b": "no name", "": "no name"},
+            })
+        }),
+    )
+    .await;
+    let mutation = (
+        "mutation.webhook.admission.k8s.io/round_0_index_0".to_owned(),
+        r#"{"configuration":"c","mutated":false,"webhook":"deny.example.com"}"#.to_owned(),
+    );
+    let own = ("deny.example.com/key".to_owned(), "value".to_owned());
+    for (kind, expected) in [
+        (&MUTATING, vec![own.clone(), mutation]),
+        (&VALIDATING, vec![own]),
+    ] {
+        let f = fixture(&server).await;
+        let webhooks = config("c", &[server.webhook("deny.example.com", "/x")]);
+        f.create(kind, None, webhooks).await.unwrap();
+        let (annotations, warnings) = remarks::collect(async {
+            create_map(&f, "a").await.unwrap_err();
+            remarks::annotations()
+        })
+        .await;
+        assert_eq!(annotations.into_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(warnings, ["think again"]);
+    }
+}
+
+#[tokio::test]
 async fn the_failure_policy_decides_about_a_webhook_that_cannot_be_asked() {
     let server = Server::start(Duration::ZERO, allow()).await;
     let cases: Vec<(&str, Change, &str)> = vec![

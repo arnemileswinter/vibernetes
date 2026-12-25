@@ -96,8 +96,9 @@ pub(super) enum Failure {
     Rejected(Status),
 }
 
-/// What an allowing webhook answered.
+/// What a webhook answered.
 pub(super) struct Verdict {
+    pub(super) refusal: Option<Status>,
     /// The JSON patch, decoded from its base64 form.
     pub(super) patch: Option<Vec<u8>>,
     pub(super) audit_annotations: Vec<(String, String)>,
@@ -243,6 +244,7 @@ fn verify(uid: &str, mutating: bool, review: &Value) -> Result<Verdict, String> 
         None
     };
     Ok(Verdict {
+        refusal: None,
         patch,
         audit_annotations: response
             .get("auditAnnotations")
@@ -356,13 +358,10 @@ impl Hook {
             .map_err(|e| calling(format!("failed to call webhook: {e}")))?;
         let review: Value = serde_json::from_slice(&answer)
             .map_err(|e| calling(format!("failed to call webhook: {e}")))?;
-        let verdict = verify(&uid, mutating, &review)
+        let mut verdict = verify(&uid, mutating, &review)
             .map_err(|e| calling(format!("received invalid webhook response: {e}")))?;
         if review.pointer("/response/allowed").and_then(Value::as_bool) != Some(true) {
-            return Err(Failure::Rejected(denial(
-                &self.name,
-                review.pointer("/response/status"),
-            )));
+            verdict.refusal = Some(denial(&self.name, review.pointer("/response/status")));
         }
         Ok(verdict)
     }

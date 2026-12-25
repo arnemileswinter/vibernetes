@@ -156,6 +156,9 @@ impl MutatingAdmissionWebhook {
                 .push((format!("{}/{key}", hook.name), value));
         }
         outcome.warnings.extend(verdict.warnings);
+        if let Some(status) = verdict.refusal {
+            return Err(Failure::Rejected(status));
+        }
         let Some(patch) = verdict.patch else {
             return Ok(false);
         };

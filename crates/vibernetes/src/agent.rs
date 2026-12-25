@@ -12,7 +12,7 @@ use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
-use crate::{Error, cluster_dns, node};
+use crate::{Error, address, cluster_dns, node};
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
@@ -133,7 +133,12 @@ async fn join(
     }
 }
 
-async fn run(options: Options) -> Result<(), Error> {
+async fn run(mut options: Options) -> Result<(), Error> {
+    if options.node_ips.is_empty() {
+        let found = address::chosen(address::of_default_route(), "--node-ip")?;
+        info!(address = %found, "this machine's address, from its default route");
+        options.node_ips.push(found);
+    }
     let node_name = match &options.node_name {
         Some(name) => name.clone(),
         None => node::host_name()?,

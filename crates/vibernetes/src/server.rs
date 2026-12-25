@@ -42,7 +42,7 @@ use vibernetes::backup;
 use vibernetes::member::{self, Member};
 
 use crate::flags::{self, FlagError};
-use crate::{admission, cluster_dns, controllers, node, token};
+use crate::{address, admission, cluster_dns, controllers, node, renewal, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -309,8 +309,17 @@ pub(crate) fn store_config(dir: &Path) -> Result<Config, Error> {
     }))
 }
 
-async fn run(options: Options) -> Result<(), Error> {
+async fn run(mut options: Options) -> Result<(), Error> {
     let now = SystemTime::now();
+    let named = options.advertise_address.or(options.node_ip);
+    if named.is_none() && options.bind_address.is_unspecified() {
+        let found = address::chosen(address::of_default_route(), "--node-ip")?;
+        info!(address = %found, "this machine's address, from its default route");
+        options.node_ip = Some(found);
+    }
+    if options.cluster_init || options.join.is_some() {
+        address::peer(options.advertised(), "--advertise-address")?;
+    }
     let dir = &options.data_dir;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let join_token = options

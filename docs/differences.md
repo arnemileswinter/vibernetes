@@ -108,8 +108,6 @@ ValidatingAdmissionWebhook, ResourceQuota.
 
 - No load-balancer implementation: a Service of type LoadBalancer gets a node
   port and no external address.
-- A load-balancer implementation that reports node addresses as ingress
-  addresses does not work, see [Service addresses](#service-addresses).
 - No StorageClass and no volume provisioner. CSI drivers can be installed.
 - No ingress controller.
 - No directory of manifests or Helm charts applied at start. The only addon is
@@ -125,6 +123,11 @@ ValidatingAdmissionWebhook, ResourceQuota.
   cluster IP of a Service, an address of a node or an address of the API
   server. Of two Services that ask for the same address, protocol and port the
   older keeps it. Each refusal is an Event `AddressRefused` on the Service.
+- A load balancer may report node addresses as ingress addresses. The service
+  proxy leaves them alone, without an Event: what listens there, such as the
+  load balancer's own pods with host ports, gets the traffic. Upstream
+  programs the Service itself on them. `loadBalancerSourceRanges` is then
+  the load balancer's to apply.
 
 ## Defaults that differ
 

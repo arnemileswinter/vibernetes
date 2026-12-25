@@ -202,11 +202,6 @@ fn node_api_server_and_pod_addresses_are_not_external_ips() {
             ),
             (
                 "bb".to_owned(),
-                SERVER.to_owned(),
-                "is an address of a node"
-            ),
-            (
-                "bb".to_owned(),
                 "192.168.0.20".to_owned(),
                 "is an address of the API server"
             ),
@@ -216,6 +211,39 @@ fn node_api_server_and_pod_addresses_are_not_external_ips() {
                 "is inside a pod CIDR"
             ),
         ]
+    );
+}
+
+#[test]
+fn a_node_address_reported_by_a_load_balancer_stays_with_the_node() {
+    let mut fixture = Fixture::new();
+    fixture.state.replace_nodes(&[
+        node(&["10.0.0.0/8", "fd00:10::/64"], None),
+        object(&json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "server" },
+            "status": { "addresses": [{ "type": "InternalIP", "address": SERVER }] },
+        })),
+    ]);
+    let fixture = fixture.with(
+        &[
+            tenant("a", 80, &[], &[SERVER, "192.0.2.1"], "2026-01-01T00:00:00Z"),
+            tenant("bb", 81, &[SERVER], &[SERVER], "2026-01-01T00:00:00Z"),
+        ],
+        &[tenant_slice("a", 80), tenant_slice("bb", 81)],
+    );
+    let plan = fixture.plan();
+    assert!(!programmed(&plan, SERVER, 80));
+    assert!(!programmed(&plan, SERVER, 81));
+    assert!(programmed(&plan, "192.0.2.1", 80));
+    assert_eq!(
+        refusals(&plan),
+        [(
+            "bb".to_owned(),
+            SERVER.to_owned(),
+            "is an address of a node"
+        )]
     );
 }
 

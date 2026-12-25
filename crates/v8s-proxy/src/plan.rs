@@ -55,6 +55,8 @@ pub struct Rejected {
     pub reason: &'static str,
 }
 
+const NODE_ADDRESS: &str = "is an address of a node";
+
 /// Why no service may take `ip` as external or load balancer address: it belongs to the
 /// cluster itself.
 fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
@@ -76,7 +78,7 @@ fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
         .values()
         .any(|node| node.addresses.contains(&ip))
     {
-        Some("is an address of a node")
+        Some(NODE_ADDRESS)
     } else if state.slices.iter().any(|(name, slice)| {
         &*name.namespace == "default"
             && &*slice.service == "kubernetes"
@@ -98,14 +100,18 @@ fn owners(family: Family, state: &State) -> (BTreeMap<Frontend, &ServiceName>, B
     let mut owners: BTreeMap<Frontend, &ServiceName> = BTreeMap::new();
     let mut rejected = BTreeSet::new();
     for (name, service) in order {
-        let addresses = service
-            .external_ips
-            .iter()
-            .chain(service.load_balancer_ips.iter())
-            .copied()
-            .filter(|ip| Family::of(ip) == family);
-        for address in addresses {
+        let external = service.external_ips.iter().map(|ip| (*ip, false));
+        let ingress = service.load_balancer_ips.iter().map(|ip| (*ip, true));
+        let addresses = external
+            .chain(ingress)
+            .filter(|(ip, _)| Family::of(ip) == family);
+        for (address, is_ingress) in addresses {
             if let Some(reason) = reserved(state, address) {
+                // A load balancer that listens on the nodes themselves reports their
+                // addresses; its own host ports answer there, not the proxy.
+                if is_ingress && reason == NODE_ADDRESS {
+                    continue;
+                }
                 rejected.insert(Rejected {
                     service: name.clone(),
                     address,

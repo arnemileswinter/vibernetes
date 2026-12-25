@@ -12,6 +12,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// User name of the API server towards kubelets.
+pub const KUBELET_CLIENT: &str = "system:kube-apiserver";
+
 /// An immutable string that is either static or shared.
 #[derive(Clone)]
 pub struct Name(Repr);

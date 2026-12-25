@@ -14,7 +14,7 @@ use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result as ApiResult,
     WatchOptions, WatchStream, WriteOptions,
 };
-use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::ident::{KUBELET_CLIENT, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
 use super::auth::{Authorizer, Decision, User, subresources};
@@ -1061,7 +1061,7 @@ struct Reviews {
     /// Allowed (user, verb, subresource) triples.
     allowed: Vec<(&'static str, &'static str, &'static str)>,
     asked: Mutex<Vec<(String, String, String)>>,
-    /// The users of the tokens the server knows.
+    /// The users of the tokens the server knows, beside those of a tenant's accounts.
     tokens: Vec<(&'static str, &'static str)>,
     /// How many tokens were reviewed.
     reviewed: AtomicUsize,
@@ -1076,8 +1076,12 @@ impl Reviews {
         }
         let token = review["spec"]["token"].as_str().unwrap();
         let known = self.tokens.iter().find(|(known, _)| *known == token);
-        review["status"] = match known {
-            Some((_, user)) => serde_json::json!({"authenticated": true, "user": {
+        let user = match token.strip_prefix("tenant-") {
+            Some(name) => Some(format!("system:serviceaccount:tenant:{name}")),
+            None => known.map(|(_, user)| (*user).to_owned()),
+        };
+        review["status"] = match user {
+            Some(user) => serde_json::json!({"authenticated": true, "user": {
                 "username": user, "uid": "uid-7", "groups": ["system:serviceaccounts"],
                 "extra": {"authentication.kubernetes.io/pod-name": ["scraper"]}}}),
             None => serde_json::json!({"authenticated": false, "error": "invalid bearer token"}),
@@ -1489,6 +1493,7 @@ async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
             ("operator", "create", "configz"),
             ("operator", "create", "checkpoint"),
             ("scraper", "get", "pods"),
+            (KUBELET_CLIENT, "get", "pods"),
         ],
         tokens: vec![("good", "scraper")],
         ..Reviews::default()
@@ -1526,9 +1531,9 @@ async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
             let (stream, _) = listener.accept().await.unwrap();
             let peer = match caller {
                 Some(caller) => Peer::Known(Arc::new(user(caller))),
-                None => Peer::Unproven(None),
+                None => Peer::Unproven,
             };
-            tokio::spawn(api.clone().connection(stream, peer));
+            tokio::spawn(api.clone().connection(stream, peer, None));
         }
     });
     Rig {
@@ -1735,7 +1740,7 @@ async fn a_token_is_reviewed_again_after_a_while_and_fails_closed() {
     assert!(down.user("good").await.is_none());
 }
 
-/// A node with a serving certificate, and the one client it knows.
+/// A node with a serving certificate, and the client certificate of the API server.
 struct Certified {
     _files: TempDir,
     certificate: PathBuf,
@@ -1790,7 +1795,7 @@ fn certified() -> Certified {
     std::fs::set_permissions(&key, private).unwrap();
 
     Certified {
-        client: issue("apiserver", Usage::Client),
+        client: issue(KUBELET_CLIENT, Usage::Client),
         _files: files,
         certificate,
         key,
@@ -1835,6 +1840,50 @@ async fn a_certificate_is_required_unless_tokens_are_taken() {
         let refused = tokens.then(|| "HTTP/1.1 401 Unauthorized".to_owned());
         assert_eq!(answer(None, "").await, refused);
     }
+}
+
+#[tokio::test]
+async fn who_may_do_nothing_takes_no_place_from_the_api_server() {
+    let node = certified();
+    let tls = Tls::new(node.certificate, node.key, &node.trust, false).unwrap();
+    let rig = rig_with(None, Some(tls)).await;
+    let connect = async |identity| {
+        let config = v8s_crypto::tls::client_config(&node.trust, identity).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let stream = TcpStream::connect(rig.address).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        connector.connect(name, stream).await.unwrap()
+    };
+    let ask = async |stream: &mut tokio_rustls::client::TlsStream<TcpStream>, headers: &str| {
+        let request = format!("GET /pods HTTP/1.1\r\nHost: n\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let (status, headers) = read_head(stream).await;
+        let mut body = vec![0; headers["content-length"].parse().unwrap()];
+        stream.read_exact(&mut body).await.unwrap();
+        status
+    };
+    let mut server = Vec::new();
+    for _ in 0..60 {
+        let identity = Some((vec![node.client.0.clone()], &node.client.1));
+        let mut stream = connect(identity).await;
+        assert_eq!(ask(&mut stream, "").await, "HTTP/1.1 200 OK");
+        server.push(stream);
+    }
+    let mut accounts = Vec::new();
+    for n in 0..130 {
+        let mut stream = connect(None).await;
+        let token = format!("Authorization: Bearer tenant-{n}\r\n");
+        assert_eq!(ask(&mut stream, &token).await, "HTTP/1.1 403 Forbidden");
+        accounts.push(stream);
+    }
+    for stream in &mut server {
+        assert_eq!(ask(stream, "").await, "HTTP/1.1 200 OK");
+    }
+    // They hold no more than others who proved nothing: the oldest made room.
+    let mut rest = Vec::new();
+    let oldest = accounts[0].read_to_end(&mut rest);
+    let ended = tokio::time::timeout(Duration::from_secs(5), oldest).await;
+    assert!(ended.is_ok() && rest.is_empty());
 }
 
 #[tokio::test]

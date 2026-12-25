@@ -621,9 +621,10 @@ kubectl top nodes
   without a request, and with its second 401, or the first after a client
   certificate. So a flood without credentials does not keep clients out, and
   clients behind one load balancer or node address do not hold each other up.
-- The kubelet port holds 128 connections of authenticated callers, shared in
-  the same way, and 256 of others, 128 per address or /64. One that proves
-  nothing is closed after 10 s.
+- The kubelet port holds 128 connections of the API server, 128 of other callers
+  that made a request they are allowed to make, shared in the same way, and 256
+  of everybody else, 128 per address or /64. One without a client certificate is
+  closed after 10 s without a request.
 - `vibernetes_nftables_table_recoveries_total{table}` on a node's `/metrics`
   counts how often another program deleted a table of the node and the node
   wrote it again; each time is also a warning in the log. NetworkPolicies and

@@ -61,8 +61,8 @@ pub const ADMIN_GROUP: &str = "vibernetes:cluster-admins";
 pub const ADMIN_USER: &str = "vibernetes-admin";
 /// Common name of the certificate the server presents to aggregated API servers.
 pub const FRONT_PROXY_CLIENT: &str = "front-proxy-client";
-/// User name of the API server towards kubelets; bound to `system:kubelet-api-admin`.
-pub const KUBELET_CLIENT: &str = "system:kube-apiserver";
+/// Bound to `system:kubelet-api-admin`.
+pub use v8s_api::ident::KUBELET_CLIENT;
 
 const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86400);
 /// Lifetime of the certificates the server issues to itself.

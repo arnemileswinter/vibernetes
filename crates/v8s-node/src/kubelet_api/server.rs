@@ -20,14 +20,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
+use rustls::server::Acceptor;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, timeout};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use v8s_api::client::Client;
-use v8s_api::connections::{Bounds, Gate, Place};
+use v8s_api::connections::{Bounds, Gate, Place, party};
+use v8s_api::ident::KUBELET_CLIENT;
 
 use super::auth::{Authorizer, Decision, User, subresources, verb};
 use super::exec::{self, Streams};
@@ -50,7 +52,8 @@ const BOUNDS: Bounds = Bounds {
     // The API server opens one for each log, exec and scrape, all from one address.
     unproven_per_source: 128,
     proven: 128,
-    reserved: 0,
+    // For the API server.
+    reserved: 128,
     local: 0,
     is_local: |_| false,
 };
@@ -58,9 +61,8 @@ const BOUNDS: Bounds = Bounds {
 /// The other end of a connection.
 pub(crate) enum Peer {
     Known(Arc<User>),
-    /// Showed no certificate, so each request has to carry a token. The connection counts
-    /// for its address until the first token that is good.
-    Unproven(Option<Arc<Place>>),
+    /// Showed no certificate, so each request has to carry a token.
+    Unproven,
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,7 +72,7 @@ pub(super) const CONNECTION_TASK: &str = "kubelet API connection";
 pub(super) const REQUEST_TASK: &str = "kubelet API request";
 pub(super) const STREAM_TASK: &str = "kubelet API stream";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// The same, and the time between two requests, for who has yet to show a good token.
+/// The same, and the time between two requests, for who showed no certificate.
 const UNPROVEN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// How often the serving certificate's files are looked at.
@@ -570,54 +572,65 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             let Some(place) = admit(&gate, &stream, remote.ip()).map(Arc::new) else {
                 continue;
             };
-            let acceptor = TlsAcceptor::from(tls.config());
+            let config = tls.config();
             let api = self.clone();
             connection_task(place.clone(), remote, async move {
                 let _ = stream.set_nodelay(true);
-                let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-                let Ok(Ok(stream)) = accepted else {
+                let handshake = async {
+                    let hello = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
+                    place.greeted();
+                    hello.into_stream(config).await
+                };
+                let Ok(Ok(stream)) = timeout(HANDSHAKE_TIMEOUT, handshake).await else {
                     return;
                 };
                 let certificates = stream.get_ref().1.peer_certificates();
                 let peer = match peer(certificates) {
                     Some(user) => {
-                        if let Err(error) = place.prove(&user.name, false) {
-                            tracing::warn!(%remote, %error, "kubelet API: connection refused");
-                            return;
+                        // Others have a certificate too, and prove with a request that
+                        // they may do something here.
+                        if user.name == KUBELET_CLIENT
+                            && let Err(error) = place.prove(KUBELET_CLIENT, true)
+                        {
+                            tracing::warn!(%error, "kubelet API: no place for the API server yet");
                         }
                         Peer::Known(Arc::new(user))
                     }
-                    None if certificates.is_none() && api.authenticator.is_some() => {
-                        Peer::Unproven(Some(place))
-                    }
+                    None if certificates.is_none() && api.authenticator.is_some() => Peer::Unproven,
                     None => {
                         tracing::info!(%remote, "kubelet API: no certificate that names a user");
                         return;
                     }
                 };
-                api.connection(stream, peer).await;
+                api.connection(stream, peer, Some(place)).await;
             });
         }
     }
 
-    /// Serves HTTP/1.1 on a connection with `peer`.
-    pub(crate) async fn connection<IO>(self: Arc<Self>, io: IO, peer: Peer)
-    where
+    /// Serves HTTP/1.1 on a connection with `peer`, which counts for that one from the
+    /// first request it may make.
+    pub(crate) async fn connection<IO>(
+        self: Arc<Self>,
+        io: IO,
+        peer: Peer,
+        place: Option<Arc<Place>>,
+    ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let header_read_timeout = match &peer {
             Peer::Known(_) => HEADER_READ_TIMEOUT,
-            Peer::Unproven(_) => UNPROVEN_HEADER_READ_TIMEOUT,
+            Peer::Unproven => UNPROVEN_HEADER_READ_TIMEOUT,
         };
         let peer = Arc::new(peer);
         let service = service_fn(move |request: Request<Incoming>| {
             let api = self.clone();
-            let peer = peer.clone();
+            let (peer, place) = (peer.clone(), place.clone());
             async move {
                 let route = format!("{} {}", request.method(), request.uri().path());
                 // A handler that panics costs this request a 500 and nothing else.
-                let handled =
-                    supervision::isolated(async move { api.handle(&peer, request).await });
+                let handled = supervision::isolated(async move {
+                    api.handle(&peer, place.as_deref(), request).await
+                });
                 Ok::<_, Infallible>(match handled.await {
                     Ok(response) => response,
                     Err(error) => {
@@ -644,25 +657,23 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
     async fn caller(&self, peer: &Peer, headers: &mut HeaderMap) -> Option<Arc<User>> {
         match peer {
             Peer::Known(user) => Some(user.clone()),
-            Peer::Unproven(_) => {
+            Peer::Unproven => {
                 let authenticator = self.authenticator.as_ref()?;
                 authenticator.user(&token::take(headers)?).await
             }
         }
     }
 
-    async fn handle(&self, peer: &Peer, mut request: Request<Incoming>) -> Response<Body> {
+    async fn handle(
+        &self,
+        peer: &Peer,
+        place: Option<&Place>,
+        mut request: Request<Incoming>,
+    ) -> Response<Body> {
         let Some(user) = self.caller(peer, request.headers_mut()).await else {
             // The place of the connection is for those who prove who they are.
             return closing(text(StatusCode::UNAUTHORIZED, "Unauthorized"));
         };
-        if let Peer::Unproven(Some(place)) = peer
-            && let Err(error) = place.prove(&user.name, false)
-        {
-            tracing::warn!(user = user.name, %error, "kubelet API: connection refused");
-            let refusal = "Too many connections are open, please try again later.";
-            return closing(text(StatusCode::TOO_MANY_REQUESTS, refusal));
-        }
         let user = &*user;
         let path = request.uri().path().to_owned();
         let method = request.method().clone();
@@ -690,6 +701,14 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     ),
                 );
             }
+        }
+        if let Some(place) = place
+            && !place.is_proven()
+            && let Err(error) = place.prove(party(&user.name), false)
+        {
+            tracing::warn!(user = user.name, %error, "kubelet API: connection refused");
+            let refusal = "Too many connections are open, please try again later.";
+            return closing(text(StatusCode::TOO_MANY_REQUESTS, refusal));
         }
         let Some((route, methods)) = route(&path) else {
             return text(StatusCode::NOT_FOUND, "404 page not found\n");

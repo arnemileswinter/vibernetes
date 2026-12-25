@@ -9,5 +9,6 @@ pub mod framework;
 pub mod model;
 pub mod plugins;
 pub mod preemption;
+pub mod queue;
 pub mod resources;
 mod view;

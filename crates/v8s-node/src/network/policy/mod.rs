@@ -6,8 +6,9 @@
 //!
 //! A pod is only restricted once a policy applies to it, then to what the policies allow
 //! together: in what it sends by the node it runs on, in what it receives by the node the
-//! packet is delivered on. Connections that are open stay open. What the node itself sends
-//! to its pods is never restricted.
+//! packet is delivered on. A connection that has passed stays open; one that was opened
+//! while the table was missing has not, and is judged once it is back. What the node itself
+//! sends to its pods is never restricted, except for its answers to a pod.
 
 mod cluster;
 #[cfg(test)]

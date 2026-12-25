@@ -79,7 +79,7 @@ fn one_family_has_no_trace_of_the_other() {
         .collect();
     assert!(!script.contains("ip6") && !script.contains("v6") && !script.contains("fd00"));
     assert!(script.contains("add element inet v8s-policy set-5-v4 { 10.42.1.2 }\n"));
-    assert!(script.contains("ingress-1 ip saddr @set-5-v4 meta l4proto udp accept\n"));
+    assert!(script.contains("ingress-1 ip saddr @set-5-v4 meta l4proto udp goto ingress-passed\n"));
 }
 
 #[test]

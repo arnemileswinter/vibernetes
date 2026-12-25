@@ -28,45 +28,102 @@ add element inet v8s-policy set-4-v6 { fd00:42::2 . 8080 }
 add element inet v8s-policy set-5-v4 { 10.42.1.2 }
 add element inet v8s-policy set-5-v6 { fd00:42:1::2 }
 add element inet v8s-policy set-6-v4 { 10.42.0.3 }
+add chain inet v8s-policy ingress-passed
+add rule inet v8s-policy ingress-passed ct state new,established ct mark set ct mark or 0x40000000
+add rule inet v8s-policy ingress-passed accept
 add chain inet v8s-policy ingress-0
 add chain inet v8s-policy ingress-1
-add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto tcp th dport { 443, 8000-8010 } accept
-add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto tcp th dport { 443, 8000-8010 } accept
-add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto udp accept
-add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto udp accept
-add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto tcp ip daddr . th dport @set-4-v4 accept
-add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto tcp ip6 daddr . th dport @set-4-v6 accept
-add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp th dport { 443, 8000-8010 } accept
-add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp th dport { 443, 8000-8010 } accept
-add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto udp accept
-add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto udp accept
-add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp ip daddr . th dport @set-4-v4 accept
-add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp ip6 daddr . th dport @set-4-v6 accept
+add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto tcp th dport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto tcp th dport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-1 ip saddr @set-5-v4 meta l4proto tcp ip daddr . th dport @set-4-v4 goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr @set-5-v6 meta l4proto tcp ip6 daddr . th dport @set-4-v6 goto ingress-passed
+add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp th dport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp th dport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-1 ip saddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp ip daddr . th dport @set-4-v4 goto ingress-passed
+add rule inet v8s-policy ingress-1 ip6 saddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp ip6 daddr . th dport @set-4-v6 goto ingress-passed
 add chain inet v8s-policy ingress
 add rule inet v8s-policy ingress ip daddr @set-2-v4 jump ingress-0
 add rule inet v8s-policy ingress ip6 daddr @set-2-v6 jump ingress-0
 add rule inet v8s-policy ingress ip daddr @set-3-v4 jump ingress-1
 add rule inet v8s-policy ingress ip6 daddr @set-3-v6 jump ingress-1
 add rule inet v8s-policy ingress drop
+add chain inet v8s-policy ingress-back-0
+add chain inet v8s-policy ingress-back-1
+add rule inet v8s-policy ingress-back-1 ip daddr @set-5-v4 meta l4proto tcp th sport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr @set-5-v6 meta l4proto tcp th sport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip daddr @set-5-v4 meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr @set-5-v6 meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip daddr @set-5-v4 meta l4proto tcp ip saddr . th sport @set-4-v4 goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr @set-5-v6 meta l4proto tcp ip6 saddr . th sport @set-4-v6 goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip daddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp th sport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp th sport { 443, 8000-8010 } goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip daddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto udp goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip daddr { 192.168.0.0-192.168.0.255, 192.168.2.0-192.168.255.255 } meta l4proto tcp ip saddr . th sport @set-4-v4 goto ingress-passed
+add rule inet v8s-policy ingress-back-1 ip6 daddr { fd00:1::-fd00:1::ffff:ffff:ffff:ffff } meta l4proto tcp ip6 saddr . th sport @set-4-v6 goto ingress-passed
+add chain inet v8s-policy ingress-back
+add rule inet v8s-policy ingress-back ip saddr @set-2-v4 jump ingress-back-0
+add rule inet v8s-policy ingress-back ip6 saddr @set-2-v6 jump ingress-back-0
+add rule inet v8s-policy ingress-back ip saddr @set-3-v4 jump ingress-back-1
+add rule inet v8s-policy ingress-back ip6 saddr @set-3-v6 jump ingress-back-1
+add rule inet v8s-policy ingress-back drop
+add chain inet v8s-policy ingress-answers
+add rule inet v8s-policy ingress-answers ip saddr @set-0-v4 goto ingress-back
+add rule inet v8s-policy ingress-answers ip6 saddr @set-0-v6 goto ingress-back
+add rule inet v8s-policy ingress-answers iifgroup 30264 goto ingress-passed
+add chain inet v8s-policy egress-passed
+add rule inet v8s-policy egress-passed ct state new,established ct mark set ct mark or 0x80000000
+add rule inet v8s-policy egress-passed accept
 add chain inet v8s-policy egress-0
-add rule inet v8s-policy egress-0 ip daddr @set-6-v4 accept
-add rule inet v8s-policy egress-0 ip6 daddr @set-6-v6 accept
-add rule inet v8s-policy egress-0 meta l4proto udp th dport { 53 } accept
+add rule inet v8s-policy egress-0 ip daddr @set-6-v4 goto egress-passed
+add rule inet v8s-policy egress-0 ip6 daddr @set-6-v6 goto egress-passed
+add rule inet v8s-policy egress-0 meta l4proto udp th dport { 53 } goto egress-passed
 add chain inet v8s-policy egress
 add rule inet v8s-policy egress ip saddr @set-3-v4 jump egress-0
 add rule inet v8s-policy egress ip6 saddr @set-3-v6 jump egress-0
 add rule inet v8s-policy egress drop
+add chain inet v8s-policy egress-back-0
+add rule inet v8s-policy egress-back-0 ip saddr @set-6-v4 goto egress-passed
+add rule inet v8s-policy egress-back-0 ip6 saddr @set-6-v6 goto egress-passed
+add rule inet v8s-policy egress-back-0 meta l4proto udp th sport { 53 } goto egress-passed
+add chain inet v8s-policy egress-back
+add rule inet v8s-policy egress-back ip daddr @set-3-v4 jump egress-back-0
+add rule inet v8s-policy egress-back ip6 daddr @set-3-v6 jump egress-back-0
+add rule inet v8s-policy egress-back drop
+add chain inet v8s-policy egress-answers
+add rule inet v8s-policy egress-answers ip daddr @set-1-v4 goto egress-back
+add rule inet v8s-policy egress-answers ip6 daddr @set-1-v6 goto egress-back
+add rule inet v8s-policy egress-answers oifgroup 30264 goto egress-passed
 add chain inet v8s-policy forward-egress { type filter hook forward priority 0; policy accept; }
-add rule inet v8s-policy forward-egress ct state established,related accept
+add rule inet v8s-policy forward-egress ct state established,related ct mark and 0x80000000 == 0x80000000 accept
+add rule inet v8s-policy forward-egress ct state established,related ct direction reply accept
 add rule inet v8s-policy forward-egress ip saddr @set-1-v4 goto egress
 add rule inet v8s-policy forward-egress ip6 saddr @set-1-v6 goto egress
+add rule inet v8s-policy forward-egress iifgroup 30264 goto egress-passed
 add chain inet v8s-policy forward-ingress { type filter hook forward priority 1; policy accept; }
-add rule inet v8s-policy forward-ingress ct state established,related accept
+add rule inet v8s-policy forward-ingress ct state established,related ct mark and 0x40000000 == 0x40000000 accept
+add rule inet v8s-policy forward-ingress ct state established,related ct direction reply accept
 add rule inet v8s-policy forward-ingress ip daddr @set-0-v4 goto ingress
 add rule inet v8s-policy forward-ingress ip6 daddr @set-0-v6 goto ingress
+add rule inet v8s-policy forward-ingress oifgroup 30264 goto ingress-passed
 add chain inet v8s-policy input-egress { type filter hook input priority 0; policy accept; }
-add rule inet v8s-policy input-egress ct state established,related accept
+add rule inet v8s-policy input-egress ct state established,related ct mark and 0x80000000 == 0x80000000 accept
+add rule inet v8s-policy input-egress ct state established,related ct direction reply accept
 add rule inet v8s-policy input-egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
 add rule inet v8s-policy input-egress iifgroup 30264 ip6 saddr fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff meta l4proto { tcp, udp, sctp } drop
 add rule inet v8s-policy input-egress ip saddr @set-1-v4 goto egress
 add rule inet v8s-policy input-egress ip6 saddr @set-1-v6 goto egress
+add rule inet v8s-policy input-egress iifgroup 30264 goto egress-passed
+add chain inet v8s-policy forward-egress-back { type filter hook forward priority 0; policy accept; }
+add rule inet v8s-policy forward-egress-back ct state established,related ct mark and 0x80000000 == 0 ct direction reply goto egress-answers
+add rule inet v8s-policy forward-egress-back ct state new tcp flags and (syn | ack) != syn goto egress-answers
+add chain inet v8s-policy forward-ingress-back { type filter hook forward priority 0; policy accept; }
+add rule inet v8s-policy forward-ingress-back ct state established,related ct mark and 0x40000000 == 0 ct direction reply goto ingress-answers
+add rule inet v8s-policy forward-ingress-back ct state new tcp flags and (syn | ack) != syn goto ingress-answers
+add chain inet v8s-policy output-egress-back { type filter hook output priority 0; policy accept; }
+add rule inet v8s-policy output-egress-back ct state established,related ct mark and 0x80000000 == 0 ct direction reply goto egress-answers
+add rule inet v8s-policy output-egress-back ct state new tcp flags and (syn | ack) != syn goto egress-answers

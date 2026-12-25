@@ -490,6 +490,23 @@ wait $leak_pid
 expect_probe "refused connections let through during the restart" 000000000000 on server cat $work/leak
 expect_matrix "TCP 80 after the restart" TCP 80 "1001 1101 0011 0001"
 
+step "network policies: a connection opened while the table was gone is judged"
+on server "nohup nsenter --net=\$(cat $work/xa.netns) $socat TCP-LISTEN:82,fork,reuseaddr PIPE >/dev/null 2>&1 & sleep 1"
+# talk <pod>: says 1 to pod xa, and 2 once the table is back; prints what came back.
+talk() {
+  on "$(machine_of "$1")" "(echo 1; sleep 15; echo 2; sleep 1) | nsenter --net=\$(cat $work/$1.netns) timeout 30 $socat -t1 - TCP:$ip_xa:82,connect-timeout=2 2>/dev/null | tr -d '\n'" || true
+}
+on server "nft delete table inet v8s-policy"
+talk xb >"$state/tmp/talk-xb" &
+allowed_pid=$!
+talk xc >"$state/tmp/talk-xc" &
+forbidden_pid=$!
+sleep 3
+mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
+wait $allowed_pid $forbidden_pid
+expect_probe "the permitted connection goes on" 12 cat "$state/tmp/talk-xb"
+expect_probe "the forbidden connection stops" 1 cat "$state/tmp/talk-xc"
+
 step "network policies: UDP from a namespace"
 enforce "$(policy x b-dns '{"podSelector":{"matchLabels":{"pod":"b"}},"ingress":[{"from":[{"namespaceSelector":{"matchLabels":{"ns":"y"}}}],"ports":[{"protocol":"UDP","port":53}]}]}')"
 expect_matrix "UDP 53" UDP 53 "1011 1111 1011 1111"

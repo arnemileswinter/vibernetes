@@ -107,7 +107,11 @@ async fn loads_everything_once_and_then_only_what_changes() {
     assert_eq!(scripts.len(), 1, "{scripts:?}");
     assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table inet v8s-policy\n"));
     assert!(scripts[0].contains("add element inet v8s-policy set-0-v4 { 10.42.0.2 }\n"));
-    assert!(scripts[0].contains("add rule inet v8s-policy ingress-0 ip saddr @set-3-v4 accept\n"));
+    assert!(
+        scripts[0].contains(
+            "add rule inet v8s-policy ingress-0 ip saddr @set-3-v4 goto ingress-passed\n"
+        )
+    );
 
     // A pod of another node that the policy lets in.
     fixture

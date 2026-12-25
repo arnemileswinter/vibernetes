@@ -53,13 +53,15 @@ impl Clock for FakeClock {
 /// The resources whose lists fail with a status, or are not answered while there is none.
 type FailingLists = HashMap<GroupVersionResource, Option<Status>>;
 
-/// The fake API with switches that make lists or creates of one resource or all deletes fail
-/// or a read of one object panic, and with `scale` subresources a test puts there.
+/// The fake API with switches that make lists or creates of one resource, patches of one object
+/// or all deletes fail, watches of one resource silent or a read of one object panic, and with `scale` subresources a test puts there.
 struct Faulty {
     inner: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     failing_lists: watch::Receiver<FailingLists>,
+    failing_patches: Arc<Mutex<Option<(String, Status)>>>,
+    silent: Arc<Mutex<Option<GroupVersionResource>>>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -107,7 +109,16 @@ impl Client for Faulty {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>> {
-        self.inner.watch(scope, options)
+        if self.silent.lock().unwrap().as_ref() != Some(&scope.gvr) {
+            return self.inner.watch(scope, options);
+        }
+        Box::pin(async move {
+            let nothing = WatchOptions {
+                label_selector: Some("on=nothing".to_owned()),
+                ..options.clone()
+            };
+            self.inner.watch(scope, &nothing).await
+        })
     }
 
     fn create<'a>(
@@ -164,7 +175,13 @@ impl Client for Faulty {
         patch: Patch,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
-        self.inner.patch(target, patch, options)
+        let failing = self.failing_patches.lock().unwrap().clone();
+        match failing {
+            Some((name, status)) if target.name == *name => {
+                Box::pin(std::future::ready(Err(status)))
+            }
+            _ => self.inner.patch(target, patch, options),
+        }
     }
 
     fn delete<'a>(
@@ -195,6 +212,8 @@ pub(crate) struct Harness {
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     failing_lists: watch::Sender<FailingLists>,
+    failing_patches: Arc<Mutex<Option<(String, Status)>>>,
+    silent: Arc<Mutex<Option<GroupVersionResource>>>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -218,6 +237,8 @@ impl Harness {
         let failing_deletes = Arc::new(AtomicBool::new(false));
         let failing_creates = Arc::new(Mutex::new(None));
         let failing_lists = watch::Sender::new(FailingLists::new());
+        let failing_patches = Arc::new(Mutex::new(None));
+        let silent = Arc::new(Mutex::new(None));
         let breaking = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
         let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
@@ -226,6 +247,8 @@ impl Harness {
             failing_deletes: failing_deletes.clone(),
             failing_creates: failing_creates.clone(),
             failing_lists: failing_lists.subscribe(),
+            failing_patches: failing_patches.clone(),
+            silent: silent.clone(),
             breaking: breaking.clone(),
             scales: scales.clone(),
             access: access.clone(),
@@ -240,6 +263,8 @@ impl Harness {
             failing_deletes,
             failing_creates,
             failing_lists,
+            failing_patches,
+            silent,
             breaking,
             scales,
             access,
@@ -285,6 +310,17 @@ impl Harness {
         self.failing_lists.send_modify(|failing| {
             failing.remove(gvr);
         });
+    }
+
+    /// Makes the controllers' patches of objects called by a name fail, or work again.
+    pub(crate) fn fail_patches(&self, failure: Option<(&str, Status)>) {
+        *self.failing_patches.lock().unwrap() =
+            failure.map(|(name, status)| (name.to_owned(), status));
+    }
+
+    /// Keeps the events of `gvr` from the watches that controllers open from now on.
+    pub(crate) fn silence_watches(&self, gvr: &GroupVersionResource) {
+        *self.silent.lock().unwrap() = Some(gvr.clone());
     }
 
     /// Makes the controllers' deletes fail, or work again.

@@ -84,9 +84,11 @@ meets that is not as in a kubeadm cluster:
   objects that an extension API server holds.
 - A deletion with `--cascade=orphan` waits while a built-in or custom resource
   cannot be listed, and for up to 30 seconds while an extension API server that
-  may hold dependents cannot be asked. Upstream lets the owner go, and then
-  deletes the dependents it had not seen. The event `OrphaningDelayed` on the
-  owner names what is missing, `OrphaningIncomplete` what was not looked at.
+  may hold dependents cannot be asked. If that server stays away longer, the
+  owner goes, and its dependents there are deleted when the server returns.
+  Upstream lets the owner go at once, and then deletes the dependents it had
+  not seen. The event `OrphaningDelayed` on the owner names what is missing,
+  `OrphaningIncomplete` what was not looked at.
 
 ## Deprecated upstream and not supported
 

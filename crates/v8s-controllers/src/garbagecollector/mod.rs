@@ -23,7 +23,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
-    Client, DeleteOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
+    Client, DeleteOptions, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
     Preconditions, PropagationPolicy, WriteOptions,
 };
 use v8s_api::contain::{Panicked, contained};
@@ -52,6 +52,10 @@ const MONITOR_RETRY: Duration = Duration::from_secs(1);
 /// How many owners verified absent are remembered, to spare their dependents the same read.
 const ABSENT_OWNERS: usize = 500;
 const DELETE_WORKERS: usize = 4;
+/// Many, for each is busy until all dependents of its owner have been written.
+const ORPHAN_WORKERS: usize = 20;
+/// Page size of the lists that look for dependents.
+const ORPHAN_PAGE: u32 = 500;
 
 /// The owners most recently verified absent; the oldest make room.
 #[derive(Default)]
@@ -103,6 +107,8 @@ enum AttemptError {
     NamespacedOwnerOfClusterScoped(Box<str>),
     #[error("waiting for the complete list of {0}")]
     Unlisted(String),
+    #[error("there were dependents whose events had not arrived")]
+    Unseen,
 }
 
 enum Attempt {
@@ -142,6 +148,10 @@ fn followed(resources: &[ApiResource]) -> impl Iterator<Item = &ApiResource> {
     resources
         .iter()
         .filter(move |r| r.verbs.contains(collectable) && r.gvr.resource.as_str() != "events")
+}
+
+fn refers_to(meta: &ObjectMeta, owner: &str) -> bool {
+    meta.owner_references.iter().any(|r| *r.uid == *owner)
 }
 
 fn has_finalizer(meta: &ObjectMeta, finalizer: &str) -> bool {
@@ -246,8 +256,10 @@ impl GarbageCollector {
             let collector = self.clone();
             tasks.spawn(async move { collector.delete_worker().await });
         }
-        let collector = self.clone();
-        tasks.spawn(async move { collector.orphan_worker().await });
+        for _ in 0..ORPHAN_WORKERS {
+            let collector = self.clone();
+            tasks.spawn(async move { collector.orphan_worker().await });
+        }
     }
 
     /// What the graph may lack objects of: followed resources without a complete list, those
@@ -858,7 +870,7 @@ impl GarbageCollector {
             let first = state.orphaning.entry(uid.clone());
             *first.or_insert_with(Instant::now)
         };
-        let skipped = self.require_lists(since)?;
+        self.require_lists(since)?;
         let (owner, dependents) = {
             let state = self.state();
             let Some(owner) = state.graph.snapshot(uid) else {
@@ -867,35 +879,21 @@ impl GarbageCollector {
             (owner, state.graph.dependents(uid))
         };
         let owner_uid = uid.to_string();
+        let mut refused = None;
         for dependent in dependents {
-            let Some(latest) = self.get(&dependent.identity).await? else {
-                continue;
-            };
-            if !latest
-                .meta
-                .owner_references
-                .iter()
-                .any(|r| *r.uid == *owner_uid)
-            {
-                continue;
+            if let Err(error) = self.orphan_known(&dependent.identity, &owner_uid).await {
+                refused.get_or_insert(error);
             }
-            let target = self.target(&dependent.identity)?;
-            match self
-                .remove_owner_references(&target, &latest, &[&owner_uid])
-                .await
-            {
-                Err(AttemptError::Api(status)) if status.is_not_found() => {}
-                other => other?,
-            }
+        }
+        if let Some(error) = refused {
+            return Err(error);
         }
         let Some(latest) = self.get(&owner.identity).await? else {
             return Ok(());
         };
-        let still = self.require_lists(since)?;
-        if !skipped.iter().all(|resource| still.contains(resource)) {
-            // One was listed meanwhile, and may have added dependents.
-            return Err(AttemptError::Unlisted(skipped.join(", ")));
-        }
+        let mut still = self.require_lists(since)?;
+        self.orphan_unseen(&owner.identity, since, &mut still)
+            .await?;
         let target = self.target(&owner.identity)?;
         self.remove_finalizer(&target, &latest, FINALIZER_ORPHAN)
             .await?;
@@ -905,6 +903,97 @@ impl GarbageCollector {
             self.warn_about(&owner.identity, "OrphaningIncomplete", message);
         }
         Ok(())
+    }
+
+    /// Takes the owner out of the references of a dependent in the graph.
+    async fn orphan_known(&self, dependent: &Identity, owner: &str) -> Result<(), AttemptError> {
+        match self.get(dependent).await? {
+            Some(latest) if refers_to(&latest.meta, owner) => {
+                self.orphan(&self.target(dependent)?, &latest, owner).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Looks in the API for dependents whose events have not arrived, and fails if there
+    /// were any, for there may be more by then. Adds to `unlisted` what does not answer and
+    /// is not waited for any longer.
+    async fn orphan_unseen(
+        &self,
+        owner: &Identity,
+        since: Instant,
+        unlisted: &mut Vec<String>,
+    ) -> Result<(), AttemptError> {
+        let discovered = self.discovery.preferred_resources();
+        let owner_uid = owner.uid.to_string();
+        let mut unfinished = None;
+        for resource in followed(&discovered.resources) {
+            let name = resource.gvr.group_resource().to_string();
+            // Only objects in its namespace can depend on a namespaced owner.
+            let scope = match &*owner.namespace {
+                "" => ResourceScope::all(resource.gvr.clone()),
+                _ if !resource.namespaced => continue,
+                namespace => ResourceScope::namespaced(resource.gvr.clone(), namespace),
+            };
+            if unlisted.contains(&name) {
+                continue;
+            }
+            let remote = self.discovery.is_remote(&resource.gvr);
+            let mut options = ListOptions {
+                limit: Some(ORPHAN_PAGE),
+                ..ListOptions::default()
+            };
+            loop {
+                let list = self.follower.list(&scope, &options);
+                let page = if remote {
+                    match timeout(REMOTE_PATIENCE, list).await {
+                        Ok(Ok(page)) => page,
+                        _ if since.elapsed() < REMOTE_PATIENCE => {
+                            return Err(AttemptError::Unlisted(name));
+                        }
+                        _ => {
+                            unlisted.push(name);
+                            break;
+                        }
+                    }
+                } else {
+                    list.await?
+                };
+                for object in &page.items {
+                    if !refers_to(&object.meta, &owner_uid) {
+                        continue;
+                    }
+                    let gvr = resource.gvr.clone();
+                    let target = match &*object.meta.namespace {
+                        "" => ResourceRef::cluster(gvr, &*object.meta.name),
+                        namespace => ResourceRef::namespaced(gvr, namespace, &*object.meta.name),
+                    };
+                    let orphaned = self.orphan(&target, object, &owner_uid).await;
+                    let error = orphaned.err().unwrap_or(AttemptError::Unseen);
+                    unfinished.get_or_insert(error);
+                }
+                match page.continue_token {
+                    Some(token) if !token.is_empty() => options.continue_token = Some(token),
+                    _ => break,
+                }
+            }
+        }
+        unfinished.map_or(Ok(()), Err)
+    }
+
+    async fn orphan(
+        &self,
+        target: &ResourceRef,
+        dependent: &Object,
+        owner: &str,
+    ) -> Result<(), AttemptError> {
+        match self
+            .remove_owner_references(target, dependent, &[owner])
+            .await
+        {
+            Err(AttemptError::Api(status)) if status.is_not_found() => Ok(()),
+            other => other,
+        }
     }
 }
 

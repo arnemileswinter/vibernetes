@@ -699,3 +699,71 @@ async fn an_object_that_cannot_be_taken_in_holds_up_orphaning_but_no_other_objec
     f.assert_orphaned().await;
     f.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn dependents_whose_events_have_not_arrived_are_orphaned() {
+    let h = Harness::new();
+    h.silence_watches(&REPLICA_SETS);
+    let f = Fixture::on(h);
+    f.work().await;
+    f.deployment().await;
+    let role = f.create(&CLUSTER_ROLES, "", "role", &[]).await;
+    let owner = owned_by("rbac.authorization.k8s.io/v1", "ClusterRole", &role, true);
+    f.create(&REPLICA_SETS, "other", "owned", &[owner]).await;
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.delete(&CLUSTER_ROLES, "", "role", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    f.assert_orphaned().await;
+    assert!(f.names(&CLUSTER_ROLES, "").await.is_empty());
+    let left = f.h.try_get(&REPLICA_SETS, "other", "owned").await.unwrap();
+    assert!(left.meta.owner_references.is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_dependent_keeps_its_owner_but_no_other_dependent() {
+    let f = Fixture::new();
+    f.deployment().await;
+    let owner = f.h.try_get(&DEPLOYMENTS, "ns", "web").await.unwrap();
+    let owner = owned_by("apps/v1", "Deployment", &owner, true);
+    f.create(&PODS, "ns", "second", &[owner]).await;
+    f.work().await;
+    f.h.fail_patches(Some(("web-1", Status::internal_error("refused"))));
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    f.assert_waits_for_orphans().await;
+    let second = f.h.try_get(&PODS, "ns", "second").await.unwrap();
+    assert!(second.meta.owner_references.is_empty());
+
+    f.h.fail_patches(None);
+    f.h.advance(RESYNC_PERIOD).await;
+    f.assert_orphaned().await;
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_that_takes_long_does_not_hold_up_the_others() {
+    let f = Fixture::new();
+    f.deployment().await;
+    f.create(&CLUSTER_ROLES, "", "role", &[]).await;
+    f.work().await;
+    // Asked for dependents of the ClusterRole, but not of the namespaced Deployment.
+    f.h.fail_lists(&NODES, None);
+    f.delete(&CLUSTER_ROLES, "", "role", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    assert_eq!(f.names(&CLUSTER_ROLES, "").await, ["role"]);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    f.assert_orphaned().await;
+    assert_eq!(f.names(&CLUSTER_ROLES, "").await, ["role"]);
+
+    f.h.answer_lists(&NODES);
+    f.work().await;
+    assert!(f.names(&CLUSTER_ROLES, "").await.is_empty());
+    f.stop().await;
+}

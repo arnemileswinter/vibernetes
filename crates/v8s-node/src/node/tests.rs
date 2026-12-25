@@ -276,6 +276,39 @@ async fn foreign_status_fields_and_conditions_survive() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn extended_resources_of_other_writers_survive() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    let target = ResourceRef::cluster(NODES, "n1");
+    let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    value["status"]["capacity"]["example.com/device"] = "5".into();
+    value["status"]["allocatable"]["example.com/device"] = "5".into();
+    api::update(&*f.lifecycle.client, &target.subresource("status"), &value)
+        .await
+        .unwrap();
+    f.lifecycle.sync_status().await.unwrap();
+    let status = node(&f.client).await.status.unwrap();
+    for list in [status.capacity.unwrap(), status.allocatable.unwrap()] {
+        assert_eq!(list["example.com/device"], Quantity("5".to_owned()));
+        assert!(list.contains_key("pods"));
+    }
+
+    // Taken out of the capacity, it is no longer allocatable either.
+    let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    value["status"]["capacity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("example.com/device");
+    api::update(&*f.lifecycle.client, &target.subresource("status"), &value)
+        .await
+        .unwrap();
+    f.lifecycle.sync_status().await.unwrap();
+    let status = node(&f.client).await.status.unwrap();
+    let allocatable = status.allocatable.unwrap();
+    assert!(!allocatable.contains_key("example.com/device"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn lease_is_created_then_renewed() {
     let mut f = fixture(|_| {});
     f.lifecycle.register().await.unwrap();

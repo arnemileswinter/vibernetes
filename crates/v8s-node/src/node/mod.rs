@@ -588,6 +588,7 @@ impl<R: Runtime> NodeLifecycle<R> {
         let Some(owned) = owned.as_object_mut() else {
             return Err(Status::internal_error("node status is not an object"));
         };
+        keep_extended_resources(owned, &before);
         // Conditions of other writers stay; ours replace their previous versions in place.
         let mut merged: Vec<Value> = before
             .get("conditions")
@@ -725,6 +726,27 @@ impl<R: Runtime> NodeLifecycle<R> {
                         tracing::warn!(%error, "node lease renewal failed");
                     }
                 }
+            }
+        }
+    }
+}
+
+fn is_extended_resource(name: &str) -> bool {
+    name.contains('/') && !name.contains("kubernetes.io/") && !name.starts_with("requests.")
+}
+
+// The node's capacity of resources that others advertise for it stays, all of it allocatable.
+fn keep_extended_resources(owned: &mut serde_json::Map<String, Value>, before: &Value) {
+    let Some(capacity) = before.get("capacity").and_then(Value::as_object) else {
+        return;
+    };
+    for (name, quantity) in capacity {
+        if !is_extended_resource(name) {
+            continue;
+        }
+        for list in ["capacity", "allocatable"] {
+            if let Some(list) = owned.get_mut(list).and_then(Value::as_object_mut) {
+                list.insert(name.clone(), quantity.clone());
             }
         }
     }

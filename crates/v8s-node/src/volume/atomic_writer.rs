@@ -326,12 +326,28 @@ fn paths_to_remove(payload: &CleanPayload<'_>, old_ts_path: &Path) -> BTreeSet<P
     current
 }
 
+/// Creates the directories of `relative` below `dir`, each open to every user whatever
+/// the umask: a container that does not run as root has to reach the files in them.
+fn create_traversable_dirs(dir: &Path, relative: &Path) -> Result<(), AtomicWriteError> {
+    let mut path = dir.to_path_buf();
+    for part in relative.components() {
+        path.push(part);
+        match fs::create_dir(&path) {
+            Ok(()) => fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .map_err(io_error("setting mode on", &path))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error("creating directory", &path)(error)),
+        }
+    }
+    Ok(())
+}
+
 fn write_payload_to_dir(payload: &CleanPayload<'_>, dir: &Path) -> Result<(), AtomicWriteError> {
     for (path, projection) in payload {
         let full_path = dir.join(path);
         let mode = projection.mode & PERMISSION_BITS;
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent).map_err(io_error("creating directory", parent))?;
+        if let Some(parent) = Path::new(path).parent() {
+            create_traversable_dirs(dir, parent)?;
         }
         fs::OpenOptions::new()
             .write(true)
@@ -1220,6 +1236,23 @@ mod tests {
         let data_dir = dir.0.join(dir.data_target());
         assert!(dir.data_target().to_str().unwrap().starts_with(".."));
         assert_eq!(fs::metadata(data_dir).unwrap().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn directories_of_mapped_paths_are_traversable() {
+        let dir = TempDir::new();
+        let data_dir = dir.0.join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let payload = files(&[("path/to/data-2", 0o644, "value")]);
+        let clean = validate_payload(&payload).unwrap();
+        let before = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        let written = write_payload_to_dir(&clean, &data_dir);
+        rustix::process::umask(before);
+        written.unwrap();
+        for sub in ["path", "path/to"] {
+            let mode = fs::metadata(data_dir.join(sub)).unwrap().mode();
+            assert_eq!(mode & 0o7777, 0o755, "{sub}");
+        }
     }
 
     #[test]

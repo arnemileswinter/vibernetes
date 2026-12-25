@@ -10,9 +10,11 @@ use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{BoxFuture, Client, DeleteOptions, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
+use v8s_api::time::Time;
 
 use crate::endpointslice::pod::EndpointPod;
 use crate::endpointslice::tracker::WriteTracker;
+use crate::endpointslice::trigger::{self, TriggerTimes};
 use crate::endpointslice::{
     ChangeHandler, LABEL_HEADLESS, SERVICES, ServiceSelectors, ServiceView, encode, internal,
     pod_reference, selected_pods,
@@ -31,7 +33,6 @@ pub(crate) const ENDPOINTS: GroupVersionResource =
 pub const MAX_CAPACITY: usize = 1000;
 const OVER_CAPACITY_ANNOTATION: &str = "endpoints.kubernetes.io/over-capacity";
 const TRUNCATED: &str = "truncated";
-const TRIGGER_TIME_ANNOTATION: &str = "endpoints.kubernetes.io/last-change-trigger-time";
 const LABEL_MANAGED_BY: &str = "endpoints.kubernetes.io/managed-by";
 const CONTROLLER_NAME: &str = "endpoint-controller";
 pub(crate) const LEADER_ANNOTATION: &str = "control-plane.alpha.kubernetes.io/leader";
@@ -265,10 +266,12 @@ fn labels_correct(current: &BTreeMap<String, String>, service: &BTreeMap<String,
 }
 
 /// The Endpoints object the Service should have, or `None` when `current` already is it.
+/// `changed` is when the change happened that it is written for.
 fn next_endpoints(
     current: Option<&Endpoints>,
     service: &ServiceView,
     mut subsets: Vec<EndpointSubset>,
+    changed: Option<Time>,
 ) -> Option<Endpoints> {
     if let Some(current) = current {
         let current_subsets = current.subsets.as_deref().unwrap_or_default();
@@ -291,8 +294,8 @@ fn next_endpoints(
         },
         subsets: None,
     });
+    trigger::annotate(&mut new.metadata, changed);
     let annotations = new.metadata.annotations.get_or_insert_default();
-    annotations.remove(TRIGGER_TIME_ANNOTATION);
     if truncate(&mut subsets) {
         annotations.insert(OVER_CAPACITY_ANNOTATION.to_owned(), TRUNCATED.to_owned());
     } else {
@@ -322,6 +325,7 @@ pub struct EndpointsController {
     selectors: Arc<ServiceSelectors>,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
+    triggers: TriggerTimes,
 }
 
 impl EndpointsController {
@@ -336,6 +340,7 @@ impl EndpointsController {
             selectors,
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+            triggers: TriggerTimes::default(),
         });
         let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
             (&controller.services, Self::on_service_change),
@@ -404,19 +409,23 @@ impl EndpointsController {
     async fn sync_service(&self, key: &ObjectKey) -> Result<(), Status> {
         let scope = ResourceScope::namespaced(ENDPOINTS, &*key.namespace);
         let target = scope.object(&*key.name);
-        let Some(service) = self.services.get_key(key) else {
+        let Some(cached_service) = self.services.get_key(key) else {
             self.tracker.forget(key);
+            self.triggers.forget(key);
             return match self.client.delete(&target, &DeleteOptions::default()).await {
                 Ok(_) => Ok(()),
                 Err(status) if status.is_not_found() => Ok(()),
                 Err(status) => Err(status),
             };
         };
-        let service = ServiceView::new(service.decode().map_err(internal)?);
+        let service = ServiceView::new(cached_service.decode().map_err(internal)?);
         let Some(selector) = service.selector() else {
             return Ok(());
         };
         let pods = selected_pods(&self.pods, &key.namespace, selector)?;
+        let changed = self
+            .triggers
+            .next(key, cached_service.meta.creation_timestamp, &pods);
         let ipv6 = service.primary_family_is_ipv6(&pods);
         let subsets = desired_subsets(&service, &pods, ipv6);
 
@@ -431,7 +440,7 @@ impl EndpointsController {
             .as_ref()
             .map(|e| e.decode().map_err(internal))
             .transpose()?;
-        let Some(new) = next_endpoints(current.as_ref(), &service, subsets) else {
+        let Some(new) = next_endpoints(current.as_ref(), &service, subsets, changed) else {
             return Ok(());
         };
         let options = WriteOptions::default();

@@ -321,16 +321,16 @@ fn truncation_table() {
 #[test]
 fn labels_follow_the_service_plus_the_controllers_own() {
     let service = view(&web());
-    let new = next_endpoints(None, &service, vec![]).unwrap();
+    let new = next_endpoints(None, &service, vec![], None).unwrap();
     let labels = new.metadata.labels.clone().unwrap();
     assert_eq!(labels["tier"], "web");
     assert_eq!(labels[LABEL_MANAGED_BY], "endpoint-controller");
     assert!(!labels.contains_key(LABEL_HEADLESS));
     assert_eq!(new.subsets, None);
-    assert_eq!(next_endpoints(Some(&new), &service, vec![]), None);
+    assert_eq!(next_endpoints(Some(&new), &service, vec![], None), None);
 
     let headless = view(&service_with_cluster_ip("None"));
-    let created = next_endpoints(None, &headless, vec![]).unwrap();
+    let created = next_endpoints(None, &headless, vec![], None).unwrap();
     assert!(
         created
             .metadata
@@ -346,7 +346,7 @@ fn labels_follow_the_service_plus_the_controllers_own() {
         .as_mut()
         .unwrap()
         .insert("extra".to_owned(), "x".to_owned());
-    let corrected = next_endpoints(Some(&foreign), &service, vec![]).unwrap();
+    let corrected = next_endpoints(Some(&foreign), &service, vec![], None).unwrap();
     assert!(!corrected.metadata.labels.unwrap().contains_key("extra"));
 }
 
@@ -359,13 +359,13 @@ fn service_with_cluster_ip(ip: &str) -> Value {
 #[test]
 fn over_capacity_is_marked_and_the_mark_removed_again() {
     let service = view(&web());
-    let over = next_endpoints(None, &service, vec![many(1001, 0)]).unwrap();
+    let over = next_endpoints(None, &service, vec![many(1001, 0)], None).unwrap();
     assert_eq!(
         over.metadata.annotations.as_ref().unwrap()[OVER_CAPACITY_ANNOTATION],
         "truncated"
     );
     assert_eq!(counts(over.subsets.as_deref().unwrap()), [(1000, 0)]);
-    let back = next_endpoints(Some(&over), &service, vec![many(10, 0)]).unwrap();
+    let back = next_endpoints(Some(&over), &service, vec![many(10, 0)], None).unwrap();
     assert_eq!(back.metadata.annotations, None);
 }
 
@@ -406,12 +406,13 @@ async fn the_controller_follows_services_and_pods() {
     assert_eq!(cluster.client.revision(), revision);
 
     // A pod turning not ready moves its address.
+    let changed = "2026-01-01T00:00:10Z";
     cluster
         .patch(
             PODS.clone(),
             "ns",
             "a",
-            json!({"status": {"conditions": [{"type": "Ready", "status": "False"}]}}),
+            json!({"status": {"conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": changed}]}}),
         )
         .await;
     cluster.refresh_all().await;
@@ -420,6 +421,10 @@ async fn the_controller_follows_services_and_pods() {
     // The cache has not seen that write yet.
     assert!(controller.sync_service(&key).await.is_err());
     let endpoints = stored(&cluster, "web").await.unwrap();
+    assert_eq!(
+        endpoints.metadata.annotations.as_ref().unwrap()["endpoints.kubernetes.io/last-change-trigger-time"],
+        changed
+    );
     assert_eq!(
         shape(endpoints.subsets.as_deref().unwrap()),
         [(vec![], strings(&["10.1.0.1"]), vec![8080, 9100])]

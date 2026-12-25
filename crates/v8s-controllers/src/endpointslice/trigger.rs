@@ -1,10 +1,10 @@
-//! When the change happened that a Service's slices are written for. The service proxies
+//! When the change happened that a Service's endpoints are written for. The service proxies
 //! measure from it how long changes take to reach their rules.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 
-use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use v8s_api::client::cache::ObjectKey;
 use v8s_api::time::Time;
 
@@ -60,9 +60,9 @@ impl TriggerTimes {
     }
 }
 
-/// Notes on `slice` that it is written for a change at `time`.
-pub(crate) fn annotate(slice: &mut EndpointSlice, time: Option<Time>) {
-    let annotations = &mut slice.metadata.annotations;
+/// Notes on an object that it is written for a change at `time`.
+pub(crate) fn annotate(metadata: &mut ObjectMeta, time: Option<Time>) {
+    let annotations = &mut metadata.annotations;
     match time {
         Some(time) => {
             annotations
@@ -115,16 +115,16 @@ mod tests {
     }
 
     #[test]
-    fn a_slice_carries_the_time_of_its_last_change_only() {
-        let mut slice = EndpointSlice::default();
-        annotate(&mut slice, None);
-        assert_eq!(slice.metadata.annotations, None);
-        annotate(&mut slice, Some(at(5).parse().unwrap()));
+    fn an_object_carries_the_time_of_its_last_change_only() {
+        let mut metadata = ObjectMeta::default();
+        annotate(&mut metadata, None);
+        assert_eq!(metadata.annotations, None);
+        annotate(&mut metadata, Some(at(5).parse().unwrap()));
         assert_eq!(
-            slice.metadata.annotations.as_ref().unwrap()[TRIGGER_TIME_ANNOTATION],
+            metadata.annotations.as_ref().unwrap()[TRIGGER_TIME_ANNOTATION],
             at(5)
         );
-        annotate(&mut slice, None);
-        assert_eq!(slice.metadata.annotations, Some(BTreeMap::new()));
+        annotate(&mut metadata, None);
+        assert_eq!(metadata.annotations, Some(BTreeMap::new()));
     }
 }

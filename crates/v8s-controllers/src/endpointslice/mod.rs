@@ -5,7 +5,7 @@
 pub(crate) mod pod;
 mod selectors;
 pub(crate) mod tracker;
-mod trigger;
+pub(crate) mod trigger;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -837,7 +837,7 @@ impl EndpointSliceController {
             MAX_ENDPOINTS_PER_SLICE,
         );
         for slice in plan.create.iter_mut().chain(&mut plan.update) {
-            trigger::annotate(slice, changed);
+            trigger::annotate(&mut slice.metadata, changed);
         }
         let mut result = self.apply(key, &plan).await;
         if result.is_ok() && !plan.errors.is_empty() {

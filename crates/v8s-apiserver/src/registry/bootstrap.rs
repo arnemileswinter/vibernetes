@@ -81,6 +81,11 @@ impl Registry {
                 "clusterrolebindings",
                 bootstrap_policy::NODE_JOIN_CLUSTER_ROLE_BINDINGS,
             ),
+            ("clusterroles", bootstrap_policy::CONTROLLER_ROLES),
+            (
+                "clusterrolebindings",
+                bootstrap_policy::CONTROLLER_ROLE_BINDINGS,
+            ),
             ("roles", bootstrap_policy::NAMESPACE_ROLES),
             ("rolebindings", bootstrap_policy::NAMESPACE_ROLE_BINDINGS),
         ];
@@ -97,7 +102,9 @@ impl Registry {
         for (resource, list) in lists {
             objects.extend(items(resource, list)?.map(|object| (resource, object)));
         }
-        for object in items("pod network", bootstrap_policy::POD_NETWORK)? {
+        let mixed = items("pod network", bootstrap_policy::POD_NETWORK)?
+            .chain(items("control loops", bootstrap_policy::CONTROL_LOOPS)?);
+        for object in mixed {
             let resource = match object.get("kind").and_then(Value::as_str) {
                 Some("ClusterRole") => "clusterroles",
                 Some("ClusterRoleBinding") => "clusterrolebindings",

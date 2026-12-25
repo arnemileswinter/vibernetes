@@ -13,6 +13,11 @@ use crate::authn::LookupError;
 
 pub const CLUSTER_ROLES: &str = include_str!("bootstrap_policy/cluster-roles.json");
 pub const CLUSTER_ROLE_BINDINGS: &str = include_str!("bootstrap_policy/cluster-role-bindings.json");
+/// The roles of the controllers, each bound to the service account of its controller in
+/// `kube-system`.
+pub const CONTROLLER_ROLES: &str = include_str!("bootstrap_policy/controller-roles.json");
+pub const CONTROLLER_ROLE_BINDINGS: &str =
+    include_str!("bootstrap_policy/controller-role-bindings.json");
 pub const NAMESPACE_ROLES: &str = include_str!("bootstrap_policy/namespace-roles.json");
 pub const NAMESPACE_ROLE_BINDINGS: &str =
     include_str!("bootstrap_policy/namespace-role-bindings.json");
@@ -25,6 +30,12 @@ pub const NAMESPACE_ROLE_BINDINGS: &str =
 /// `kube-system/vibernetes-mesh` that the preshared keys of the node-to-node tunnels are
 /// derived from. It writes nothing but events.
 pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
+
+/// What the control loops of this distribution need beyond the upstream policy, as one
+/// list of roles and bindings of both scopes: the rules its controllers use that
+/// upstream's roles for them lack, and the role of the server's reconciler of the
+/// `kubernetes` Service, which acts as the user `system:apiserver`.
+pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.json");
 
 /// Makes the holders of the administrator certificate cluster administrators
 /// through RBAC, where the grant can be seen and revoked.
@@ -102,9 +113,11 @@ impl Policy {
             .into_iter()
             .map(Object::rules)
             .collect();
+        roles.extend(list(CONTROLLER_ROLES)?.into_iter().map(Object::rules));
         roles.extend(list(NAMESPACE_ROLES)?.into_iter().map(Object::rules));
         let mut cluster_role_bindings: Vec<Binding> = list(CLUSTER_ROLE_BINDINGS)?
             .into_iter()
+            .chain(list(CONTROLLER_ROLE_BINDINGS)?)
             .map(Object::binding)
             .collect();
         for extra in [
@@ -122,7 +135,7 @@ impl Policy {
             .into_iter()
             .map(Object::binding)
             .collect();
-        for object in list(POD_NETWORK)? {
+        for object in list(POD_NETWORK)?.into_iter().chain(list(CONTROL_LOOPS)?) {
             match object.kind.as_str() {
                 "ClusterRoleBinding" => cluster_role_bindings.push(object.binding()),
                 "RoleBinding" => namespace_role_bindings.push(object.binding()),
@@ -198,16 +211,16 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32 + 1);
-        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2 + 3 + 1);
+        assert_eq!(cluster_roles, 32 + 41 + 1 + 5);
+        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1 + 2);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 5);
         assert_eq!(
             policy
                 .role_bindings
                 .values()
                 .map(|bindings| bindings.len())
                 .sum::<usize>(),
-            7 + 1
+            7 + 1 + 2
         );
         // Every binding refers to a role of the policy.
         let bindings = policy

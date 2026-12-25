@@ -1,5 +1,6 @@
-//! The [`Client`] the server's own components use: the registry, called directly, with a
-//! system identity. Writes take the same path as HTTP requests.
+//! The [`Client`] the server's own components use: the registry, called directly. Every
+//! call is authorized for the identity the client acts as, and writes take the same path
+//! as HTTP requests, so admission sees who asks.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -11,12 +12,13 @@ use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
     WatchEvent, WatchOptions, WatchStream, WriteOptions,
 };
-use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::patch::{APPLY_PATCH_YAML, JSON_PATCH, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::Status;
 
 use crate::authn::AUTHENTICATED_GROUP;
 use crate::authz::node::{NODE_USER_PREFIX, NODES_GROUP};
+use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::registry::{self, FieldValidation, Registry, UserInfo, system_user};
 
 /// Events a consumer may leave unread before the forwarding task waits for it.
@@ -28,13 +30,45 @@ pub struct InProcess {
 }
 
 impl InProcess {
-    /// A client acting as the system component `name`.
+    /// A client acting as a part of the API server itself, `name`, which may do anything.
     #[must_use]
     pub fn new(registry: Registry, name: &str) -> Self {
         Self {
             registry,
             user: system_user(name),
         }
+    }
+
+    /// A client acting as `user`, allowed what the cluster's policy allows that user.
+    #[must_use]
+    pub fn acting_as(registry: Registry, user: UserInfo) -> Self {
+        Self { registry, user }
+    }
+
+    /// A client acting as the user `name`, member of no group of its own.
+    #[must_use]
+    pub fn user(registry: Registry, name: &str) -> Self {
+        let user = UserInfo {
+            name: name.to_owned(),
+            groups: vec![AUTHENTICATED_GROUP.to_owned()],
+            ..UserInfo::default()
+        };
+        Self::acting_as(registry, user)
+    }
+
+    /// A client acting as the service account `name` in `namespace`.
+    #[must_use]
+    pub fn service_account(registry: Registry, namespace: &str, name: &str) -> Self {
+        let user = UserInfo {
+            name: format!("system:serviceaccount:{namespace}:{name}"),
+            groups: vec![
+                "system:serviceaccounts".to_owned(),
+                format!("system:serviceaccounts:{namespace}"),
+                AUTHENTICATED_GROUP.to_owned(),
+            ],
+            ..UserInfo::default()
+        };
+        Self::acting_as(registry, user)
     }
 
     /// A client acting as the agent of the node `node_name`, for a server that is a node
@@ -69,11 +103,75 @@ impl InProcess {
     }
 }
 
+/// What a call is about, as the authorizer is asked.
+struct Access<'a> {
+    verb: &'a str,
+    gvr: &'a GroupVersionResource,
+    namespace: Option<&'a str>,
+    name: &'a str,
+    subresource: Option<&'a str>,
+    selectors: Option<&'a ListOptions>,
+}
+
+impl<'a> Access<'a> {
+    fn to(verb: &'a str, target: &'a ResourceRef) -> Self {
+        Self {
+            verb,
+            gvr: &target.gvr,
+            namespace: target.namespace.as_deref(),
+            name: &target.name,
+            subresource: target.subresource.as_deref(),
+            selectors: None,
+        }
+    }
+
+    fn within(verb: &'a str, scope: &'a ResourceScope, selectors: Option<&'a ListOptions>) -> Self {
+        Self {
+            verb,
+            gvr: &scope.gvr,
+            namespace: scope.namespace.as_deref(),
+            name: "",
+            subresource: None,
+            selectors,
+        }
+    }
+}
+
 fn object(bytes: Bytes) -> Result<Object> {
     Object::from_bytes(bytes).map_err(Status::internal_error)
 }
 
 impl InProcess {
+    /// Refuses what the policy does not allow the identity of this client.
+    fn authorize(&self, access: &Access<'_>) -> Result<()> {
+        let selectors = access.selectors;
+        let field_selector = selectors.and_then(|options| options.field_selector.as_deref());
+        let label_selector = selectors.and_then(|options| options.label_selector.as_deref());
+        let attributes = Attributes {
+            user: &self.user,
+            verb: access.verb,
+            is_resource_request: true,
+            path: "",
+            namespace: access.namespace.unwrap_or_default(),
+            api_group: &access.gvr.group,
+            api_version: &access.gvr.version,
+            resource: &access.gvr.resource,
+            subresource: access.subresource.unwrap_or_default(),
+            name: access.name,
+            field_selector: field_selector.unwrap_or_default(),
+            label_selector: label_selector.unwrap_or_default(),
+        };
+        let authorization = self.registry.authorizer().authorize(&attributes);
+        if authorization.is_allowed() {
+            return Ok(());
+        }
+        Err(Status::forbidden(
+            &access.gvr.group_resource(),
+            access.name,
+            forbidden_message(&attributes, &authorization.reason),
+        ))
+    }
+
     /// Fields the component writes are recorded under its name without `system:`.
     fn write_options(&self, options: &WriteOptions) -> registry::WriteOptions {
         let name = &self.user.name;
@@ -124,7 +222,10 @@ fn convert(event: registry::WatchEvent) -> Result<WatchEvent> {
 
 impl Client for InProcess {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
-        Box::pin(async move { object(self.registry.get(target)?) })
+        Box::pin(async move {
+            self.authorize(&Access::to("get", target))?;
+            object(self.registry.get(target)?)
+        })
     }
 
     fn list<'a>(
@@ -133,6 +234,7 @@ impl Client for InProcess {
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList>> {
         Box::pin(async move {
+            self.authorize(&Access::within("list", scope, Some(options)))?;
             let list = self.registry.list(scope, &list_options(options))?;
             Ok(ObjectList {
                 resource_version: list.revision.to_string(),
@@ -149,6 +251,12 @@ impl Client for InProcess {
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>> {
         Box::pin(async move {
+            let selectors = ListOptions {
+                label_selector: options.label_selector.clone(),
+                field_selector: options.field_selector.clone(),
+                ..ListOptions::default()
+            };
+            self.authorize(&Access::within("watch", scope, Some(&selectors)))?;
             let options = registry::ListOptions {
                 label_selector: options.label_selector.clone(),
                 field_selector: options.field_selector.clone(),
@@ -183,6 +291,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
+            self.authorize(&Access::within("create", scope, None))?;
             let options = self.write_options(options);
             let written = self
                 .registry
@@ -199,6 +308,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
+            self.authorize(&Access::to("create", target))?;
             let options = self.write_options(options);
             self.registry
                 .create_subresource(&self.user, target, &body, &options)
@@ -213,6 +323,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
+            self.authorize(&Access::to("update", target))?;
             let options = self.write_options(options);
             let written = self
                 .registry
@@ -229,6 +340,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
+            self.authorize(&Access::to("patch", target))?;
             let options = self.write_options(options);
             let (content_type, force) = match patch.patch_type {
                 PatchType::Json => (JSON_PATCH, None),
@@ -257,6 +369,7 @@ impl Client for InProcess {
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>>> {
         Box::pin(async move {
+            self.authorize(&Access::to("delete", target))?;
             let deleted = self.registry.delete(&self.user, target, options).await?;
             if deleted.pending {
                 return object(deleted.object).map(Some);
@@ -272,6 +385,7 @@ impl Client for InProcess {
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.authorize(&Access::within("deletecollection", scope, Some(selection)))?;
             self.registry
                 .delete_collection(&self.user, scope, &list_options(selection), options)
                 .await?;
@@ -294,11 +408,180 @@ mod tests {
     static CONFIGMAPS: GroupVersionResource =
         GroupVersionResource::from_static("", "v1", "configmaps");
 
-    async fn client() -> Arc<dyn Client> {
+    async fn registry() -> Registry {
         let config = Registry::store_config(Config::default());
         let registry = Registry::new(Store::open(Box::new(Memory::new()), config).unwrap());
         registry.bootstrap().await.unwrap();
-        Arc::new(InProcess::new(registry, "system:test"))
+        registry
+    }
+
+    async fn client() -> Arc<dyn Client> {
+        Arc::new(InProcess::new(registry().await, "system:test"))
+    }
+
+    fn config_map(name: &str) -> Bytes {
+        json!({"metadata": {"name": name}}).to_string().into()
+    }
+
+    #[tokio::test]
+    async fn a_service_account_does_only_what_its_roles_allow() {
+        let registry = registry().await;
+        let root = InProcess::new(registry.clone(), "system:test");
+        let roles = GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "roles");
+        let bindings =
+            GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "rolebindings");
+        let options = WriteOptions::default();
+        let role = json!({
+            "metadata": {"name": "writer"},
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["create"]}],
+        });
+        let binding = json!({
+            "metadata": {"name": "writer"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "writer"},
+            "subjects": [{"kind": "ServiceAccount", "namespace": "kube-system", "name": "writer"}],
+        });
+        let scope = ResourceScope::namespaced(roles, "default");
+        root.create(&scope, role.to_string().into(), &options)
+            .await
+            .unwrap();
+        let scope = ResourceScope::namespaced(bindings, "default");
+        root.create(&scope, binding.to_string().into(), &options)
+            .await
+            .unwrap();
+
+        let writer = InProcess::service_account(registry, "kube-system", "writer");
+        let allowed = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
+        writer
+            .create(&allowed, config_map("a"), &options)
+            .await
+            .unwrap();
+
+        let elsewhere = ResourceScope::namespaced(CONFIGMAPS.clone(), "kube-system");
+        let refused = writer
+            .create(&elsewhere, config_map("a"), &options)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403);
+        assert!(refused.message.starts_with(
+            "configmaps is forbidden: User \"system:serviceaccount:kube-system:writer\" cannot \
+             create resource \"configmaps\" in API group \"\" in the namespace \"kube-system\""
+        ));
+        let target = allowed.object("a");
+        assert_eq!(writer.get(&target).await.unwrap_err().code, 403);
+        let deleted = writer.delete(&target, &DeleteOptions::default()).await;
+        assert_eq!(deleted.unwrap_err().code, 403);
+        let listed = writer.list(&allowed, &ListOptions::default()).await;
+        assert_eq!(listed.unwrap_err().code, 403);
+        assert!(root.get(&target).await.is_ok());
+    }
+
+    fn code<T>(result: Result<T>) -> u16 {
+        result.err().map_or(200, |status| status.code)
+    }
+
+    #[tokio::test]
+    async fn a_controller_cannot_act_outside_the_role_of_its_account() {
+        let registry = registry().await;
+        let controller = |name| InProcess::service_account(registry.clone(), "kube-system", name);
+        let secrets = GroupVersionResource::from_static("", "v1", "secrets");
+        let secrets = ResourceScope::namespaced(secrets, "default");
+        let config_maps = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
+        let (options, all) = (WriteOptions::default(), ListOptions::default());
+        let gone = DeleteOptions::default();
+        let root = InProcess::new(registry.clone(), "system:test");
+        root.create(&config_maps, config_map("a"), &options)
+            .await
+            .unwrap();
+
+        let quota = controller("resourcequota-controller");
+        assert_eq!(code(quota.list(&secrets, &all).await), 200);
+        assert_eq!(code(quota.get(&config_maps.object("a")).await), 403);
+        assert_eq!(
+            code(quota.delete(&config_maps.object("a"), &gone).await),
+            403
+        );
+
+        let aggregation = controller("clusterrole-aggregation-controller");
+        assert_eq!(code(aggregation.list(&secrets, &all).await), 403);
+        let bindings = GroupVersionResource::from_static(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "clusterrolebindings",
+        );
+        let binding = json!({
+            "metadata": {"name": "takeover"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                        "name": "cluster-admin"},
+            "subjects": [{"kind": "ServiceAccount", "namespace": "kube-system",
+                          "name": "clusterrole-aggregation-controller"}],
+        });
+        let bound = aggregation
+            .create(
+                &ResourceScope::all(bindings),
+                binding.to_string().into(),
+                &options,
+            )
+            .await;
+        assert_eq!(code(bound), 403);
+
+        let namespaces = controller("namespace-controller");
+        assert_eq!(
+            code(
+                namespaces
+                    .create(&config_maps, config_map("b"), &options)
+                    .await
+            ),
+            403
+        );
+        assert_eq!(
+            code(namespaces.delete(&config_maps.object("a"), &gone).await),
+            200
+        );
+
+        let manager = InProcess::user(registry.clone(), "system:kube-controller-manager");
+        assert_eq!(code(manager.list(&config_maps, &all).await), 200);
+        assert_eq!(
+            code(
+                manager
+                    .create(&config_maps, config_map("c"), &options)
+                    .await
+            ),
+            403
+        );
+
+        let scheduler = InProcess::user(registry.clone(), "system:kube-scheduler");
+        assert_eq!(code(scheduler.list(&secrets, &all).await), 403);
+
+        let server = InProcess::user(registry, "system:apiserver");
+        let system = ResourceScope::namespaced(CONFIGMAPS.clone(), "kube-system");
+        assert_eq!(
+            code(server.get(&system.object("vibernetes-control-ports")).await),
+            404
+        );
+        assert_eq!(
+            code(server.get(&system.object("kube-root-ca.crt")).await),
+            403
+        );
+        assert_eq!(code(server.list(&secrets, &all).await), 403);
+    }
+
+    #[tokio::test]
+    async fn a_user_without_a_role_is_refused() {
+        let nobody = InProcess::user(registry().await, "nobody");
+        let scope = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
+        let refused = nobody
+            .create(&scope, config_map("a"), &WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403);
+        assert_eq!(
+            nobody
+                .watch(&scope, &WatchOptions::default())
+                .await
+                .err()
+                .map(|status| status.code),
+            Some(403)
+        );
     }
 
     #[tokio::test]

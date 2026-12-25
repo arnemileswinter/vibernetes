@@ -154,6 +154,10 @@ usage: vibernetes server [flags]
                                     without TLS or credentials, for external load
                                     balancers (port 10256; default: 127.0.0.1, or ::1 on
                                     a node with an IPv6 --node-ip first)
+  --reserved-host-ports=<port>[,<port>...]
+                                    ports of other services of this machine, such as 22,
+                                    that no Pod gets as host port and no Service as node
+                                    port; repeatable
   --scheduler-config=<file>         a KubeSchedulerConfiguration: the scheduler's profiles
                                     and their plugins (default: one profile,
                                     default-scheduler, with upstream's plugins)
@@ -272,6 +276,7 @@ struct Options {
     kubelet_token_auth: bool,
     kubelet_healthz_port: Option<u16>,
     proxy_healthz: Option<node::ProxyHealthz>,
+    reserved_host_ports: Vec<u16>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     resolv_conf: Option<PathBuf>,
@@ -340,6 +345,7 @@ impl Options {
             kubelet_token_auth: false,
             kubelet_healthz_port: None,
             proxy_healthz: None,
+            reserved_host_ports: Vec::new(),
             serialize_image_pulls: None,
             max_parallel_image_pulls: None,
             resolv_conf: None,
@@ -420,6 +426,9 @@ impl Options {
                     options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
                 }
                 "proxy-healthz-bind-address" => options.proxy_healthz = Some(flag.parse()?),
+                "reserved-host-ports" => options
+                    .reserved_host_ports
+                    .extend(flag.parse::<node::Ports>()?.0),
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -570,6 +579,7 @@ impl Options {
         .chain(self.wireguard_port)
         .chain(self.kubelet_healthz_port)
         .chain(self.proxy_healthz.map(node::ProxyHealthz::port))
+        .chain(self.reserved_host_ports.iter().copied())
         .collect()
     }
 
@@ -876,6 +886,7 @@ async fn own_node(
             kubelet_token_auth: options.kubelet_token_auth,
             kubelet_healthz_port: options.kubelet_healthz_port,
             proxy_healthz: options.proxy_healthz,
+            reserved_host_ports: options.reserved_host_ports.clone(),
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers.clone(),
@@ -1648,8 +1659,11 @@ mod tests {
                 "--kubelet-healthz-port=10248",
                 "--proxy-healthz-bind-address=[::]:9000",
                 "--wireguard-port=51821",
+                "--reserved-host-ports=22",
             ]),
-            [6444, 7443, 7444, 9000, 10248, 10250, 10256, 51820, 51821]
+            [
+                22, 6444, 7443, 7444, 9000, 10248, 10250, 10256, 51820, 51821
+            ]
         );
     }
 
@@ -1755,6 +1769,17 @@ mod tests {
         let set = parse(&["--proxy-healthz-bind-address=::"]).unwrap();
         assert_eq!(set.proxy_healthz, Some("[::]:10256".parse().unwrap()));
         assert!(parse(&["--proxy-healthz-bind-address=lb"]).is_err());
+        assert!(defaults.reserved_host_ports.is_empty());
+        let set = parse(&[
+            "--reserved-host-ports=22,53",
+            "--reserved-host-ports",
+            "9100",
+        ])
+        .unwrap();
+        assert_eq!(set.reserved_host_ports, [22, 53, 9100]);
+        for wrong in ["", "22,", "ssh", "0", "65536", "22-53"] {
+            assert!(parse(&["--reserved-host-ports", wrong]).is_err(), "{wrong}");
+        }
     }
 
     #[test]

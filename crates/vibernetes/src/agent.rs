@@ -72,6 +72,10 @@ usage: vibernetes agent [flags]
                              without TLS or credentials, for external load balancers
                              (port 10256; default: 127.0.0.1, or ::1 on a node with an
                              IPv6 --node-ip first)
+  --reserved-host-ports=<port>[,<port>...]
+                             ports of other services of this machine, such as 22,
+                             that no Pod gets as host port and no Service as node
+                             port; repeatable
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
@@ -130,6 +134,7 @@ struct Options {
     kubelet_token_auth: bool,
     kubelet_healthz_port: Option<u16>,
     proxy_healthz: Option<node::ProxyHealthz>,
+    reserved_host_ports: Vec<u16>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     cluster_cidrs: Vec<Cidr>,
@@ -182,6 +187,9 @@ impl Options {
                     options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
                 }
                 "proxy-healthz-bind-address" => options.proxy_healthz = Some(flag.parse()?),
+                "reserved-host-ports" => options
+                    .reserved_host_ports
+                    .extend(flag.parse::<node::Ports>()?.0),
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -564,6 +572,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             kubelet_token_auth: options.kubelet_token_auth,
             kubelet_healthz_port: options.kubelet_healthz_port,
             proxy_healthz: options.proxy_healthz,
+            reserved_host_ports: options.reserved_host_ports,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers,
@@ -648,6 +657,9 @@ mod tests {
         let open = parse(&["--proxy-healthz-bind-address", "0.0.0.0"]).unwrap();
         assert_eq!(open.proxy_healthz, Some("0.0.0.0:10256".parse().unwrap()));
         assert!(parse(&["--node-label=node-role.kubernetes.io/x="]).is_err());
+        assert!(open.reserved_host_ports.is_empty());
+        let reserved = parse(&["--reserved-host-ports=22,53"]).unwrap();
+        assert_eq!(reserved.reserved_host_ports, [22, 53]);
     }
 
     #[test]

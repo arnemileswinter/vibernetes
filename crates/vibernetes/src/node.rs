@@ -46,6 +46,25 @@ pub const DEFAULT_PORTS: [u16; 3] = [
     v8s_node::network::WIREGUARD_PORT,
 ];
 
+/// Ports as a flag takes them: numbers with commas between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ports(pub Vec<u16>);
+
+impl FromStr for Ports {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let port = |part: &str| match part.trim().parse::<u16>() {
+            Ok(0) | Err(_) => Err(format!("{part:?} is not a port")),
+            Ok(port) => Ok(port),
+        };
+        text.split(',')
+            .map(port)
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
 /// Where the service proxy tells load balancers whether to send this node connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyHealthz(SocketAddr);
@@ -130,6 +149,8 @@ pub struct Options {
     pub kubelet_healthz_port: Option<u16>,
     /// Where the service proxy answers health checks; this machine alone when unset.
     pub proxy_healthz: Option<ProxyHealthz>,
+    /// Ports of other services of the machine, which no pod gets either.
+    pub reserved_host_ports: Vec<u16>,
     /// The resolver configuration pods inherit; without it the node looks for one
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
@@ -434,6 +455,9 @@ pub async fn run(
         .proxy_healthz
         .map_or_else(|| v8s_proxy::local_healthz(node_ip), |given| given.0);
     network.reserved_host_ports.push(proxy_healthz.port());
+    network
+        .reserved_host_ports
+        .extend(options.reserved_host_ports);
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }

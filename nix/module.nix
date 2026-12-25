@@ -753,6 +753,20 @@ in
       '';
     };
 
+    reservedHostPorts = lib.mkOption {
+      type = lib.types.listOf lib.types.port;
+      default = [ ];
+      example = [
+        22
+        53
+      ];
+      description = ''
+        Ports of other services of this machine, next to those of the cluster,
+        that no pod gets as host port and no Service as node port. A pod with
+        one of them would receive what clients send to the service.
+      '';
+    };
+
     snapshots = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -1063,6 +1077,9 @@ in
           ++ lib.optional cfg.kubeletTokenAuth "--kubelet-token-auth"
           ++ flag "kubelet-healthz-port" cfg.kubeletHealthzPort
           ++ flag "proxy-healthz-bind-address" cfg.proxyHealthzBindAddress
+          ++
+            lib.optional (cfg.reservedHostPorts != [ ])
+              "--reserved-host-ports=${lib.concatMapStringsSep "," toString cfg.reservedHostPorts}"
           ++ lib.optional (
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"

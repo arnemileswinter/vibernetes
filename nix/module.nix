@@ -8,6 +8,14 @@ let
   cfg = config.services.vibernetes;
   cniConfDir = "${cfg.dataDir}/cni/net.d";
 
+  # CNI names the host end of a pod's link veth<random>; the two firewall
+  # backends spell the wildcard differently.
+  podInterfaces = [
+    "v8s-wg"
+    (if config.networking.nftables.enable then "veth*" else "veth+")
+  ];
+  podInterfaceSet = lib.concatMapStringsSep ", " (name: ''"${name}"'') podInterfaces;
+
   # The node agent mounts pod volumes that containerd must see, so the unit
   # stays in the host mount namespace: no option that implies a private one
   # (ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, ProtectKernelLogs,
@@ -47,6 +55,22 @@ in
       description = "Directory holding all persistent state.";
     };
 
+    wireguardPort = lib.mkOption {
+      type = lib.types.port;
+      default = 51820;
+      description = "UDP port of the node-to-node WireGuard mesh. The same on every node.";
+    };
+
+    openFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Open what a node needs in the NixOS firewall: the WireGuard port, the
+        kubelet API, on a server the Kubernetes API, and traffic from and to
+        pods. NodePorts are not opened.
+      '';
+    };
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -73,6 +97,20 @@ in
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = 1;
       "vm.overcommit_memory" = 1;
+    };
+
+    networking.firewall = lib.mkIf cfg.openFirewall {
+      allowedUDPPorts = [ cfg.wireguardPort ];
+      allowedTCPPorts = [ 10250 ] ++ lib.optional (cfg.role == "server") 6443;
+      # Pods reach the node (DNS, the API, host ports) through their veth, and
+      # pods of other nodes through the mesh interface.
+      trustedInterfaces = podInterfaces;
+      # Only read when the firewall filters forwarded packets, which needs the
+      # nftables backend. Forwarded host ports are accepted there already.
+      extraForwardRules = ''
+        iifname { ${podInterfaceSet} } accept comment "from pods"
+        oifname { ${podInterfaceSet} } accept comment "to pods"
+      '';
     };
 
     # Both roles run a node agent, which drives containerd over CRI. The agent

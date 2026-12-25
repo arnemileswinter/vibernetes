@@ -146,9 +146,16 @@ in
             for plugin in ("ptp", "host-local", "loopback", "portmap"):
                 m.succeed(f"test -x ${pkgs.cni-plugins}/bin/{plugin}")
 
+  ''
+  # The dev loop boots whatever cargo built, also a binary that cannot run a role yet.
+  + lib.optionalString (!dev) ''
+
+    for m in (server, agent):
         with subtest(f"{m.name}: vibernetes unit"):
             m.succeed("test $(systemctl show -P Result vibernetes.service) = success")
             m.succeed("test $(systemctl show -P ExecMainStatus vibernetes.service) = 0")
+  ''
+  + ''
 
     with subtest("nodes reach each other"):
         server.succeed("ping -c1 agent")

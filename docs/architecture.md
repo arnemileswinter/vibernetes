@@ -198,7 +198,7 @@ What is encrypted: every packet between a pod and a pod on another node, and bet
 
 The MTU of pod interfaces and of the tunnel is the MTU of the node's network interface less the WireGuard overhead (60 bytes over IPv4, 80 over IPv6).
 
-NetworkPolicy (`networking.k8s.io/v1`) is enforced by the agent on forwarded packets, after the service proxy's address translation: egress rules on the sender's node, ingress rules on the receiver's. Policies decide the chains; pods and namespaces only change set elements. A pod is in the sets before its containers start, and a starting agent leaves the previous table in force until it has listed pods, namespaces and policies, so there is no moment in which a selected pod is open. For this every node may list and watch all pods, namespaces and policies, as with any node-local policy agent.
+NetworkPolicy (`networking.k8s.io/v1`) is enforced by the agent on forwarded packets, after the service proxy's address translation: egress rules on the sender's node, ingress rules on the receiver's. Policies decide the chains; pods and namespaces only change set elements. A pod is in the sets before its containers start, and a starting agent leaves the previous table in force until it has listed pods, namespaces and policies, so there is no moment in which a selected pod is open. For this every node may list and watch all namespaces and policies, and all pods in a reduced form: of a pod on another node it is shown the labels, addresses and ports, not the rest of the spec.
 
 A pod's own node always reaches it. Traffic that another node forwards to a pod through a node port arrives from that node's mesh address and counts as none of the pod's peers; only `ipBlock` rules admit it.
 

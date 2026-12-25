@@ -25,9 +25,13 @@ Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
 ## What a node can read
 
 To enforce NetworkPolicy a node lists the pods, namespaces and policies of the
-whole cluster, and every node holds the mesh's preshared key. A compromised
-node therefore reads every pod spec, which upstream's node authorizer would
-keep from it. Secrets and ConfigMaps stay limited to the node's own pods.
+whole cluster, and every node holds the mesh's preshared key. Of pods it does
+not run the API server shows a node only what policies match on: name,
+namespace, labels, node, host-network flag, container names and ports, phase
+and addresses. Whole pods it gets only from a list or watch selecting
+`spec.nodeName=<itself>`, or by name when the pod is bound to it. Secrets and
+ConfigMaps stay limited to the node's own pods. Namespaces and NetworkPolicies
+a compromised node reads in full.
 
 ## Rotation
 

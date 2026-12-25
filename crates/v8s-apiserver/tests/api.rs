@@ -606,6 +606,107 @@ async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
 }
 
 #[tokio::test]
+async fn a_node_sees_its_own_pods_whole_and_the_others_as_network_peers() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod = |name: &str, node: &str| {
+        json!({
+            "metadata": {
+                "name": name,
+                "labels": {"app": name},
+                "annotations": {"note": "private"},
+            },
+            "spec": {
+                "nodeName": node,
+                "volumes": [{"name": "v", "secret": {"secretName": "credentials"}}],
+                "containers": [{
+                    "name": "c",
+                    "image": "registry.example/private:1",
+                    "env": [{"name": "PASSWORD", "value": "hunter2"}],
+                    "ports": [{"name": "http", "containerPort": 8080}],
+                }],
+            },
+        })
+    };
+    for (name, node) in [("mine", "n1"), ("theirs", "n2")] {
+        let created = admin.post(pods, &pod(name, node)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    }
+    let secret = json!({"metadata": {"name": "credentials"}, "data": {"k": "dg=="}});
+    let secrets = "/api/v1/namespaces/default/secrets";
+    assert_eq!(
+        admin.post(secrets, &secret).await.status,
+        StatusCode::CREATED
+    );
+
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    let own = node
+        .get("/api/v1/pods?fieldSelector=spec.nodeName%3Dn1")
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{:?}", own.body);
+    let own = own.json();
+    assert_eq!(own["items"].as_array().unwrap().len(), 1);
+    assert_eq!(own["items"][0]["metadata"]["name"], "mine");
+    assert_eq!(
+        own["items"][0]["spec"]["containers"][0]["env"][0]["value"],
+        "hunter2"
+    );
+
+    for path in [
+        "/api/v1/pods",
+        "/api/v1/namespaces/default/pods",
+        "/api/v1/pods?fieldSelector=spec.nodeName%3Dn2",
+        "/api/v1/pods?fieldSelector=spec.nodeName!%3Dn2",
+    ] {
+        let all = node.get(path).await;
+        assert_eq!(all.status, StatusCode::OK, "{path}: {:?}", all.body);
+        let all = all.json();
+        let items = all["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{path}");
+        for item in items {
+            let name = item["metadata"]["name"].as_str().unwrap();
+            assert_eq!(item["metadata"]["labels"]["app"], name, "{path}");
+            assert!(item["metadata"].get("annotations").is_none(), "{path}");
+            assert!(item["spec"]["nodeName"].is_string(), "{path}");
+            assert!(item["spec"].get("volumes").is_none(), "{path}");
+            let container = &item["spec"]["containers"][0];
+            assert_eq!(container["ports"][0]["name"], "http", "{path}");
+            assert!(container.get("env").is_none(), "{path}");
+            assert!(container.get("image").is_none(), "{path}");
+        }
+    }
+
+    // What its own pod uses it may get; what another node's pod is, or uses, it may not.
+    assert_eq!(
+        node.get(&format!("{pods}/mine")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node.get(&format!("{secrets}/credentials")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node.get(&format!("{pods}/theirs")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(node.get(secrets).await.status, StatusCode::FORBIDDEN);
+    let mut other = server
+        .client(Some(("system:node:n3", "system:nodes")))
+        .await;
+    assert_eq!(
+        other.get(&format!("{secrets}/credentials")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        other.get(&format!("{pods}/mine")).await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn finalizers_gate_deletion() {
     let server = server().await;
     let mut client = server.admin().await;

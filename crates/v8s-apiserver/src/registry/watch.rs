@@ -43,6 +43,8 @@ pub struct Watch {
     next_bookmark: Option<Instant>,
     /// Set when the objects are watched through an alias of their resource.
     alias: Option<Aliased>,
+    /// What the client is shown of each object instead of the object.
+    view: Option<fn(&Bytes) -> Bytes>,
 }
 
 /// `bytes` with `revision` as its resource version.
@@ -57,17 +59,30 @@ fn restamp(bytes: &Bytes, revision: u64) -> Bytes {
 }
 
 impl Watch {
+    /// Shows the client `view` of every object from here on.
+    pub fn view_through(&mut self, view: fn(&Bytes) -> Bytes) {
+        self.view = Some(view);
+    }
+
     /// The next event; `None` when the watch is over and the client should watch again
     /// from the last revision it saw.
     pub async fn next(&mut self) -> Option<WatchEvent> {
         let event = self.next_stored().await?;
-        let Some(alias) = self.alias else {
-            return Some(event);
+        let (alias, view) = (self.alias, self.view);
+        let outward = |object: Bytes| {
+            let object = match alias {
+                Some(alias) => alias.outward(&object),
+                None => object,
+            };
+            match view {
+                Some(view) => view(&object),
+                None => object,
+            }
         };
         Some(match event {
-            WatchEvent::Added(object) => WatchEvent::Added(alias.outward(&object)),
-            WatchEvent::Modified(object) => WatchEvent::Modified(alias.outward(&object)),
-            WatchEvent::Deleted(object) => WatchEvent::Deleted(alias.outward(&object)),
+            WatchEvent::Added(object) => WatchEvent::Added(outward(object)),
+            WatchEvent::Modified(object) => WatchEvent::Modified(outward(object)),
+            WatchEvent::Deleted(object) => WatchEvent::Deleted(outward(object)),
             other => other,
         })
     }
@@ -278,6 +293,7 @@ impl Registry {
                 .allow_watch_bookmarks
                 .then(|| Instant::now() + BOOKMARK_INTERVAL),
             alias: None,
+            view: None,
         })
     }
 }

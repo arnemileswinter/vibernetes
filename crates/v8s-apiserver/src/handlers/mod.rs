@@ -5,6 +5,7 @@ mod body;
 mod impersonate;
 mod negotiate;
 mod options;
+mod pod_network_view;
 mod protobuf;
 mod table;
 mod watch;
@@ -477,6 +478,7 @@ impl Api {
         let api_version = resource.gvk.api_version();
         let kind = (api_version.as_str(), &*resource.gvk.kind);
         let delete_options = ("v1", "DeleteOptions");
+        let network_view = |selector: Option<&str>| pod_network_view::applies(user, &gvr, selector);
         let rendering = Rendering {
             resource: &resource,
             encodings: &self.encodings,
@@ -517,8 +519,11 @@ impl Api {
                     registry.linearize().await?;
                 }
                 match registry.list_served(&scope, &options).await {
-                    Ok(list) => {
+                    Ok(mut list) => {
                         let meta = list_meta(&list);
+                        if network_view(options.field_selector.as_deref()) {
+                            list.items = list.items.iter().map(pod_network_view::of).collect();
+                        }
                         rendering.list(list.items, &meta)
                     }
                     Err(status) => {
@@ -542,7 +547,10 @@ impl Api {
                     options.field_selector = Some(format!("metadata.name={}", info.name));
                 }
                 let timeout = watch_timeout(query.timeout_seconds()?);
-                let watch = registry.watch(&scope, &options)?;
+                let mut watch = registry.watch(&scope, &options)?;
+                if network_view(options.field_selector.as_deref()) {
+                    watch.view_through(pod_network_view::of);
+                }
                 let rendering = watch::Rendering {
                     encodings: self.encodings.clone(),
                     registry: registry.clone(),

@@ -200,7 +200,12 @@ impl<G: NodeGraph> NodeAuthorizer<G> {
 
 /// Whether the request's field selector restricts it to objects of `node`.
 fn selects_node(attributes: &Attributes<'_>, node: &str) -> bool {
-    FieldSelector::parse(attributes.field_selector).is_ok_and(|selector| {
+    confined_to_node(attributes.field_selector, node)
+}
+
+/// Whether a field selector restricts what it selects to objects of `node`.
+pub fn confined_to_node(field_selector: &str, node: &str) -> bool {
+    FieldSelector::parse(field_selector).is_ok_and(|selector| {
         selector.requirements().iter().any(|requirement| {
             &*requirement.field == "spec.nodeName"
                 && requirement.operator != Operator::NotEquals

@@ -25,6 +25,7 @@ use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::inprocess::InProcess;
+use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, write_private};
@@ -102,6 +103,10 @@ usage: vibernetes server [flags]
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --ephemeral-store                 keep all state in memory; it is lost on exit
+  --max-requests-inflight=<n>       reading requests served at once, more are answered
+                                    429; 0 lifts the bound (default 400)
+  --max-mutating-requests-inflight=<n>
+                                    writing requests served at once (default 200)
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
   --join-token-file=<file>          the join token, <data-dir>/join-token of a member
@@ -135,6 +140,8 @@ struct Options {
     coredns_image: String,
     disable_coredns: bool,
     ephemeral_store: bool,
+    max_requests_inflight: usize,
+    max_mutating_requests_inflight: usize,
     cluster_init: bool,
     join: Option<String>,
     join_token_file: Option<PathBuf>,
@@ -164,6 +171,8 @@ impl Options {
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
             ephemeral_store: false,
+            max_requests_inflight: 400,
+            max_mutating_requests_inflight: 200,
             cluster_init: false,
             join: None,
             join_token_file: None,
@@ -191,6 +200,10 @@ impl Options {
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
+                "max-requests-inflight" => options.max_requests_inflight = flag.parse()?,
+                "max-mutating-requests-inflight" => {
+                    options.max_mutating_requests_inflight = flag.parse()?;
+                }
                 "cluster-init" => options.cluster_init = flag.switch()?,
                 "join" => options.join = Some(flag.value()?),
                 "join-token-file" => options.join_token_file = Some(flag.value()?.into()),
@@ -618,6 +631,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
         health,
         aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),
+        limits: RequestLimits::new(&v8s_apiserver::limits::Config {
+            max_requests_inflight: options.max_requests_inflight,
+            max_mutating_requests_inflight: options.max_mutating_requests_inflight,
+            ..v8s_apiserver::limits::Config::default()
+        }),
         openid,
         streaming: Some(Streaming::new(registry.clone(), kubelet, Arc::new(Direct))?),
         metrics: Some(metrics),
@@ -776,6 +794,14 @@ mod tests {
         assert_eq!(defaults.secure_port, 6443);
         assert_eq!(defaults.bind_address, IpAddr::from(Ipv4Addr::UNSPECIFIED));
         assert_eq!(defaults.data_dir, PathBuf::from("/var/lib/vibernetes"));
+        assert_eq!(defaults.max_requests_inflight, 400);
+        assert_eq!(defaults.max_mutating_requests_inflight, 200);
+        let bounded = parse(&["--max-requests-inflight=7", "--max-mutating-requests-inflight=0"]);
+        let bounded = bounded.unwrap();
+        assert_eq!(
+            (bounded.max_requests_inflight, bounded.max_mutating_requests_inflight),
+            (7, 0)
+        );
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
         let service_ip = defaults.service_cidr().unwrap().nth(1);
         assert_eq!(service_ip, Some(IpAddr::from([10, 43, 0, 1])));

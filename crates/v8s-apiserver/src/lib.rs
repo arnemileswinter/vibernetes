@@ -13,6 +13,7 @@ mod gzip;
 pub mod handlers;
 pub mod health;
 pub mod inprocess;
+pub mod limits;
 pub mod metrics;
 pub mod openapi;
 pub mod pki;

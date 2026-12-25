@@ -40,6 +40,7 @@ use crate::authn::{
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::discovery::Discovery;
 use crate::health::HealthChecks;
+use crate::limits::{self, RequestLimits};
 use crate::openapi::OpenApi;
 use crate::registry::{
     Deleted, List, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue, not_served,
@@ -57,6 +58,8 @@ const WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 /// No watch lasts longer, whatever `timeoutSeconds` asks for: clients re-watch anyway,
 /// and a deadline has to stay representable.
 const MAX_WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Time a client has to send a request body.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 static WARNING: HeaderName = HeaderName::from_static("warning");
 
 pub struct Api {
@@ -80,6 +83,8 @@ pub struct Api {
     pub metrics: Option<crate::metrics::Endpoint>,
     /// Without it `metrics.k8s.io` is not served.
     pub resource_metrics: Option<ResourceMetrics>,
+    /// Bounds on requests in flight, their duration and their bodies.
+    pub limits: RequestLimits,
 }
 
 fn response(code: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
@@ -314,8 +319,9 @@ fn wants_pretty(parts: &Parts, query: Query<'_>) -> bool {
 }
 
 async fn read(body: Incoming) -> Result<Bytes, Status> {
-    read_body(body, MAX_REQUEST_BODY)
+    tokio::time::timeout(BODY_READ_TIMEOUT, read_body(body, MAX_REQUEST_BODY))
         .await
+        .map_err(|_| Status::timeout("the request body did not arrive in time", 0))?
         .map_err(|e| match e {
             BodyError::TooLarge(limit) => {
                 Status::request_entity_too_large(&format!("limit is {limit}"))
@@ -660,6 +666,11 @@ impl Handler for Api {
             Ok(user) => user,
             Err(status) => return error(&status),
         };
+        // Only who is authenticated counts as in flight: nobody else can fill the bounds.
+        let _in_flight = match self.limits.admit(&info, &user.groups) {
+            Ok(in_flight) => in_flight,
+            Err(status) => return error(&status),
+        };
 
         let attributes = Attributes::new(&user, &info);
         let authorization = self.authorizer.authorize(&attributes);
@@ -685,7 +696,26 @@ impl Handler for Api {
             let response = proxy.proxy(request, requester, &backend, connection.clone());
             (kept, Ok(response.await))
         } else {
-            let result = self.local(&parts, body, &info, &user, &connection).await;
+            // What stays open by design reads no body into memory and has no deadline.
+            let result = if limits::is_long_running(&info) {
+                self.local(&parts, body, &info, &user, &connection).await
+            } else {
+                let work = async {
+                    let _body = self
+                        .limits
+                        .reserve_body(&parts.method, &parts.headers)
+                        .await?;
+                    self.local(&parts, body, &info, &user, &connection).await
+                };
+                tokio::time::timeout(self.limits.request_timeout(), work)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Status::timeout(
+                            "request did not complete within the allotted timeout",
+                            0,
+                        ))
+                    })
+            };
             (parts, result)
         };
         let response = result.unwrap_or_else(|status| error(&status));

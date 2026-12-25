@@ -106,6 +106,7 @@ async fn server_with(config: Config) -> Server {
         health: HealthChecks::default(),
         aggregator: None,
         encodings: Encodings::default(),
+        limits: v8s_apiserver::limits::RequestLimits::default(),
         openid: OpenIdMetadata::new(
             &issuer,
             &format!("https://{address}/openid/v1/jwks"),

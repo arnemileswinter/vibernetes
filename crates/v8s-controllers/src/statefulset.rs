@@ -31,7 +31,7 @@ use self::control::{
     plan, set_progressing,
 };
 use self::revisions::{Choice, choose, expired, propose, revision_name, template_of};
-use self::set::{Set, Status, ordinal, pod_name, pod_revision};
+use self::set::{Set, Status, min_ready_seconds, ordinal, pod_name, pod_revision};
 use crate::framework::resource::{
     CONTROLLER_REVISIONS, PERSISTENT_VOLUME_CLAIMS, PODS, STATEFUL_SETS,
 };
@@ -161,7 +161,7 @@ impl StatefulSetController {
                         return;
                     };
                     // The pod turns available later without any event.
-                    let min_ready = Set::decode(&set).map_or(0, |view| view.spec.min_ready_seconds);
+                    let min_ready = min_ready_seconds(&set);
                     let ready = |object: &Object| {
                         object.decode::<Pod>().is_ok_and(|pod| is_pod_ready(&pod))
                     };

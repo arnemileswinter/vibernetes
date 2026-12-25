@@ -155,6 +155,22 @@ pub(super) struct Status {
     pub conditions: Vec<Condition>,
 }
 
+/// `spec.minReadySeconds` alone, for the pod handler, which runs on every pod update.
+pub(super) fn min_ready_seconds(set: &Object) -> i32 {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Spec {
+        #[serde(default, deserialize_with = "nullable")]
+        min_ready_seconds: i32,
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        spec: Spec,
+    }
+    set.decode::<Body>()
+        .map_or(0, |body| body.spec.min_ready_seconds)
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Set {
     pub meta: Arc<ObjectMeta>,

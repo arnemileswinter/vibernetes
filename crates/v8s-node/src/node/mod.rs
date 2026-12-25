@@ -15,7 +15,7 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use v8s_api::client::{Client, Result, answered_within};
@@ -828,7 +828,7 @@ impl<R: Runtime> NodeLifecycle<R> {
         Ok(())
     }
 
-    /// Creates or renews the node's lease.
+    /// Creates or renews the node's lease. What others put on it stays.
     ///
     /// # Errors
     /// The `Status` of the request that failed; the next renewal tries again.
@@ -850,10 +850,16 @@ impl<R: Runtime> NodeLifecycle<R> {
         };
         match self.client.get(&target).await {
             Ok(existing) => {
-                let mut lease: Lease = existing.decode().map_err(Status::internal_error)?;
-                lease.spec = Some(spec);
-                if lease.metadata.owner_references.is_none() {
-                    lease.metadata.owner_references = Some(vec![owner]);
+                let mut lease: Value = existing.decode().map_err(Status::internal_error)?;
+                let ours: Map<String, Value> = serde_json::to_value(spec)
+                    .and_then(serde_json::from_value)
+                    .map_err(Status::internal_error)?;
+                for (field, value) in ours {
+                    lease["spec"][field] = value;
+                }
+                let owners = &mut lease["metadata"]["ownerReferences"];
+                if owners.is_null() {
+                    *owners = json!([owner]);
                 }
                 api::update(&*self.client, &target, &lease).await?;
             }

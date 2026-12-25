@@ -335,8 +335,18 @@ async fn lease_is_created_then_renewed() {
     assert_eq!(owner.kind, "Node");
     assert_eq!(owner.uid, f.lifecycle.node_uid);
 
+    let mut others: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    others["metadata"]["labels"] = json!({"of": "others"});
+    others["spec"]["leaseTransitions"] = json!(3);
+    others["spec"]["fieldOfALaterVersion"] = json!("kept");
+    api::update(&*f.client, &target, &others).await.unwrap();
+
     tokio::time::advance(Duration::from_secs(10)).await;
     f.lifecycle.renew_lease().await.unwrap();
+    let kept: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    assert_eq!(kept["metadata"]["labels"], json!({"of": "others"}));
+    assert_eq!(kept["spec"]["leaseTransitions"], 3);
+    assert_eq!(kept["spec"]["fieldOfALaterVersion"], "kept");
     let renewed: Lease = f.client.get(&target).await.unwrap().decode().unwrap();
     assert_eq!(
         renewed

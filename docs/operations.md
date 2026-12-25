@@ -573,6 +573,10 @@ kubectl top nodes
   scheduler places one pod at a time. The node agent runs one worker per pod
   of its node, of which a node holds 110 at most. Every write of the server
   passes the store's one writer.
+- An admission webhook gets up to 128 calls at a time, all of them together
+  512. A call waits up to 10 s for its turn, which does not count against
+  `timeoutSeconds`; then the request is answered 429 with `Retry-After: 1`,
+  whatever the `failurePolicy`.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections, 128 per client address.
 - `vibernetes_nftables_table_recoveries_total{table}` on a node's `/metrics`

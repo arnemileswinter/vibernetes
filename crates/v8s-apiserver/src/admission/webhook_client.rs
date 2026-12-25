@@ -19,20 +19,26 @@ use hyper_util::rt::TokioIo;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_rustls::TlsConnector;
+use v8s_api::status::Status;
 use v8s_api::value::Value;
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::tls::{ClientCertificate, TlsError, client_config, renewable_client_config};
 
 use super::BoxFuture;
 
-/// Calls in flight over all webhooks; further ones wait.
-const MAX_CONCURRENT_CALLS: usize = 128;
+/// Calls of one webhook in flight; further ones wait, and no other webhook does.
+const MAX_CALLS_OF_ONE: usize = if cfg!(test) { 2 } else { 128 };
+/// Calls in flight over all webhooks, which bounds what they hold in memory.
+const MAX_CALLS: usize = if cfg!(test) { 4 } else { 512 };
+/// How long a call waits for others to end before the request it is for is put off.
+const MAX_WAIT: Duration = Duration::from_secs(10);
 /// Connections kept open between calls.
 const MAX_IDLE_CONNECTIONS: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_PORT: u16 = 443;
+const RETRY_AFTER_SECONDS: i32 = 1;
 
 /// A byte stream to a webhook, before TLS.
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -194,6 +200,7 @@ pub(super) struct Endpoint {
     identity: Option<Arc<Identity>>,
     /// Whether the webhook is told how long the server waits.
     tells_timeout: bool,
+    calls: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Endpoint {
@@ -286,6 +293,7 @@ impl Endpoint {
             tls,
             identity,
             tells_timeout: true,
+            calls: Arc::new(Semaphore::new(MAX_CALLS_OF_ONE)),
         })
     }
 
@@ -307,6 +315,7 @@ impl Endpoint {
             tls,
             identity,
             tells_timeout: false,
+            calls: Arc::new(Semaphore::new(MAX_CALLS_OF_ONE)),
         })
     }
 
@@ -357,6 +366,31 @@ fn lost(error: &hyper::Error) -> CallError {
     }
 }
 
+/// Too many calls are in flight to make one more. This says nothing about the webhook,
+/// which was not called: no failure policy decides about it.
+#[derive(Debug)]
+pub(super) struct Busy;
+
+impl Busy {
+    /// The answer to the request the call was for: it may be repeated.
+    pub(super) fn status(&self, webhook: &str) -> Status {
+        Status::too_many_requests(
+            format!(
+                "too many calls of admission webhooks are in flight to ask {webhook:?}, please \
+                 try again later"
+            ),
+            RETRY_AFTER_SECONDS,
+        )
+    }
+}
+
+/// The right to call a webhook once.
+pub(super) struct Turn<'a> {
+    endpoint: &'a Endpoint,
+    _of_webhook: SemaphorePermit<'a>,
+    _of_all: SemaphorePermit<'a>,
+}
+
 struct Idle {
     target: Target,
     tls: Arc<rustls::ClientConfig>,
@@ -367,6 +401,7 @@ pub(super) struct Client {
     dialer: Arc<dyn Dialer>,
     idle: Mutex<Vec<Idle>>,
     calls: Semaphore,
+    wait: Duration,
 }
 
 impl Client {
@@ -374,8 +409,34 @@ impl Client {
         Self {
             dialer,
             idle: Mutex::new(Vec::new()),
-            calls: Semaphore::new(MAX_CONCURRENT_CALLS),
+            calls: Semaphore::new(MAX_CALLS),
+            wait: MAX_WAIT,
         }
+    }
+
+    /// A client that puts a request off at once when too many calls are in flight.
+    #[cfg(test)]
+    pub(super) fn impatient(dialer: Arc<dyn Dialer>) -> Self {
+        Self {
+            wait: Duration::ZERO,
+            ..Self::new(dialer)
+        }
+    }
+
+    /// Waits until the webhook at `endpoint` may be called.
+    ///
+    /// # Errors
+    /// When too many other calls stay in flight.
+    pub(super) async fn turn<'a>(&'a self, endpoint: &'a Endpoint) -> Result<Turn<'a>, Busy> {
+        let turn = async {
+            Some(Turn {
+                endpoint,
+                _of_webhook: endpoint.calls.acquire().await.ok()?,
+                _of_all: self.calls.acquire().await.ok()?,
+            })
+        };
+        let turn = tokio::time::timeout(self.wait, turn).await;
+        turn.ok().flatten().ok_or(Busy)
     }
 
     fn take(&self, endpoint: &Endpoint) -> Option<Sender> {
@@ -426,11 +487,6 @@ impl Client {
         body: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, CallError> {
-        let _permit = self
-            .calls
-            .acquire()
-            .await
-            .map_err(|_| "the webhook client is shut down".to_owned())?;
         let host = match &endpoint.target {
             Target::Service { .. } => match &endpoint.server_name {
                 ServerName::DnsName(name) => name.as_ref().to_owned(),
@@ -497,16 +553,21 @@ impl Client {
         Ok(body)
     }
 
-    /// Posts `body` and returns the response body.
+    /// Posts `body` and returns the response body, both within `timeout` of now.
     ///
     /// # Errors
     /// With the failure as upstream words it around a Go `Post` error.
     pub(super) async fn post(
         &self,
-        endpoint: &Endpoint,
+        turn: Turn<'_>,
         body: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, CallError> {
+        let Turn {
+            endpoint,
+            _of_webhook,
+            _of_all,
+        } = turn;
         let failure =
             match tokio::time::timeout(timeout, self.exchange(endpoint, body, timeout)).await {
                 Ok(Ok(body)) => return Ok(body),

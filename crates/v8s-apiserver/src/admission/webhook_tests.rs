@@ -16,6 +16,7 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::Status;
@@ -70,6 +71,9 @@ struct Server {
     /// The authorization of every review received.
     authorizations: Arc<Mutex<Vec<Option<String>>>>,
     connections: Arc<AtomicUsize>,
+    /// Takes connections that need no network, where the clock of the test stands still
+    /// as long as there is something to do.
+    in_memory: mpsc::UnboundedSender<Box<dyn Connection>>,
 }
 
 fn now() -> i64 {
@@ -120,10 +124,15 @@ impl Server {
         let (log, count) = (Arc::clone(&received), Arc::clone(&connections));
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&authorizations);
+        let (in_memory, mut dialed) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
+                let stream: Box<dyn Connection> = tokio::select! {
+                    Some(stream) = dialed.recv() => stream,
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => Box::new(stream) as Box<dyn Connection>,
+                        Err(_) => return,
+                    },
                 };
                 count.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, answer, log) =
@@ -199,6 +208,7 @@ impl Server {
             received,
             authorizations,
             connections,
+            in_memory,
         }
     }
 
@@ -245,6 +255,38 @@ impl Dialer for ToAddress {
     }
 }
 
+/// Reaches a server without a network, but for the Service `silent`, which never takes a
+/// connection.
+struct InMemory {
+    server: mpsc::UnboundedSender<Box<dyn Connection>>,
+    /// Gets a permit for every call of `silent`.
+    waiting: Arc<Semaphore>,
+}
+
+impl InMemory {
+    fn new(server: &Server) -> Self {
+        Self {
+            server: server.in_memory.clone(),
+            waiting: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
+impl Dialer for InMemory {
+    fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, io::Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            if matches!(target, Target::Service { name, .. } if name == "silent") {
+                self.waiting.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let sent = self.server.send(Box::new(theirs));
+            sent.map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+            Ok(Box::new(ours) as Box<dyn Connection>)
+        })
+    }
+}
+
 struct NoAccess;
 
 impl crate::authz::Authorizer for NoAccess {
@@ -267,7 +309,16 @@ async fn fixture_from(
     mutating: &WebhookConfiguration,
     users: impl Fn() -> WebhookUsers,
 ) -> Result<Fixture, String> {
-    let client = Arc::new(Client::new(Arc::new(ToAddress(server.address))));
+    let client = Client::new(Arc::new(ToAddress(server.address)));
+    fixture_through(client, mutating, users).await
+}
+
+async fn fixture_through(
+    client: Client,
+    mutating: &WebhookConfiguration,
+    users: impl Fn() -> WebhookUsers,
+) -> Result<Fixture, String> {
+    let client = Arc::new(client);
     let config = Registry::store_config(v8s_store::Config::default());
     let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
     let kinds = Registry::new(store);
@@ -1143,6 +1194,13 @@ async fn a_webhook_is_shown_the_user_that_is_for_it() {
 }
 
 async fn image_policy(server: &Server, policy: &Value) -> Fixture {
+    let (settings, endpoint) = image_policy_of(server, policy);
+    let client = Arc::new(Client::new(Arc::new(ToAddress(server.address))));
+    let plugin = ImagePolicyWebhook::new(settings, endpoint, client);
+    Fixture::new(vec![Step::asynchronous(plugin)]).await
+}
+
+fn image_policy_of(server: &Server, policy: &Value) -> (ImagePolicyWebhookConfiguration, Endpoint) {
     let mut file = json!({"imagePolicy": {"kubeConfigFile": "/unread", "retryBackoff": 1}});
     for (key, value) in policy.as_object().unwrap() {
         file["imagePolicy"][key] = value.clone();
@@ -1157,12 +1215,8 @@ async fn image_policy(server: &Server, policy: &Value) -> Fixture {
         trust: TrustBundle::new([trust]).unwrap(),
         identity: with_token("images"),
     };
-    Fixture::new(vec![Step::asynchronous(ImagePolicyWebhook::new(
-        ImagePolicyWebhookConfiguration::from_value(file).unwrap(),
-        Endpoint::of(backend).unwrap(),
-        Arc::new(Client::new(Arc::new(ToAddress(server.address)))),
-    ))])
-    .await
+    let settings = ImagePolicyWebhookConfiguration::from_value(file).unwrap();
+    (settings, Endpoint::of(backend).unwrap())
 }
 
 /// Allows every image but those called `bad`.
@@ -1380,4 +1434,126 @@ async fn webhooks_in_files_are_called_in_the_configured_order() {
         refused.contains("clientConfig.url is required"),
         "{refused}"
     );
+}
+
+/// A webhook of the Service that never takes a connection.
+fn silent(server: &Server) -> Value {
+    let mut webhook = server.webhook("silent.example.com", "/");
+    webhook["clientConfig"]["service"]["name"] = "silent".into();
+    webhook
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_webhook_that_never_answers_keeps_no_request_from_another() {
+    for kind in [&VALIDATING, &MUTATING] {
+        let judge: Handler = Arc::new(|_, request| json!({"allowed": request["name"] != "bad"}));
+        let server = Server::start(Duration::ZERO, judge).await;
+        let dialer = InMemory::new(&server);
+        let waiting = Arc::clone(&dialer.waiting);
+        let settings = WebhookConfiguration::default();
+        let client = Client::impatient(Arc::new(dialer));
+        let f = fixture_through(client, &settings, WebhookUsers::default)
+            .await
+            .unwrap();
+        let mut webhooks = [
+            server.webhook("judge.example.com", "/judge"),
+            silent(&server),
+        ];
+        for webhook in &mut webhooks {
+            webhook["failurePolicy"] = "Ignore".into();
+        }
+        f.create(kind, None, config("c", &webhooks)).await.unwrap();
+
+        let stuck = async { tokio::join!(create_map(&f, "a"), create_map(&f, "b")) };
+        let meanwhile = async {
+            waiting.acquire_many(2).await.unwrap().forget();
+            for name in ["c", "d", "e"] {
+                let put_off = create_map(&f, name).await.unwrap_err();
+                assert_eq!(put_off.code, 429, "{}", put_off.message);
+                assert_eq!(put_off.details.unwrap().retry_after_seconds, 1);
+            }
+            let refused = create_map(&f, "bad").await.unwrap_err();
+            assert!(
+                refused.message.contains("\"judge.example.com\" denied"),
+                "{}",
+                refused.message
+            );
+        };
+        let ((a, b), ()) = tokio::join!(stuck, meanwhile);
+        a.unwrap();
+        b.unwrap();
+        let mut seen: Vec<String> = server
+            .requests()
+            .iter()
+            .map(|(_, request)| request["name"].as_str().unwrap().to_owned())
+            .collect();
+        seen.sort();
+        assert_eq!(seen, ["a", "b", "bad", "c", "d", "e"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_turn_takes_nothing_from_the_time_of_a_call() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let client = Client::new(Arc::new(InMemory::new(&server)));
+    let endpoint = Endpoint::parse(&silent(&server)["clientConfig"], &WebhookUsers::default());
+    let endpoint = endpoint.unwrap();
+    let call = async |timeout: u64| {
+        let turn = client
+            .turn(&endpoint)
+            .await
+            .map_err(|_| "busy".to_owned())?;
+        let timeout = Duration::from_secs(timeout);
+        let answer = client.post(turn, Bytes::new(), timeout).await;
+        answer.map_err(|e| e.to_string())
+    };
+    let started = tokio::time::Instant::now();
+    let answers = tokio::join!(call(5), call(5), call(5));
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    for answer in [answers.0, answers.1, answers.2] {
+        let failed = answer.unwrap_err();
+        assert!(failed.contains("context deadline exceeded"), "{failed}");
+    }
+    let (_, _, third) = tokio::join!(call(30), call(30), call(30));
+    assert_eq!(third.unwrap_err(), "busy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn webhooks_that_never_answer_do_not_hold_more_than_their_share() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let client = Client::impatient(Arc::new(InMemory::new(&server)));
+    let endpoint = || {
+        let config = silent(&server)["clientConfig"].take();
+        Endpoint::parse(&config, &WebhookUsers::default()).unwrap()
+    };
+    let (first, second, third) = (endpoint(), endpoint(), endpoint());
+    let _of_first = (
+        client.turn(&first).await.unwrap(),
+        client.turn(&first).await.unwrap(),
+    );
+    assert!(client.turn(&first).await.is_err());
+    let one = client.turn(&second).await.unwrap();
+    let _other = client.turn(&second).await.unwrap();
+    assert!(client.turn(&third).await.is_err());
+    drop(one);
+    assert!(client.turn(&third).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_policy_that_was_not_asked_allows_nothing() {
+    let server = Server::start(Duration::ZERO, no_bad_images()).await;
+    let client = Client::impatient(Arc::new(InMemory::new(&server)));
+    let (settings, endpoint) = image_policy_of(&server, &json!({"defaultAllow": true}));
+    let others = endpoint.clone();
+    let client = Arc::new(client);
+    let plugin = ImagePolicyWebhook::new(settings, endpoint, Arc::clone(&client));
+    let f = Fixture::new(vec![Step::asynchronous(plugin)]).await;
+    let turns = (
+        client.turn(&others).await.unwrap(),
+        client.turn(&others).await.unwrap(),
+    );
+    let put_off = f.create(&PODS, Some("default"), pod("a")).await;
+    assert_eq!(put_off.unwrap_err().code, 429);
+    drop(turns);
+    f.create(&PODS, Some("default"), pod("a")).await.unwrap();
 }

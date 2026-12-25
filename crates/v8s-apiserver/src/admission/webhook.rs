@@ -250,7 +250,8 @@ fn hooks(configuration: &Value, users: &WebhookUsers) -> Vec<Hook> {
 pub(super) enum Failure {
     /// The webhook could not be asked or answered wrongly; its failure policy decides.
     Calling(String),
-    /// The webhook, or a rule about calling it, refuses the request.
+    /// The webhook, or a rule about calling it, refuses the request, whatever its
+    /// failure policy.
     Rejected(Status),
 }
 
@@ -501,6 +502,10 @@ impl Hook {
             .endpoint
             .as_ref()
             .map_err(|e| calling(format!("could not get REST client: {e}")))?;
+        let turn = client
+            .turn(endpoint)
+            .await
+            .map_err(|busy| Failure::Rejected(busy.status(&self.name)))?;
         let uid = new_uid().map_err(Failure::Rejected)?;
         let review = json!({
             "apiVersion": REVIEW_API_VERSION,
@@ -508,7 +513,7 @@ impl Hook {
             "request": admission_request(request, object, &uid),
         });
         let answer = client
-            .post(endpoint, review.to_string().into(), self.timeout)
+            .post(turn, review.to_string().into(), self.timeout)
             .await
             .map_err(|e| calling(format!("failed to call webhook: {e}")))?;
         let review: Value = serde_json::from_slice(&answer)

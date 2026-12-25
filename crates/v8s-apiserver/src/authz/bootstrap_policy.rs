@@ -214,11 +214,25 @@ impl RuleSource for Policy {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::authz::node::{NodeAuthorizer, NodeGraph, NodeObject};
     use crate::authz::rbac::Rbac;
     use crate::authz::testing::{path, resource, user};
     use crate::authz::{Attributes, Authorizer};
+
+    /// Each has a binding of the same name.
+    const OWN_CLUSTER_ROLES: [&str; 8] = [
+        "vibernetes:addons",
+        "vibernetes:controller:certificate-controller",
+        "vibernetes:controller:deployment-controller",
+        "vibernetes:controller:pod-adopter",
+        "vibernetes:controller:pod-garbage-collector",
+        "vibernetes:controller:statefulset-controller",
+        "vibernetes:node-network",
+        "vibernetes:server-label",
+    ];
 
     #[test]
     fn every_object_of_the_default_policy_is_loaded() {
@@ -228,9 +242,34 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 30 + 40 + 1 + 6);
+        let own = policy
+            .roles
+            .keys()
+            .filter(|(namespace, name)| namespace.is_empty() && name.starts_with("vibernetes:"));
+        let own: Vec<_> = own.map(|(_, name)| &**name).collect();
+        assert_eq!(
+            own.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from(OWN_CLUSTER_ROLES)
+        );
+        assert_eq!(cluster_roles - own.len(), 30 + 40);
         assert_eq!(policy.roles.len() - cluster_roles, 6 + 2 + 5);
-        assert_eq!(policy.cluster_role_bindings.len(), 12 + 40 + 2 + 3 + 1 + 6);
+        let bindings = policy.cluster_role_bindings.iter();
+        let own: Vec<_> = bindings
+            .map(|binding| &*binding.name)
+            .filter(|name| name.starts_with("vibernetes:"))
+            .collect();
+        let expected = OWN_CLUSTER_ROLES.into_iter().chain([
+            "vibernetes:cluster-admins",
+            "vibernetes:kube-apiserver-kubelet-api-admin",
+            "vibernetes:kubelet-bootstrap",
+            "vibernetes:node-autoapprove-bootstrap",
+            "vibernetes:node-autoapprove-certificate-rotation",
+        ]);
+        assert_eq!(
+            own.iter().copied().collect::<BTreeSet<_>>(),
+            expected.collect()
+        );
+        assert_eq!(policy.cluster_role_bindings.len() - own.len(), 12 + 40);
         assert_eq!(
             policy
                 .role_bindings

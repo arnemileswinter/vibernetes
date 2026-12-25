@@ -791,6 +791,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     Ok(())
 }
 
+const MIN_WORKERS: usize = 2;
+const MAX_WORKERS: usize = 4;
+const MAX_BLOCKING_THREADS: usize = 64;
+
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
     if options.help {
@@ -799,7 +803,15 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
-    tokio::runtime::Builder::new_current_thread()
+    // More than one worker, so that a task stuck in a slow system call (the node role
+    // works on mounts and on files of pods) does not stop the API from being served;
+    // few of them, because the smallest machines have little memory to give to stacks.
+    let workers = std::thread::available_parallelism()
+        .map_or(MIN_WORKERS, std::num::NonZero::get)
+        .clamp(MIN_WORKERS, MAX_WORKERS);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
         .enable_all()
         .build()?
         .block_on(run(options))

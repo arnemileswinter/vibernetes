@@ -172,6 +172,25 @@ impl Aggregator {
         self.remote.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a resource of a remote group-version is namespaced, as far as discovery
+    /// told.
+    #[must_use]
+    pub fn namespaced(&self, group: &str, version: &str, resource: &str) -> Option<bool> {
+        let services = self.services();
+        let service = services
+            .iter()
+            .find(|s| s.spec.group == group && s.spec.version == version)?;
+        let remote = self.remote();
+        let (discovery, _) = remote.discovery.get(&service.metadata.name)?;
+        let resources = discovery.as_ref()?["resources"].as_array()?;
+        let known = resources.iter().find(|r| r["resource"] == resource)?;
+        match known["scope"].as_str()? {
+            "Namespaced" => Some(true),
+            "Cluster" => Some(false),
+            _ => None,
+        }
+    }
+
     /// The aggregated discovery document for `local`, this server's own `/apis` or
     /// `/api` document, with the remote group-versions merged in.
     #[must_use]

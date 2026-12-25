@@ -58,7 +58,7 @@ use crate::registry::{
     not_served,
 };
 use crate::remarks;
-use crate::request_info::RequestInfo;
+use crate::request_info::{Operation, RequestInfo};
 use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{
     Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
@@ -670,11 +670,12 @@ impl Api {
             info.resource.as_str(),
         );
         let resource = registry.resource(&gvr)?;
-        let in_namespace = !info.namespace.is_empty() && info.resource != "namespaces";
-        if in_namespace && !resource.namespaced {
+        // The catalog may have changed since the request was authorized.
+        if !info.has_form_of(Some(resource.namespaced)) {
             return Err(not_served());
         }
-        let namespace = in_namespace.then_some(info.namespace.as_str());
+        let namespace = Some(info.namespace.as_str())
+            .filter(|namespace| resource.namespaced && !namespace.is_empty());
         let scope = ResourceScope {
             gvr: gvr.clone(),
             namespace: namespace.map(Into::into),
@@ -685,12 +686,21 @@ impl Api {
             name: info.name.as_str().into(),
             subresource: (!info.subresource.is_empty()).then(|| info.subresource.as_str().into()),
         };
-        let addressed = resource.namespaced == namespace.is_some();
         let verb = info.verb.as_str();
         if resource.has_verb(verb) {
             deprecation::remark(&resource, &info.subresource);
         }
-        let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
+        let Some(operation) = info.operation() else {
+            return Err(Status::method_not_supported(&gvr.group_resource(), verb));
+        };
+        let subresource = info.subresource.as_str();
+        if !subresource.is_empty() && !resource.has_subresource_verb(subresource, verb) {
+            return Err(if resource.subresources.contains(&subresource) {
+                Status::method_not_supported(&gvr.group_resource(), verb)
+            } else {
+                not_served()
+            });
+        }
         let form = resource.form(Some(info.subresource.as_str()));
         let api_version = form.kind.api_version();
         let kind = (api_version.as_str(), &*form.kind.kind);
@@ -708,8 +718,8 @@ impl Api {
             pretty: wants_pretty(parts, query),
         };
 
-        match verb {
-            "get" if addressed => {
+        match operation {
+            Operation::Get => {
                 registry
                     .freshen(query.first("resourceVersion").as_deref())
                     .await?;
@@ -730,7 +740,7 @@ impl Api {
                 let response = rendering.object(StatusCode::OK, object)?;
                 Ok(compressed(&parts.headers, response).await)
             }
-            "list" => {
+            Operation::List => {
                 let options = query.list()?;
                 registry.freshen_for(&options).await?;
                 // The view is set before anything is read and the view's encodings are
@@ -773,10 +783,7 @@ impl Api {
                     }
                 }
             }
-            "watch" => {
-                if !info.subresource.is_empty() {
-                    return Err(not_served());
-                }
+            Operation::Watch => {
                 let mut options = query.list()?;
                 options::pin_name(&mut options, &info.name)?;
                 let timeout = watch_timeout(query.timeout_seconds()?);
@@ -800,12 +807,12 @@ impl Api {
                 }
                 Ok(response)
             }
-            "create" if addressed && info.name.is_empty() => {
+            Operation::Create => {
                 let options = write_options(parts, query, "CreateOptions")?;
                 let body = read_object(parts, body, kind).await?;
                 rendering.written(registry.create(user, &scope, &body, &options).await?)
             }
-            "create" if addressed && !info.subresource.is_empty() => {
+            Operation::CreateSubresource => {
                 let options = write_options(parts, query, "CreateOptions")?;
                 let body = read_object(parts, body, kind).await?;
                 let written = registry
@@ -813,12 +820,12 @@ impl Api {
                     .await?;
                 rendering.written(written)
             }
-            "update" if addressed && !info.name.is_empty() => {
+            Operation::Update => {
                 let options = write_options(parts, query, "UpdateOptions")?;
                 let body = read_object(parts, body, kind).await?;
                 rendering.written(registry.update(user, &target(), &body, &options).await?)
             }
-            "patch" if addressed && !info.name.is_empty() => {
+            Operation::Patch => {
                 let options = write_options(parts, query, "PatchOptions")?;
                 let content_type = negotiate::content_type(&parts.headers);
                 let force = query.flag("force");
@@ -829,7 +836,7 @@ impl Api {
                     .await?;
                 rendering.written(written)
             }
-            "delete" if addressed && !info.name.is_empty() => {
+            Operation::Delete => {
                 let body = read_object(parts, body, delete_options).await?;
                 let options = query.delete(&body)?;
                 let deleted = if query.ignores_read_errors(&body)? {
@@ -841,7 +848,7 @@ impl Api {
                 };
                 rendering.deleted(deleted, query.keeps_no_orphans(&body))
             }
-            "deletecollection" => {
+            Operation::DeleteCollection => {
                 let selection = query.list()?;
                 let shard = selection.shard()?;
                 let body = read_object(parts, body, delete_options).await?;
@@ -856,7 +863,6 @@ impl Api {
                 };
                 rendering.list(items, &meta)
             }
-            _ => Err(method_not_supported()),
         }
     }
 }
@@ -869,7 +875,7 @@ impl Handler for Api {
         }
         let uri = request.uri();
         let info = RequestInfo::resolve(method, uri.path(), uri.query()).ok()?;
-        let detached = !limits::is_long_running(&info) && self.remote(uri.path()).is_none();
+        let detached = !limits::is_long_running(&info) && self.remote(&info).is_none();
         detached.then(|| self.limits.request_timeout())
     }
 
@@ -993,6 +999,9 @@ impl Api {
         };
         // The record names who came; who they acted as goes beside it.
         audited.impersonates((user != authenticated).then_some(&user), constraint);
+        if let Err(status) = self.check_form(&info) {
+            return audited.respond(error(&status));
+        }
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
         let flows = self.registry.flow_configuration();
         let work = || {
@@ -1023,7 +1032,7 @@ impl Api {
             }
             Err(_) => remarks::annotate("authorization.k8s.io/reason", "internal error"),
         }
-        let remote = self.remote(parts.uri.path());
+        let remote = self.remote(&info);
         let refusal = match &authorization {
             Ok(authorization) if authorization.is_allowed() => None,
             Ok(authorization) => {
@@ -1350,14 +1359,60 @@ fn is_read(parts: &Parts) -> bool {
     parts.method == Method::GET || parts.method == Method::HEAD
 }
 
+/// The group version whose server answers the request, if it is about one.
+fn group_version(info: &RequestInfo) -> Option<(&str, &str)> {
+    if info.is_resource_request {
+        let version = (info.api_group.as_str(), info.api_version.as_str());
+        return (info.api_prefix == "apis").then_some(version);
+    }
+    // Its OpenAPI v3 document is its own to serve, as its discovery is.
+    let openapi = info.path.strip_prefix("/openapi/v3");
+    let path = openapi.unwrap_or(&info.path);
+    let mut segments = path.strip_prefix("/apis/")?.split('/');
+    let version = (segments.next()?, segments.next()?);
+    let whole = openapi.is_none() || segments.next().is_none();
+    whole.then_some(version)
+}
+
 impl Api {
-    /// The extension API server that serves `path`, if one does.
-    fn remote(&self, path: &str) -> Option<(&Aggregator, Arc<Backend>)> {
+    /// Refuses a path that does not have the form of the resource it names, before
+    /// anybody is asked whether to allow it.
+    fn check_form(&self, info: &RequestInfo) -> Result<(), Status> {
+        if !info.is_resource_request {
+            return Ok(());
+        }
+        let gvr = GroupVersionResource::new(
+            info.api_group.as_str(),
+            info.api_version.as_str(),
+            info.resource.as_str(),
+        );
+        let remote = self.remote(info);
+        let namespaced = if let Some((aggregator, _)) = &remote {
+            aggregator.namespaced(&info.api_group, &info.api_version, &info.resource)
+        } else if self.resource_metrics.is_some() && ResourceMetrics::serves(info) {
+            ResourceMetrics::namespaced(&info.resource)
+        } else {
+            let resource = self.registry.resource(&gvr).ok();
+            resource.map(|resource| resource.namespaced)
+        };
+        // Of what this server serves itself, only a proxied path goes on.
+        let ends = remote.is_some() || info.parts.len() <= 3 || info.subresource == "proxy";
+        if ends && info.has_form_of(namespaced) {
+            return Ok(());
+        }
+        // The path without a namespace is that of all objects, for reading.
+        let of_all = !info.in_namespace && info.namespace.is_empty() && info.parts.len() == 1;
+        if of_all && namespaced == Some(true) && info.has_form_of(None) {
+            let resource = gvr.group_resource();
+            return Err(Status::method_not_supported(&resource, &info.verb));
+        }
+        Err(not_served())
+    }
+
+    /// The extension API server that serves the request, if one does.
+    fn remote(&self, info: &RequestInfo) -> Option<(&Aggregator, Arc<Backend>)> {
         let aggregator = self.aggregator.as_deref()?;
-        // Its OpenAPI v3 documents are its own to serve, as its resources are.
-        let path = path.strip_prefix("/openapi/v3").unwrap_or(path);
-        let mut segments = path.strip_prefix("/apis/")?.split('/');
-        let (group, version) = (segments.next()?, segments.next()?);
+        let (group, version) = group_version(info)?;
         match aggregator.proxy().route(group, version)? {
             Route::Remote(backend) => Some((aggregator, backend)),
             Route::Local => None,
@@ -1392,6 +1447,8 @@ impl Api {
                     .connect(parts, body, info, user, &*self.authorizer, hold)
                     .await
             }
+            // The object is not what its log or a session in it was asked for.
+            None if Streaming::serves(info) => Err(not_served()),
             _ => self.resource(parts, body, info, user, connection).await,
         }
     }
@@ -1400,6 +1457,26 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_about_a_group_version() {
+        for (path, expected) in [
+            ("/apis/g/v1", Some(("g", "v1"))),
+            ("/apis/g/v1/", Some(("g", "v1"))),
+            ("/apis/g/v1/things/a", Some(("g", "v1"))),
+            ("/openapi/v3/apis/g/v1", Some(("g", "v1"))),
+            ("/openapi/v3/apis/g/v1/", None),
+            ("/openapi/v3/apis/g/v1/things", None),
+            ("/openapi/v3/apis/g/v1/../../../../apis/g/v1/things", None),
+            ("/openapi/v3/api/v1", None),
+            ("/openapi/v3", None),
+            ("/apis/g", None),
+            ("/api/v1/pods", None),
+        ] {
+            let info = RequestInfo::resolve(&Method::GET, path, None).unwrap();
+            assert_eq!(group_version(&info), expected, "{path}");
+        }
+    }
 
     #[test]
     fn many_warnings_are_cut_and_end() {

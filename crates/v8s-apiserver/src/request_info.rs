@@ -23,6 +23,9 @@ pub struct RequestInfo {
     pub api_group: String,
     pub api_version: String,
     pub namespace: String,
+    /// Whether the resource stands below `/namespaces/<namespace>/` in the path. That of
+    /// a namespace itself does not, although `namespace` names it.
+    pub in_namespace: bool,
     /// The resource, not the kind: `pods`.
     pub resource: String,
     pub subresource: String,
@@ -40,6 +43,22 @@ pub struct RequestInfo {
 pub enum RequestInfoError {
     #[error("invalid URL escape in path")]
     InvalidPath,
+}
+
+/// What a request on a resource does. What acts on the resource itself has no
+/// subresource, and what acts on a subresource has an object it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    List,
+    Watch,
+    Create,
+    DeleteCollection,
+    /// Of a named object, or of a subresource of it, as are `Update` and `Patch`.
+    Get,
+    Update,
+    Patch,
+    Delete,
+    CreateSubresource,
 }
 
 /// Subresources of a namespace, to tell `/namespaces/ns/status` from a
@@ -88,10 +107,15 @@ impl RequestInfo {
         .to_owned();
 
         if parts[0] == "namespaces" && parts.len() > 1 {
-            info.namespace = parts[1].to_owned();
             // Anything after the namespace name that is not one of its
             // subresources is a resource inside the namespace.
-            if parts.len() > 2 && !NAMESPACE_SUBRESOURCES.contains(&parts[2]) {
+            info.in_namespace = parts.len() > 2 && !NAMESPACE_SUBRESOURCES.contains(&parts[2]);
+            // Only the core Namespace counts as in itself: rights in a namespace are none
+            // on what another group calls `namespaces`.
+            if info.in_namespace || groupless {
+                info.namespace = parts[1].to_owned();
+            }
+            if info.in_namespace {
                 parts = &parts[2..];
             }
         }
@@ -126,6 +150,55 @@ impl RequestInfo {
             info.label_selector = first("labelSelector").unwrap_or_default();
         }
         Ok(info)
+    }
+
+    /// Whether the path has the form the API gives to a resource, `namespaced` or not as
+    /// far as that is known. The attributes of any other path say something else than
+    /// what a server would answer it with, so it must not even be authorized.
+    #[must_use]
+    pub fn has_form_of(&self, namespaced: Option<bool>) -> bool {
+        let is_dots = |part: &str| matches!(part, "." | "..");
+        let is_name = |part: &str| !part.is_empty() && !is_dots(part);
+        let grouped = self.api_prefix == "apis";
+        let named = !self.path.starts_with("//")
+            && is_name(&self.api_version)
+            && (!grouped || is_name(&self.api_group))
+            && (!self.in_namespace || is_name(&self.namespace))
+            // What follows a subresource is the path it proxies.
+            && self.parts.iter().take(3).all(|part| is_name(part))
+            // An extension API server could follow dots further up than it is asked for.
+            && !(grouped && self.parts.iter().any(|part| is_dots(part)));
+        named
+            && match namespaced {
+                None => true,
+                Some(true) => {
+                    let collection = self.namespace.is_empty() && self.parts.len() == 1;
+                    self.in_namespace
+                        || collection && matches!(self.verb.as_str(), "list" | "watch")
+                }
+                Some(false) => !self.in_namespace,
+            }
+    }
+
+    /// What the request does, read from the attributes it is authorized by and from
+    /// nothing else. None for a verb that does not go with the rest of them.
+    #[must_use]
+    pub fn operation(&self) -> Option<Operation> {
+        let on_object = !self.name.is_empty();
+        let on_subresource = !self.subresource.is_empty();
+        Some(match (self.verb.as_str(), on_object, on_subresource) {
+            // A field selector may name the one object of a list.
+            ("list", _, false) => Operation::List,
+            ("watch", _, false) => Operation::Watch,
+            ("create", false, false) => Operation::Create,
+            ("deletecollection", false, false) => Operation::DeleteCollection,
+            ("get", true, _) => Operation::Get,
+            ("update", true, _) => Operation::Update,
+            ("patch", true, _) => Operation::Patch,
+            ("delete", true, false) => Operation::Delete,
+            ("create", true, true) => Operation::CreateSubresource,
+            _ => return None,
+        })
     }
 }
 
@@ -487,5 +560,149 @@ mod tests {
         );
         assert_eq!(info.api_group, "apps");
         assert_eq!(info.subresource, "scale");
+        // What another group calls `namespaces` is in no namespace of its own name.
+        for (url, namespace, in_namespace) in [
+            ("/api/v1/namespaces/ns", "ns", false),
+            ("/apis/example.com/v1/namespaces/ns", "", false),
+            ("/apis/example.com/v1/namespaces/ns/status", "", false),
+            ("/apis/example.com/v1/namespaces/ns/namespaces", "ns", true),
+        ] {
+            let info = resolve(&Method::GET, url);
+            assert_eq!(info.namespace, namespace, "{url}");
+            assert_eq!(info.in_namespace, in_namespace, "{url}");
+            assert_eq!(info.resource, "namespaces", "{url}");
+        }
+    }
+
+    /// The path that the attributes of `info` describe.
+    fn described(info: &RequestInfo) -> String {
+        let mut path = format!("/{}", info.api_prefix);
+        let namespace = if info.in_namespace {
+            ["namespaces", &info.namespace]
+        } else {
+            ["", ""]
+        };
+        for part in [info.api_group.as_str(), &info.api_version]
+            .into_iter()
+            .chain(namespace)
+            .chain([info.resource.as_str(), &info.name, &info.subresource])
+            .filter(|part| !part.is_empty())
+        {
+            path.push('/');
+            path.push_str(part);
+        }
+        path
+    }
+
+    #[test]
+    fn attributes_say_what_the_path_of_a_served_resource_does() {
+        let methods = [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ];
+        let namespaces = [
+            None,
+            Some("foo"),
+            Some(""),
+            Some(".."),
+            Some("%2E"),
+            Some("a%2Fb"),
+        ];
+        let names = [
+            None,
+            Some("x"),
+            Some(""),
+            Some("."),
+            Some("%2e%2E"),
+            Some("a%2Fb"),
+        ];
+        for resource in crate::registry::Catalog::builtin().iter() {
+            let gvr = &resource.gvr;
+            let root = if gvr.group.is_empty() {
+                format!("/api/{}", gvr.version)
+            } else {
+                format!("/apis/{}/{}", gvr.group, gvr.version)
+            };
+            let subresources: Vec<Option<&str>> = [None, Some(""), Some(".."), Some("scale")]
+                .into_iter()
+                .chain(resource.subresources.iter().map(|name| Some(*name)))
+                .collect();
+            for (namespace, name) in namespaces
+                .iter()
+                .flat_map(|namespace| names.iter().map(move |name| (*namespace, *name)))
+            {
+                for (subresource, end) in subresources
+                    .iter()
+                    .filter(|subresource| name.is_some() || subresource.is_none())
+                    .flat_map(|subresource| ["", "/", "//"].map(|end| (*subresource, end)))
+                {
+                    let mut url = root.clone();
+                    if let Some(namespace) = namespace {
+                        url.push_str(&format!("/namespaces/{namespace}"));
+                    }
+                    url.push_str(&format!("/{}", gvr.resource));
+                    for part in [name, subresource].into_iter().flatten() {
+                        url.push_str(&format!("/{part}"));
+                    }
+                    url.push_str(end);
+                    for method in &methods {
+                        let info = resolve(method, &url);
+                        let fits = info.has_form_of(Some(resource.namespaced));
+                        let clean = matches!(namespace, None | Some("foo"))
+                            && matches!(name, None | Some("x"))
+                            && subresource.is_none_or(|s| resource.subresources.contains(&s));
+                        let reads_all = name.is_none() && *method == Method::GET;
+                        if clean {
+                            let expected = match namespace {
+                                Some(_) => resource.namespaced,
+                                None => !resource.namespaced || reads_all,
+                            };
+                            assert_eq!(fits, expected, "{method} {url}");
+                        }
+                        // Deeper paths are only proxied, and authorized as that.
+                        if !fits || info.parts.len() > 3 {
+                            continue;
+                        }
+                        let path = decode_path(&url).unwrap();
+                        assert_eq!(described(&info), path.trim_end_matches('/'), "{method}");
+                        assert!(!path.contains("/../") && !path.ends_with("/.."), "{url}");
+                        let on = (!info.name.is_empty(), !info.subresource.is_empty());
+                        let expected = match (method.as_str(), on) {
+                            ("GET", (false, false)) => Some(Operation::List),
+                            ("POST", (false, false)) => Some(Operation::Create),
+                            ("DELETE", (false, false)) => Some(Operation::DeleteCollection),
+                            ("GET", (true, _)) => Some(Operation::Get),
+                            ("PUT", (true, _)) => Some(Operation::Update),
+                            ("PATCH", (true, _)) => Some(Operation::Patch),
+                            ("DELETE", (true, false)) => Some(Operation::Delete),
+                            ("POST", (true, true)) => Some(Operation::CreateSubresource),
+                            _ => None,
+                        };
+                        assert_eq!(info.operation(), expected, "{method} {url}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paths_no_resource_has() {
+        for (url, expected) in [
+            ("/apis/g/v1/things/a/proxy/b//c/", true),
+            ("/apis/g/v1/things/a/proxy/../../b", false),
+            ("/apis/g/v1/things/a/proxy/%2e%2e/b", false),
+            ("/apis/g/v1/../v2/things", false),
+            ("/apis/../v1/things", false),
+            ("/apis//v1/things", false),
+            ("//apis/g/v1/things", false),
+            ("/api/v1//pods", false),
+            ("/api/v1/namespaces/a/pods/b/proxy/../c", true),
+        ] {
+            let info = resolve(&Method::GET, url);
+            assert_eq!(info.has_form_of(None), expected, "{url}");
+        }
     }
 }

@@ -495,11 +495,16 @@ impl Streaming {
             && info.api_version == "v1"
             && !info.name.is_empty()
             && match info.resource.as_str() {
-                "pods" => matches!(
-                    info.subresource.as_str(),
-                    "log" | "exec" | "attach" | "portforward" | "proxy"
-                ),
-                "services" | "nodes" => info.subresource == "proxy",
+                "pods" => {
+                    let subresource = info.subresource.as_str();
+                    info.in_namespace
+                        && matches!(
+                            subresource,
+                            "log" | "exec" | "attach" | "portforward" | "proxy"
+                        )
+                }
+                "services" => info.in_namespace && info.subresource == "proxy",
+                "nodes" => !info.in_namespace && info.subresource == "proxy",
                 _ => false,
             }
     }

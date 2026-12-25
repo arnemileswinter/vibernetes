@@ -977,6 +977,9 @@ fn requests_the_module_answers() {
         "/api/v1/nodes",
         "/apis/apps/v1/namespaces/default/deployments/web/proxy",
         "/apis/example.com/v1/namespaces/default/pods/web/exec",
+        "/api/v1/namespaces/default/nodes/n1/proxy/metrics",
+        "/api/v1/pods/web/exec",
+        "/api/v1/services/svc/proxy",
         "/healthz",
     ] {
         assert!(!serves(Method::GET, path), "{path}");

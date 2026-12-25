@@ -166,6 +166,16 @@ impl ResourceMetrics {
         info.is_resource_request && info.api_group == GROUP
     }
 
+    /// Whether the objects of `resource` are in a namespace, if the group has it.
+    #[must_use]
+    pub fn namespaced(resource: &str) -> Option<bool> {
+        match resource {
+            "nodes" => Some(false),
+            "pods" => Some(true),
+            _ => None,
+        }
+    }
+
     /// The group as discovery lists it: the `APIGroup`, the `APIResourceList` of its
     /// version, and the `APIGroupDiscovery`.
     #[must_use]

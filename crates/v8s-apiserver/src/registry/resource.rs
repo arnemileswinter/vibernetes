@@ -84,6 +84,8 @@ pub struct ResourceInfo {
     pub strategy: StrategyRef,
     /// Subresource names from the schema tables (`status`, `scale`, ...).
     pub subresources: Box<[&'static str]>,
+    /// What can be done with the subresources of a built-in resource.
+    subresource_verbs: Box<[(&'static str, &'static str)]>,
     foreign: Box<[Foreign]>,
     pub verbs: Box<[&'static str]>,
     prefix: Box<str>,
@@ -112,6 +114,7 @@ impl ResourceInfo {
             schema: SchemaSource::Owned(schema),
             strategy: StrategyRef::Shared(strategy),
             subresources: subresources.into(),
+            subresource_verbs: Box::default(),
             foreign: subresources
                 .contains(&"scale")
                 .then(Foreign::scale)
@@ -199,6 +202,17 @@ impl ResourceInfo {
     #[must_use]
     pub fn has_verb(&self, verb: &str) -> bool {
         self.verbs.contains(&verb)
+    }
+
+    /// Whether `verb` can be asked of `subresource`: one that is only created, as an
+    /// eviction is, has nothing to read.
+    #[must_use]
+    pub fn has_subresource_verb(&self, subresource: &str, verb: &str) -> bool {
+        if self.is_custom() {
+            return self.subresources.contains(&subresource)
+                && matches!(verb, "get" | "patch" | "update");
+        }
+        self.subresource_verbs.contains(&(subresource, verb))
     }
 
     /// The store key of an object. `namespace` is ignored for cluster-scoped resources.
@@ -291,6 +305,11 @@ impl Catalog {
                     subresources: resource
                         .subresources()
                         .filter_map(|s| s.name().split_once('/').map(|(_, sub)| sub))
+                        .collect(),
+                    subresource_verbs: resource
+                        .subresources()
+                        .filter_map(|s| Some((s, s.name().split_once('/')?.1)))
+                        .flat_map(|(s, name)| s.verbs().map(move |verb| (name, verb)))
                         .collect(),
                     foreign: resource
                         .subresources()

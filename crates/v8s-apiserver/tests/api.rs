@@ -70,6 +70,7 @@ struct Server {
     address: SocketAddr,
     pki: Pki,
     store: Store,
+    registry: Registry,
     audit: PathBuf,
     _dir: TempDir,
     _stop: oneshot::Sender<()>,
@@ -153,6 +154,7 @@ async fn server_asking(
         audiences: vec![issuer.clone()],
         issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
     });
+    let served = registry.clone();
     let audit = dir.0.join("audit.log");
     let auditing = AuditConfig {
         policy,
@@ -200,6 +202,7 @@ async fn server_asking(
         address,
         pki,
         store,
+        registry: served,
         audit,
         _dir: dir,
         _stop: stop,
@@ -2405,6 +2408,154 @@ async fn rbac_allows_and_denies() {
         rules["status"]["evaluationError"],
         "node authorizer does not support user rule resolution"
     );
+}
+
+/// Serves a namespaced custom resource that is called `namespaces` too.
+fn serve_other_namespaces(registry: &Registry) {
+    use v8s_api::ident::{GroupVersionKind, GroupVersionResource};
+    use v8s_api::schema::OwnedSchema;
+    use v8s_apiserver::registry::{ResourceInfo, strategy};
+
+    let gvr = GroupVersionResource::new("example.com", "v1", "namespaces");
+    let resource = gvr.group_resource();
+    let info = ResourceInfo::dynamic(
+        gvr,
+        GroupVersionKind::new("example.com", "v1", "Namespace"),
+        true,
+        Arc::new(OwnedSchema::from_openapi(&json!({"type": "object"})).unwrap()),
+        Arc::new(strategy::Plain),
+        &[],
+        &["create", "delete", "get", "list", "update", "watch"],
+    );
+    let versions = vec![Arc::new(info)];
+    assert!(registry.catalog().set_dynamic(&resource, versions));
+}
+
+#[tokio::test]
+async fn rights_in_a_namespace_end_with_it() {
+    const NOT_SERVED: &str = "the server could not find the requested resource";
+    /// Answered by the streaming module, which this server does not have.
+    const CONNECT: [&str; 5] = ["attach", "exec", "log", "portforward", "proxy"];
+    let methods = [
+        (Method::GET, "get"),
+        (Method::POST, "create"),
+        (Method::PUT, "update"),
+        (Method::PATCH, "patch"),
+        (Method::DELETE, "delete"),
+    ];
+
+    let server = server().await;
+    serve_other_namespaces(&server.registry);
+    let mut admin = server.admin().await;
+    let mut jane = server.client(Some(("jane", "devs"))).await;
+    let others = "/apis/example.com/v1/namespaces";
+    for namespace in ["foo", "bar"] {
+        let body = json!({"metadata": {"name": namespace}});
+        let made = admin.post("/api/v1/namespaces", &body).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+        let body = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Namespace",
+            "metadata": {"name": format!("in-{namespace}")},
+        });
+        let path = format!("{others}/{namespace}/namespaces");
+        let made = admin.post(&path, &body).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    }
+    let binding = json!({
+        "metadata": {"name": "jane"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "cluster-admin",
+        },
+        "subjects": [{"kind": "User", "name": "jane"}],
+    });
+    let bindings = "/apis/rbac.authorization.k8s.io/v1/namespaces/foo/rolebindings";
+    let bound = admin.post(bindings, &binding).await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+
+    for resource in server.registry.catalog().iter() {
+        let gvr = &resource.gvr;
+        let root = if gvr.group.is_empty() {
+            format!("/api/{}", gvr.version)
+        } else {
+            format!("/apis/{}/{}", gvr.group, gvr.version)
+        };
+        let everywhere = format!("{root}/{}", gvr.resource);
+        let in_foo = format!("{root}/namespaces/foo/{}", gvr.resource);
+        let (right, wrong) = if resource.namespaced {
+            (&in_foo, &everywhere)
+        } else {
+            (&everywhere, &in_foo)
+        };
+        let mut refused = vec![
+            format!("{wrong}/x"),
+            format!("{right}//scale"),
+            format!("{right}/%2e%2e"),
+        ];
+        if !resource.namespaced {
+            refused.push(wrong.clone());
+        }
+        for subresource in &resource.subresources {
+            refused.push(format!("{wrong}/x/{subresource}"));
+            refused.push(format!("{right}//{subresource}"));
+        }
+        for path in &refused {
+            for (method, _) in &methods {
+                let reply = jane.call(method.clone(), path, &[], "").await;
+                assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
+                assert_eq!(reply.json()["message"], NOT_SERVED, "{method} {path}");
+            }
+        }
+        if resource.namespaced {
+            for (method, verb) in &methods {
+                let expected = if *verb == "get" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED
+                };
+                let reply = jane.call(method.clone(), &everywhere, &[], "").await;
+                assert_eq!(reply.status, expected, "{method} {everywhere}");
+            }
+        }
+        // A subresource shows and does only what it is for, not the object it is of.
+        for subresource in &resource.subresources {
+            if CONNECT.contains(subresource) {
+                continue;
+            }
+            let path = format!("{right}/x/{subresource}");
+            for (method, verb) in &methods {
+                if !resource.has_subresource_verb(subresource, verb) {
+                    let reply = admin.call(method.clone(), &path, &[], "").await;
+                    let refused = StatusCode::METHOD_NOT_ALLOWED;
+                    assert_eq!(reply.status, refused, "{method} {path}");
+                }
+            }
+        }
+    }
+
+    for (path, expected) in [
+        ("/api/v1/namespaces/foo", StatusCode::OK),
+        ("/api/v1/namespaces/bar", StatusCode::FORBIDDEN),
+        ("/api/v1/namespaces", StatusCode::FORBIDDEN),
+        ("/apis/example.com/v1/namespaces", StatusCode::FORBIDDEN),
+        ("/apis/example.com/v1/namespaces/foo", StatusCode::NOT_FOUND),
+        (
+            "/apis/example.com/v1/namespaces/foo/namespaces/in-foo",
+            StatusCode::OK,
+        ),
+        (
+            "/apis/example.com/v1/namespaces/bar/namespaces/in-bar",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(jane.get(path).await.status, expected, "{path}");
+    }
+    let listed = jane.get(&format!("{others}/foo/namespaces")).await.json();
+    let listed = listed["items"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["metadata"]["name"], "in-foo");
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ mod backoff;
 mod decide;
 mod failure_policy;
 mod indexed;
+pub mod metrics;
 mod success_policy;
 mod tracking;
 
@@ -24,6 +25,7 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde_json::json;
+use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::{RateLimit, WorkQueue};
 use v8s_api::client::{BoxFuture, Client, Object};
@@ -37,6 +39,7 @@ use self::api::{
 use self::backoff::{BackoffRecord, BackoffStore};
 use self::decide::{Manage, Tally};
 use self::indexed::{add_completion_index_env, new_index_failure_counts, set_completion_index};
+use self::metrics::{Action, Counters};
 use self::tracking::FinalizerExpectations;
 use crate::framework::resource::{JOBS, PODS};
 use crate::framework::{
@@ -367,9 +370,18 @@ impl JobController {
 
     fn on_pod_change(&self, change: &Change<ObjectKey>) {
         match change {
-            Change::Added { new, .. } => self.on_pod_added(&new.meta),
-            Change::Updated { old, new, .. } => self.on_pod_updated(&old.meta, &new.meta),
-            Change::Deleted { old, .. } => self.on_pod_deleted(&old.meta, true),
+            Change::Added { new, .. } => {
+                metrics::pod_changed(None, Some(new));
+                self.on_pod_added(&new.meta);
+            }
+            Change::Updated { old, new, .. } => {
+                metrics::pod_changed(Some(old), Some(new));
+                self.on_pod_updated(&old.meta, &new.meta);
+            }
+            Change::Deleted { old, .. } => {
+                metrics::pod_changed(Some(old), None);
+                self.on_pod_deleted(&old.meta, true);
+            }
         }
     }
 
@@ -554,7 +566,7 @@ impl JobController {
     }
 
     /// Brings the number of active pods to what the job wants. Returns that number as it is
-    /// afterwards.
+    /// afterwards, and what was done.
     async fn manage(
         &self,
         job: &ObjectMeta,
@@ -562,7 +574,7 @@ impl JobController {
         tally: &mut Tally<'_>,
         backoff: &BackoffRecord,
         now: Timestamp,
-    ) -> (i32, Result<(), Error>) {
+    ) -> (i32, Action, Result<(), Error>) {
         let key = ObjectKey::new(&job.namespace, &job.name);
         let job_key = key.to_string();
         let owner = owner(job);
@@ -575,11 +587,11 @@ impl JobController {
                     self.delete_job_pods(&owner, &job_key, &pods).await;
                 tally.terminating += removed;
                 tally.ready -= removed_ready;
-                (active - removed, result)
+                (active - removed, Action::PodsDeleted, result)
             }
             Manage::Wait(wait) => {
                 self.queue.add_after(key, wait.max(SYNC_BATCH_PERIOD));
-                (active, Ok(()))
+                (active, Action::PodsCreated, Ok(()))
             }
             Manage::Create {
                 count: wanted,
@@ -601,14 +613,16 @@ impl JobController {
                     .lower(&job_key, expected(wanted - created), 0);
                 (
                     active.saturating_add(count(created)),
+                    Action::PodsCreated,
                     failure.map_or(Ok(()), Err),
                 )
             }
-            Manage::Nothing => (active, Ok(())),
+            Manage::Nothing => (active, Action::Tracking, Ok(())),
         }
     }
 
     fn record_finished(&self, job: &ObjectMeta, spec: &Spec, status: &Status, with: &Condition) {
+        metrics::finished(spec, with);
         let job = owner(job);
         if with.type_ == COMPLETE {
             if spec
@@ -643,6 +657,7 @@ impl JobController {
     ) -> Result<(), Error> {
         let job_key = ObjectKey::of(job).to_string();
         let now = self.clock.now();
+        let mut counters = Counters::of(status);
         let mut tracking = decide::track(
             spec,
             job.meta.is_deleting(),
@@ -655,8 +670,10 @@ impl JobController {
         if needs_flush {
             *job = update_status(&*self.client, &JOBS, job, status).await?;
             self.backoff.update(&job_key, backoff);
+            counters.advance(spec, status);
             needs_flush = false;
         }
+        metrics::failures_handled(&tracking.failures_by_action);
         let mut removal = Ok(());
         if !tracking.remove_finalizer.is_empty() {
             self.finalizer_expectations.expect_removed(
@@ -695,19 +712,21 @@ impl JobController {
                 self.record_finished(&job.meta, spec, status, with);
                 self.finished().insert(job.meta.uid.clone());
             }
+            counters.advance(spec, status);
         }
         Ok(())
     }
 
     async fn sync_job(&self, key: &ObjectKey) -> Result<(), Error> {
+        let started = Instant::now();
         let job_key = key.to_string();
-        let Some(mut job) = self.jobs.get_key(key) else {
+        let Some(job) = self.jobs.get_key(key) else {
             self.expectations.delete(&job_key);
             self.finalizer_expectations.delete(&job_key);
             self.backoff.remove(&job_key);
             return Ok(());
         };
-        let Job { spec, mut status } = job.decode::<Job>()?;
+        let Job { spec, status } = job.decode::<Job>()?;
         // A job queued before it was replaced by one that another controller manages may
         // still get here.
         if spec.managed_externally() {
@@ -721,25 +740,41 @@ impl JobController {
         if self.finished().contains(&job.meta.uid) {
             return Ok(());
         }
-        let meta = job.meta.clone();
         if spec.has_unknown_completion_mode() {
             self.events.event(
-                &owner(&meta),
+                &owner(&job.meta),
                 EventType::Warning,
                 "UnknownCompletionMode",
                 "Skipped Job sync because completion mode is unknown",
             );
             return Ok(());
         }
+        let mut action = Action::Reconciling;
+        let result = self.reconcile(key, job, &spec, status, &mut action).await;
+        metrics::synced(&spec, result.is_ok(), action, started.elapsed());
+        result
+    }
+
+    /// Syncs a job that is this controller's and not finished.
+    async fn reconcile(
+        &self,
+        key: &ObjectKey,
+        mut job: Object,
+        spec: &Spec,
+        mut status: Status,
+        action: &mut Action,
+    ) -> Result<(), Error> {
+        let job_key = key.to_string();
+        let meta = job.meta.clone();
         status.uncounted_terminated_pods.get_or_insert_default();
 
         // Before the pods are listed: a pod that shows up in between would otherwise be
         // counted without its expectation.
         let satisfied = self.expectations.satisfied(&job_key);
-        let pods = self.pods_for_job(&job, &spec).await?;
+        let pods = self.pods_for_job(&job, spec).await?;
         let now = self.clock.now();
         let mut tally = decide::tally(
-            &spec,
+            spec,
             &status,
             &pods,
             self.finalizer_expectations.expected(&job_key),
@@ -752,7 +787,7 @@ impl JobController {
             .backoff
             .get(&job_key)
             .after(&tally.new_succeeded, &tally.new_failed);
-        if let Some(until_deadline) = decide::evaluate(&spec, &status, &mut tally, now) {
+        if let Some(until_deadline) = decide::evaluate(spec, &status, &mut tally, now) {
             self.queue.add_after(key.clone(), until_deadline);
         }
 
@@ -771,17 +806,18 @@ impl JobController {
         } else {
             let acted = satisfied && !meta.is_deleting();
             let result = if acted {
-                let (now_active, result) =
-                    self.manage(&meta, &spec, &mut tally, &backoff, now).await;
+                let (now_active, done, result) =
+                    self.manage(&meta, spec, &mut tally, &backoff, now).await;
                 active = now_active;
+                *action = done;
                 result
             } else {
                 Ok(())
             };
-            if decide::is_complete(&spec, tally.succeeded, active) {
+            if decide::is_complete(spec, tally.succeeded, active) {
                 tally.finished = Some(decide::completions_reached(now));
             } else if acted {
-                suspend_changed = self.note_suspension(&meta, &spec, &mut status, now);
+                suspend_changed = self.note_suspension(&meta, spec, &mut status, now);
             }
             result
         };
@@ -790,7 +826,7 @@ impl JobController {
             decide::set_pod_counters(&mut status, active, tally.ready, tally.terminating);
         self.track(
             &mut job,
-            &spec,
+            spec,
             &mut status,
             &mut tally,
             backoff,

@@ -19,6 +19,7 @@ use v8s_api::client::{
 };
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
+use v8s_metrics::{Collect, Format, parse, render};
 
 use super::resource::{EVENTS, PODS, SUBJECT_ACCESS_REVIEWS};
 use super::{Clock, Context, Reconciler, run_workers};
@@ -477,6 +478,21 @@ impl Harness {
         }
         panic!("condition not reached");
     }
+}
+
+/// The sum of the exposed series called `name` that carry all of `labels`. Tests that share
+/// a process share the counters, so compare two readings with `>=`.
+pub(crate) fn metric(metrics: &dyn Collect, name: &str, labels: &[(&str, &str)]) -> f64 {
+    parse(&render(Format::Text, &[metrics]))
+        .map(std::result::Result::unwrap)
+        .filter(|sample| {
+            sample.name == name
+                && labels
+                    .iter()
+                    .all(|(label, value)| sample.label(label) == Some(*value))
+        })
+        .map(|sample| sample.value)
+        .sum()
 }
 
 /// A pod template with one container and the given labels.

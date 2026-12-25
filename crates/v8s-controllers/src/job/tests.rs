@@ -6,7 +6,7 @@ use k8s_openapi::api::core::v1::{
 use serde_json::{Value, json};
 
 use super::*;
-use crate::framework::testing::{Harness, pod_template};
+use crate::framework::testing::{Harness, metric, pod_template};
 
 pub(super) fn at(secs: i64) -> Timestamp {
     Timestamp::from_second(secs).unwrap()
@@ -1075,5 +1075,157 @@ async fn a_job_with_an_unknown_completion_mode_is_skipped() {
         "UnknownCompletionMode",
         "Skipped Job sync because completion mode is unknown"
     ));
+    h.stop().await;
+}
+
+type Labels = [(&'static str, &'static str)];
+
+/// Readings of `job_controller_*` series that a test expects to rise by at least one.
+struct Rising(Vec<(&'static str, &'static Labels, f64)>);
+
+impl Rising {
+    fn read(name: &str, labels: &Labels) -> f64 {
+        let name = format!("job_controller_{name}");
+        metric(&metrics::METRICS, &name, labels)
+    }
+
+    fn new(series: &[(&'static str, &'static Labels)]) -> Self {
+        Self(
+            series
+                .iter()
+                .map(|(name, labels)| (*name, *labels, Self::read(name, labels)))
+                .collect(),
+        )
+    }
+
+    fn check(self) {
+        for (name, labels, before) in self.0 {
+            assert!(
+                Self::read(name, labels) >= before + 1.0,
+                "{name} {labels:?}"
+            );
+        }
+    }
+}
+
+const INDEXED: (&str, &str) = ("completion_mode", "Indexed");
+const NON_INDEXED: (&str, &str) = ("completion_mode", "NonIndexed");
+const SUCCESS: (&str, &str) = ("result", "success");
+const SUCCEEDED: (&str, &str) = ("result", "succeeded");
+const HAS_FAILED: (&str, &str) = ("result", "failed");
+
+#[tokio::test(start_paused = true)]
+async fn the_syncs_of_a_job_and_its_end_are_measured() {
+    let rising = Rising::new(&[
+        (
+            "job_syncs_total",
+            &[INDEXED, SUCCESS, ("action", "pods_created")],
+        ),
+        (
+            "job_sync_duration_seconds_count",
+            &[INDEXED, SUCCESS, ("action", "pods_created")],
+        ),
+        (
+            "job_syncs_total",
+            &[INDEXED, SUCCESS, ("action", "tracking")],
+        ),
+        (
+            "jobs_finished_total",
+            &[INDEXED, SUCCEEDED, ("reason", "CompletionsReached")],
+        ),
+        ("job_pods_finished_total", &[INDEXED, SUCCEEDED]),
+        (
+            "terminated_pods_tracking_finalizer_total",
+            &[("event", "add")],
+        ),
+        (
+            "terminated_pods_tracking_finalizer_total",
+            &[("event", "delete")],
+        ),
+    ]);
+    let h = start();
+    create(
+        &h,
+        "one",
+        json!({"completionMode": "Indexed", "completions": 1}),
+    )
+    .await;
+    h.run_pending_pods(NS).await;
+    finish_all(&h, "Succeeded").await;
+    tick(&h, 2).await;
+    assert_eq!(
+        conditions(&job_status(&h, "one").await),
+        finished_as("Complete", "CompletionsReached")
+    );
+    rising.check();
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_job_and_syncs_that_delete_pods_or_fail_are_measured() {
+    let rising = Rising::new(&[
+        (
+            "job_syncs_total",
+            &[NON_INDEXED, SUCCESS, ("action", "reconciling")],
+        ),
+        (
+            "job_syncs_total",
+            &[NON_INDEXED, SUCCESS, ("action", "pods_deleted")],
+        ),
+        (
+            "job_syncs_total",
+            &[NON_INDEXED, ("result", "error"), ("action", "pods_created")],
+        ),
+        (
+            "jobs_finished_total",
+            &[NON_INDEXED, HAS_FAILED, ("reason", "BackoffLimitExceeded")],
+        ),
+        ("job_pods_finished_total", &[NON_INDEXED, HAS_FAILED]),
+    ]);
+    let h = start();
+    create(&h, "idle", json!({"suspend": true})).await;
+    create(&h, "failing", json!({"backoffLimit": 0})).await;
+    h.run_pending_pods(NS).await;
+    finish_all(&h, "Failed").await;
+    tick(&h, 2).await;
+    assert_eq!(
+        conditions(&job_status(&h, "failing").await),
+        finished_as("Failed", "BackoffLimitExceeded")
+    );
+    h.fail_creates(Some((
+        &PODS,
+        v8s_api::status::Status::internal_error("boom"),
+    )));
+    create(&h, "refused", json!({})).await;
+    tick(&h, 2).await;
+    rising.check();
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_the_policy_handled_are_counted_by_action() {
+    let handled = "pod_failures_handled_by_failure_policy_total";
+    let rising = Rising::new(&[
+        (handled, &[("action", "Ignore")]),
+        (handled, &[("action", "FailJob")]),
+    ]);
+    let h = start();
+    let policy = json!({"rules": [
+        {"action": "FailJob", "onExitCodes": {"operator": "In", "values": [42]}},
+        {"action": "Ignore", "onExitCodes": {"operator": "In", "values": [7]}},
+    ]});
+    create(
+        &h,
+        "judged",
+        json!({"parallelism": 2, "completions": 2, "podFailurePolicy": policy}),
+    )
+    .await;
+    h.run_pending_pods(NS).await;
+    let running = active(&h).await;
+    exit(&h, &running[0], 7).await;
+    tick(&h, 2).await;
+    exit(&h, &running[1], 42).await;
+    tick(&h, 2).await;
+    rising.check();
     h.stop().await;
 }

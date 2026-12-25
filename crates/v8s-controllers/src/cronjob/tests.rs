@@ -6,7 +6,7 @@ use v8s_api::status::{Status as ApiStatus, StatusCause, StatusDetails};
 
 use super::zone::tests::utc_zones;
 use super::*;
-use crate::framework::testing::Harness;
+use crate::framework::testing::{Harness, metric};
 
 const SHORT_DEAD: i64 = 10;
 const MEDIUM_DEAD: i64 = 2 * 60 * 60;
@@ -2373,5 +2373,28 @@ async fn a_deleted_cron_job_is_forgotten() {
     h.advance(3 * MINUTE).await;
     // The garbage collector removes the job; this controller starts no more.
     assert_eq!(job_names(&h).await.len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_delay_of_a_created_job_is_measured() {
+    let measured = |suffix: &str| {
+        let name = format!("cronjob_controller_job_creation_skew_duration_seconds_{suffix}");
+        metric(&metrics::METRICS, &name, &[])
+    };
+    let (count, sum) = (measured("count"), measured("sum"));
+    let mut h = Harness::new();
+    h.create(
+        &CRON_JOBS,
+        NS,
+        &every_minute("delayed", &json!({"schedule": "1 * * * *"})),
+    )
+    .await;
+    h.advance(MINUTE + Duration::from_secs(30)).await;
+    start(&mut h);
+    h.settle().await;
+    assert_eq!(job_names(&h).await.len(), 1);
+    assert!(measured("count") >= count + 1.0);
+    assert!(measured("sum") >= sum + 30.0);
     h.stop().await;
 }

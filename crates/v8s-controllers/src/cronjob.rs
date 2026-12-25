@@ -2,6 +2,7 @@
 //! the concurrency policy and the starting deadline, and keeps a bounded history of
 //! finished Jobs.
 
+pub mod metrics;
 mod schedule;
 mod zone;
 
@@ -752,6 +753,11 @@ impl<C: Control> Pass<'_, C> {
         let namespace = &*cron_job.meta().namespace;
         let job = match self.control.create_job(namespace, &request).await {
             Ok(job) => {
+                if let Some(created) = job.object.meta.creation_timestamp {
+                    metrics::job_created(SignedDuration::from_secs(
+                        created.unix() - scheduled.as_second(),
+                    ));
+                }
                 self.events.push(normal(
                     "SuccessfulCreate",
                     format!("Created job {}", job.name()),

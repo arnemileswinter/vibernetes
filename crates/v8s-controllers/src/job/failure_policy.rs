@@ -26,6 +26,15 @@ impl Action {
             _ => None,
         }
     }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "Ignore",
+            Self::FailIndex => "FailIndex",
+            Self::Count => "Count",
+            Self::FailJob => "FailJob",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

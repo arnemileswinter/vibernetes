@@ -286,7 +286,8 @@ pub(super) enum Manage<'a> {
     Delete(Vec<&'a Pod>),
     /// Pods are due, but only after the backoff.
     Wait(Duration),
-    /// Create this many pods, for these indexes if the job is indexed.
+    /// Create this many pods, for these indexes if the job is indexed; none when every
+    /// index that is missing a pod has failed.
     Create {
         count: usize,
         indexes: Vec<i32>,
@@ -378,9 +379,6 @@ pub(super) fn manage<'a>(
         {
             return Manage::Wait(wait);
         }
-    }
-    if indexes.is_empty() {
-        return Manage::Nothing;
     }
     Manage::Create {
         count: indexes.len(),
@@ -488,6 +486,8 @@ pub(super) struct Tracking<'a> {
     pub uids_with_finalizer: BTreeSet<String>,
     /// Whether the status must be written before any finalizer is removed.
     pub needs_flush: bool,
+    /// The newly failed pods that matched a rule of the failure policy, by its action.
+    pub failures_by_action: BTreeMap<&'static str, u64>,
     /// More pods finished than one sync counts; the job cannot be declared finished yet.
     pub reached_max_uncounted: bool,
 }
@@ -523,6 +523,7 @@ pub(super) fn track<'a>(
     let uncounted = status.uncounted_terminated_pods.get_or_insert_default();
     let mut remove_finalizer = Vec::new();
     let mut new_succeeded_indexes = Vec::new();
+    let mut failures_by_action = BTreeMap::new();
     let mut reached_max_uncounted = false;
     for pod in pods {
         let considered_failed = is_pod_failed(pod, spec);
@@ -553,10 +554,15 @@ pub(super) fn track<'a>(
                 .is_some_and(|condition| !condition.is_true(SUCCESS_CRITERIA_MET)))
             && !tally.uncounted_failed.contains(pod_uid)
             && (!indexed || index.is_some())
-            && match_pod_failure_policy(spec.pod_failure_policy.as_ref(), pod).count_failed
         {
-            needs_flush = true;
-            uncounted.failed.push(pod_uid.to_owned());
+            let matched = match_pod_failure_policy(spec.pod_failure_policy.as_ref(), pod);
+            if let Some(action) = matched.action {
+                *failures_by_action.entry(action.as_str()).or_default() += 1;
+            }
+            if matched.count_failed {
+                needs_flush = true;
+                uncounted.failed.push(pod_uid.to_owned());
+            }
         }
         if new_succeeded_indexes.len() + uncounted.succeeded.len() + uncounted.failed.len()
             >= MAX_UNCOUNTED_PODS
@@ -605,6 +611,7 @@ pub(super) fn track<'a>(
         remove_finalizer,
         uids_with_finalizer,
         needs_flush,
+        failures_by_action,
         reached_max_uncounted,
     }
 }

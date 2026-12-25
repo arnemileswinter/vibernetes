@@ -1190,9 +1190,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
     });
     let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
     let mut metrics = Endpoint::new(registry.clone(), database);
+    metrics.add(v8s_controllers::cronjob::metrics::METRICS);
     metrics.add(v8s_controllers::endpointslice::metrics::METRICS);
     metrics.add(v8s_controllers::endpointslice_mirroring::metrics::METRICS);
     metrics.add(v8s_controllers::framework::metrics::METRICS);
+    metrics.add(v8s_controllers::job::metrics::METRICS);
     metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
     metrics.add(v8s_apiserver::pki::METRICS);

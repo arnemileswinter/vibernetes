@@ -73,16 +73,46 @@ fn stay_at(listener: SocketAddr) -> String {
     format!("{ip} daddr {address} tcp dport {port} dnat to {to}")
 }
 
+/// Makes sure of the chain in which `table` translates addresses at `hook`.
+fn nat_chain(table: &str, hook: &str) -> String {
+    format!("add chain {table} {hook} {{ type nat hook {hook} priority {HOST_PORT_PRIORITY}; }}\n")
+}
+
 /// The transaction that keeps the runtime's streams while the table is still the one an
 /// earlier agent left; the first [`Ruleset`] takes its place.
 pub(crate) fn keep_runtime_streams(listener: SocketAddr) -> String {
     let table = table(Family::of(&listener.ip()));
-    format!(
-        "add table {table}\n\
-         add chain {table} output {{ type nat hook output priority {HOST_PORT_PRIORITY}; }}\n\
-         insert rule {table} output {}\n",
-        stay_at(listener)
-    )
+    let chain = nat_chain(&table, "output");
+    let stay = stay_at(listener);
+    format!("add table {table}\n{chain}insert rule {table} output {stay}\n")
+}
+
+/// The whole table of an address family that has no pods: nothing but the runtime's
+/// streams.
+pub(crate) fn runtime_streams_alone(listener: SocketAddr) -> String {
+    let mut out = delete_table(&table(Family::of(&listener.ip())));
+    out.push_str(&keep_runtime_streams(listener));
+    out
+}
+
+/// The transaction that has connections to `own_ports` stay on the node, whatever an
+/// earlier agent and its service proxy left; the first [`Ruleset`] takes its place. Like
+/// [`stay_at`] it settles the translation, so the proxy's table does not see them either.
+pub(crate) fn keep_own_ports(family: Family, own_ports: &BTreeSet<u16>) -> String {
+    let table = table(family);
+    let (ip, _, _) = family_name(family);
+    let ports: Vec<String> = own_ports.iter().map(u16::to_string).collect();
+    let ports = ports.join(", ");
+    let mut out = format!("add table {table}\n");
+    for hook in ["prerouting", "output"] {
+        out.push_str(&nat_chain(&table, hook));
+        let _ = writeln!(
+            out,
+            "insert rule {table} {hook} fib daddr type local \
+             meta l4proto {{ tcp, udp, sctp }} th dport {{ {ports} }} dnat to {ip} daddr"
+        );
+    }
+    out
 }
 
 const fn family_name(family: Family) -> (&'static str, &'static str, &'static str) {

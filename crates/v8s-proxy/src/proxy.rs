@@ -639,11 +639,20 @@ pub(crate) async fn run_with(
     client: Arc<dyn Client>,
     config: ProxyConfig,
     mut shutdown: Shutdown,
-    nft: Box<dyn Nft>,
+    mut nft: Box<dyn Nft>,
     conntrack: Arc<dyn Conntrack>,
 ) -> Result<(), ConfigError> {
     let dataplanes = dataplanes(&config)?;
     let families: Vec<Family> = dataplanes.iter().map(|d| d.family).collect();
+    // An earlier proxy may have served an address family that this one does not.
+    for family in [Family::V4, Family::V6] {
+        if !families.contains(&family) && nft.table(family) != TableId::Absent {
+            let gone = [Op::AddTable, Op::DeleteTable];
+            if let Err(error) = nft.run(family, 1u32 << config.masquerade_bit, &gone).await {
+                tracing::error!(?family, %error, "the table of an earlier proxy is still there");
+            }
+        }
+    }
     let status = Arc::clone(&config.status);
     status.start(&families, config.sync_period * 2);
     let bind = if families.contains(&Family::V6) {

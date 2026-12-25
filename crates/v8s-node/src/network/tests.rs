@@ -767,6 +767,70 @@ async fn streams_reach_the_runtime_on_a_port_a_pod_has_as_host_port() {
     assert!(script.contains(&forwarded), "{script}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn leftovers_of_an_earlier_agent_are_out_of_the_way_without_the_api_server() {
+    let f = fixture("leftovers", |_| {});
+    let old = "add table ip v8s-node\nadd table ip6 v8s-node\n";
+    f.nft.apply(old).await.unwrap();
+    f.nft.take();
+    f.nft.fail.store(true, Ordering::Relaxed);
+    // The node is not in the cluster: no pass gets as far as the table.
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.nft.fail.store(false, Ordering::Relaxed);
+    tokio::time::sleep(RETRY_AFTER).await;
+    assert!(f.network.not_ready().is_some());
+    let scripts = f.nft.take();
+    let script = scripts
+        .iter()
+        .find(|script| script.contains("v8s-node"))
+        .unwrap();
+    for hook in ["prerouting", "output"] {
+        let rule = format!(
+            "insert rule ip v8s-node {hook} fib daddr type local \
+             meta l4proto {{ tcp, udp, sctp }} th dport \
+             {{ 6443, 6444, 10250, 10256, 51820 }} dnat to ip daddr\n"
+        );
+        assert!(script.contains(&rule), "{script}");
+    }
+    assert!(!script.contains("host-ports"), "{script}");
+    assert!(script.ends_with("add table ip6 v8s-node\ndelete table ip6 v8s-node\n"));
+    assert_eq!(f.nft.table("ip6 v8s-node"), TableId::Absent);
+    task.abort();
+}
+
+#[tokio::test]
+async fn streams_reach_a_runtime_in_a_family_no_pod_has() {
+    let f = fixture("foreign-streams", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    f.nft.apply("add table ip6 v8s-node\n").await.unwrap();
+    f.nft.take();
+    let listener: SocketAddr = "[::1]:40001".parse().unwrap();
+    let rule = "rule ip6 v8s-node output ip6 daddr ::1 tcp dport 40001 dnat to [::1]:40001\n";
+
+    f.network.keep(listener).await.unwrap();
+    assert!(f.last_script().ends_with(&format!("insert {rule}")));
+    // What an earlier agent had there goes, and the streams stay.
+    f.network.clear_leftovers().await.unwrap();
+    let script = f.last_script();
+    assert!(script.starts_with("add table ip6 v8s-node\ndelete table ip6 v8s-node\n"));
+    assert!(script.ends_with(&format!("insert {rule}")));
+
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let script = f.last_script();
+    assert!(
+        script.contains("delete table ip6 v8s-node\nadd table ip6 v8s-node\n")
+            && script.ends_with(&format!("insert {rule}")),
+        "{script}"
+    );
+    f.nft.take();
+    f.network.clear_leftovers().await.unwrap();
+    assert!(f.nft.take().is_empty());
+}
+
 #[tokio::test]
 async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
     let f = fixture("node-set", |_| {});

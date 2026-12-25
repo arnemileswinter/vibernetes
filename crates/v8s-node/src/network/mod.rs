@@ -469,13 +469,7 @@ impl PodNetwork {
         let mut dataplane = self.dataplane.lock().await;
         if dataplane.is_unloaded() {
             // Host ports an earlier agent forwarded are in force until the first pass.
-            let family = Family::of(&address.ip());
-            let forwards = self
-                .config
-                .cluster_cidrs
-                .iter()
-                .any(|cidr| cidr.family() == family);
-            if forwards && dataplane.runtime_streams != Some(address) {
+            if dataplane.runtime_streams != Some(address) {
                 let script = nft::keep_runtime_streams(address);
                 self.nft.apply(&script).await.map_err(NetworkError::Nft)?;
             }
@@ -497,6 +491,50 @@ impl PodNetwork {
             return Ok(());
         }
         self.load(&mut dataplane, false).await
+    }
+
+    /// The address families that pods have.
+    fn families(&self) -> Vec<Family> {
+        let mut families: Vec<Family> =
+            self.config.cluster_cidrs.iter().map(Cidr::family).collect();
+        families.sort_unstable();
+        families.dedup();
+        families
+    }
+
+    /// Ends what an earlier agent, told other ports or address families, left in the way
+    /// of this one. Asks nothing of the API server, whose own port may be among them.
+    async fn take_over(&self) {
+        while let Err(error) = self.clear_leftovers().await {
+            tracing::error!(%error, "host ports of an earlier agent may still catch the node's own");
+            tokio::time::sleep(RETRY_AFTER).await;
+        }
+    }
+
+    async fn clear_leftovers(&self) -> Result<(), NetworkError> {
+        let dataplane = self.dataplane.lock().await;
+        let families = self.families();
+        let mut script = String::new();
+        for family in [Family::V4, Family::V6] {
+            let table = nft::table(family);
+            if dataplane.written.contains_key(&table) || self.nft.table(&table) == TableId::Absent {
+                continue;
+            }
+            if families.contains(&family) {
+                script.push_str(&nft::keep_own_ports(family, self.listeners.own()));
+                continue;
+            }
+            script.push_str(&match dataplane.runtime_streams {
+                Some(listener) if Family::of(&listener.ip()) == family => {
+                    nft::runtime_streams_alone(listener)
+                }
+                _ => nft::delete_table(&table),
+            });
+        }
+        if script.is_empty() {
+            return Ok(());
+        }
+        self.nft.apply(&script).await.map_err(NetworkError::Nft)
     }
 
     /// The tables this agent loaded that something else took away.
@@ -533,11 +571,9 @@ impl PodNetwork {
     async fn load(&self, dataplane: &mut Dataplane, repair: bool) -> Result<(), NetworkError> {
         let look = self.owner.look();
         let lost = self.lost_tables(dataplane);
-        let mut families: Vec<Family> =
-            self.config.cluster_cidrs.iter().map(Cidr::family).collect();
-        families.sort_unstable();
-        families.dedup();
-        let script: String = families
+        let families = self.families();
+        let mut tables: Vec<String> = families.iter().copied().map(nft::table).collect();
+        let mut script: String = families
             .iter()
             .map(|family| {
                 Ruleset {
@@ -557,6 +593,13 @@ impl PodNetwork {
                 .render()
             })
             .collect();
+        if let Some(listener) = dataplane.runtime_streams {
+            let family = Family::of(&listener.ip());
+            if !families.contains(&family) {
+                script.push_str(&nft::runtime_streams_alone(listener));
+                tables.push(nft::table(family));
+            }
+        }
         if !repair && lost.is_empty() && dataplane.loaded.as_deref() == Some(script.as_str()) {
             return Ok(());
         }
@@ -577,9 +620,8 @@ impl PodNetwork {
         };
         applied.map_err(NetworkError::Nft)?;
         dataplane.loaded = Some(script);
-        dataplane.written = families
-            .iter()
-            .map(|family| nft::table(*family))
+        dataplane.written = tables
+            .into_iter()
             .map(|table| {
                 let id = self.nft.table(&table);
                 (table, id)
@@ -1012,6 +1054,7 @@ impl PodNetwork {
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
         let cluster = self.cluster.clone().unwrap_or_else(|| client.clone());
         tokio::join!(
+            self.take_over(),
             self.tables.follow(),
             self.keep_table(),
             self.policies.run(cluster.clone(), &*self.nft),

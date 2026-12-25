@@ -15,9 +15,11 @@ use crate::conntrack::fake::FakeConntrack;
 use crate::conntrack::{Flow, Tuple};
 use crate::kernel::{FakeNft, Kernel};
 use crate::listeners::Listeners;
+use crate::nft::Nft;
 use crate::proxy::{ConfigError, NodePortAddresses, ProxyConfig, run_with};
+use crate::ruleset::Op;
 use crate::status::Status;
-use crate::tables::{Stage, Tables};
+use crate::tables::{Stage, TableId, Tables};
 
 struct Harness {
     client: Arc<FakeClient>,
@@ -779,6 +781,27 @@ async fn survives_watches_that_end_and_histories_that_are_gone() {
         "a relist is no reason to rewrite"
     );
     harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_table_of_a_family_that_is_no_longer_served_is_deleted() {
+    let mut nft = FakeNft::default();
+    for family in [Family::V4, Family::V6] {
+        nft.run(family, 1, &[Op::AddTable]).await.unwrap();
+    }
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(run_with(
+        Arc::new(FakeClient::new()),
+        ProxyConfig::new(NODE, vec![ip(NODE_IP)]),
+        shutdown,
+        Box::new(nft.clone()),
+        Arc::new(FakeConntrack::default()),
+    ));
+    settle().await;
+    assert_eq!(nft.table(Family::V6), TableId::Absent);
+    assert_ne!(nft.table(Family::V4), TableId::Absent);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

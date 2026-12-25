@@ -1784,3 +1784,58 @@ async fn missing_namespaces_are_provided_or_refused() {
     assert_eq!(refused.code, 404);
     assert_eq!(refused.message, "namespaces \"missing\" not found");
 }
+
+/// Refuses everything in the validating phase and takes no part in the other.
+struct Judge;
+
+impl Plugin for Judge {
+    fn name(&self) -> &'static str {
+        "Judge"
+    }
+
+    fn validate(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        _outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        Err(request.forbidden(object, "judged"))
+    }
+}
+
+#[tokio::test]
+async fn plugins_and_phases_are_counted() {
+    let f = Fixture::new(vec![Step::sync(Judge)]).await;
+    let body = json!({"metadata": {"name": "a"}});
+    let refused = f.create(&CONFIGMAPS, Some("default"), body).await;
+    assert_eq!(refused.unwrap_err().code, 403);
+
+    let document = super::webhook_tests::metrics_of(&f).await;
+    let counts = |kind: &str| {
+        let name = format!("apiserver_admission_{kind}_admission_duration_seconds_count");
+        let samples = v8s_metrics::parse(&document).map(Result::unwrap);
+        samples
+            .filter(|sample| sample.name == name)
+            .collect::<Vec<_>>()
+    };
+    let calls: Vec<_> = counts("controller")
+        .iter()
+        .filter(|sample| sample.label("name") == Some("Judge"))
+        .map(|sample| {
+            let label = |name| sample.label(name).unwrap().to_owned();
+            let labels = [label("type"), label("operation"), label("rejected")];
+            (labels, sample.value)
+        })
+        .collect();
+    let refusal = ["validate", "CREATE", "true"].map(str::to_owned);
+    assert_eq!(calls, [(refusal, 1.0)]);
+    for (phase, rejected) in [("admit", "false"), ("validate", "true")] {
+        let counted = counts("step").iter().any(|sample| {
+            sample.label("type") == Some(phase)
+                && sample.label("operation") == Some("CREATE")
+                && sample.label("rejected") == Some(rejected)
+                && sample.value >= 1.0
+        });
+        assert!(counted, "{phase}");
+    }
+}

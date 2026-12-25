@@ -1446,7 +1446,7 @@ fn silent(server: &Server) -> Value {
 /// Calls of one target at a time, as the client has it for tests.
 const CALLS: usize = 4;
 
-async fn metrics_of(f: &Fixture) -> String {
+pub(super) async fn metrics_of(f: &Fixture) -> String {
     let endpoint = crate::metrics::Endpoint::new(f.registry.clone(), None);
     let checks = crate::health::HealthChecks::default();
     let headers = http::HeaderMap::new();

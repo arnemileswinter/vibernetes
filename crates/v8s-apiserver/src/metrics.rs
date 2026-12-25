@@ -309,7 +309,7 @@ fn flag(value: bool) -> &'static str {
 }
 
 /// One admission plugin ran. `operation` is `CREATE`, `UPDATE`, `DELETE` or `CONNECT`.
-pub fn admission_controller(
+pub(crate) fn admission_controller(
     name: &str,
     step: Step,
     operation: &str,
@@ -322,7 +322,7 @@ pub fn admission_controller(
 }
 
 /// All plugins of one step ran.
-pub fn admission_step(step: Step, operation: &str, rejected: bool, took: Duration) {
+pub(crate) fn admission_step(step: Step, operation: &str, rejected: bool, took: Duration) {
     ADMISSION_STEP_DURATION
         .with(&[step.label(), operation, flag(rejected)])
         .observe(took.as_secs_f64());
@@ -330,7 +330,7 @@ pub fn admission_step(step: Step, operation: &str, rejected: bool, took: Duratio
 
 /// One admission webhook was called; `code` is the HTTP status of its verdict, or 503 when
 /// it gave none.
-pub fn admission_webhook(
+pub(crate) fn admission_webhook(
     name: &str,
     step: Step,
     operation: &str,
@@ -362,7 +362,7 @@ pub enum WebhookRejection {
 }
 
 /// A webhook rejected a request; `code` is the status it rejected with, or 0.
-pub fn admission_webhook_rejection(
+pub(crate) fn admission_webhook_rejection(
     name: &str,
     step: Step,
     operation: &str,
@@ -381,7 +381,7 @@ pub fn admission_webhook_rejection(
 }
 
 /// A webhook failed and its failure policy let the request through.
-pub fn admission_webhook_fail_open(name: &str, step: Step) {
+pub(crate) fn admission_webhook_fail_open(name: &str, step: Step) {
     WEBHOOK_FAIL_OPEN
         .with(&[name, step.label_of_webhook()])
         .inc();

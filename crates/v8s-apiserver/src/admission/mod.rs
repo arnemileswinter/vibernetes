@@ -67,6 +67,7 @@ mod webhook_tests;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Instant;
 
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
@@ -126,6 +127,7 @@ pub use self::webhook_client::{
     Backend, Connection, Dialer, Identity, Kubeconfigs, Target, WebhookUsers,
 };
 use crate::authz::{Attributes, Authorization, Authorizer};
+use crate::metrics;
 use crate::registry::{ListOptions, Registry, UserInfo};
 use crate::remarks;
 use crate::settle::settled_with;
@@ -419,6 +421,8 @@ pub struct Outcome {
     pub reinvocation: bool,
     pub(super) webhooks: mutating_admission_webhook::Reinvocation,
     pub(super) policies: mutating_admission_policy::Reinvocation,
+    /// Set by a plugin that was asked in a phase it takes no part in.
+    absent: bool,
 }
 
 impl Outcome {
@@ -457,8 +461,9 @@ pub trait Plugin: Send + Sync {
         &self,
         _request: &Request<'_>,
         _object: &mut Value,
-        _outcome: &mut Outcome,
+        outcome: &mut Outcome,
     ) -> Result<(), Status> {
+        outcome.absent = true;
         Ok(())
     }
 
@@ -470,8 +475,9 @@ pub trait Plugin: Send + Sync {
         &self,
         _request: &Request<'_>,
         _object: &Value,
-        _outcome: &mut Outcome,
+        outcome: &mut Outcome,
     ) -> Result<(), Status> {
+        outcome.absent = true;
         Ok(())
     }
 }
@@ -484,8 +490,9 @@ pub trait AsyncPlugin: Send + Sync {
         &'a self,
         _request: &'a Request<'a>,
         _object: &'a mut Value,
-        _outcome: &'a mut Outcome,
+        outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
+        outcome.absent = true;
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -493,8 +500,9 @@ pub trait AsyncPlugin: Send + Sync {
         &'a self,
         _request: &'a Request<'a>,
         _object: &'a Value,
-        _outcome: &'a mut Outcome,
+        outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
+        outcome.absent = true;
         Box::pin(std::future::ready(Ok(())))
     }
 }
@@ -518,6 +526,27 @@ impl Step {
         match self {
             Self::Sync(plugin) => plugin.name(),
             Self::Async(plugin) => plugin.name(),
+        }
+    }
+
+    /// Counts that the plugin was asked, if it takes part in `phase`.
+    fn count(
+        &self,
+        phase: metrics::Step,
+        request: &Request<'_>,
+        outcome: &mut Outcome,
+        rejected: bool,
+        started: Instant,
+    ) {
+        if !std::mem::take(&mut outcome.absent) {
+            let operation = request.operation.as_str();
+            metrics::admission_controller(
+                self.name(),
+                phase,
+                operation,
+                rejected,
+                started.elapsed(),
+            );
         }
     }
 }
@@ -544,7 +573,8 @@ impl Chain {
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
         for step in &self.steps {
-            match step {
+            let started = Instant::now();
+            let admitted = match step {
                 Step::Sync(plugin) => {
                     let mut state = (std::mem::take(object), std::mem::take(outcome));
                     let admitted = settled_with(&mut state, |(object, outcome)| {
@@ -552,10 +582,13 @@ impl Chain {
                     })
                     .await;
                     (*object, *outcome) = state;
-                    admitted??;
+                    admitted.flatten()
                 }
-                Step::Async(plugin) => plugin.admit(request, object, outcome).await?,
-            }
+                Step::Async(plugin) => plugin.admit(request, object, outcome).await,
+            };
+            let rejected = admitted.is_err();
+            step.count(metrics::Step::Admit, request, outcome, rejected, started);
+            admitted?;
         }
         Ok(())
     }
@@ -571,12 +604,19 @@ impl Chain {
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
+        let started = Instant::now();
         let mut result = self.mutate(request, object, outcome).await;
         if result.is_ok() && outcome.mutated_externally {
             outcome.reinvocation = true;
             result = self.mutate(request, object, outcome).await;
             outcome.reinvocation = false;
         }
+        metrics::admission_step(
+            metrics::Step::Admit,
+            request.operation.as_str(),
+            result.is_err(),
+            started.elapsed(),
+        );
         outcome.publish(result.is_err());
         result
     }
@@ -588,7 +628,8 @@ impl Chain {
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
         for step in &self.steps {
-            match step {
+            let started = Instant::now();
+            let validated = match step {
                 Step::Sync(plugin) => {
                     let mut state = std::mem::take(outcome);
                     let validated = settled_with(&mut state, |outcome| {
@@ -596,10 +637,13 @@ impl Chain {
                     })
                     .await;
                     *outcome = state;
-                    validated??;
+                    validated.flatten()
                 }
-                Step::Async(plugin) => plugin.validate(request, object, outcome).await?,
-            }
+                Step::Async(plugin) => plugin.validate(request, object, outcome).await,
+            };
+            let rejected = validated.is_err();
+            step.count(metrics::Step::Validate, request, outcome, rejected, started);
+            validated?;
         }
         Ok(())
     }
@@ -614,7 +658,14 @@ impl Chain {
         object: &Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
+        let started = Instant::now();
         let result = self.check(request, object, outcome).await;
+        metrics::admission_step(
+            metrics::Step::Validate,
+            request.operation.as_str(),
+            result.is_err(),
+            started.elapsed(),
+        );
         outcome.publish(result.is_err());
         result
     }

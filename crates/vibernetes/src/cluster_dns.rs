@@ -113,9 +113,9 @@ fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
     )]
 }
 
-/// CoreDNS as kubeadm deploys it, but no two replicas on one node and the replicas even
+/// CoreDNS as kubeadm deploys it, but with its replicas spread evenly over the nodes, and
 /// over the zones where that is possible. The number of replicas is left to whoever
-/// scales the Deployment.
+/// scales the Deployment: without that it is one.
 fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
     let labels = json!({"k8s-app": "kube-dns"});
     let deployment = json!({
@@ -362,6 +362,10 @@ pub fn remember(file: &Path, told: Option<&Settings>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use v8s_apiserver::inprocess::InProcess;
+    use v8s_apiserver::registry::{Registry, ServiceNetwork};
+    use v8s_store::{Config, Memory, Store};
+
     use super::*;
 
     fn settings() -> Settings {
@@ -463,6 +467,48 @@ mod tests {
         assert_eq!(
             container["securityContext"]["capabilities"]["drop"],
             json!(["ALL"])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_number_of_replicas_belongs_to_whoever_scales() {
+        let config = Registry::store_config(Config::default());
+        let registry = Registry::new(Store::open(Box::new(Memory::new()), config).unwrap());
+        let network = ServiceNetwork::new(&["10.43.0.0/16"], 30000..=32767).unwrap();
+        registry.set_service_network(network);
+        registry.bootstrap().await.unwrap();
+        registry.bootstrap_cluster_dns(true).await.unwrap();
+        let client = InProcess::new(registry.clone(), "system:test");
+        let deployments = GroupVersionResource::from_static("apps", "v1", "deployments");
+        let target = ResourceRef::namespaced(deployments, NAMESPACE, "coredns");
+        let read = async || -> Value { client.get(&target).await.unwrap().decode().unwrap() };
+
+        deploy(&client, &settings(), Some("registry.example/coredns:v1"))
+            .await
+            .unwrap();
+        assert_eq!(read().await["spec"]["replicas"], 1);
+
+        let scaled = Patch {
+            patch_type: PatchType::Merge,
+            body: Bytes::from_static(br#"{"spec": {"replicas": 3}}"#),
+            force: false,
+        };
+        client
+            .patch(
+                &target.clone().subresource("scale"),
+                scaled,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        deploy(&client, &settings(), Some("registry.example/coredns:v2"))
+            .await
+            .unwrap();
+        let upgraded = read().await;
+        assert_eq!(upgraded["spec"]["replicas"], 3);
+        assert_eq!(
+            upgraded["spec"]["template"]["spec"]["containers"][0]["image"],
+            "registry.example/coredns:v2"
         );
     }
 

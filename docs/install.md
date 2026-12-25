@@ -453,11 +453,24 @@ running pods keep running.
 ## Cluster DNS
 
 The server applies CoreDNS at every start: Deployment `coredns`, Service
-`kube-dns`, ConfigMap `coredns`, ServiceAccount and RBAC in `kube-system`. It
-starts with one replica; `kubectl -n kube-system scale deployment coredns
---replicas=<n>` stays in force across restarts. Replicas run on different nodes,
-and one that finds no node of its own stays Pending. Fields the server
-applies are reset at the next start; fields set beside them stay.
+`kube-dns`, ConfigMap `coredns`, ServiceAccount and RBAC in `kube-system`.
+Fields the server applies are reset at the next start; fields set beside them
+stay.
+
+It starts with one replica. With more than one node, run at least two:
+
+```sh
+kubectl -n kube-system scale deployment coredns --replicas=2
+```
+
+The server never sets the number, so what you or an autoscaler set stays across
+restarts and upgrades. Replicas are spread evenly over the nodes. When the node
+of the only replica dies, names do not resolve in the cluster for about six
+minutes: the node counts as unreachable after 50 s without a sign of life, and
+its pods are replaced 300 s later (`--default-unreachable-toleration-seconds`,
+for all pods that say nothing else). Of two, the other goes on answering. The
+lost one is replaced after the same time on a live node that has none; without
+such a node it waits until the dead one is back or its Node object is deleted.
 
 | Flag (`server`) | Default | Meaning |
 | --- | --- | --- |

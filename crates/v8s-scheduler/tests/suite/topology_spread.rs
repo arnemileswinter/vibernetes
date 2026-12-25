@@ -69,6 +69,17 @@ fn hard_constraints_bound_the_skew() {
 }
 
 #[test]
+fn an_only_node_takes_every_replica_and_an_empty_one_the_next() {
+    let next = spreading(json!([constraint(1, "node", json!({}))]));
+    let alone = snapshot(vec![zoned("a", "zone1", 2)]);
+    assert!(filter(&next, &alone, "a").is_ok());
+
+    let joined = snapshot(vec![zoned("a", "zone1", 1), zoned("b", "zone1", 0)]);
+    assert!(filter(&next, &joined, "a").is_err());
+    assert!(filter(&next, &joined, "b").is_ok());
+}
+
+#[test]
 fn a_pod_its_own_selector_misses_does_not_count_itself() {
     let cluster = snapshot(vec![zoned("a", "zone1", 1), zoned("x", "zone2", 0)]);
     let outsider = pod(

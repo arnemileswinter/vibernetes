@@ -1,0 +1,137 @@
+//! What makes a machine a node, on whatever client it is given: the node agent with the
+//! pod network, and the service proxy. `vibernetes agent` runs it on the client it joined
+//! with; a server that is also a node runs it on its own.
+
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+use v8s_api::client::Client;
+use v8s_crypto::cert::TrustBundle;
+use v8s_node::cri::GrpcRuntime;
+use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
+use v8s_node::network::{Cidr, NetworkConfig, PodNetwork};
+use v8s_node::node::Machine;
+use v8s_node::{Agent, Clock, Config};
+use v8s_proxy::ProxyConfig;
+
+use crate::Error;
+
+pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
+pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
+
+pub struct Options {
+    pub node_name: String,
+    /// The node's addresses in the cluster, the primary one first; at least one.
+    pub node_ips: Vec<IpAddr>,
+    /// Where the node keeps what is its own: the mesh key and the CNI configuration.
+    pub state_dir: PathBuf,
+    pub cri_socket: PathBuf,
+    /// The ranges of all pods of the cluster.
+    pub cluster_cidrs: Vec<Cidr>,
+    pub wireguard_port: Option<u16>,
+    pub mtu: Option<u32>,
+    /// Without it the node has no API of its own: no logs, exec or port forwarding.
+    pub kubelet_serving: Option<KubeletServing>,
+}
+
+/// The identity of the node's own API.
+pub struct KubeletServing {
+    /// PEM files of the serving certificate and its key; read again when they change.
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    /// Whose clients may call: the API server's authority.
+    pub client_trust: TrustBundle,
+    /// Resolves once the files hold a certificate.
+    pub issued: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+/// Serves the node's API once its certificate is there.
+async fn serve_kubelet_api<H, R>(
+    api: Arc<KubeletApi<H, R>>,
+    serving: Option<KubeletServing>,
+    address: SocketAddr,
+) -> Result<(), Error>
+where
+    H: v8s_node::kubelet_api::PodHost,
+    R: v8s_node::kubelet_api::StreamingRuntime,
+{
+    let Some(serving) = serving else {
+        return std::future::pending().await;
+    };
+    serving.issued.await;
+    let tls = loop {
+        let (certificate, key) = (serving.certificate.clone(), serving.key.clone());
+        match Tls::new(certificate, key, &serving.client_trust) {
+            Ok(tls) => break tls,
+            Err(error) => {
+                warn!(%error, "the node's API cannot start yet");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    };
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|e| format!("node API on {address}: {e}"))?;
+    info!(%address, "serving the node's API");
+    api.serve(listener, tls, std::future::pending()).await;
+    Ok(())
+}
+
+/// Runs the node until the returned future is dropped. Pods and the rules in the kernel
+/// stay and are taken up again by the next start.
+///
+/// # Errors
+/// When the node cannot be set up: no address, no runtime socket, unreadable machine.
+pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error> {
+    let node_ip = *options
+        .node_ips
+        .first()
+        .ok_or("the node needs an address: give --node-ip")?;
+    let runtime = Arc::new(GrpcRuntime::connect(&format!(
+        "unix://{}",
+        options.cri_socket.display()
+    ))?);
+
+    let mut network = NetworkConfig::new(&options.node_name, node_ip, options.cluster_cidrs);
+    network.cni_conf_dir = options.state_dir.join("cni/net.d");
+    network.key_file = options.state_dir.join("network/wireguard.key");
+    if let Some(port) = options.wireguard_port {
+        network.wireguard_port = port;
+    }
+    network.mtu = options.mtu;
+    let network = Arc::new(PodNetwork::new(network)?);
+
+    let config = Config::new(&options.node_name, options.node_ips.clone());
+    std::fs::create_dir_all(&config.root_dir)?;
+    let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
+    let settings = Settings::new(&config);
+    let unspecified = match node_ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let kubelet_address = SocketAddr::new(unspecified, settings.port);
+    let agent = Agent::new(
+        client.clone(),
+        runtime.clone(),
+        config,
+        machine,
+        Clock::system(),
+    )
+    .with_pod_network(network)
+    .with_sha256(v8s_crypto::digest::sha256);
+    let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
+
+    let proxy = ProxyConfig::new(options.node_name, options.node_ips);
+    let (_running, shutdown) = tokio::sync::watch::channel(false);
+    tokio::select! {
+        () = agent.run() => Ok(()),
+        proxy = v8s_proxy::run(client, proxy, shutdown) => Ok(proxy?),
+        served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => served,
+    }
+}

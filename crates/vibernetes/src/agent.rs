@@ -8,15 +8,12 @@ use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
-use v8s_api::client::Client;
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Rotation, Server, load_kubeconfig};
-use v8s_crypto::cert::CaPin;
-use v8s_node::cri::GrpcRuntime;
-use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config};
+use v8s_crypto::cert::{CaPin, TrustBundle};
+use v8s_node::network::Cidr;
 
-use crate::Error;
 use crate::flags::{self, FlagError};
+use crate::{Error, node};
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
@@ -33,6 +30,10 @@ usage: vibernetes agent [flags]
   --root-dir=<dir>           state directory (default: the working directory)
   --cri-socket=<path>        socket of the container runtime
                              (default /run/containerd/containerd.sock)
+  --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
+                             repeatable, one per address family
+  --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
+  --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
   --kubeconfig=<file>        use this identity and do not join
 
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
@@ -48,6 +49,9 @@ struct Options {
     node_ips: Vec<IpAddr>,
     root_dir: Option<PathBuf>,
     cri_socket: Option<PathBuf>,
+    cluster_cidrs: Vec<Cidr>,
+    wireguard_port: Option<u16>,
+    mtu: Option<u32>,
     kubeconfig: Option<PathBuf>,
     help: bool,
 }
@@ -65,6 +69,9 @@ impl Options {
                 "node-ip" => options.node_ips.push(flag.parse()?),
                 "root-dir" => options.root_dir = Some(flag.value()?.into()),
                 "cri-socket" => options.cri_socket = Some(flag.value()?.into()),
+                "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
+                "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
+                "mtu" => options.mtu = Some(flag.parse()?),
                 "kubeconfig" => options.kubeconfig = Some(flag.value()?.into()),
                 "help" => options.help = flag.switch()?,
                 _ => return Err(flag.unknown()),
@@ -157,30 +164,55 @@ async fn run(options: Options) -> Result<(), Error> {
         }
     };
     info!(node = node_name, server = %client.server(), "node agent starting");
-    let client: Arc<dyn Client> = Arc::new(client);
 
-    let socket = options
-        .cri_socket
-        .unwrap_or_else(|| PathBuf::from("/run/containerd/containerd.sock"));
-    let runtime = GrpcRuntime::connect(&format!("unix://{}", socket.display()))?;
-    let machine = Machine::read(std::path::Path::new("/"), &root_dir)?;
-    let mut config = Config::new(&node_name, options.node_ips);
-    config.root_dir = root_dir;
-    let agent = Agent::new(client, Arc::new(runtime), config, machine, Clock::system());
-
+    let mut cluster_cidrs = options.cluster_cidrs;
+    if cluster_cidrs.is_empty() {
+        cluster_cidrs.push(node::DEFAULT_CLUSTER_CIDR.parse()?);
+    }
+    let kubelet_serving = match &rotation {
+        Some(rotation) => {
+            let mut issued = rotation.serving();
+            let file = rotation.serving_file();
+            Some(node::KubeletServing {
+                certificate: file.clone(),
+                key: file,
+                client_trust: TrustBundle::new(client.trust().certificates().to_vec())?,
+                issued: Box::pin(async move {
+                    let _ = issued.wait_for(Option::is_some).await;
+                }),
+            })
+        }
+        None => None,
+    };
+    let node = node::run(
+        Arc::new(client),
+        node::Options {
+            node_name,
+            node_ips: options.node_ips,
+            state_dir: root_dir,
+            cri_socket: options
+                .cri_socket
+                .unwrap_or_else(|| PathBuf::from(node::DEFAULT_CRI_SOCKET)),
+            cluster_cidrs,
+            wireguard_port: options.wireguard_port,
+            mtu: options.mtu,
+            kubelet_serving,
+        },
+    );
     let rotate = async {
         match rotation {
             Some(rotation) => rotation.run().await,
             None => std::future::pending().await,
         }
     };
-    // The service proxy joins here, on the same client, once v8s-proxy has an entry point.
     tokio::select! {
-        () = agent.run() => {}
-        () = rotate => {}
-        () = terminated() => info!("shutting down"),
+        ended = node => ended,
+        () = rotate => Ok(()),
+        () = terminated() => {
+            info!("shutting down");
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {

@@ -83,6 +83,7 @@ in
       "d ${cfg.dataDir} 0700 root root -"
       "d ${cfg.dataDir}/cni 0700 root root -"
       "d ${cniConfDir} 0700 root root -"
+      "d /var/lib/kubelet 0700 root root -"
     ];
 
     boot.kernelModules = [
@@ -155,6 +156,7 @@ in
             (lib.getExe cfg.package)
             cfg.role
           ]
+          ++ lib.optional (cfg.role == "agent") "--wireguard-port=${toString cfg.wireguardPort}"
           ++ cfg.extraArgs
         );
         Restart = "on-failure";

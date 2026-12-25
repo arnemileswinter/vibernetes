@@ -37,8 +37,8 @@ use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
-use crate::{controllers, token};
 use crate::flags::{self, FlagError};
+use crate::{controllers, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 

@@ -4,6 +4,7 @@ mod agent;
 mod certificates;
 mod controllers;
 mod flags;
+mod node;
 mod server;
 mod token;
 

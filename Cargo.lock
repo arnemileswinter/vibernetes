@@ -1829,6 +1829,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "v8s-client"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "v8s-api",
+ "v8s-apiserver",
+ "v8s-crypto",
+]
+
+[[package]]
 name = "v8s-controllers"
 version = "0.0.0"
 dependencies = [
@@ -1936,14 +1959,22 @@ dependencies = [
 name = "vibernetes"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "k8s-openapi",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "v8s-api",
  "v8s-apiserver",
+ "v8s-client",
  "v8s-controllers",
  "v8s-crypto",
+ "v8s-node",
+ "v8s-proxy",
  "v8s-scheduler",
  "v8s-store",
 ]

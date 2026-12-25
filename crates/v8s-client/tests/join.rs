@@ -1,0 +1,416 @@
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use common::{TempDir, TestServer};
+use http::Method;
+use serde_json::{Value, json};
+use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{Client, ListOptions, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_apiserver::pki::{CaPin, Pki};
+use v8s_client::{Join, JoinError, JoinToken, Server};
+
+const TOKEN: &str = "abcdef.0123456789abcdef";
+
+fn requests() -> ResourceScope {
+    ResourceScope::all(GroupVersionResource::from_static(
+        "certificates.k8s.io",
+        "v1",
+        "certificatesigningrequests",
+    ))
+}
+
+/// What the cluster does with a request it finds.
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+    Sign,
+    /// Sign as if it were this much earlier, so that the certificate is soon due.
+    SignBackdated(Duration),
+    Deny,
+    /// Issue a valid certificate for another key.
+    SignAnother,
+    Wait,
+}
+
+struct Cluster {
+    server: TestServer,
+    decision: Arc<Mutex<Decision>>,
+    dir: TempDir,
+}
+
+async fn pending(fake: &FakeClient) -> Vec<Value> {
+    let list = fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    list.items
+        .iter()
+        .map(|item| item.decode::<Value>().unwrap())
+        .filter(|csr| {
+            csr["status"]["certificate"].is_null() && csr["status"]["conditions"].is_null()
+        })
+        .collect()
+}
+
+/// Approver and signer in one: decides every request it finds.
+async fn decide(fake: Arc<FakeClient>, pki: Pki, decision: Arc<Mutex<Decision>>) {
+    let another = common::pki(&TempDir::new());
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let decision = *decision.lock().unwrap();
+        if decision == Decision::Wait {
+            continue;
+        }
+        for mut csr in pending(&fake).await {
+            let request = STANDARD
+                .decode(csr["spec"]["request"].as_str().unwrap())
+                .unwrap();
+            let usages: Vec<String> =
+                serde_json::from_value(csr["spec"]["usages"].clone()).unwrap();
+            let sign = |pki: &Pki, request: &[u8], backdate: Duration| {
+                let ttl = Duration::from_secs(600);
+                let pem = pki
+                    .cluster_ca()
+                    .sign_request(request, &usages, ttl, SystemTime::now() - backdate)
+                    .unwrap();
+                STANDARD.encode(pem)
+            };
+            csr["status"] = match decision {
+                Decision::Sign => json!({"certificate": sign(&pki, &request, Duration::ZERO)}),
+                Decision::SignBackdated(by) => json!({"certificate": sign(&pki, &request, by)}),
+                Decision::SignAnother => {
+                    json!({"certificate": sign(&another, &request, Duration::ZERO)})
+                }
+                Decision::Deny => json!({"conditions": [
+                    {"type": "Denied", "status": "True", "message": "not this one"}]}),
+                Decision::Wait => continue,
+            };
+            let name = csr["metadata"]["name"].as_str().unwrap().to_owned();
+            let target = requests().object(name).subresource("status");
+            fake.update(
+                &target,
+                Bytes::from(csr.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+impl Cluster {
+    async fn start(decision: Decision) -> Self {
+        let server = TestServer::start().await;
+        let decision = Arc::new(Mutex::new(decision));
+        let pki = common::pki_at(&server);
+        tokio::spawn(decide(server.api.fake.clone(), pki, decision.clone()));
+        Self {
+            server,
+            decision,
+            dir: TempDir::new(),
+        }
+    }
+
+    fn pin(&self) -> CaPin {
+        CaPin::of(self.server.pki.cluster_ca().certificate()).unwrap()
+    }
+
+    fn state(&self) -> std::path::PathBuf {
+        self.dir.0.join("agent")
+    }
+
+    fn join(&self, token: Option<&str>, pin: Option<CaPin>) -> Join {
+        Join {
+            server: Server::parse(&self.server.url(), None).unwrap(),
+            node_name: "n1".to_owned(),
+            node_ips: vec!["192.0.2.1".parse().unwrap()],
+            dir: self.state(),
+            token: token.map(|text| JoinToken::parse(text).unwrap()),
+            pin,
+            ca_file: None,
+        }
+    }
+
+    /// The requests the server saw: who made them, with a token or not, and what for.
+    fn seen(&self) -> Vec<(Option<String>, bool, Method, String)> {
+        self.server
+            .api
+            .seen()
+            .into_iter()
+            .map(|seen| {
+                let token = !seen.header("authorization").is_empty();
+                (seen.peer, token, seen.method, seen.target)
+            })
+            .collect()
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+const CSRS: &str = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+
+#[tokio::test]
+async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    let token_file = format!("{TOKEN}\n{}\n", cluster.pin());
+    let mut join = cluster.join(None, None);
+    join.token = Some(JoinToken::parse(&token_file).unwrap());
+    let joined = join.run().await.unwrap();
+
+    let state = cluster.state();
+    assert_eq!(mode(&state), 0o700);
+    for file in ["client.pem", "ca.crt"] {
+        assert_eq!(mode(&state.join(file)), 0o600, "{file}");
+    }
+    assert!(!state.join("client.key.pending").exists());
+    assert_eq!(joined.authority_file, state.join("ca.crt"));
+    let stored = std::fs::read_to_string(state.join("client.pem")).unwrap();
+    assert!(stored.contains("BEGIN PRIVATE KEY") && stored.contains("BEGIN CERTIFICATE"));
+
+    // The token went out with the request for the certificate and with nothing after it.
+    let seen = cluster.seen();
+    assert_eq!(seen[0], (None, true, Method::POST, CSRS.to_owned()));
+    assert!(
+        seen.iter()
+            .all(|(peer, token, ..)| peer.is_none() && *token)
+    );
+    joined
+        .client
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    let last = cluster.seen().pop().unwrap();
+    assert_eq!((last.0.as_deref(), last.1), (Some("system:node:n1"), false));
+
+    let csr = &cluster
+        .server
+        .api
+        .fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap()
+        .items[0];
+    let csr: Value = csr.decode().unwrap();
+    assert_eq!(
+        csr["spec"]["signerName"],
+        "kubernetes.io/kube-apiserver-client-kubelet"
+    );
+    assert_eq!(
+        csr["spec"]["usages"],
+        json!(["digital signature", "client auth"])
+    );
+    assert!(
+        csr["metadata"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("node-csr-")
+    );
+
+    // Coming back needs neither token nor pin, and asks for nothing.
+    let before = cluster.seen().len();
+    let again = cluster.join(None, None).run().await.unwrap();
+    assert_eq!(cluster.seen().len(), before);
+    again
+        .client
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        cluster.seen().pop().unwrap().0.as_deref(),
+        Some("system:node:n1")
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
+    let cluster = Cluster::start(Decision::Sign).await;
+
+    let no_trust = cluster.join(Some(TOKEN), None).run().await;
+    assert!(matches!(no_trust, Err(JoinError::NoTrust)));
+
+    let other = common::pki(&TempDir::new());
+    let wrong_pin = CaPin::of(other.cluster_ca().certificate()).unwrap();
+    let error = cluster
+        .join(Some(TOKEN), Some(wrong_pin))
+        .run()
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, JoinError::Pin { .. }), "{error}");
+    assert!(!error.to_string().contains("0123456789abcdef"));
+
+    // An authority file that is not the server's: the handshake fails before any request.
+    let mut join = cluster.join(Some(TOKEN), None);
+    let ca_file = cluster.dir.0.join("other-ca.crt");
+    std::fs::write(&ca_file, other.cluster_ca().trust_pem()).unwrap();
+    join.ca_file = Some(ca_file);
+    let join = tokio::time::timeout(Duration::from_secs(20), join.run()).await;
+    assert!(matches!(join, Ok(Err(JoinError::Api(_)))));
+
+    assert!(cluster.seen().is_empty());
+    assert!(!cluster.state().join("client.pem").exists());
+
+    let no_token = cluster.join(None, Some(cluster.pin())).run().await;
+    assert!(matches!(no_token, Err(JoinError::NoCredentials(_))));
+    assert!(cluster.seen().is_empty());
+}
+
+#[tokio::test]
+async fn the_authority_can_come_from_a_file() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    let ca_file = cluster.dir.0.join("ca.crt");
+    std::fs::write(&ca_file, cluster.server.pki.cluster_ca().trust_pem()).unwrap();
+    let mut join = cluster.join(Some(TOKEN), None);
+    join.ca_file = Some(ca_file.clone());
+    let joined = join.run().await.unwrap();
+    assert_eq!(joined.authority_file, ca_file);
+    assert!(cluster.state().join("client.pem").exists());
+}
+
+#[tokio::test]
+async fn a_join_interrupted_while_waiting_resumes_with_the_same_request() {
+    let cluster = Cluster::start(Decision::Wait).await;
+    let fake = cluster.server.api.fake.clone();
+    let waiting = tokio::spawn(cluster.join(Some(TOKEN), Some(cluster.pin())).run());
+    while pending(&fake).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    waiting.abort();
+    let _ = waiting.await;
+    let state = cluster.state();
+    assert_eq!(mode(&state.join("client.key.pending")), 0o600);
+    assert!(!state.join("client.pem").exists());
+
+    *cluster.decision.lock().unwrap() = Decision::Sign;
+    cluster
+        .join(Some(TOKEN), Some(cluster.pin()))
+        .run()
+        .await
+        .unwrap();
+    let all = fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(all.items.len(), 1);
+    assert!(!state.join("client.key.pending").exists());
+}
+
+#[tokio::test]
+async fn a_refused_or_wrong_certificate_is_not_used() {
+    let cluster = Cluster::start(Decision::Deny).await;
+    let join = || cluster.join(Some(TOKEN), Some(cluster.pin())).run();
+    let denied = join().await.err().unwrap();
+    assert!(
+        matches!(&denied, JoinError::Refused { state, message, .. }
+            if state == "denied" && message == "not this one"),
+        "{denied}"
+    );
+    let state = cluster.state();
+    assert!(!state.join("client.key.pending").exists());
+
+    *cluster.decision.lock().unwrap() = Decision::SignAnother;
+    let wrong = join().await.err().unwrap();
+    assert!(matches!(wrong, JoinError::Issued(_)), "{wrong}");
+    assert!(!state.join("client.pem").exists());
+
+    // Each attempt was a request of its own, with a key of its own.
+    *cluster.decision.lock().unwrap() = Decision::Sign;
+    join().await.unwrap();
+    let all = cluster
+        .server
+        .api
+        .fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(all.items.len(), 3);
+}
+
+#[tokio::test]
+async fn certificates_are_renewed_before_they_expire() {
+    // Signed 508 s ago for 600 s: 70 to 90 percent of its life end within two seconds.
+    let cluster = Cluster::start(Decision::SignBackdated(Duration::from_secs(508))).await;
+    let joined = cluster
+        .join(Some(TOKEN), Some(cluster.pin()))
+        .run()
+        .await
+        .unwrap();
+    *cluster.decision.lock().unwrap() = Decision::Sign;
+    let state = cluster.state();
+    let first = std::fs::read(state.join("client.pem")).unwrap();
+    let before = cluster.seen().len();
+
+    let mut serving = joined.rotation.serving();
+    assert!(serving.borrow().is_none());
+    let rotation = tokio::spawn(joined.rotation.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        serving.changed().await.unwrap();
+        while std::fs::read(state.join("client.pem")).unwrap() == first {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rotation.abort();
+
+    assert!(serving.borrow().is_some());
+    assert_eq!(mode(&state.join("serving.pem")), 0o600);
+    // Both were asked for as the node, with its certificate.
+    let renewals: Vec<_> = cluster.seen().split_off(before);
+    let posts: Vec<_> = renewals
+        .iter()
+        .filter(|seen| seen.2 == Method::POST)
+        .collect();
+    assert_eq!(posts.len(), 2);
+    assert!(
+        renewals
+            .iter()
+            .all(|(peer, token, ..)| peer.as_deref() == Some("system:node:n1") && !token)
+    );
+
+    let all = cluster
+        .server
+        .api
+        .fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    let serving_request = all
+        .items
+        .iter()
+        .map(|item| item.decode::<Value>().unwrap())
+        .find(|csr| csr["spec"]["signerName"] == "kubernetes.io/kubelet-serving")
+        .unwrap();
+    assert_eq!(
+        serving_request["spec"]["usages"],
+        json!(["digital signature", "server auth"])
+    );
+    let request = STANDARD
+        .decode(serving_request["spec"]["request"].as_str().unwrap())
+        .unwrap();
+    let request = v8s_apiserver::pki::inspect_request(&request).unwrap();
+    assert_eq!(request.dns_names, ["n1"]);
+    assert_eq!(
+        request.ip_addresses,
+        ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    // The renewed certificate is what the next start uses.
+    joined
+        .client
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    cluster.join(None, None).run().await.unwrap();
+}

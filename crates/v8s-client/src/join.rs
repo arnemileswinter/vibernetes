@@ -1,0 +1,312 @@
+//! Joining a cluster: from a bootstrap token to a client that holds the node's own
+//! certificate.
+//!
+//! The server is authenticated before anything is sent to it. Its authority is known from
+//! a file, or from a pin: the digest of the authority's public key, with which a first
+//! handshake obtains the authority's certificate from the server itself. Without either
+//! there is no join; nothing here trusts a server on first sight.
+
+use std::net::IpAddr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls_pki_types::CertificateDer;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use v8s_api::status::Status;
+use v8s_crypto::cert::{CaPin, TrustBundle};
+use v8s_crypto::tls::pinned_client_config;
+
+use crate::config::{Config, Credentials, Error, Server, Token, certificates_from_pem, read};
+use crate::http::HttpClient;
+use crate::identity::{self, Kind, Node, Rotation};
+
+const AUTHORITY_FILE: &str = "ca.crt";
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    #[error(transparent)]
+    Config(#[from] Error),
+    #[error("{}: {reason}", path.display())]
+    TokenFile { path: PathBuf, reason: &'static str },
+    #[error(
+        "the server cannot be authenticated: give the hash of the cluster's certificate \
+         authority (--ca-cert-hash, or after the token in the token file) or its certificate \
+         (--ca-file)"
+    )]
+    NoTrust,
+    #[error("no valid certificate in {} and no bootstrap token to obtain one", .0.display())]
+    NoCredentials(PathBuf),
+    #[error("{}: must be accessible by its owner only", .0.display())]
+    InsecureDirectory(PathBuf),
+    #[error("{server} did not prove to belong to the pinned certificate authority: {reason}")]
+    Pin { server: String, reason: String },
+    #[error("{0}")]
+    Api(#[from] Status),
+    #[error("certificate signing request {name} was {state}: {message}")]
+    Refused {
+        name: String,
+        state: String,
+        message: String,
+    },
+    #[error("the issued certificate is not usable: {0}")]
+    Issued(String),
+}
+
+/// A bootstrap token and, optionally, the pin of the authority of the cluster it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinToken {
+    pub token: Token,
+    pub pin: Option<CaPin>,
+}
+
+impl JoinToken {
+    /// Parses `<id>.<secret>`, optionally followed, after blanks or on the next line, by
+    /// `sha384:<hex>`.
+    ///
+    /// # Errors
+    /// The reason; never the text.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        let mut words = text.split_ascii_whitespace();
+        let token = words.next().ok_or("it is empty")?;
+        let well_formed = token.split_once('.').is_some_and(|(id, secret)| {
+            let lower = |part: &str| {
+                part.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            };
+            id.len() == 6 && secret.len() == 16 && lower(id) && lower(secret)
+        });
+        if !well_formed {
+            return Err("a bootstrap token is [a-z0-9]{6}.[a-z0-9]{16}");
+        }
+        let pin = words
+            .next()
+            .map(|pin| {
+                pin.parse()
+                    .map_err(|_| "what follows the token is not a certificate authority hash")
+            })
+            .transpose()?;
+        if words.next().is_some() {
+            return Err("unexpected text after the certificate authority hash");
+        }
+        let token = Token::new(token).map_err(|_| "not a bearer token")?;
+        Ok(Self { token, pin })
+    }
+
+    /// The token's public identifier and its secret, for whoever provisions it.
+    #[must_use]
+    pub fn parts(&self) -> (&str, &str) {
+        self.token.expose().split_once('.').unwrap_or_default()
+    }
+
+    /// # Errors
+    /// When the file cannot be read or is not a token; the content is not repeated.
+    pub fn read(path: &Path) -> Result<Self, JoinError> {
+        let text = String::from_utf8(read(path)?).map_err(|_| JoinError::TokenFile {
+            path: path.into(),
+            reason: "not text",
+        })?;
+        Self::parse(&text).map_err(|reason| JoinError::TokenFile {
+            path: path.into(),
+            reason,
+        })
+    }
+}
+
+/// Everything a node needs to join, or to come back as the member it already is.
+#[derive(Debug)]
+pub struct Join {
+    pub server: Server,
+    pub node_name: String,
+    /// Addresses the node's serving certificate is asked for.
+    pub node_ips: Vec<IpAddr>,
+    /// Where key, certificates and the authority's certificate are kept. Owner-only.
+    pub dir: PathBuf,
+    pub token: Option<JoinToken>,
+    /// Takes precedence over the pin in the token.
+    pub pin: Option<CaPin>,
+    /// PEM certificates of the cluster's authority. Takes precedence over any pin.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// A member of the cluster: a client with the node's identity and what keeps it.
+pub struct Joined {
+    pub client: HttpClient,
+    pub rotation: Rotation,
+    /// The cluster's authority, as PEM, for whatever else must verify the API server.
+    pub authority_file: PathBuf,
+}
+
+/// Obtains the certificate of the pinned authority from the server. Only a handshake
+/// takes place; no request is sent.
+async fn discover(server: &Server, pin: &CaPin) -> Result<CertificateDer<'static>, JoinError> {
+    let failed = |reason: String| JoinError::Pin {
+        server: server.authority.clone(),
+        reason,
+    };
+    let (mut config, found) = pinned_client_config(pin).map_err(Error::from)?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let handshake = async {
+        let tcp = TcpStream::connect((server.host.as_str(), server.port)).await?;
+        TlsConnector::from(Arc::new(config))
+            .connect(server.tls_name.clone(), tcp)
+            .await
+    };
+    match tokio::time::timeout(DISCOVERY_TIMEOUT, handshake).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(failed(error.to_string())),
+        Err(_) => return Err(failed("timed out".to_owned())),
+    }
+    found
+        .certificate()
+        .ok_or_else(|| failed("no certificate of the authority".to_owned()))
+}
+
+fn prepare(dir: &Path) -> Result<(), JoinError> {
+    let io = |source| Error::Io {
+        path: dir.into(),
+        source,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io)?;
+    let mode = std::fs::metadata(dir).map_err(io)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(JoinError::InsecureDirectory(dir.into()));
+    }
+    Ok(())
+}
+
+impl Join {
+    /// Whom to trust as the server's authority, and whether that was just learned.
+    async fn authority(&self) -> Result<Vec<CertificateDer<'static>>, JoinError> {
+        if let Some(path) = &self.ca_file {
+            return Ok(certificates_from_pem(&read(path)?, path)?);
+        }
+        let stored_path = self.dir.join(AUTHORITY_FILE);
+        let stored = match std::fs::read(&stored_path) {
+            Ok(pem) => certificates_from_pem(&pem, &stored_path)?,
+            Err(_) => Vec::new(),
+        };
+        let pin = self
+            .pin
+            .as_ref()
+            .or_else(|| self.token.as_ref().and_then(|token| token.pin.as_ref()));
+        match pin {
+            // What an earlier join authenticated stays authenticated.
+            None if !stored.is_empty() => Ok(stored),
+            None => Err(JoinError::NoTrust),
+            Some(pin) if stored.iter().any(|certificate| pin.matches(certificate)) => Ok(stored),
+            Some(pin) => Ok(vec![discover(&self.server, pin).await?]),
+        }
+    }
+
+    /// Joins, or resumes membership: returns once the client holds a valid certificate
+    /// of this node.
+    ///
+    /// # Errors
+    /// When the server cannot be authenticated, the node has neither certificate nor
+    /// token, or the cluster refuses it. Unreachable servers are retried by the caller.
+    pub async fn run(self) -> Result<Joined, JoinError> {
+        prepare(&self.dir)?;
+        let authority = self.authority().await?;
+        let authority_file = self.dir.join(AUTHORITY_FILE);
+        let mut pem = String::new();
+        for certificate in &authority {
+            pem.push_str(&identity::pem("CERTIFICATE", certificate));
+        }
+        if self.ca_file.is_none()
+            && std::fs::read(&authority_file).ok().as_deref() != Some(pem.as_bytes())
+        {
+            identity::write_private(&authority_file, pem.as_bytes())?;
+        }
+        let authority_file = self.ca_file.clone().unwrap_or(authority_file);
+        let trust = TrustBundle::new(authority).map_err(Error::from)?;
+
+        let node = Node {
+            name: self.node_name,
+            ip_addresses: self.node_ips,
+        };
+        let token = self.token.map(|token| token.token);
+        let stored = identity::load(&self.dir, Kind::Client, &node, &trust)?
+            .filter(|stored| stored.is_valid_at(identity::now()));
+        let credentials = match (&stored, &token) {
+            (Some(stored), _) => stored.credentials(),
+            (None, Some(token)) => Credentials::Token(token.clone()),
+            (None, None) => return Err(JoinError::NoCredentials(self.dir)),
+        };
+        let client = HttpClient::new(Config::new(self.server, trust, credentials))?;
+        let current = match stored {
+            Some(stored) => stored,
+            None => {
+                let issued =
+                    identity::request(&client, &self.dir, Kind::Client, &node, client.trust())
+                        .await?;
+                client.set_credentials(issued.credentials());
+                tracing::info!(node = node.name, "joined the cluster");
+                issued
+            }
+        };
+        Ok(Joined {
+            rotation: Rotation {
+                client: client.clone(),
+                dir: self.dir,
+                node,
+                current,
+                token,
+                serving: tokio::sync::watch::Sender::new(None),
+            },
+            client,
+            authority_file,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIN: &str = "sha384:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+
+    #[test]
+    fn a_token_file_holds_a_token_and_maybe_a_pin() {
+        let plain = JoinToken::parse("abcdef.0123456789abcdef\n").unwrap();
+        assert_eq!(plain.pin, None);
+        for text in [
+            format!("abcdef.0123456789abcdef {PIN}"),
+            format!("abcdef.0123456789abcdef\n{PIN}\n"),
+            format!("  abcdef.0123456789abcdef\t\r\n  {PIN}  \n\n"),
+        ] {
+            let token = JoinToken::parse(&text).unwrap();
+            assert_eq!(token.token, plain.token);
+            assert_eq!(token.pin, Some(PIN.parse().unwrap()));
+        }
+        let sha256 = format!("abcdef.0123456789abcdef sha256:{}", "ab".repeat(32));
+        assert!(JoinToken::parse(&sha256).unwrap().pin.is_some());
+        for text in [
+            "",
+            "\n",
+            "vibernetes-vm-test-token",
+            "ABCDEF.0123456789abcdef",
+            "abcde.0123456789abcdef",
+            "abcdef.0123456789abcde",
+            "abcdef.0123456789abcdef sha384:00",
+            "abcdef.0123456789abcdef nonsense",
+            &format!("abcdef.0123456789abcdef {PIN} more"),
+        ] {
+            let error = JoinToken::parse(text).unwrap_err();
+            assert!(!error.contains("0123456789abcdef"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_token_does_not_show_in_debug_output() {
+        let token = JoinToken::parse("abcdef.0123456789abcdef").unwrap();
+        assert!(!format!("{token:?}").contains("0123456789abcdef"));
+    }
+}

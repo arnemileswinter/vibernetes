@@ -3,6 +3,8 @@
 mod config;
 mod connection;
 mod http;
+mod identity;
+mod join;
 mod kubeconfig;
 mod request;
 mod watch;
@@ -12,4 +14,6 @@ pub use self::config::{
     private_key_from_pem,
 };
 pub use self::http::HttpClient;
+pub use self::identity::{Rotation, ServingCertificate};
+pub use self::join::{Join, JoinError, JoinToken, Joined};
 pub use self::kubeconfig::load as load_kubeconfig;

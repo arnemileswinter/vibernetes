@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use hyper_util::rt::TokioIo;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -185,6 +187,44 @@ async fn http_exchange(
     })
 }
 
+/// Sends the GET request to `target` in HTTP/2 over a connection without TLS, taking it
+/// for granted that the server speaks it.
+async fn http2_exchange(
+    stream: TcpStream,
+    target: &HttpTarget,
+    headers: &str,
+) -> io::Result<HttpResponse> {
+    let request = http2_request(target, headers).map_err(io::Error::other)?;
+    let failed = |error: hyper::Error| io::Error::other(root_cause(&error));
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .map_err(failed)?;
+    // It ends once the sender is gone.
+    tokio::spawn(connection);
+    let response = sender.send_request(request).await.map_err(failed)?;
+    let code = response.status().as_u16();
+    let location = response
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .map(str::to_owned);
+    let mut incoming = response.into_body();
+    let mut body = Vec::new();
+    while body.len() < MAX_OUTPUT_BYTES
+        && let Some(Ok(frame)) = incoming.frame().await
+    {
+        if let Ok(data) = frame.into_data() {
+            body.extend_from_slice(&data);
+        }
+    }
+    Ok(HttpResponse {
+        code,
+        location,
+        body,
+    })
+}
+
 /// Where one request of a probe goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpTarget {
@@ -332,18 +372,44 @@ fn request_path(path: &str) -> Result<String, String> {
         .map_err(|_| format!("invalid URL path {path:?}"))
 }
 
-/// The request line and headers of the GET request to `target`; `headers` are complete
-/// lines from [`header_line`].
-fn request_head(target: &HttpTarget, headers: &str) -> Result<String, String> {
+/// What the request to `target` names as its host.
+fn request_host(target: &HttpTarget) -> Result<String, String> {
     let host = target
         .host_header
         .clone()
         .unwrap_or_else(|| join_host_port(&target.host, target.port));
-    let host = http::HeaderValue::from_str(&host)
+    http::HeaderValue::from_str(&host)
         .ok()
         .and_then(|value| value.to_str().ok().map(str::to_owned))
         .filter(|host| !host.contains([' ', '\t']))
-        .ok_or_else(|| format!("http: invalid Host header {host:?}"))?;
+        .ok_or_else(|| format!("http: invalid Host header {host:?}"))
+}
+
+/// The GET request to `target` as HTTP/2 carries it; `headers` are complete lines from
+/// [`header_line`].
+fn http2_request(
+    target: &HttpTarget,
+    headers: &str,
+) -> Result<http::Request<Empty<Bytes>>, String> {
+    let uri = http::Uri::builder()
+        .scheme("http")
+        .authority(request_host(target)?)
+        .path_and_query(request_path(&target.path)?)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut request = http::Request::get(uri).version(http::Version::HTTP_2);
+    for (name, value) in headers.lines().filter_map(|line| line.split_once(": ")) {
+        request = request.header(name, value);
+    }
+    request
+        .body(Empty::new())
+        .map_err(|error| error.to_string())
+}
+
+/// The request line and headers of the GET request to `target`; `headers` are complete
+/// lines from [`header_line`].
+fn request_head(target: &HttpTarget, headers: &str) -> Result<String, String> {
+    let host = request_host(target)?;
     Ok(format!(
         "GET {} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n",
         request_path(&target.path)?
@@ -351,7 +417,7 @@ fn request_head(target: &HttpTarget, headers: &str) -> Result<String, String> {
 }
 
 /// Sends the GET request of `action` to `host` (the pod's address unless the action names
-/// one). Success is a status from 200 to 399. Redirects are followed while they stay on
+/// one), in HTTP/2 where the action asks for that. Success is a status from 200 to 399. Redirects are followed while they stay on
 /// the host of the first request; one that leads elsewhere ends the probe as a success.
 pub(crate) async fn http_get(
     action: &HTTPGetAction,
@@ -401,10 +467,13 @@ pub(crate) async fn http_get(
     if !has_accept {
         headers.push_str("Accept: */*\r\n");
     }
+    let http2 = action.protocol.as_deref() == Some("HTTP2");
     let exchange = async |target: &HttpTarget| {
         let request = request_head(target, &headers).map_err(io::Error::other)?;
         let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
-        if target.https {
+        if http2 && !target.https {
+            http2_exchange(tcp, target, &headers).await
+        } else if target.https {
             let connector = tls.ok_or_else(|| {
                 io::Error::other("this agent has no TLS connector for HTTPS requests")
             })?;
@@ -1077,17 +1146,129 @@ mod tests {
         let service =
             hyper::service::service_fn(|_: hyper::Request<hyper::body::Incoming>| async {
                 // One uncompressed message of two bytes: status = SERVING.
-                let body = http_body_util::Full::new(bytes::Bytes::from_static(&[
-                    0, 0, 0, 0, 2, 0x08, 0x01,
-                ]));
+                let body =
+                    http_body_util::Full::new(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]));
                 hyper::Response::builder()
                     .header("content-type", "application/grpc")
                     .header("grpc-status", "0")
                     .body(body)
             });
-        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .serve_connection(TokioIo::new(stream), service)
             .await;
+    }
+
+    /// Serves HTTP/2 without TLS and nothing else. The answer is made of the request's path,
+    /// and the header fields of each request are reported.
+    async fn serve_http2() -> (u16, tokio::sync::mpsc::Receiver<http::request::Parts>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        let requests = requests.clone();
+                        async move {
+                            let parts = request.into_parts().0;
+                            let path = parts.uri.path().to_owned();
+                            let _ = requests.send(parts).await;
+                            if path == "/hangs" {
+                                std::future::pending::<()>().await;
+                            }
+                            let response = match path.as_str() {
+                                "/broken" => hyper::Response::builder().status(500),
+                                "/moved" => hyper::Response::builder()
+                                    .status(302)
+                                    .header("location", "/health"),
+                                _ => hyper::Response::builder(),
+                            };
+                            response.body(http_body_util::Full::new(Bytes::from_static(b"h2c ok")))
+                        }
+                    },
+                );
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        (port, received)
+    }
+
+    fn http2_action(path: &str) -> HTTPGetAction {
+        HTTPGetAction {
+            path: Some(path.to_owned()),
+            protocol: Some("HTTP2".to_owned()),
+            ..HTTPGetAction::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_is_spoken_without_tls_when_asked_for() {
+        let (port, mut requests) = serve_http2().await;
+        for (path, success, output) in [
+            ("/health", true, "h2c ok"),
+            ("/moved", true, "h2c ok"),
+            ("/broken", false, "HTTP probe failed with statuscode: 500"),
+        ] {
+            let result = get(port, &http2_action(path), None).await;
+            assert_eq!(
+                (result.success, result.output.as_str()),
+                (success, output),
+                "{path}"
+            );
+        }
+        while requests.try_recv().is_ok() {}
+
+        let mut action = http2_action("/health?full=1");
+        action.http_headers = Some(vec![
+            HTTPHeader {
+                name: "Host".to_owned(),
+                value: "example.test".to_owned(),
+            },
+            HTTPHeader {
+                name: "X-Probe".to_owned(),
+                value: "a: b".to_owned(),
+            },
+        ]);
+        assert!(get(port, &action, None).await.success);
+        let request = requests.recv().await.unwrap();
+        assert_eq!(request.version, http::Version::HTTP_2);
+        assert_eq!(request.uri, "http://example.test/health?full=1");
+        assert_eq!(request.headers["x-probe"], "a: b");
+        assert_eq!(request.headers["user-agent"], "kube-probe/1.38");
+        assert_eq!(request.headers["accept"], "*/*");
+
+        let (result, fell_back) =
+            hook_http_get(&http2_action("/health"), "127.0.0.1", port, None, TIMEOUT).await;
+        assert!(result.success && !fell_back, "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn http2_probes_fail_where_nothing_answers_in_http2() {
+        let (port, _requests) = serve_http2().await;
+        let result = http_get(
+            &http2_action("/hangs"),
+            "127.0.0.1",
+            port,
+            "x",
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(!result.success);
+        assert!(
+            result.output.contains("context deadline exceeded"),
+            "{}",
+            result.output
+        );
+        // Neither side takes the other's protocol for its own.
+        let plain = HTTPGetAction::default();
+        assert!(!get(port, &plain, None).await.success);
+        let (port, _requests) = serve("HTTP/1.1 200 OK\r\n\r\n").await;
+        assert!(!get(port, &http2_action("/"), None).await.success);
     }
 
     #[tokio::test]

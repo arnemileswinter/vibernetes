@@ -291,9 +291,10 @@ impl LegacyServiceAccountTokenCleaner {
             field_selector: Some(SECRET_FIELD_SELECTOR.to_owned()),
             ..ListOptions::default()
         };
-        let secrets = self.reader.list(&ResourceScope::all(SECRETS), &options);
+        let secrets = ResourceScope::all(SECRETS);
+        let secrets = self.reader.list(&secrets, &options).await?;
         let mut in_use = HashMap::new();
-        for secret in secrets.await?.items {
+        for secret in secrets.items {
             if let Err(status) = self.clean(&sweep, &secret, &mut in_use).await {
                 let meta = &secret.meta;
                 tracing::warn!(namespace = %meta.namespace, name = %meta.name, error = %status, "unable to clean up a service account token");

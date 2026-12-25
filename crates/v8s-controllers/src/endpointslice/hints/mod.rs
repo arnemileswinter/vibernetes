@@ -7,7 +7,6 @@ mod traffic;
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointHints, EndpointSlice, ForZone};
-use v8s_api::client::cache::ObjectKey;
 
 pub(super) use self::topology::{TopologyCache, node_differs};
 use self::traffic::Preference;

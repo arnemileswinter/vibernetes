@@ -44,17 +44,14 @@ refuse its certificate, because its id is no longer in the configuration. Ids ar
 
 Removal rotates nothing. The removed server's disk still holds what every control-plane server holds: the key of the peer
 authority, the keys of the cluster authorities, the service-account signing key and the sealing key. With the peer
-authority's key it can certify itself under the id of a server that is still a member. Wipe the disk when the server is
-taken out in trusted hands. When it is not (theft, compromise), those keys are compromised and are replaced together:
+authority's key it can certify itself under the id of a server that is still a member; with the cluster authority's key it
+can certify any API client. Wipe the disk when the server is taken out in trusted hands.
 
-1. `vibernetes snapshot save` on a remaining server.
-2. Stop all servers. On one of them remove `peer/`, `pki/` and `join-token` from the data directory, and replace
-   `sealing.key` after unsealing and resealing the Secrets with the new key.
-3. `vibernetes snapshot restore` there: it founds a new control plane with a new peer authority and a new join token.
-4. Join the other servers anew from empty data directories, each with its own token; nodes and clients receive the new
-   cluster authority as at first installation.
-
-There is no rotation of these keys in a running control plane.
+There is no command that replaces these keys, neither in a running control plane nor on restore: `vibernetes snapshot
+restore` needs the `sealing.key` the snapshot was written with and the cluster's `pki/` in the data directory, and keeps
+both. When a removed server's disk is not in trusted hands (theft, compromise), keep port 6444 and the API port closed to
+that host at the network, and treat every key named above as compromised: the cluster is rebuilt from a new installation
+and its workloads are applied to it again.
 
 ## Known limitations
 

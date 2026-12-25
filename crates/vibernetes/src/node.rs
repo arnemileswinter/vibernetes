@@ -21,7 +21,7 @@ use v8s_node::node::Machine;
 use v8s_node::{Agent, Clock, Config};
 use v8s_proxy::ProxyConfig;
 
-use crate::Error;
+use crate::{Error, cluster_dns};
 
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
@@ -37,6 +37,8 @@ pub struct Options {
     pub cluster_cidrs: Vec<Cidr>,
     pub wireguard_port: Option<u16>,
     pub mtu: Option<u32>,
+    /// How pods resolve names; without it the node asks the cluster.
+    pub cluster_dns: Option<cluster_dns::Settings>,
     /// Without it the node has no API of its own: no logs, exec or port forwarding.
     pub kubelet_serving: Option<KubeletServing>,
 }
@@ -118,7 +120,18 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     network.mtu = options.mtu;
     let network = Arc::new(PodNetwork::new(network)?);
 
-    let config = Config::new(&options.node_name, options.node_ips.clone());
+    let mut config = Config::new(&options.node_name, options.node_ips.clone());
+    let dns = match options.cluster_dns {
+        Some(dns) => Some(dns),
+        None => cluster_dns::published(&*client).await,
+    };
+    match dns {
+        Some(dns) => {
+            config.cluster_dns = vec![dns.address];
+            config.cluster_domain = dns.domain;
+        }
+        None => warn!("the cluster publishes no DNS settings; pods resolve as the node does"),
+    }
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let settings = Settings::new(&config);

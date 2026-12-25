@@ -3,6 +3,7 @@
 mod admission;
 mod agent;
 mod certificates;
+mod cluster_dns;
 mod controllers;
 mod flags;
 mod node;

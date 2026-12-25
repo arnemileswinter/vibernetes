@@ -42,7 +42,7 @@ use v8s_store::{Backend, Config, Memory, Redb, Store};
 use vibernetes::member::{self, Member};
 
 use crate::flags::{self, FlagError};
-use crate::{admission, controllers, node, token};
+use crate::{admission, cluster_dns, controllers, node, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -67,6 +67,10 @@ usage: vibernetes server [flags]
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
   --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
+  --cluster-dns=<ip>                address of cluster DNS (default: the tenth address of
+                                    the Service range)
+  --coredns-image=<image>           image of the CoreDNS addon
+  --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --ephemeral-store                 keep all state in memory; it is lost on exit
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
@@ -91,6 +95,9 @@ struct Options {
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
     cluster_domain: String,
+    cluster_dns: Option<IpAddr>,
+    coredns_image: String,
+    disable_coredns: bool,
     ephemeral_store: bool,
     cluster_init: bool,
     join: Option<String>,
@@ -115,6 +122,9 @@ impl Options {
             service_cidr: None,
             cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
+            cluster_dns: None,
+            coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
+            disable_coredns: false,
             ephemeral_store: false,
             cluster_init: false,
             join: None,
@@ -137,6 +147,9 @@ impl Options {
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
+                "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
+                "coredns-image" => options.coredns_image = flag.value()?,
+                "disable-coredns" => options.disable_coredns = flag.switch()?,
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
                 "cluster-init" => options.cluster_init = flag.switch()?,
                 "join" => options.join = Some(flag.value()?),
@@ -214,6 +227,7 @@ async fn own_node(
     pki: &Pki,
     registry: Registry,
     cluster_cidr: Cidr,
+    dns: cluster_dns::Settings,
     now: SystemTime,
 ) -> Result<(), Error> {
     if options.disable_agent {
@@ -244,6 +258,7 @@ async fn own_node(
             cluster_cidrs: vec![cluster_cidr.to_string().parse()?],
             wireguard_port: None,
             mtu: None,
+            cluster_dns: Some(dns),
             kubelet_serving: Some(node::KubeletServing {
                 certificate: file.clone(),
                 key: file,
@@ -396,6 +411,16 @@ async fn run(options: Options) -> Result<(), Error> {
         let description = "The token of the server's --token-file.";
         token::provision(&system, token, Some(token::DEFAULT_TTL), description).await?;
     }
+    let dns = cluster_dns::Settings {
+        address: options
+            .cluster_dns
+            .or_else(|| cluster_dns::address(&service_cidr))
+            .ok_or("--service-cluster-ip-range holds no address for cluster DNS")?,
+        domain: options.cluster_domain.clone(),
+    };
+    let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
+    let addons = InProcess::new(registry.clone(), "system:vibernetes-server");
+    cluster_dns::deploy(&addons, &dns, image).await?;
     registry.set_admission(Arc::new(admission::chain(&registry)));
 
     let listener =
@@ -488,7 +513,7 @@ async fn run(options: Options) -> Result<(), Error> {
         "serving the Kubernetes API"
     );
 
-    let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, now);
+    let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, dns, now);
 
     // Alone, this server always leads; in a replicated control plane the signal follows
     // the store, and the loops below run on one server at a time.

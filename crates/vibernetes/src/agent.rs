@@ -34,6 +34,10 @@ usage: vibernetes agent [flags]
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
   --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
+  --cluster-dns=<ip>         address pods resolve names at (default: what the cluster
+                             publishes)
+  --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
+                             cluster.local)
   --kubeconfig=<file>        use this identity and do not join
 
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
@@ -52,6 +56,8 @@ struct Options {
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
+    cluster_dns: Option<IpAddr>,
+    cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
     help: bool,
 }
@@ -72,6 +78,8 @@ impl Options {
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
+                "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
+                "cluster-domain" => options.cluster_domain = Some(flag.value()?),
                 "kubeconfig" => options.kubeconfig = Some(flag.value()?.into()),
                 "help" => options.help = flag.switch()?,
                 _ => return Err(flag.unknown()),
@@ -190,6 +198,12 @@ async fn run(options: Options) -> Result<(), Error> {
             cluster_cidrs,
             wireguard_port: options.wireguard_port,
             mtu: options.mtu,
+            cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
+                address,
+                domain: options
+                    .cluster_domain
+                    .unwrap_or_else(|| "cluster.local".to_owned()),
+            }),
             kubelet_serving,
         },
     );

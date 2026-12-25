@@ -203,6 +203,29 @@ async fn references_and_expansion() {
 }
 
 #[tokio::test]
+async fn an_environment_ends_at_what_a_program_takes() {
+    let client = cluster().await;
+    let chain = |length: usize| {
+        let mut env = vec![json!({"name": "V0", "value": "x".repeat(1 << 10)})];
+        env.extend((1..=length).map(|n| {
+            let twice = format!("$(V{0})$(V{0})", n - 1);
+            json!({"name": format!("V{n}"), "value": twice})
+        }));
+        json!({"name": "c", "env": env})
+    };
+    let env = run(&client, &pod(None), chain(10)).await.unwrap();
+    assert_eq!(env["V10"].len(), 1 << 20);
+    let refused = run(&client, &pod(None), chain(40)).await;
+    assert!(matches!(refused, Err(EnvError::TooLong(_))));
+
+    let prefix = "p".repeat(1 << 20);
+    let source = json!({"prefix": prefix, "configMapRef": {"name": "cm"}});
+    let container = json!({"name": "c", "envFrom": vec![source; 4]});
+    let refused = run(&client, &pod(None), container).await;
+    assert!(matches!(refused, Err(EnvError::TooLong(_))));
+}
+
+#[tokio::test]
 async fn resource_references_know_the_limits_of_the_pod() {
     let client = cluster().await;
     let mut limited = pod(Some(false));

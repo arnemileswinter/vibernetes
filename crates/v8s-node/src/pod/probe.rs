@@ -223,6 +223,10 @@ impl<R: Runtime> ProbeManager<R> {
                 exec.command.as_deref().unwrap_or_default(),
                 target.container.env.as_deref().unwrap_or_default(),
             );
+            let command = match command {
+                Ok(command) => command,
+                Err(error) => return ActionResult::failure(error.to_string()),
+            };
             return action::exec(&*self.runtime, &target.container_id, command, timeout).await;
         }
         if let Some(http) = &probe.http_get {

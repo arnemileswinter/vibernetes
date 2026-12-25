@@ -56,7 +56,7 @@ use crate::cri::v1;
 use crate::events::{NORMAL, WARNING};
 use crate::node::Allocatable;
 use crate::pod::downward::{FieldContext, container_named, field_value, resource_value};
-use crate::pod::expansion::expand;
+use crate::pod::expansion::{Room, TooLong, expand, variable};
 use crate::pod::generate::pod_dir;
 use crate::pod::resources::pod_cgroup;
 use crate::sys::Place;
@@ -89,6 +89,8 @@ pub(crate) enum VolumeError {
     Downward(#[from] crate::pod::downward::DownwardError),
     #[error("{0}")]
     Write(#[from] atomic_writer::AtomicWriteError),
+    #[error("the sub paths are too long: {0}")]
+    TooLong(#[from] TooLong),
     #[error("{0}")]
     TrustBundle(#[from] trust_bundle::TrustBundleError),
     #[error("{0}")]
@@ -1255,7 +1257,7 @@ impl VolumeManager {
 
     /// The mounts that bring the pod's volumes into `container`. A mount with a sub path
     /// goes through a bind mount of exactly the directory or file the sub path resolved
-    /// to inside the volume. `images` holds the pulled image of each image volume; the
+    /// to inside the volume. `env` is sorted by name. `images` holds the pulled image of each image volume; the
     /// runtime mounts those, sub path included. `recursive_read_only` tells whether the
     /// runtime can make a mount read-only together with what is mounted below it.
     pub(crate) fn container_mounts(
@@ -1269,6 +1271,7 @@ impl VolumeManager {
     ) -> Result<Vec<v1::Mount>, VolumeError> {
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
         let mut mounts = Vec::new();
+        let mut room = Room::new();
         for (index, mount) in container.volume_mounts.iter().flatten().enumerate() {
             let volume =
                 volumes
@@ -1286,11 +1289,9 @@ impl VolumeManager {
             }
             let sub_path = match (&mount.sub_path, &mount.sub_path_expr) {
                 (Some(path), _) if !path.is_empty() => path.clone(),
-                (_, Some(expression)) if !expression.is_empty() => expand(expression, &|name| {
-                    env.iter()
-                        .find(|(key, _)| key == name)
-                        .map(|(_, value)| value.clone())
-                }),
+                (_, Some(expression)) if !expression.is_empty() => {
+                    expand(expression, &mut room, &|name| variable(env, name))?
+                }
                 _ => String::new(),
             };
             if sub_path.starts_with('/') {

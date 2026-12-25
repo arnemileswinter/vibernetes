@@ -1,12 +1,48 @@
 //! `$(VAR)` references in container commands, arguments and environment values.
 
+use std::collections::HashMap;
+
 use k8s_openapi::api::core::v1::EnvVar;
+
+/// What Linux passes to a program at most, its arguments and environment together.
+const MAX_BYTES: usize = 6 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("with its $(VAR) references replaced it takes more than {MAX_BYTES} bytes")]
+pub(crate) struct TooLong;
+
+/// The bytes that the values of one container may still take. A value may name another one
+/// many times over, which in turn does the same.
+pub(crate) struct Room(usize);
+
+impl Room {
+    pub(crate) fn new() -> Self {
+        Self(MAX_BYTES)
+    }
+
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<(), TooLong> {
+        self.0 = self.0.checked_sub(bytes).ok_or(TooLong)?;
+        Ok(())
+    }
+}
+
+/// The value of `name` in an environment that is sorted by name.
+pub(crate) fn variable(env: &[(String, String)], name: &str) -> Option<String> {
+    let at = env.binary_search_by(|(key, _)| key.as_str().cmp(name));
+    at.ok().map(|at| env[at].1.clone())
+}
 
 /// Replaces every `$(NAME)` with what `lookup` returns for it; `$$` yields a literal `$`.
 ///
 /// `lookup` returns None for an unknown name; the reference then stays in the output as
 /// `$(NAME)`.
-pub(crate) fn expand(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+pub(crate) fn expand(
+    input: &str,
+    room: &mut Room,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, TooLong> {
+    room.take(input.len())?;
+    let last_close = input.rfind(')').map_or(usize::MAX, |at| input.len() - at);
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(at) = rest.find('$') {
@@ -21,10 +57,14 @@ pub(crate) fn expand(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> St
                 rest = &after[1..];
             }
             '(' => {
-                if let Some(close) = after.find(')') {
+                let close = (after.len() >= last_close).then(|| after.find(')'));
+                if let Some(close) = close.flatten() {
                     let name = &after[1..close];
                     match lookup(name) {
-                        Some(value) => out.push_str(&value),
+                        Some(value) => {
+                            room.take(value.len())?;
+                            out.push_str(&value);
+                        }
                         None => {
                             out.push_str("$(");
                             out.push_str(name);
@@ -45,17 +85,23 @@ pub(crate) fn expand(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> St
         }
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Expands a command by the environment as the container's spec writes it: a variable
 /// whose value comes from elsewhere counts as empty.
-pub(crate) fn expand_command(command: &[String], env: &[EnvVar]) -> Vec<String> {
+pub(crate) fn expand_command(command: &[String], env: &[EnvVar]) -> Result<Vec<String>, TooLong> {
+    let env: HashMap<&str, Option<&String>> = env
+        .iter()
+        .map(|variable| (variable.name.as_str(), variable.value.as_ref()))
+        .collect();
     let lookup = |name: &str| {
-        let last = env.iter().rfind(|variable| variable.name == name)?;
-        Some(last.value.clone().unwrap_or_default())
+        env.get(name)
+            .map(|value| value.cloned().unwrap_or_default())
     };
-    command.iter().map(|word| expand(word, &lookup)).collect()
+    let mut room = Room::new();
+    let words = command.iter().map(|word| expand(word, &mut room, &lookup));
+    words.collect()
 }
 
 #[cfg(test)]
@@ -80,7 +126,8 @@ mod tests {
         let mut declared = vars(&envs);
         let service = BTreeMap::new();
         for (name, value) in envs {
-            let expanded = expand(value, &lookup_in(&[&declared, &service]));
+            let lookup = lookup_in(&[&declared, &service]);
+            let expanded = expand(value, &mut Room::new(), &lookup).unwrap();
             declared.insert(name, expanded);
         }
         assert_eq!(
@@ -240,7 +287,8 @@ mod tests {
             ),
         ];
         for (name, input, expected) in cases {
-            assert_eq!(expand(input, lookup), expected, "{name}");
+            let expanded = expand(input, &mut Room::new(), lookup);
+            assert_eq!(expanded.as_deref(), Ok(expected), "{name}");
         }
     }
 
@@ -255,7 +303,7 @@ mod tests {
         .unwrap();
         let expanded = |command: &[&str]| {
             let command: Vec<String> = command.iter().map(ToString::to_string).collect();
-            expand_command(&command, &env)
+            expand_command(&command, &env).unwrap()
         };
         assert!(expanded(&[]).is_empty());
         assert_eq!(
@@ -266,5 +314,41 @@ mod tests {
             expanded(&["echo", "$(FOO)", "$(MISSING)", "$$(FOO)", "[$(FIELD)]"]),
             ["echo", "foo-value", "$(MISSING)", "$(FOO)", "[]"]
         );
+    }
+
+    #[test]
+    fn values_that_name_each_other_many_times_over_end_at_what_a_program_takes() {
+        let mut room = Room::new();
+        let mut value = "x".repeat(1 << 10);
+        let mut doublings = 0;
+        let refused = loop {
+            let twice = expand("$(A)$(A)", &mut room, &|_| Some(value.clone()));
+            match twice {
+                Ok(twice) => value = twice,
+                Err(error) => break error,
+            }
+            doublings += 1;
+        };
+        assert_eq!((refused, doublings), (TooLong, 11));
+
+        let env: Vec<EnvVar> =
+            serde_json::from_value(serde_json::json!([{"name": "A", "value": value}])).unwrap();
+        let command = vec!["$(A)".to_owned(); 4];
+        assert_eq!(expand_command(&command, &env), Err(TooLong));
+        assert!(expand_command(&command[..2], &env).is_ok());
+    }
+
+    #[test]
+    fn references_that_never_close_are_gone_through_once() {
+        let open = format!("$(A){}", "$(".repeat(1 << 20));
+        let expanded = expand(&open, &mut Room::new(), &|_| Some("a".to_owned())).unwrap();
+        assert_eq!(expanded.len(), 1 + (2 << 20));
+    }
+
+    #[test]
+    fn a_variable_is_found_in_a_sorted_environment() {
+        let env = [("A", "1"), ("B", "2"), ("C", "3")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+        assert_eq!(variable(&env, "B").as_deref(), Some("2"));
+        assert_eq!(variable(&env, "BB"), None);
     }
 }

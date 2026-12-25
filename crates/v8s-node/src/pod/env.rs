@@ -14,7 +14,7 @@ use self::file::EnvFileError;
 use super::downward::{
     DownwardError, FieldContext, container_named, default_limits, field_value, resource_value,
 };
-use super::expansion::expand;
+use super::expansion::{Room, TooLong, expand};
 use super::runtime_pod::namespace;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICES};
 use crate::node::Allocatable;
@@ -29,6 +29,8 @@ pub(crate) enum EnvError {
     Api(#[from] Status),
     #[error("{0}")]
     Downward(#[from] DownwardError),
+    #[error("the environment is too large: {0}")]
+    TooLong(#[from] TooLong),
     #[error("couldn't find key {key} in {kind} {namespace}/{name}")]
     MissingKey {
         kind: &'static str,
@@ -252,6 +254,7 @@ pub(crate) async fn resolve(
         secrets: BTreeMap::new(),
     };
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut room = Room::new();
 
     for from in container.env_from.iter().flatten() {
         let prefix = from.prefix.as_deref().unwrap_or_default();
@@ -267,6 +270,7 @@ pub(crate) async fn resolve(
             None
         };
         for (key, value) in data.into_iter().flatten() {
+            room.take(prefix.len() + key.len() + value.len())?;
             env.insert(format!("{prefix}{key}"), value.clone());
         }
     }
@@ -279,10 +283,11 @@ pub(crate) async fn resolve(
     let defaults = default_limits(pod, context.allocatable)?;
     for var in container.env.iter().flatten() {
         let mut value = var.value.clone().unwrap_or_default();
+        let is_reference = value.is_empty();
         if !value.is_empty() {
-            value = expand(&value, &|name| {
+            value = expand(&value, &mut room, &|name| {
                 env.get(name).or_else(|| services.get(name)).cloned()
-            });
+            })?;
         } else if let Some(from) = &var.value_from {
             let missing = |kind, name: &str, key: &str| EnvError::MissingKey {
                 kind,
@@ -352,6 +357,9 @@ pub(crate) async fn resolve(
                     }
                 }
             }
+        }
+        if is_reference {
+            room.take(value.len())?;
         }
         env.insert(var.name.clone(), value);
     }

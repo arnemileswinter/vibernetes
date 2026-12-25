@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec};
 
-use super::expansion::expand;
+use super::expansion::{Room, TooLong, expand};
 use super::image::PresentImage;
 use super::resources::{container_resources, pod_cgroup_parent, sandbox_resources};
 use super::runtime_pod::{
@@ -30,6 +30,8 @@ pub(crate) enum GenerateError {
     Security(#[from] SecurityError),
     #[error("invalid stop signal {0:?}")]
     StopSignal(String),
+    #[error("the command is too long: {0}")]
+    TooLong(#[from] TooLong),
 }
 
 /// Where the logs of the pod's containers go: `<logs>/<namespace>_<name>_<uid>`.
@@ -258,18 +260,15 @@ pub(crate) fn container_config(
     inputs: ContainerInputs<'_>,
 ) -> Result<v1::ContainerConfig, GenerateError> {
     let (pod, container) = (inputs.pod, inputs.container);
-    let lookup = |name: &str| {
-        inputs
-            .env
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    };
-    let expand_all = |values: Option<&Vec<String>>| -> Vec<String> {
+    // The first of a name counts: a plugin's variables come last.
+    let env = inputs.env.iter().rev();
+    let env: HashMap<&str, &String> = env.map(|(name, value)| (name.as_str(), value)).collect();
+    let lookup = |name: &str| env.get(name).copied().cloned();
+    let mut room = Room::new();
+    let mut expand_all = |values: Option<&Vec<String>>| -> Result<Vec<String>, TooLong> {
+        let values = values.into_iter().flatten();
         values
-            .into_iter()
-            .flatten()
-            .map(|v| expand(v, &lookup))
+            .map(|value| expand(value, &mut room, &lookup))
             .collect()
     };
     let mut labels = pod_labels(pod);
@@ -326,8 +325,8 @@ pub(crate) fn container_config(
             user_specified_image: container.image.clone().unwrap_or_default(),
             ..v1::ImageSpec::default()
         }),
-        command: expand_all(container.command.as_ref()),
-        args: expand_all(container.args.as_ref()),
+        command: expand_all(container.command.as_ref())?,
+        args: expand_all(container.args.as_ref())?,
         working_dir: container.working_dir.clone().unwrap_or_default(),
         mounts: mounts(&inputs),
         devices: inputs.devices.clone(),

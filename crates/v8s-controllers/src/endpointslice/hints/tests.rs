@@ -474,9 +474,14 @@ fn cpu_ratios_table() {
             "control plane nodes only",
             vec![
                 node("zone-a", "1000m", true, control_plane),
-                node("zone-b", "1000m", true, master),
+                node("zone-b", "1000m", true, control_plane),
             ],
             None,
+        ),
+        (
+            "the older label of a control plane node does not count",
+            vec![a(), node("zone-b", "1000m", true, master)],
+            halves.clone(),
         ),
         (
             "2 zones and an unready node",

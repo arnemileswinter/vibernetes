@@ -18,11 +18,8 @@ use crate::framework::Informer;
 /// How much more than its share of the traffic an endpoint may get.
 const OVERLOAD_THRESHOLD: f64 = 0.2;
 
-/// Nodes with one of these labels do not count: workloads are not meant for them.
-const EXCLUDED_LABELS: [&str; 2] = [
-    "node-role.kubernetes.io/control-plane",
-    "node-role.kubernetes.io/master",
-];
+/// Nodes with this label do not count: workloads are not meant for them.
+const EXCLUDED_LABEL: &str = "node-role.kubernetes.io/control-plane";
 
 /// Endpoints by the zone they are hinted for.
 pub(super) type ZoneCounts = BTreeMap<String, i64>;
@@ -71,7 +68,7 @@ impl NodeShare {
             .unwrap_or_default();
         let labels = &node.meta.labels;
         Self {
-            excluded: EXCLUDED_LABELS.iter().any(|l| labels.contains_key(l)),
+            excluded: labels.contains_key(EXCLUDED_LABEL),
             ready: status
                 .conditions
                 .iter()

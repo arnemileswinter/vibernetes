@@ -289,6 +289,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_can_override_the_map_type_of_its_definition() {
+        let reference = kind("", "v1", "Binding").field("target").unwrap().schema();
+        assert_eq!(reference.name(), "io.k8s.api.core.v1.ObjectReference");
+        assert!(reference.atomic());
+
+        let claim = kind("", "v1", "PersistentVolume")
+            .field("spec")
+            .unwrap()
+            .schema()
+            .field("claimRef")
+            .unwrap();
+        assert!(!claim.schema().atomic());
+        assert_eq!(claim.schema().name(), reference.name());
+        let (uid, twin) = (
+            claim.schema().field("uid").unwrap(),
+            reference.field("uid").unwrap(),
+        );
+        assert_eq!(uid.schema(), twin.schema());
+        assert_eq!(
+            uid.proto().map(|p| p.path.to_vec()),
+            twin.proto().map(|p| p.path.to_vec())
+        );
+    }
+
+    #[test]
     fn resources_carry_discovery_information() {
         let t = Tables::builtin();
         let pods = t.resource("", "v1", "pods").unwrap();

@@ -179,7 +179,8 @@ impl<'d> Builder<'d> {
     pub(crate) fn schema(&mut self, schema: &Value) -> Result<u32> {
         let schema = self.object(schema)?;
         if let Some(reference) = schema.get("$ref") {
-            return self.reference(reference);
+            let id = self.reference(reference)?;
+            return self.map_type_override(id, schema);
         }
         if self.defs.is_some()
             && !schema.contains_key("type")
@@ -189,7 +190,8 @@ impl<'d> Builder<'d> {
                 .map(Vec::as_slice)
             && let Some(reference) = only.get("$ref")
         {
-            return self.reference(reference);
+            let id = self.reference(reference)?;
+            return self.map_type_override(id, schema);
         }
         let node = self.node(&Value::Object(schema.clone()))?;
         if let Some(id) = self.anonymous.get(&node) {
@@ -206,6 +208,32 @@ impl<'d> Builder<'d> {
             Some(name) => self.definition(name),
             None => Err(self.error("'$ref' is not supported")),
         }
+    }
+
+    /// A reference with its own `x-kubernetes-map-type` is the definition
+    /// with that map type.
+    fn map_type_override(&mut self, id: u32, referrer: &Map<String, Value>) -> Result<u32> {
+        let atomic = match self.string(referrer, "x-kubernetes-map-type")? {
+            None => return Ok(id),
+            Some("atomic") => true,
+            Some("granular") => false,
+            Some(other) => return Err(self.error(format!("unsupported map type {other:?}"))),
+        };
+        let mut node = self.nodes[id as usize].clone();
+        if !matches!(node.kind, Kind::Struct | Kind::Map) {
+            return Err(self.error("'x-kubernetes-map-type' on a reference to a non-map"));
+        }
+        if (node.flags & node_flags::ATOMIC != 0) == atomic {
+            return Ok(id);
+        }
+        node.flags ^= node_flags::ATOMIC;
+        if let Some(id) = self.anonymous.get(&node) {
+            return Ok(*id);
+        }
+        let id = len32(self.nodes.len());
+        self.anonymous.insert(node.clone(), id);
+        self.nodes.push(node);
+        Ok(id)
     }
 
     fn node(&mut self, schema: &Value) -> Result<Node> {

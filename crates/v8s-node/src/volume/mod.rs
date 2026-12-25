@@ -961,8 +961,10 @@ impl VolumeManager {
                 if let Some(page) = huge_pages {
                     sys::mount_hugetlbfs(&path, page).map_err(io_error("mounting hugetlbfs"))?;
                 }
-                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777))
-                    .map_err(io_error("opening emptyDir to all users"))?;
+                let mode = source.mode.and_then(|mode| u32::try_from(mode).ok());
+                let mode = mode.map_or(0o777, |mode| mode & 0o1777);
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(mode))
+                    .map_err(io_error("setting emptyDir mode"))?;
                 if let Some(gid) = fs_group {
                     sys::set_group_ownership(&path, gid, false)
                         .map_err(io_error("applying fsGroup"))?;

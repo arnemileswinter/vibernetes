@@ -354,6 +354,35 @@ async fn empty_dir_lives_as_long_as_the_pod() {
 }
 
 #[tokio::test]
+async fn empty_dir_has_the_mode_it_asks_for() {
+    let node = Node::new();
+    let pod = node
+        .pod(json!([
+            {"name": "open", "emptyDir": {}},
+            {"name": "private", "emptyDir": {"mode": 0o700}},
+            {"name": "sticky", "emptyDir": {"mode": 0o1777}},
+            {"name": "memory", "emptyDir": {"medium": "Memory", "mode": 0o750}},
+        ]))
+        .await;
+    // Root without the right to mount, as in a build sandbox, cannot make the last one.
+    let Ok(volumes) = node.volumes.set_up(&pod).await else {
+        assert!(sys::is_root());
+        return;
+    };
+    for (name, want) in [
+        ("open", 0o777),
+        ("private", 0o700),
+        ("sticky", 0o1777),
+        ("memory", 0o750),
+    ] {
+        let metadata = std::fs::metadata(&volumes.by_name[name].path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o7777, want, "{name}");
+    }
+    let uid = pod.metadata.uid.as_deref().unwrap();
+    node.volumes.tear_down(uid).await.unwrap();
+}
+
+#[tokio::test]
 async fn host_path_types_are_checked() {
     let node = Node::new();
     std::fs::create_dir_all(node.root.join("dir")).unwrap();

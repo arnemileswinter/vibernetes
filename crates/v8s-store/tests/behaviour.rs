@@ -1152,6 +1152,7 @@ async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
     let open = || {
         let config = Config {
             sealer: Some(Arc::new(Remote(away.clone()))),
+            log: Some(Arc::new(|_: &LogBatch| {})),
             ..sealed(1)
         };
         Store::open(Box::new(Memory::new()), config).unwrap()

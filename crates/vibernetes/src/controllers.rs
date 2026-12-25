@@ -182,6 +182,14 @@ impl Discovery for Served {
         });
         with_remote(local.collect(), &self.aggregator.remote_versions())
     }
+
+    fn is_remote(&self, resource: &GroupVersionResource) -> bool {
+        let route = self
+            .aggregator
+            .proxy()
+            .route(&resource.group, &resource.version);
+        matches!(route, Some(Route::Remote(_)))
+    }
 }
 
 /// A controller's way to this server's HTTP endpoint: as its service account, by a token

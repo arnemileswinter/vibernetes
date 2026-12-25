@@ -147,6 +147,8 @@ pub struct ResourceQuotaController {
     discovery: Arc<dyn Discovery>,
     clock: Arc<dyn Clock>,
     informers: Arc<Informers>,
+    /// Informers of what extension API servers serve, fed as this controller's account.
+    own_informers: Arc<Informers>,
     queue: WorkQueue<ObjectKey>,
     quotas: Arc<Informer>,
     /// The resources charged by content whose shared cache reports to this controller: at
@@ -180,8 +182,10 @@ impl ResourceQuotaController {
     /// To be run with [`crate::framework::run_workers`], next to [`Self::run`].
     #[must_use]
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
+        let client = ctx.client_for("resourcequota-controller");
         let controller = Arc::new(Self {
-            client: ctx.client_for("resourcequota-controller"),
+            own_informers: Arc::new(Informers::new(client.clone())),
+            client,
             discovery,
             clock: ctx.clock.clone(),
             informers: ctx.informers.clone(),
@@ -214,8 +218,10 @@ impl ResourceQuotaController {
                 }
             }
         };
+        let own_informers = self.own_informers.run(shutdown.clone());
+        let monitoring = self.clone().run_monitors();
         tokio::select! {
-            ((), ()) = async { tokio::join!(resyncing, self.clone().run_monitors()) } => {}
+            ((), (), ()) = async { tokio::join!(resyncing, monitoring, own_informers) } => {}
             _ = shutdown.wait_for(|stop| *stop) => {}
         }
     }
@@ -289,24 +295,27 @@ impl ResourceQuotaController {
         }
         let evaluator = Evaluator::for_resource(&resource.gvr.group_resource());
         let weak = Arc::downgrade(self);
-        self.informers
-            .informer(&resource.gvr)
-            .on_change(move |change| {
-                let Some(controller) = weak.upgrade() else {
-                    return;
-                };
-                match change {
-                    Change::Added { .. } => {}
-                    Change::Updated { old, new, .. } => {
-                        if evaluator.requires_replenish(&old.bytes, &new.bytes, controller.now()) {
-                            controller.replenish(&evaluator, &new.meta.namespace);
-                        }
-                    }
-                    Change::Deleted { old, .. } => {
-                        controller.replenish(&evaluator, &old.meta.namespace);
+        let informers = if self.discovery.is_remote(&resource.gvr) {
+            &self.own_informers
+        } else {
+            &self.informers
+        };
+        informers.informer(&resource.gvr).on_change(move |change| {
+            let Some(controller) = weak.upgrade() else {
+                return;
+            };
+            match change {
+                Change::Added { .. } => {}
+                Change::Updated { old, new, .. } => {
+                    if evaluator.requires_replenish(&old.bytes, &new.bytes, controller.now()) {
+                        controller.replenish(&evaluator, &new.meta.namespace);
                     }
                 }
-            });
+                Change::Deleted { old, .. } => {
+                    controller.replenish(&evaluator, &old.meta.namespace);
+                }
+            }
+        });
     }
 
     /// Follows every limited resource, so that deletions and usage-freeing updates replenish

@@ -98,4 +98,10 @@ pub trait Discovery: Send + Sync {
     /// Every served resource, subresources excluded, each once at its group's preferred
     /// version.
     fn preferred_resources(&self) -> Discovered;
+
+    /// Whether an extension API server serves the resource. Such a resource is reached
+    /// only by a controller as its own service account, not through the shared informers.
+    fn is_remote(&self, _resource: &GroupVersionResource) -> bool {
+        false
+    }
 }

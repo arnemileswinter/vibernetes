@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use http::header::{CONNECTION, ETAG, HOST, IF_NONE_MATCH, UPGRADE};
+use http::header::{CONNECTION, ETAG, HOST, IF_NONE_MATCH, LOCATION, UPGRADE};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
@@ -169,6 +169,15 @@ async fn extension_handler(mut request: Request<Incoming>) -> Response<Body> {
             &json!({"paths": {"apis/wardle.example.com/v1alpha1": {"serverRelativeURL":
                 "/openapi/v3/apis/wardle.example.com/v1alpha1?hash=F00"}}}),
         ),
+        "/moved" | "/found" => {
+            let mut response = Response::new(full("elsewhere"));
+            *response.status_mut() = StatusCode::FOUND;
+            if path == "/moved" {
+                let elsewhere = "https://elsewhere.example.org/".parse().unwrap();
+                response.headers_mut().insert(LOCATION, elsewhere);
+            }
+            response
+        }
         "/echo" => Response::new(request.into_body().map_err(BoxError::from).boxed()),
         "/upgrade" => {
             let upgrade = hyper::upgrade::on(&mut request);
@@ -487,6 +496,37 @@ async fn requests_are_addressed_to_the_name_a_service_stands_for() {
     assert_eq!(url, "https://api.example.org:443/openapi/v3");
     let seen = fixture.extension.seen("/openapi/v3");
     assert_eq!(seen.headers[HOST], "api.example.org:443");
+}
+
+#[tokio::test]
+async fn a_backend_cannot_send_the_client_elsewhere() {
+    let refused = "the backend attempted to redirect this request, which is not permitted\n";
+    let failed = "invalid upgrade response: status code 302\n";
+    for (protocols, upgrade, target, status, body) in [
+        (&["h2"][..], false, "/moved", 502, refused),
+        (&["http/1.1"], false, "/moved", 502, refused),
+        (&["http/1.1"], true, "/moved", 502, refused),
+        (&["h2"], false, "/found", 302, "elsewhere"),
+        (&["http/1.1"], false, "/found", 302, "elsewhere"),
+        (&["http/1.1"], true, "/found", 503, failed),
+    ] {
+        let fixture = Fixture::new(protocols, available()).await;
+        let mut request = Request::new(empty());
+        *request.uri_mut() = target.parse().unwrap();
+        if upgrade {
+            let headers = request.headers_mut();
+            headers.insert(CONNECTION, "Upgrade".parse().unwrap());
+            headers.insert(UPGRADE, "echo".parse().unwrap());
+        }
+        let user = alice();
+        let response = fixture
+            .proxy
+            .proxy(request, Requester::from(&user), &fixture.backend(), ())
+            .await;
+        assert_eq!(response.status().as_u16(), status, "{target} {upgrade}");
+        assert!(!response.headers().contains_key(LOCATION));
+        assert_eq!(text(response).await, body, "{target} {upgrade}");
+    }
 }
 
 /// A request body fed by the test, one chunk at a time.

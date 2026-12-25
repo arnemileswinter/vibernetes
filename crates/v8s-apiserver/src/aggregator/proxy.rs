@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, UPGRADE};
+use http::header::{CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, UPGRADE};
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -257,8 +257,20 @@ impl Proxy {
                 );
             }
         };
+        let status = response.status();
+        // A client that follows it would send its credentials wherever the backend says.
+        if redirects(status, response.headers()) {
+            return plain(
+                StatusCode::BAD_GATEWAY,
+                "the backend attempted to redirect this request, which is not permitted",
+            );
+        }
+        if upgrade && status != StatusCode::SWITCHING_PROTOCOLS && status.as_u16() < 400 {
+            let message = format!("invalid upgrade response: status code {}", status.as_u16());
+            return plain(StatusCode::SERVICE_UNAVAILABLE, &message);
+        }
         if let Some(inbound) = inbound
-            && response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && status == StatusCode::SWITCHING_PROTOCOLS
         {
             let outbound = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
@@ -316,6 +328,10 @@ fn plain(status: StatusCode, message: &str) -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+fn redirects(status: StatusCode, headers: &HeaderMap) -> bool {
+    status.is_redirection() && headers.get(LOCATION).is_some_and(|to| !to.is_empty())
 }
 
 fn is_upgrade(headers: &HeaderMap) -> bool {

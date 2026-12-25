@@ -22,7 +22,7 @@ fn a_command_ends_well_when_its_reader_is_gone() {
         &["--help"][..],
         &["server", "--help"],
         &["version"],
-        &["token", "generate"],
+        &["token", "generate", "--any-node"],
     ] {
         let ended = command(args).stdout(closed()).output().unwrap();
         let said = String::from_utf8_lossy(&ended.stderr);

@@ -1,7 +1,7 @@
 //! Discovery across local and remote group-versions, as functions over documents.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -53,6 +53,7 @@ pub fn version_from_resource_list(document: &Value, group: &str, version: &str) 
     let empty = Vec::new();
     let listed = document["resources"].as_array().unwrap_or(&empty);
     let mut resources: Vec<Value> = Vec::new();
+    let mut places: HashMap<&str, usize> = HashMap::new();
     for resource in listed {
         let name = resource["name"].as_str().unwrap_or_default();
         if name.contains('/') {
@@ -70,6 +71,7 @@ pub fn version_from_resource_list(document: &Value, group: &str, version: &str) 
                 entry[key] = list.clone().into();
             }
         }
+        places.entry(name).or_insert(resources.len());
         resources.push(entry);
     }
     for resource in listed {
@@ -84,7 +86,7 @@ pub fn version_from_resource_list(document: &Value, group: &str, version: &str) 
             "responseKind": kind(resource),
             "verbs": resource["verbs"].as_array().cloned().unwrap_or_default(),
         });
-        if let Some(parent) = resources.iter_mut().find(|r| r["resource"] == parent) {
+        if let Some(parent) = places.get(parent).and_then(|at| resources.get_mut(*at)) {
             match parent["subresources"].as_array_mut() {
                 Some(list) => list.push(entry),
                 None => parent["subresources"] = json!([entry]),
@@ -390,6 +392,21 @@ mod tests {
                  "singularResource": "", "verbs": ["get"]},
             ]})
         );
+    }
+
+    #[test]
+    fn every_subresource_finds_the_first_resource_of_its_parent_name() {
+        let named = |name: String| json!({"name": name, "kind": "K", "verbs": ["get"]});
+        let mut resources: Vec<Value> = (0..20_000).map(|i| named(format!("r{i}"))).collect();
+        resources.push(named("r0".to_owned()));
+        resources.extend((0..20_000).map(|i| named(format!("r{i}/status"))));
+        resources.push(named("missing/status".to_owned()));
+        let version = version_from_resource_list(&json!({"resources": resources}), "g", "v1");
+        let resources = version["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 20_001);
+        let subresources = |at: usize| resources[at]["subresources"].as_array().map(Vec::len);
+        assert!((0..20_000).all(|at| subresources(at) == Some(1)));
+        assert_eq!(subresources(20_000), None);
     }
 
     #[test]

@@ -110,6 +110,7 @@ struct Case<'a> {
     terminal: bool,
     probes: Probes,
     failures: HashMap<String, StartFailure>,
+    restarting_all: bool,
 }
 
 impl<'a> Case<'a> {
@@ -121,6 +122,7 @@ impl<'a> Case<'a> {
             terminal: false,
             probes: Probes::default(),
             failures: HashMap::new(),
+            restarting_all: false,
         }
     }
 
@@ -136,6 +138,8 @@ impl<'a> Case<'a> {
             host_ips: &[host],
             runtime_name: "containerd",
             failed: None,
+            allocations: None,
+            restarting_all: self.restarting_all,
         })
     }
 }
@@ -529,6 +533,73 @@ fn vanished_running_container_is_recorded_as_terminated() {
 }
 
 #[test]
+fn containers_removed_for_a_restart_of_all_wait_to_run_again() {
+    let mut p = pod("Never", &["init"], &["source", "other"]);
+    let spec = p.spec.as_mut().unwrap();
+    spec.containers[0].restart_policy = Some("Never".to_owned());
+    spec.containers[0].restart_policy_rules = Some(
+        serde_json::from_value(serde_json::json!([{"action": "RestartAllContainers",
+            "exitCodes": {"operator": "In", "values": [42]}}]))
+        .unwrap(),
+    );
+    let before = runtime(vec![
+        record("init", State::Exited, 0),
+        record("source", State::Running, 0),
+        record("other", State::Running, 0),
+    ]);
+    let mut case = Case::new(&p, &before);
+    let running = case.generate();
+    assert_eq!(cond(&running, "AllContainersRestarting").status, "False");
+
+    // The source has exited and the removal has begun.
+    let half = runtime(vec![
+        record("init", State::Exited, 0),
+        record("source", State::Exited, 42),
+    ]);
+    case.runtime = &half;
+    case.old = running;
+    case.restarting_all = true;
+    let status = case.generate();
+    let restarting = cond(&status, "AllContainersRestarting");
+    assert_eq!(restarting.status, "True");
+    assert_eq!(
+        restarting.reason.as_deref(),
+        Some("RestartAllContainersStarted")
+    );
+    assert_eq!(status.phase.as_deref(), Some("Running"));
+
+    let gone = runtime(vec![]);
+    case.runtime = &gone;
+    case.old = status;
+    let status = case.generate();
+    assert_eq!(cond(&status, "AllContainersRestarting").status, "False");
+    assert_eq!(status.phase.as_deref(), Some("Running"));
+    for name in ["init", "source", "other"] {
+        let container = cs(&status, name);
+        assert_eq!(container.restart_count, 1, "{name}");
+        assert!(
+            container.state.as_ref().unwrap().waiting.is_some(),
+            "{name}"
+        );
+        let last = container.last_state.as_ref().unwrap();
+        let last = last.terminated.as_ref().unwrap();
+        assert_eq!(last.exit_code, 137);
+        assert_eq!(last.reason.as_deref(), Some("RestartingAllContainers"));
+    }
+
+    // Until they run again they keep telling so, and the pod stays what it was.
+    case.old = status;
+    case.restarting_all = false;
+    let status = case.generate();
+    assert_eq!(status.phase.as_deref(), Some("Running"));
+    for name in ["init", "source", "other"] {
+        let container = cs(&status, name);
+        assert_eq!(container.restart_count, 1, "{name}");
+        assert!(container.last_state.as_ref().unwrap().terminated.is_some());
+    }
+}
+
+#[test]
 fn host_network_pods_report_the_node_address() {
     let mut p = pod("Always", &[], &["a"]);
     p.spec.as_mut().unwrap().host_network = Some(true);
@@ -570,6 +641,8 @@ fn agent_failed_pods_carry_reason_and_message() {
             "DeadlineExceeded",
             "Pod was active on the node longer than the specified deadline",
         )),
+        allocations: None,
+        restarting_all: false,
     });
     assert_eq!(status.phase.as_deref(), Some("Failed"));
     assert_eq!(status.reason.as_deref(), Some("DeadlineExceeded"));

@@ -276,6 +276,8 @@ impl<R: Runtime> Worker<R> {
                 .cloned()
                 .or_else(|| host_ips.first().map(ToString::to_string))
         };
+        let restarting_all = self.phase == Phase::Syncing
+            && actions::should_restart_all(pod, &runtime, &self.last_status);
         let mut wait = RESYNC;
         match self.phase {
             Phase::Syncing => match syncer.volumes.set_up(pod).await {
@@ -283,8 +285,17 @@ impl<R: Runtime> Worker<R> {
                     if let Some(refresh) = volumes.refresh_in {
                         wait = wait.min(refresh);
                     }
+                    let restart_all =
+                        restarting_all && !actions::all_containers_removed(pod, &runtime);
                     let synced = syncer
-                        .sync(pod, &runtime, &*shared.probes, &volumes, &mut self.failures)
+                        .sync(
+                            pod,
+                            &runtime,
+                            &*shared.probes,
+                            &volumes,
+                            &mut self.failures,
+                            restart_all,
+                        )
                         .await;
                     match synced {
                         Ok(Some(retry)) => wait = wait.min(retry),
@@ -357,6 +368,7 @@ impl<R: Runtime> Worker<R> {
                 .as_ref()
                 .map(|(reason, message)| (reason.as_str(), message.as_str())),
             allocations: Some(&syncer.allocations),
+            restarting_all,
         });
         status::finalize(
             &mut status,

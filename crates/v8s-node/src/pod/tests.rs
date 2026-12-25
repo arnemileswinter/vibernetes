@@ -2011,3 +2011,62 @@ async fn image_volumes_are_pulled_and_mounted_by_the_runtime() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn one_exit_can_restart_all_containers() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("init", &[0, 0]);
+    cluster
+        .create_pod(
+            "again",
+            json!({"restartPolicy": "Never",
+                "initContainers": [
+                    {"name": "init"},
+                    {"name": "sidecar", "restartPolicy": "Always"}],
+                "containers": [
+                    {"name": "source", "restartPolicy": "Never", "restartPolicyRules": [
+                        {"action": "RestartAllContainers",
+                            "exitCodes": {"operator": "In", "values": [42]}}]},
+                    {"name": "regular"}]}),
+        )
+        .await;
+    let pod = cluster.wait_for("again", "ready", is_ready).await;
+    let restarting = condition(&pod, "AllContainersRestarting").unwrap();
+    assert_eq!(restarting.status, "False");
+    let first_sidecar = container(&pod, "sidecar").unwrap().container_id.clone();
+    // What a real runtime leaves behind of each container, and the agent counts by.
+    let all = ["init", "sidecar", "source", "regular"];
+    let logs = super::generate::pod_log_dir(&cluster.config.pod_logs_dir, &pod);
+    for name in all {
+        std::fs::create_dir_all(logs.join(name)).unwrap();
+        std::fs::write(logs.join(name).join("0.log"), "").unwrap();
+    }
+
+    cluster.runtime.exit_container("source", 42);
+    let pod = cluster
+        .wait_for("again", "all containers running again", |p| {
+            is_ready(p) && all.iter().all(|name| restarts(p, name) == 1)
+        })
+        .await;
+    assert_ne!(
+        container(&pod, "sidecar").unwrap().container_id,
+        first_sidecar
+    );
+    assert_eq!(
+        condition(&pod, "AllContainersRestarting").unwrap().status,
+        "False"
+    );
+    // One sandbox throughout; every container was created twice.
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+    assert_eq!(cluster.calls_of("CreateContainer").len(), 8);
+    assert!(cluster.calls_of("RemoveContainer").len() >= 4);
+
+    // An exit the rule does not cover ends the container, and with it nothing else.
+    cluster.runtime.exit_container("source", 1);
+    let pod = cluster
+        .wait_for("again", "source failed", |p| {
+            exit_code(p, "source") == Some(1)
+        })
+        .await;
+    assert_eq!(restarts(&pod, "regular"), 1);
+    assert_eq!(cluster.calls_of("CreateContainer").len(), 8);
+}

@@ -963,8 +963,65 @@ impl<R: Runtime> Syncer<R> {
         Ok(())
     }
 
-    /// Brings the runtime to what the pod asks for. Returns when to sync again if this
-    /// sync left something undone.
+    /// Finds what the pod's granted resources ask of this sync, reports a resize that
+    /// begins or has ended, and adds the restarts it needs to `actions`.
+    fn plan_resize(
+        &self,
+        pod: &Pod,
+        status: &RuntimePod,
+        actions: &mut PodActions,
+    ) -> resize::Plan {
+        let resize = resize::plan(pod, status, &self.allocations, self.config.pod_pids_limit);
+        let generation = self.allocations.generation(pod).unwrap_or(0);
+        let object = pod_reference(pod, None);
+        if resize.is_empty() {
+            if self.allocations.complete(uid(pod)) {
+                self.events.record(
+                    &object,
+                    NORMAL,
+                    "ResizeCompleted",
+                    resize::event_message("Pod resize completed", pod, generation, ""),
+                );
+            }
+        } else if self.allocations.start(uid(pod)) {
+            self.events.record(
+                &object,
+                NORMAL,
+                "ResizeStarted",
+                resize::event_message("Pod resize started", pod, generation, ""),
+            );
+        }
+        let default_spec = PodSpec::default();
+        let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+        for id in &resize.restarts {
+            let Some(record) = status.containers.iter().find(|r| r.id == *id) else {
+                continue;
+            };
+            if actions.containers_to_kill.iter().any(|kill| kill.id == *id) {
+                continue;
+            }
+            actions.containers_to_kill.push(Kill {
+                id: id.clone(),
+                name: record.name.clone(),
+                message: format!("Container {} resize requires restart", record.name),
+                reason: KillReason::Unspecified,
+            });
+            let init = spec.init_containers.as_deref().unwrap_or_default();
+            if let Some(index) = init.iter().position(|c| c.name == record.name) {
+                if !actions.init_containers_to_start.contains(&index) {
+                    actions.init_containers_to_start.push(index);
+                }
+            } else if let Some(index) = spec.containers.iter().position(|c| c.name == record.name)
+                && !actions.containers_to_start.contains(&index)
+            {
+                actions.containers_to_start.push(index);
+            }
+        }
+        resize
+    }
+
+    /// Brings the runtime to what the pod asks for, or with `restart_all` to nothing but
+    /// its sandbox. Returns when to sync again if this sync left something undone.
     pub(crate) async fn sync(
         self: &Arc<Self>,
         pod: &Arc<Pod>,
@@ -972,10 +1029,20 @@ impl<R: Runtime> Syncer<R> {
         probes: &dyn ProbeView,
         volumes: &PodVolumes,
         failures: &mut HashMap<String, StartFailure>,
+        restart_all: bool,
     ) -> Result<Option<Duration>, SyncError> {
-        let plan = actions::compute(pod, status, probes);
+        let mut plan = if restart_all {
+            actions::reset(pod, status)
+        } else {
+            actions::compute(pod, status, probes)
+        };
         let default_spec = PodSpec::default();
         let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+        let resize = if restart_all || plan.kill_pod || plan.create_sandbox {
+            None
+        } else {
+            Some(self.plan_resize(pod, status, &mut plan))
+        };
         if plan.create_sandbox && !plan.sandbox_id.is_empty() {
             self.events.record(
                 &pod_reference(pod, None),
@@ -1015,6 +1082,27 @@ impl<R: Runtime> Syncer<R> {
                 )
                 .await?;
             }
+        }
+        for reset in &plan.containers_to_reset {
+            let Some(record) = status.containers.iter().find(|r| r.id == reset.id) else {
+                continue;
+            };
+            if reset.kill {
+                self.kill_container(
+                    Some(pod),
+                    record,
+                    "",
+                    KillReason::Unspecified,
+                    Some(0),
+                    &status.ips,
+                )
+                .await?;
+            }
+            // The logs stay until the pod goes.
+            self.runtime.remove_container(&record.id).await?;
+        }
+        if !plan.containers_to_reset.is_empty() {
+            return Ok(Some(Duration::ZERO));
         }
         self.collect_garbage(pod, status).await;
 

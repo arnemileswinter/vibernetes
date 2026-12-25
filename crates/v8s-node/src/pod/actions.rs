@@ -1,7 +1,7 @@
 //! The decision at the core of a pod sync: given the pod and what the runtime holds for
 //! it, which sandbox and containers to create and which to kill.
 
-use k8s_openapi::api::core::v1::{Container, Pod, PodSpec};
+use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, PodStatus};
 
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, container_hash};
 use crate::cri::v1::{NamespaceMode, PodSandboxState};
@@ -52,6 +52,16 @@ pub(crate) struct PodActions {
     /// Indexes into `spec.ephemeralContainers`.
     pub ephemeral_containers_to_start: Vec<usize>,
     pub containers_to_kill: Vec<Kill>,
+    /// Containers to remove so that the pod starts over, in this order.
+    pub containers_to_reset: Vec<Reset>,
+}
+
+/// A container that goes when all containers of the pod restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reset {
+    pub id: String,
+    /// It has not exited yet.
+    pub kill: bool,
 }
 
 pub(crate) const SANDBOX_NOT_READY_NO_SANDBOX: &str = "Pod sandbox not found";
@@ -117,25 +127,138 @@ pub(crate) fn is_restartable_init(container: &Container) -> bool {
     container.restart_policy.as_deref() == Some("Always")
 }
 
+const RESTART_ALL: &str = "RestartAllContainers";
+
+/// The action of the first restart rule of `container` that covers `exit_code`.
+fn matching_rule_action(container: &Container, exit_code: i32) -> Option<&str> {
+    container
+        .restart_policy_rules
+        .iter()
+        .flatten()
+        .find(|rule| {
+            rule.exit_codes.as_ref().is_some_and(|codes| {
+                let listed = codes.values.iter().flatten().any(|v| *v == exit_code);
+                match codes.operator.as_str() {
+                    "In" => listed,
+                    "NotIn" => !listed,
+                    _ => false,
+                }
+            })
+        })
+        .map(|rule| rule.action.as_str())
+}
+
+fn init_and_regular(spec: &PodSpec) -> impl Iterator<Item = &Container> {
+    spec.init_containers
+        .iter()
+        .flatten()
+        .chain(&spec.containers)
+}
+
+/// Whether any container of the pod has a rule that makes all of them start over.
+pub(crate) fn could_restart_all(spec: &PodSpec) -> bool {
+    init_and_regular(spec).any(|c| {
+        c.restart_policy_rules
+            .iter()
+            .flatten()
+            .any(|rule| rule.action == RESTART_ALL)
+    })
+}
+
+/// Whether an exit of one container makes all containers of the pod start over: the pod
+/// is in the middle of that already, or a container exited with a code for which its
+/// rules say so. `old` is the pod's status as generated last.
+pub(crate) fn should_restart_all(pod: &Pod, status: &RuntimePod, old: &PodStatus) -> bool {
+    let Some(spec) = pod.spec.as_ref() else {
+        return false;
+    };
+    if !could_restart_all(spec) {
+        return false;
+    }
+    let under_way = old
+        .conditions
+        .iter()
+        .flatten()
+        .any(|c| c.type_ == "AllContainersRestarting" && c.status == "True");
+    if under_way {
+        return true;
+    }
+    let old_statuses = || {
+        old.init_container_statuses
+            .iter()
+            .flatten()
+            .chain(old.container_statuses.iter().flatten())
+    };
+    init_and_regular(spec).any(|container| {
+        let exited_now = status
+            .find(&container.name)
+            .filter(|record| record.state == State::Exited)
+            .map(|record| record.exit_code);
+        let exited_before = old_statuses()
+            .find(|s| s.name == container.name)
+            .and_then(|s| s.state.as_ref()?.terminated.as_ref())
+            .map(|terminated| terminated.exit_code);
+        [exited_now, exited_before]
+            .into_iter()
+            .flatten()
+            .any(|code| matching_rule_action(container, code) == Some(RESTART_ALL))
+    })
+}
+
+/// Whether nothing of the pod's containers is left in the runtime.
+pub(crate) fn all_containers_removed(pod: &Pod, status: &RuntimePod) -> bool {
+    pod.spec
+        .as_ref()
+        .is_none_or(|spec| init_and_regular(spec).all(|c| status.find(&c.name).is_none()))
+}
+
+/// What a sync does while all containers of the pod start over: every instance of every
+/// container goes, the ones that caused it last.
+pub(crate) fn reset(pod: &Pod, status: &RuntimePod) -> PodActions {
+    let default_spec = PodSpec::default();
+    let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+    let sandbox = sandbox_changed(pod, status);
+    let split = |containers: &[Container]| {
+        let (mut sources, mut targets) = (Vec::new(), Vec::new());
+        for container in containers {
+            for record in status
+                .containers
+                .iter()
+                .filter(|r| r.name == container.name)
+            {
+                let exited = record.state == State::Exited;
+                let reset = Reset {
+                    id: record.id.clone(),
+                    kill: !exited,
+                };
+                if exited && matching_rule_action(container, record.exit_code) == Some(RESTART_ALL)
+                {
+                    sources.push(reset);
+                } else {
+                    targets.push(reset);
+                }
+            }
+        }
+        (sources, targets)
+    };
+    let (init_sources, init_targets) = split(spec.init_containers.as_deref().unwrap_or_default());
+    let (sources, targets) = split(&spec.containers);
+    PodActions {
+        kill_pod: sandbox.changed,
+        create_sandbox: sandbox.changed,
+        sandbox_id: sandbox.sandbox_id,
+        attempt: sandbox.attempt,
+        containers_to_reset: [targets, init_targets, sources, init_sources].concat(),
+        ..PodActions::default()
+    }
+}
+
 /// Whether the restart rules and policies say that a container which exited with
 /// `exit_code` runs again: the container's rules first, then its own policy, then the pod's.
 pub(crate) fn restarts_after_exit(container: &Container, spec: &PodSpec, exit_code: i32) -> bool {
     if let Some(policy) = container.restart_policy.as_deref() {
-        let rule = container
-            .restart_policy_rules
-            .iter()
-            .flatten()
-            .find(|rule| {
-                rule.exit_codes.as_ref().is_some_and(|codes| {
-                    let listed = codes.values.iter().flatten().any(|v| *v == exit_code);
-                    match codes.operator.as_str() {
-                        "In" => listed,
-                        "NotIn" => !listed,
-                        _ => false,
-                    }
-                })
-            });
-        if rule.is_some_and(|r| r.action == "Restart" || r.action == "RestartAllContainers") {
+        let action = matching_rule_action(container, exit_code);
+        if matches!(action, Some("Restart" | RESTART_ALL)) {
             return true;
         }
         match policy {

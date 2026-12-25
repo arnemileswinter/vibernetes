@@ -14,9 +14,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use v8s_api::quantity::{Format, Quantity};
 
 use super::actions::{
-    ProbeOutcome, ProbeView, has_any_active_regular_container_started,
-    has_any_regular_container_created, is_restartable_init, restarts_after_exit, sandbox_changed,
-    should_container_be_restarted,
+    ProbeOutcome, ProbeView, all_containers_removed, could_restart_all,
+    has_any_active_regular_container_started, has_any_regular_container_created,
+    is_restartable_init, restarts_after_exit, sandbox_changed, should_container_be_restarted,
 };
 use super::allocation::Allocations;
 use super::resources::{MIN_LIMIT_MILLI, MIN_SHARES_MILLI, effective_pod_resources, qos_class};
@@ -26,10 +26,13 @@ use crate::api;
 /// Longest pod status message kept.
 const MAX_MESSAGE_BYTES: usize = 12 * 1024;
 
+const RESTARTING_ALL: &str = "RestartingAllContainers";
+const RESTARTING_ALL_MESSAGE: &str =
     "The container is removed because RestartAllContainers in place";
 
 /// Condition types whose value the agent computes; all others belong to their writers.
-const OWNED_CONDITIONS: [&str; 7] = [
+const OWNED_CONDITIONS: [&str; 8] = [
+    "AllContainersRestarting",
     "PodScheduled",
     "Ready",
     "Initialized",
@@ -66,6 +69,8 @@ pub(crate) struct Inputs<'a> {
     pub failed: Option<(&'a str, &'a str)>,
     /// What the pod is granted and runs with; `pod` carries the granted resources.
     pub allocations: Option<&'a Allocations>,
+    /// All containers of the pod start over because one of them exited.
+    pub restarting_all: bool,
 }
 
 fn waiting(reason: &str, message: &str) -> ContainerState {
@@ -355,8 +360,11 @@ fn container_statuses(
         let Some(old) = old.get(container.name.as_str()) else {
             continue;
         };
+        if inputs.restarting_all && state_of(old).waiting.is_none() {
             if let Some(status) = statuses.get_mut(container.name.as_str()) {
+                status.state = Some(waiting(RESTARTING_ALL, RESTARTING_ALL_MESSAGE));
                 status.last_state = Some(ContainerState {
+                    terminated: Some(terminated(137, RESTARTING_ALL, RESTARTING_ALL_MESSAGE)),
                     ..ContainerState::default()
                 });
                 status.restart_count = old.restart_count + 1;
@@ -561,12 +569,15 @@ fn find<'a>(statuses: &'a [&ContainerStatus], name: &str) -> Option<&'a Containe
     statuses.iter().find(|s| s.name == name).copied()
 }
 
-fn last_exit_code(status: &ContainerStatus) -> Option<i32> {
-    status
-        .last_state
-        .as_ref()
-        .and_then(|s| s.terminated.as_ref())
-        .map(|t| t.exit_code)
+fn last_terminated(status: &ContainerStatus) -> Option<&ContainerStateTerminated> {
+    status.last_state.as_ref()?.terminated.as_ref()
+}
+
+/// Whether a container that ended this way runs again: by its rules and policies, or
+/// because it was removed for all containers to start over.
+fn runs_again(container: &Container, spec: &PodSpec, ended: &ContainerStateTerminated) -> bool {
+    restarts_after_exit(container, spec, ended.exit_code)
+        || ended.reason.as_deref() == Some(RESTARTING_ALL)
 }
 
 pub(crate) fn phase(
@@ -590,16 +601,14 @@ pub(crate) fn phase(
         if state.running.is_some() {
             pending_init += 1;
         } else if let Some(terminated) = &state.terminated {
-            if terminated.exit_code != 0
-                && !restarts_after_exit(container, spec, terminated.exit_code)
-            {
+            if terminated.exit_code != 0 && !runs_again(container, spec, terminated) {
                 failed_init_for_good += 1;
             }
         } else if state.waiting.is_some() {
-            match last_exit_code(status) {
-                Some(0) => {}
-                Some(code) => {
-                    if !restarts_after_exit(container, spec, code) {
+            match last_terminated(status) {
+                Some(ended) if ended.exit_code == 0 => {}
+                Some(ended) => {
+                    if !runs_again(container, spec, ended) {
                         failed_init_for_good += 1;
                     }
                 }
@@ -629,7 +638,7 @@ pub(crate) fn phase(
         } else if state.terminated.is_some() {
             // A stopped sidecar neither holds the pod back nor keeps it running.
         } else if state.waiting.is_some() {
-            if last_exit_code(status).is_none() {
+            if last_terminated(status).is_none() {
                 pending_sidecars += 1;
                 waiting += 1;
             }
@@ -648,17 +657,17 @@ pub(crate) fn phase(
             running += 1;
         } else if let Some(terminated) = &state.terminated {
             stopped += 1;
-            if !restarts_after_exit(container, spec, terminated.exit_code) {
+            if !runs_again(container, spec, terminated) {
                 stopped_for_good += 1;
             }
             if terminated.exit_code == 0 {
                 succeeded += 1;
             }
         } else if state.waiting.is_some() {
-            match last_exit_code(status) {
-                Some(code) => {
+            match last_terminated(status) {
+                Some(ended) => {
                     stopped += 1;
-                    if !restarts_after_exit(container, spec, code) {
+                    if !runs_again(container, spec, ended) {
                         stopped_for_good += 1;
                     }
                 }
@@ -993,9 +1002,11 @@ pub(crate) fn generate(inputs: &Inputs<'_>) -> PodStatus {
         String::new(),
         generation,
     ));
+    if could_restart_all(spec) {
         let (restarting, reason, message) = match phase {
             "Succeeded" => (false, "PodCompleted", ""),
             "Failed" => (false, "PodFailed", ""),
+            _ if inputs.restarting_all && !all_containers_removed(pod, inputs.runtime) => (
                 true,
                 "RestartAllContainersStarted",
                 "container exited with restart policy rule",
@@ -1003,6 +1014,7 @@ pub(crate) fn generate(inputs: &Inputs<'_>) -> PodStatus {
             _ => (false, "", ""),
         };
         conditions.push(condition(
+            "AllContainersRestarting",
             restarting,
             reason,
             message.to_owned(),

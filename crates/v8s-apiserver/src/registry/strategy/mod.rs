@@ -119,6 +119,8 @@ pub struct Context<'a> {
     pub registry: &'a Registry,
     pub info: &'a ResourceInfo,
     pub user: &'a UserInfo,
+    /// The verb of the request: `create`, `update`, `patch` or `delete`.
+    pub verb: &'a str,
     /// The subresource an update goes through, if any.
     pub subresource: Option<&'a str>,
     pub now: Time,

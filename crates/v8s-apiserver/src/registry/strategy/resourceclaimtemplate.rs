@@ -1,9 +1,9 @@
 use v8s_api::status::field::{ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{existing_mut, field, string_map};
+use super::access::{at, existing_mut, field, string_map};
 use super::apimachinery::{annotations, immutable, labels};
-use super::deviceclaim::{default_spec, validate_spec};
+use super::deviceclaim::{admin_request, authorize_admin_access, default_spec, validate_spec};
 use super::{Context, Generation, Strategy};
 
 pub struct ResourceClaimTemplate;
@@ -49,8 +49,17 @@ impl Strategy for ResourceClaimTemplate {
         }
     }
 
-    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
-        validate(object)
+    fn validate(&self, ctx: &Context<'_>, object: &Value) -> ErrorList {
+        let claim_spec = at(object, "spec/spec").unwrap_or(&Value::Null);
+        let mut errors = match admin_request(claim_spec) {
+            Some(path) => {
+                let namespace = at(object, "metadata/namespace").and_then(Value::as_str);
+                authorize_admin_access(ctx.registry, namespace.unwrap_or_default(), &path)
+            }
+            None => ErrorList::new(),
+        };
+        errors.append(validate(object));
+        errors
     }
 
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {

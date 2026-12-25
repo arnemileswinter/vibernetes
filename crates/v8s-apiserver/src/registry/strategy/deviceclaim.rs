@@ -3,17 +3,67 @@
 
 use std::collections::BTreeSet;
 
+use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{default_to, existing_mut, field, int, list, list_mut, set, string};
 use super::apimachinery::{dns1123_label, dns1123_subdomain, qualified_name};
+use crate::registry::Registry;
 use v8s_api::meta::validation::is_label_value;
 
 pub(super) const EFFECTS: [&str; 3] = ["NoExecute", "NoSchedule", "None"];
 const ALLOCATION_MODES: [&str; 2] = ["All", "ExactCount"];
 const TOLERATION_OPERATORS: [&str; 2] = ["Equal", "Exists"];
 const MAX_REQUESTS: usize = 32;
+/// The label a namespace carries when its claims may ask for devices that are in use.
+pub(super) const ADMIN_NAMESPACE_LABEL: &str = "resource.kubernetes.io/admin-access";
+static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
+
+/// The first request of a claim spec that asks for admin access, by the path the refusal
+/// names.
+pub(super) fn admin_request(spec: &Value) -> Option<Path> {
+    let requests = list(field(spec, "devices")?, "requests");
+    let asks = |request: &Value| {
+        field(request, "exactly").is_some_and(|exactly| exactly["adminAccess"] == true)
+    };
+    let index = requests.iter().position(asks)?;
+    let requests = Path::new("spec").child("devices").child("requests");
+    Some(requests.index(index).child("adminAccess"))
+}
+
+/// Refuses admin access, asked for at `path`, in a namespace that is not labelled for it.
+pub(super) fn authorize_admin_access(
+    registry: &Registry,
+    namespace: &str,
+    path: &Path,
+) -> ErrorList {
+    let target = ResourceRef::cluster(NAMESPACES.clone(), namespace);
+    let stored = registry.get(&target).and_then(|bytes| {
+        serde_json::from_slice::<Value>(&bytes).map_err(v8s_api::status::Status::internal_error)
+    });
+    match stored {
+        Ok(found) if found["metadata"]["labels"][ADMIN_NAMESPACE_LABEL] == "true" => {
+            ErrorList::new()
+        }
+        Ok(_) => Error::forbidden(
+            path,
+            format!(
+                "admin access to devices requires the `{ADMIN_NAMESPACE_LABEL}: true` label on \
+                 the containing namespace"
+            ),
+        )
+        .into(),
+        Err(status) => Error::internal(
+            path,
+            format!(
+                "could not retrieve namespace to verify admin access: {}",
+                status.message
+            ),
+        )
+        .into(),
+    }
+}
 const MAX_SUBREQUESTS: usize = 8;
 const MAX_CONSTRAINTS: usize = 32;
 pub(super) const MAX_CONFIG: usize = 32;

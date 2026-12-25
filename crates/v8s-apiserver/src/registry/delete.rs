@@ -110,6 +110,7 @@ impl Registry {
             registry: self,
             info,
             user,
+            verb: "delete",
             subresource: None,
             now: now(),
         };

@@ -340,6 +340,7 @@ impl Registry {
             registry: self,
             info,
             user,
+            verb: "create",
             subresource: None,
             now: now(),
         };
@@ -556,6 +557,7 @@ impl Registry {
             registry: self,
             info: &info,
             user,
+            verb: "create",
             subresource: target.subresource.as_deref(),
             now: now(),
         };
@@ -682,6 +684,11 @@ impl Registry {
             registry: self,
             info,
             user,
+            verb: if matches!(source, Source::Transform(_)) {
+                "patch"
+            } else {
+                "update"
+            },
             subresource,
             now: now(),
         };

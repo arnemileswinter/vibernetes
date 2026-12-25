@@ -242,6 +242,7 @@ mod tests {
             registry: &registry,
             info: &info,
             user: &user,
+            verb: "update",
             subresource: None,
             now: v8s_api::time::Time::from_unix(0),
         };

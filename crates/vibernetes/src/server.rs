@@ -128,10 +128,11 @@ usage: vibernetes server [flags]
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --ephemeral-store                 keep all state in memory; it is lost on exit
-  --max-requests-inflight=<n>       reading requests served at once, more are answered
-                                    429; 0 lifts the bound (default 400)
+  --max-requests-inflight=<n>       with the next, the requests served at once; the
+                                    priority levels share the sum, more wait or are
+                                    answered 429; both 0 lifts the bound (default 400)
   --max-mutating-requests-inflight=<n>
-                                    writing requests served at once (default 200)
+                                    see above (default 200)
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
   --join-token-file=<file>          the join token, <data-dir>/join-token of a member
@@ -849,6 +850,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         server: Server::parse(&own_url, None)?,
         trust: pki.cluster_ca().trust().clone(),
     };
+    let flow_objects = registry.clone();
     let settings = controllers::Settings {
         registry,
         resource_metrics,
@@ -923,6 +925,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         }
         // Every server routes to extension API servers, so every server follows them.
         () = aggregator.run() => {}
+        // Every server keeps the flow-control objects its dispatcher reads.
+        () = flow_objects.maintain_flow_control() => {}
         () = renewal => {}
         () = authorities => {}
         ended = &mut loops => {

@@ -1,5 +1,6 @@
 //! Bounds on what authenticated requests make the server hold: how many are in
-//! flight, how long one may take, and how much request body is buffered.
+//! flight, how long one may take, and how much request body is buffered. Which of the
+//! requests in flight run and which wait is the dispatcher's, see [`crate::flowcontrol`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,14 +12,13 @@ use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use v8s_api::status::Status;
 
+use crate::authn::UserInfo;
+use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat};
 use crate::request_info::RequestInfo;
 use crate::serve::MAX_REQUEST_BODY;
 use crate::streaming::Streaming;
 
 const RETRY_AFTER_SECONDS: i32 = 1;
-
-/// The group whose members are never refused for load, as upstream.
-const EXEMPT_GROUP: &str = "system:masters";
 
 /// The time a request has where no other is configured, and the time work has that
 /// serves no request.
@@ -54,9 +54,9 @@ pub fn deadline() -> Instant {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Reading requests in flight; `0` lifts the bound. Long-running requests are not counted.
+    /// With the next, the requests in flight: their sum is the seats the priority
+    /// levels share. Both `0` lifts the bound. Long-running requests are not counted.
     pub max_requests_inflight: usize,
-    /// Writing requests in flight; `0` lifts the bound.
     pub max_mutating_requests_inflight: usize,
     /// Time a request that is not long-running has to produce its response.
     pub request_timeout: Duration,
@@ -78,15 +78,8 @@ impl Default for Config {
 #[derive(Debug)]
 pub struct RequestLimits {
     request_timeout: Duration,
-    reading: Option<Arc<Semaphore>>,
-    mutating: Option<Arc<Semaphore>>,
+    flow: FlowControl,
     bodies: Arc<Semaphore>,
-}
-
-/// A request counted as in flight until this is dropped.
-#[derive(Debug)]
-pub struct InFlight {
-    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Memory set aside for one request body until this is dropped.
@@ -101,20 +94,12 @@ impl Default for RequestLimits {
     }
 }
 
-fn bound(max: usize) -> Option<Arc<Semaphore>> {
-    (max > 0).then(|| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))))
-}
-
 /// Whether a request stays open by design: a watch, and the streams and proxied
 /// requests that are served, for the kinds that have them. A subresource that only
 /// bears such a name is a request like any other.
 #[must_use]
 pub fn is_long_running(info: &RequestInfo) -> bool {
     info.is_resource_request && (info.verb == "watch" || Streaming::serves(info))
-}
-
-fn is_mutating(verb: &str) -> bool {
-    !matches!(verb, "get" | "list" | "watch" | "head" | "options")
 }
 
 fn too_busy() -> Status {
@@ -132,8 +117,12 @@ impl RequestLimits {
             .max(body_limit());
         Self {
             request_timeout: config.request_timeout,
-            reading: bound(config.max_requests_inflight),
-            mutating: bound(config.max_mutating_requests_inflight),
+            flow: FlowControl::new(
+                config
+                    .max_requests_inflight
+                    .saturating_add(config.max_mutating_requests_inflight),
+                config.request_timeout,
+            ),
             bodies: Arc::new(Semaphore::new(budget as usize)),
         }
     }
@@ -143,26 +132,18 @@ impl RequestLimits {
         self.request_timeout
     }
 
-    /// Counts a request as in flight, or refuses it when its kind is at the bound.
-    /// Long-running requests and members of `system:masters` always pass.
-    pub fn admit(&self, info: &RequestInfo, groups: &[String]) -> Result<InFlight, Status> {
-        let bounded = if is_mutating(&info.verb) {
-            &self.mutating
-        } else {
-            &self.reading
-        };
-        let permit = match bounded {
-            Some(_) if is_long_running(info) => None,
-            Some(_) if groups.iter().any(|group| group == EXEMPT_GROUP) => None,
-            Some(semaphore) => Some(
-                semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| too_busy())?,
-            ),
-            None => None,
-        };
-        Ok(InFlight { _permit: permit })
+    /// Counts a request as in flight at the priority level the stored FlowSchemas give
+    /// it, waiting for a seat where the level queues.
+    ///
+    /// # Errors
+    /// 429 when the level has no seat for the request.
+    pub async fn admit(
+        &self,
+        configuration: &Configuration,
+        info: &RequestInfo,
+        user: &UserInfo,
+    ) -> (Classification, Result<Seat, Status>) {
+        self.flow.admit(configuration, info, user).await
     }
 
     /// Sets memory aside for the body of a request before it is read: its declared
@@ -223,45 +204,54 @@ mod tests {
         })
     }
 
-    #[test]
-    fn reads_and_writes_are_bounded_apart() {
-        let limits = limits(1, 1);
-        let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
-        let held = limits.admit(&get, &[]).unwrap();
-        let refused = limits.admit(&get, &[]).unwrap_err();
-        assert_eq!(refused.code, 429);
-        assert_eq!(refused.retry_after_seconds(), Some(1));
-        let _write = limits.admit(&post, &[]).unwrap();
-        assert!(limits.admit(&post, &[]).is_err());
-        drop(held);
-        assert!(limits.admit(&get, &[]).is_ok());
+    fn user(groups: &[&str]) -> UserInfo {
+        UserInfo {
+            name: "jane".to_owned(),
+            groups: groups.iter().map(ToString::to_string).collect(),
+            ..UserInfo::default()
+        }
     }
 
-    #[test]
-    fn long_running_requests_and_cluster_admins_always_pass() {
+    #[tokio::test]
+    async fn the_two_bounds_together_are_the_seats_requests_share() {
         let limits = limits(1, 1);
+        let configuration = Configuration::default();
+        let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let _held = limits.admit(&get, &[]).unwrap();
-        let masters = [EXEMPT_GROUP.to_owned()];
-        assert!(limits.admit(&get, &masters).is_ok());
-        for (method, path) in [
-            (Method::GET, "/api/v1/namespaces/a/pods/p/log"),
-            (Method::GET, "/api/v1/namespaces/a/pods/p/exec"),
-            (Method::GET, "/api/v1/namespaces/a/pods/p/portforward"),
-            (Method::GET, "/api/v1/namespaces/a/services/s/proxy/x"),
+        let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
+        let held = limits.admit(&configuration, &get, &jane).await.1.unwrap();
+        let _write = limits.admit(&configuration, &post, &jane).await.1.unwrap();
+        let refused = limits.admit(&configuration, &get, &jane).await.1.unwrap_err();
+        assert_eq!(refused.code, 429);
+        assert_eq!(refused.retry_after_seconds(), Some(1));
+        drop(held);
+        assert!(limits.admit(&configuration, &post, &jane).await.1.is_ok());
+    }
+
+    #[tokio::test]
+    async fn long_running_requests_and_cluster_admins_always_pass() {
+        let limits = limits(1, 0);
+        let configuration = Configuration::default();
+        let jane = user(&["system:authenticated"]);
+        let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
+        let _held = limits.admit(&configuration, &get, &jane).await.1.unwrap();
+        assert!(limits.admit(&configuration, &get, &jane).await.1.is_err());
+        let masters = user(&["system:masters"]);
+        assert!(limits.admit(&configuration, &get, &masters).await.1.is_ok());
+        for path in [
+            "/api/v1/namespaces/a/pods/p/exec",
+            "/api/v1/namespaces/a/pods/p/log",
+            "/api/v1/namespaces/a/pods/p/portforward",
         ] {
-            let info = info(&method, path);
-            assert!(is_long_running(&info), "{path}");
-            assert!(limits.admit(&info, &[]).is_ok(), "{path}");
+            let info = info(&Method::GET, path);
+            let (_, seat) = limits.admit(&configuration, &info, &jane).await;
+            assert!(seat.is_ok(), "{path}");
         }
         let watch = RequestInfo::resolve(&Method::GET, "/api/v1/pods", Some("watch=true"));
         let watch = watch.unwrap();
         assert!(is_long_running(&watch));
         assert!(!is_long_running(&get));
         assert!(!is_long_running(&info(&Method::GET, "/healthz")));
-        let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
-        let _write = limits.admit(&post, &[]).unwrap();
         for (method, path) in [
             (Method::POST, "/api/v1/namespaces/a/configmaps/c/proxy"),
             (Method::POST, "/api/v1/namespaces/a/secrets/s/exec"),
@@ -272,18 +262,21 @@ mod tests {
         ] {
             let info = info(&method, path);
             assert!(!is_long_running(&info), "{path}");
-            assert!(limits.admit(&info, &[]).is_err(), "{path}");
+            let (_, seat) = limits.admit(&configuration, &info, &jane).await;
+            assert!(seat.is_err(), "{path}");
         }
     }
 
-    #[test]
-    fn a_bound_of_zero_is_no_bound() {
+    #[tokio::test]
+    async fn bounds_of_zero_are_no_bound() {
         let limits = limits(0, 0);
+        let configuration = Configuration::default();
+        let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let held: Vec<_> = (0..1000)
-            .map(|_| limits.admit(&get, &[]).unwrap())
-            .collect();
-        assert_eq!(held.len(), 1000);
+        let mut held = Vec::new();
+        for _ in 0..1000 {
+            held.push(limits.admit(&configuration, &get, &jane).await.1.unwrap());
+        }
     }
 
     #[test]

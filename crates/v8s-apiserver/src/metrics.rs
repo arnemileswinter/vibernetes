@@ -176,6 +176,7 @@ static HEALTHCHECKS: CounterVec<3> = CounterVec::new(
 );
 
 static FAMILIES: Group = Group(&[
+    &crate::flowcontrol::METRICS,
     &request::REQUEST_TOTAL,
     &request::REQUEST_DURATION,
     &request::REQUEST_SLI_DURATION,

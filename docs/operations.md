@@ -283,10 +283,15 @@ kubectl top nodes
 
 ## Load limits
 
-- Reading requests in flight are bounded by `--max-requests-inflight` (400),
-  writing ones by `--max-mutating-requests-inflight` (200). Beyond that the
-  server answers 429 with `Retry-After: 1`. Watches and other long-running
-  requests are not counted; members of `system:masters` are never refused.
+- Requests in flight are bounded by the sum of `--max-requests-inflight` (400)
+  and `--max-mutating-requests-inflight` (200). The FlowSchemas and
+  PriorityLevelConfigurations divide these seats: a request waits in a queue
+  of its priority level or is answered 429 with `Retry-After: 1`. Responses
+  name the schema and the level in `X-Kubernetes-PF-FlowSchema-UID` and
+  `X-Kubernetes-PF-PriorityLevel-UID`; `apiserver_flowcontrol_*` on `/metrics`
+  shows seats, queues and refusals per level. Long-running requests are not
+  counted, a watch only while it starts; members of `system:masters` are never
+  refused.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections, 128 per client address.
 - `v8s_panics_total` on `/metrics` counts panics; one in a request ends that

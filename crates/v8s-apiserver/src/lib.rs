@@ -10,6 +10,7 @@ pub mod crd;
 pub mod discovery;
 mod document;
 pub mod egress;
+pub mod flowcontrol;
 mod gzip;
 pub mod handlers;
 pub mod health;

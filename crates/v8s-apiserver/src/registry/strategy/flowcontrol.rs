@@ -51,6 +51,12 @@ pub(super) fn semantic(value: &Value) -> Value {
     }
 }
 
+/// Whether a stored object of this group no longer says what `wanted` says.
+pub(super) fn spec_differs(live: &Value, wanted: &Value) -> bool {
+    let spec = |object: &Value| semantic(object.get("spec").unwrap_or(&Value::Null));
+    spec(live) != spec(wanted)
+}
+
 /// Conditions have a type, and no two the same one.
 pub(super) fn validate_status(object: &Value) -> ErrorList {
     let path = Path::new("status").child("conditions");

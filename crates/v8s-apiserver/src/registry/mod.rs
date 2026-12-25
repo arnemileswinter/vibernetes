@@ -9,6 +9,7 @@ mod connect;
 mod convert;
 mod decode;
 mod delete;
+mod flowcontrol;
 mod list;
 mod lookups;
 mod node_graph;
@@ -79,6 +80,7 @@ struct Inner {
     store: Store,
     catalog: Catalog,
     rules: rules::Rules,
+    flows: flowcontrol::Flows,
     node_rules: OnceLock<Vec<PolicyRule>>,
     tokens: OnceLock<Tokens>,
     admission: OnceLock<Arc<Chain>>,
@@ -102,6 +104,7 @@ impl Registry {
                 store,
                 catalog: Catalog::builtin(),
                 rules: rules::Rules::default(),
+                flows: flowcontrol::Flows::default(),
                 node_rules: OnceLock::new(),
                 tokens: OnceLock::new(),
                 admission: OnceLock::new(),

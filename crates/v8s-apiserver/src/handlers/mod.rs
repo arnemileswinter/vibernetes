@@ -869,9 +869,15 @@ impl Handler for Api {
         // The record names who came; who they acted as goes beside it.
         let impersonator = (user != authenticated).then_some(authenticated);
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
-        let mut in_flight = match self.limits.admit(&info, &user.groups) {
-            Ok(in_flight) => Some(in_flight),
-            Err(status) => return error(&status),
+        let flows = self.registry.flow_configuration();
+        let (classification, seat) = self.limits.admit(&flows, &info, &user).await;
+        let mut in_flight = match seat {
+            Ok(seat) => Some(seat),
+            Err(status) => {
+                let mut refused = error(&status);
+                classification.stamp(refused.headers_mut());
+                return refused;
+            }
         };
         let actor = match &impersonator {
             Some(authenticated) => Actor {
@@ -966,14 +972,17 @@ impl Handler for Api {
                                 Err(status) => status.code,
                             };
                             tracing::warn!(%method, path, code, "a write ended after its client stopped waiting");
-                            return error(&Status::timeout(TIMED_OUT, 0));
+                            let mut answer = error(&Status::timeout(TIMED_OUT, 0));
+                            classification.stamp(answer.headers_mut());
+                            return answer;
                         }
                     }
                 }
             };
             (parts, result)
         };
-        let response = result.unwrap_or_else(|status| error(&status));
+        let mut response = result.unwrap_or_else(|status| error(&status));
+        classification.stamp(response.headers_mut());
         let code = response.status();
         self.record(&parts, &info, actor, &connection, received, code);
         response

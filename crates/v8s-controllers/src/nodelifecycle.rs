@@ -1,8 +1,5 @@
 //! Node lifecycle: turns node conditions into taints, declares nodes whose kubelet stopped
 //! renewing its lease unreachable, and marks the pods of such nodes not ready.
-//!
-//! All nodes form one zone: the protections against evicting from a cluster that has lost
-//! most of its nodes apply to the cluster as a whole.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -25,6 +22,10 @@ use v8s_api::time::Time;
 
 use crate::framework::resource::{NODES, PODS};
 use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
+
+mod zones;
+
+use self::zones::{Verdict, Zones, zone_key};
 
 static LEASES: GroupVersionResource =
     GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
@@ -60,13 +61,13 @@ pub struct NodeLifecycleConfig {
     pub monitor_grace: Duration,
     /// The same for a node that has never reported a status.
     pub startup_grace: Duration,
-    /// Nodes per second that get a `NoExecute` taint while the cluster is healthy.
+    /// Nodes per second that get a `NoExecute` taint in a zone that is healthy.
     pub eviction_rate: f32,
-    /// The rate while a large part of a big cluster is unhealthy.
+    /// The rate in a big zone while a large part of it is unhealthy.
     pub secondary_eviction_rate: f32,
-    /// Clusters up to this size stop tainting altogether while largely unhealthy.
+    /// In zones up to this size tainting stops altogether while they are largely unhealthy.
     pub large_cluster_threshold: usize,
-    /// The fraction of not ready nodes, of at least three, that makes the cluster unhealthy.
+    /// The fraction of not ready nodes, of at least three, that makes a zone unhealthy.
     pub unhealthy_threshold: f32,
 }
 
@@ -317,130 +318,6 @@ fn mark_unknown(node: &mut Value, created: Time, now: Time) {
     }
 }
 
-/// How the share of not ready nodes limits tainting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Disruption {
-    Initial,
-    Normal,
-    Partial,
-    Full,
-}
-
-/// `ready` holds, per node, whether its `Ready` condition is true.
-fn disruption(ready: &[bool], unhealthy_threshold: f32) -> Disruption {
-    let ready_nodes = ready.iter().filter(|r| **r).count();
-    let not_ready = ready.len() - ready_nodes;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "node counts are far below the precision of f32"
-    )]
-    let share = not_ready as f32 / ready.len().max(1) as f32;
-    if ready_nodes == 0 && not_ready > 0 {
-        Disruption::Full
-    } else if not_ready > 2 && share >= unhealthy_threshold {
-        Disruption::Partial
-    } else {
-        Disruption::Normal
-    }
-}
-
-/// One token at a time, refilled at a fixed rate; a rate of zero never grants any.
-#[derive(Debug)]
-struct Limiter {
-    qps: f32,
-    /// When the next token is there.
-    ready_at: Instant,
-}
-
-impl Limiter {
-    fn new(qps: f32, now: Instant) -> Self {
-        Self { qps, ready_at: now }
-    }
-
-    fn ready_at(&self) -> Option<Instant> {
-        (self.qps > 0.0).then_some(self.ready_at)
-    }
-
-    fn try_accept(&mut self, now: Instant) -> bool {
-        if self.qps <= 0.0 || now < self.ready_at {
-            return false;
-        }
-        self.ready_at = now + Duration::from_secs_f32(1.0 / self.qps);
-        true
-    }
-
-    /// Changes the rate. A limiter that had no token to give does not gain one by this.
-    fn swap(&mut self, qps: f32, now: Instant) {
-        #[expect(
-            clippy::float_cmp,
-            reason = "rates are configured values, compared for identity"
-        )]
-        if self.qps == qps {
-            return;
-        }
-        let exhausted = self.qps <= 0.0 || now < self.ready_at;
-        *self = Self::new(qps, now);
-        if exhausted {
-            self.try_accept(now);
-        }
-    }
-}
-
-/// The nodes waiting for their `NoExecute` taint, served at the limiter's rate. A node that
-/// was served stays known until it is removed, so that it is not queued twice.
-#[derive(Debug)]
-struct Tainter {
-    limiter: Limiter,
-    known: HashSet<Box<str>>,
-    waiting: Vec<(Instant, Box<str>)>,
-}
-
-impl Tainter {
-    fn new(qps: f32, now: Instant) -> Self {
-        Self {
-            limiter: Limiter::new(qps, now),
-            known: HashSet::new(),
-            waiting: Vec::new(),
-        }
-    }
-
-    fn add(&mut self, node: &str, now: Instant) -> bool {
-        if !self.known.insert(node.into()) {
-            return false;
-        }
-        self.waiting.push((now, node.into()));
-        true
-    }
-
-    fn remove(&mut self, node: &str) -> bool {
-        self.waiting.retain(|(_, waiting)| &**waiting != node);
-        self.known.remove(node)
-    }
-
-    fn head(&self) -> Option<usize> {
-        (0..self.waiting.len()).min_by_key(|i| self.waiting[*i].0)
-    }
-
-    /// When the next node can be served, if any is waiting and the limiter ever grants.
-    fn due(&self) -> Option<Instant> {
-        let (process_at, _) = &self.waiting[self.head()?];
-        Some((*process_at).max(self.limiter.ready_at()?))
-    }
-
-    /// The next node to serve now, if one is due and the limiter grants it.
-    fn next(&mut self, now: Instant) -> Option<Box<str>> {
-        let head = self.head()?;
-        if self.waiting[head].0 > now || !self.limiter.try_accept(now) {
-            return None;
-        }
-        Some(self.waiting.remove(head).1)
-    }
-
-    fn retry(&mut self, node: Box<str>, at: Instant) {
-        self.waiting.push((at, node));
-    }
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PodSpec {
@@ -517,7 +394,7 @@ fn swapped_taints(current: &[Value], add: &[Value], remove: &[(&str, &str)]) -> 
 
 #[derive(Default)]
 struct State {
-    known: HashSet<Box<str>>,
+    zones: Zones,
     health: HashMap<Box<str>, Health>,
     /// Nodes whose pods still have to be marked not ready.
     retry: HashSet<Box<str>>,
@@ -644,12 +521,10 @@ impl NodeLifecycleController {
                 self.leases.wait_synced()
             );
             let mut state = State::default();
-            let mut tainter = Tainter::new(self.config.eviction_rate, Instant::now());
-            let mut zone = Disruption::Initial;
             let mut tick = tokio::time::interval(self.config.monitor_period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                let due = tainter.due();
+                let due = state.zones.due();
                 let tainting = async {
                     match due {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -659,8 +534,8 @@ impl NodeLifecycleController {
                 tokio::select! {
                     biased;
                     () = self.reported.notified() => self.take_in(&mut state).await,
-                    _ = tick.tick() => self.monitor(&mut state, &mut tainter, &mut zone).await,
-                    () = tainting => self.taint_next(&mut tainter).await,
+                    _ = tick.tick() => self.monitor(&mut state).await,
+                    () = tainting => self.taint_next(&mut state.zones).await,
                 }
             }
         };
@@ -759,14 +634,14 @@ impl NodeLifecycleController {
         }
     }
 
-    async fn monitor(&self, state: &mut State, tainter: &mut Tainter, zone: &mut Disruption) {
+    async fn monitor(&self, state: &mut State) {
         let nodes = self.nodes.list();
         let present: HashSet<&str> = nodes.iter().map(|n| &*n.meta.name).collect();
         let removed: Vec<Box<str>> = state
-            .known
-            .iter()
-            .filter(|name| !present.contains(&***name))
-            .cloned()
+            .zones
+            .nodes()
+            .filter(|name| !present.contains(name))
+            .map(Box::from)
             .collect();
         for name in removed {
             let gone = ObjectMeta {
@@ -778,33 +653,35 @@ impl NodeLifecycleController {
                 "RemovingNode",
                 format!("Node {name} event: Removing Node {name} from Controller"),
             );
-            state.known.remove(&name);
+            state.zones.remove(&name);
             state.health.remove(&name);
-            tainter.remove(&name);
         }
 
-        let mut zone_ready = Vec::new();
+        let mut ready_by_zone: HashMap<Box<str>, Vec<bool>> = HashMap::new();
         for node in &nodes {
             let name = &*node.meta.name;
-            if state.known.insert(name.into()) {
+            let zone = zone_key(&node.meta.labels);
+            let rate = self.config.eviction_rate;
+            if state.zones.place(name, zone.clone(), rate, Instant::now()) {
                 self.record(
                     &node.meta,
                     "RegisteredNode",
                     format!("Node {name} event: Registered Node {name} in Controller"),
                 );
-                self.mark_reachable(tainter, node).await;
+                self.mark_reachable(&mut state.zones, node).await;
             }
             let Some((observed, current)) = self.update_health(state, node).await else {
                 continue;
             };
             if !node.meta.labels.contains_key(EXCLUDE_DISRUPTION_LABEL) {
-                zone_ready.push(current.as_ref().is_some_and(|c| c.status == "True"));
+                let ready = current.as_ref().is_some_and(|c| c.status == "True");
+                ready_by_zone.entry(zone).or_default().push(ready);
             }
             let Some(current) = current else {
                 state.retry.remove(name);
                 continue;
             };
-            self.taint_by_readiness(tainter, node, &current.status)
+            self.taint_by_readiness(&mut state.zones, node, &current.status)
                 .await;
             let went_down = current.status != "True" && observed.status == "True";
             if went_down {
@@ -835,8 +712,7 @@ impl NodeLifecycleController {
             }
             state.retry.remove(name);
         }
-        self.handle_disruption(state, tainter, zone, &nodes, &zone_ready)
-            .await;
+        self.handle_disruption(state, &nodes, &ready_by_zone).await;
     }
 
     /// Looks at one node. Returns its `Ready` condition as observed and as it is after this
@@ -957,14 +833,14 @@ impl NodeLifecycleController {
 
     /// Queues a node that is not ready for its `NoExecute` taint, or replaces the taint at
     /// once when it has the one for the other kind of trouble; frees a ready node of both.
-    async fn taint_by_readiness(&self, tainter: &mut Tainter, node: &Object, ready: &str) {
+    async fn taint_by_readiness(&self, zones: &mut Zones, node: &Object, ready: &str) {
         let name = &*node.meta.name;
         let view = NodeView::of(node);
         let (wanted, other) = match ready {
             "False" => (NOT_READY, UNREACHABLE),
             "Unknown" => (UNREACHABLE, NOT_READY),
             _ => {
-                self.mark_reachable(tainter, node).await;
+                self.mark_reachable(zones, node).await;
                 return;
             }
         };
@@ -977,13 +853,16 @@ impl NodeLifecycleController {
             }
             return;
         }
+        let Some(tainter) = zones.tainter(name) else {
+            return;
+        };
         if !view.has_taint(wanted, NO_EXECUTE) {
             tainter.remove(name);
         }
         tainter.add(name, Instant::now());
     }
 
-    async fn mark_reachable(&self, tainter: &mut Tainter, node: &Object) {
+    async fn mark_reachable(&self, zones: &mut Zones, node: &Object) {
         let name = &*node.meta.name;
         let view = NodeView::of(node);
         let present: Vec<(&str, &str)> = [UNREACHABLE, NOT_READY]
@@ -997,12 +876,14 @@ impl NodeLifecycleController {
             tracing::warn!(node = name, %error, "removing taints from a reachable node");
             return;
         }
-        tainter.remove(name);
+        if let Some(tainter) = zones.tainter(name) {
+            tainter.remove(name);
+        }
     }
 
-    async fn taint_next(&self, tainter: &mut Tainter) {
+    async fn taint_next(&self, zones: &mut Zones) {
         let now = Instant::now();
-        let Some(name) = tainter.next(now) else {
+        let Some(name) = zones.next(now) else {
             return;
         };
         // Asked of the API, not the cache, which may not show yet why the node was queued.
@@ -1015,7 +896,7 @@ impl NodeLifecycleController {
             Err(status) if status.is_not_found() => return,
             Err(error) => {
                 tracing::warn!(node = &*name, %error, "reading node to taint");
-                tainter.retry(name, now + TAINTER_RETRY);
+                zones.retry(name, now + TAINTER_RETRY);
                 return;
             }
         };
@@ -1025,7 +906,7 @@ impl NodeLifecycleController {
             Some("Unknown") => (UNREACHABLE, NOT_READY),
             Some(_) => return,
             None => {
-                tainter.retry(name, now + TAINTER_RETRY);
+                zones.retry(name, now + TAINTER_RETRY);
                 return;
             }
         };
@@ -1034,54 +915,31 @@ impl NodeLifecycleController {
             .await;
         if let Err(error) = swapped {
             tracing::warn!(node = &*name, %error, "tainting node");
-            tainter.retry(name, now);
+            zones.retry(name, now);
         }
     }
 
     async fn handle_disruption(
         &self,
         state: &mut State,
-        tainter: &mut Tainter,
-        zone: &mut Disruption,
         nodes: &[Object],
-        zone_ready: &[bool],
+        ready: &HashMap<Box<str>, Vec<bool>>,
     ) {
-        if zone_ready.is_empty() {
-            *zone = Disruption::Initial;
-            return;
-        }
-        let new = disruption(zone_ready, self.config.unhealthy_threshold);
-        let (is_full, was_full) = (new == Disruption::Full, *zone == Disruption::Full);
-        if is_full && was_full {
-            return;
-        }
-        let now = Instant::now();
-        if is_full {
+        match state.zones.judge(ready, &self.config, Instant::now()) {
+            Verdict::Steady => {}
             // Nothing answers: more likely this controller is cut off than every node down.
-            for node in nodes {
-                self.mark_reachable(tainter, node).await;
-            }
-            tainter.limiter.swap(0.0, now);
-            *zone = Disruption::Full;
-            return;
-        }
-        if was_full {
-            // Every node gets a full grace period again before it is judged.
-            let wall = self.now();
-            for health in state.health.values_mut() {
-                health.probe = wall;
-            }
-        }
-        if *zone != new {
-            let qps = match new {
-                Disruption::Partial if zone_ready.len() <= self.config.large_cluster_threshold => {
-                    0.0
+            Verdict::Stopped => {
+                for node in nodes {
+                    self.mark_reachable(&mut state.zones, node).await;
                 }
-                Disruption::Partial => self.config.secondary_eviction_rate,
-                _ => self.config.eviction_rate,
-            };
-            tainter.limiter.swap(qps, now);
-            *zone = new;
+            }
+            // Every node gets a full grace period again before it is judged.
+            Verdict::Resumed => {
+                let now = self.now();
+                for health in state.health.values_mut() {
+                    health.probe = now;
+                }
+            }
         }
     }
 

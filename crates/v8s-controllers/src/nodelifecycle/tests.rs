@@ -319,63 +319,6 @@ fn unknown_conditions_for_a_silent_node() {
 }
 
 #[test]
-fn disruption_table() {
-    let cases: [(&[bool], Disruption); 7] = [
-        (&[true], Disruption::Normal),
-        (&[false], Disruption::Full),
-        (&[false, false, false], Disruption::Full),
-        (&[true, false, false], Disruption::Normal),
-        (&[true, true, false, false, false], Disruption::Partial),
-        (&[true, true, true, false, false, false], Disruption::Normal),
-        (&[true, true, true, true, false, false], Disruption::Normal),
-    ];
-    for (ready, expected) in cases {
-        assert_eq!(disruption(ready, 0.55), expected, "{ready:?}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_tainter_serves_one_node_per_token() {
-    let start = Instant::now();
-    let mut tainter = Tainter::new(0.1, start);
-    assert_eq!(tainter.due(), None);
-    assert!(tainter.add("a", start));
-    assert!(!tainter.add("a", start));
-    assert!(tainter.add("b", start));
-    assert_eq!(tainter.due(), Some(start));
-    assert_eq!(tainter.next(start).as_deref(), Some("a"));
-    assert_eq!(tainter.next(start), None);
-    let later = start + Duration::from_secs(10);
-    assert_eq!(tainter.due(), Some(later));
-    assert_eq!(tainter.next(later - Duration::from_millis(1)), None);
-    assert_eq!(tainter.next(later).as_deref(), Some("b"));
-
-    // A served node is not queued again until it has been removed.
-    assert!(!tainter.add("a", later));
-    assert!(tainter.remove("a"));
-    assert!(!tainter.remove("a"));
-    assert!(tainter.add("a", later));
-
-    // No rate, no service, and the pause leaves no token behind.
-    tainter.limiter.swap(0.0, later);
-    assert_eq!(tainter.due(), None);
-    assert_eq!(tainter.next(later + Duration::from_secs(100)), None);
-    let resumed = later + Duration::from_secs(100);
-    tainter.limiter.swap(0.1, resumed);
-    assert_eq!(tainter.due(), Some(resumed + Duration::from_secs(10)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn swapping_a_limiter_with_a_token_keeps_the_token() {
-    let now = Instant::now();
-    let mut limiter = Limiter::new(0.1, now);
-    limiter.swap(0.01, now);
-    assert!(limiter.try_accept(now));
-    assert!(!limiter.try_accept(now + Duration::from_secs(99)));
-    assert!(limiter.try_accept(now + Duration::from_secs(100)));
-}
-
-#[test]
 fn swapping_taints() {
     let other = json!({"key": "example.com/x", "effect": NO_SCHEDULE, "value": "v"});
     let old = json!({"key": NOT_READY, "effect": NO_EXECUTE, "timeAdded": "old"});
@@ -514,10 +457,15 @@ impl Cluster {
 
     /// A node whose kubelet reported ready once, at creation.
     async fn node(&self, name: &str) {
+        self.node_with_labels(name, &json!({})).await;
+    }
+
+    async fn node_with_labels(&self, name: &str, labels: &Value) {
         let now = wall(self.started).to_string();
         self.api.set_now(wall(self.started));
         let body = json!({
-            "apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": name, "labels": labels},
             "status": {"conditions": [
                 {"type": "Ready", "status": "True", "reason": "KubeletReady",
                  "lastHeartbeatTime": now, "lastTransitionTime": now},
@@ -777,6 +725,52 @@ async fn not_ready_nodes_are_tainted_at_the_eviction_rate() {
     sleep(6).await;
     assert!(cluster.taints("n1").await.is_empty());
     assert!(cluster.taints("n2").await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_zone_is_tainted_at_its_own_rate_until_no_zone_answers() {
+    let mut cluster = Cluster::start();
+    let names = ["a1", "a2", "b1", "b2"];
+    for name in names {
+        let labels = json!({"topology.kubernetes.io/zone": &name[..1]});
+        cluster.node_with_labels(name, &labels).await;
+    }
+    cluster.kubelets(&names);
+    let tainted = async |cluster: &Cluster| {
+        let mut tainted = Vec::new();
+        for name in names {
+            let taints = cluster.taints(name).await;
+            if taints.contains(&"not-ready:NoExecute".to_owned()) {
+                tainted.push(name);
+            }
+        }
+        tainted
+    };
+    sleep(12).await;
+    cluster.set_ready("a2", "False").await;
+    cluster.set_ready("b2", "False").await;
+    sleep(6).await;
+    assert_eq!(tainted(&cluster).await, ["a2", "b2"]);
+
+    // One zone without a ready node is that zone's trouble while another answers.
+    cluster.set_ready("b1", "False").await;
+    sleep(16).await;
+    assert_eq!(tainted(&cluster).await, ["a2", "b1", "b2"]);
+
+    cluster.set_ready("a1", "False").await;
+    sleep(60).await;
+    assert!(tainted(&cluster).await.is_empty());
+
+    // Each zone starts over without a token.
+    cluster.set_ready("a1", "True").await;
+    sleep(6).await;
+    assert!(tainted(&cluster).await.is_empty());
+    sleep(10).await;
+    let again = tainted(&cluster).await;
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert_eq!(again[0], "a2");
+    sleep(10).await;
+    assert_eq!(tainted(&cluster).await, ["a2", "b1", "b2"]);
 }
 
 #[tokio::test(start_paused = true)]

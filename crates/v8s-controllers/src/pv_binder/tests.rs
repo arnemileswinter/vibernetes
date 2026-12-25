@@ -289,7 +289,7 @@ fn volume_json(v: &V, uids: &Uids) -> Value {
     if v.csi {
         volume["spec"]["csi"] = json!({"driver": "pd.csi.storage.gke.io", "volumeHandle": "h"});
     } else {
-        volume["spec"]["gcePersistentDisk"] = json!({});
+        volume["spec"]["hostPath"] = json!({"path": "/data"});
     }
     if !v.claim_name.is_empty() {
         volume["spec"]["claimRef"] = json!({

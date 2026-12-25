@@ -615,11 +615,11 @@ impl<R: Runtime> PodManager<R> {
             return Admission::Rejected(rejection);
         }
         let active: Vec<&str> = running.iter().map(|other| uid(other)).collect();
-        let allocated = syncer.devices.admit(pod, &active).await;
-        allocated.err().map_or(Admission::Admitted, |error| {
+        let placed = syncer.resources.admit(pod, &active).await;
+        placed.err().map_or(Admission::Admitted, |refusal| {
             Admission::Rejected(Rejection {
-                reason: "UnexpectedAdmissionError".to_owned(),
-                message: format!("Allocate failed due to {error}, which is unexpected"),
+                reason: refusal.reason.to_owned(),
+                message: refusal.message,
             })
         })
     }

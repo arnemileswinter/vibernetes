@@ -1,0 +1,202 @@
+//! The managers together, on a machine made of files: two sockets that are NUMA nodes
+//! of their own, each with two cores of two threads and 8 GiB.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{Value, json};
+
+use super::*;
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+struct Machine {
+    dir: PathBuf,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Machine {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "v8s-managers-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let system = dir.join("sys/devices/system");
+        let write = |path: String, content: String| {
+            let path = system.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write("cpu/online".to_owned(), "0-7\n".to_owned());
+        for cpu in 0..8 {
+            let topology = format!("cpu/cpu{cpu}/topology");
+            write(format!("{topology}/core_id"), ((cpu % 4) / 2).to_string());
+            write(format!("{topology}/physical_package_id"), (cpu / 4).to_string());
+        }
+        for node in 0..2 {
+            let first = node * 4;
+            write(
+                format!("node/node{node}/cpulist"),
+                format!("{first}-{}\n", first + 3),
+            );
+            write(
+                format!("node/node{node}/meminfo"),
+                format!("Node {node} MemTotal:       8388608 kB\n"),
+            );
+        }
+        Self { dir }
+    }
+
+    fn managers(&self, policies: &Policies) -> ResourceManagers {
+        let root = self.dir.join("root");
+        let devices = DeviceManager::new(&root);
+        ResourceManagers::new(policies, &self.dir.join("sys"), 16 << 30, 0, &root, devices)
+    }
+}
+
+fn pinning(topology: TopologyPolicy) -> Policies {
+    Policies {
+        cpu: CpuPolicy::Static,
+        memory: MemoryPolicy::Static,
+        topology,
+        reserved_cpus: Some("0".to_owned()),
+        ..Policies::default()
+    }
+}
+
+fn pod(uid: &str, containers: &Value) -> Pod {
+    serde_json::from_value(json!({
+        "metadata": {"name": uid, "namespace": "ns", "uid": uid},
+        "spec": {"containers": containers},
+    }))
+    .unwrap()
+}
+
+fn guaranteed(name: &str, cpu: &str, memory: &str) -> Value {
+    let amounts = json!({"cpu": cpu, "memory": memory});
+    json!({"name": name, "resources": {"requests": amounts, "limits": amounts}})
+}
+
+fn cpuset(managers: &ResourceManagers, pod: &Pod, name: &str) -> (Option<String>, Option<String>) {
+    let (container, _) = containers(pod)
+        .into_iter()
+        .find(|(container, _)| container.name == name)
+        .unwrap();
+    managers.cpuset(pod, container)
+}
+
+#[tokio::test]
+async fn nothing_is_pinned_unless_configured() {
+    let machine = Machine::new();
+    let managers = machine.managers(&Policies::default());
+    let the_pod = pod("a", &json!([guaranteed("main", "2", "1Gi")]));
+    managers.admit(&the_pod, &[]).await.unwrap();
+    assert_eq!(cpuset(&managers, &the_pod, "main"), (None, None));
+    assert!(managers.allocatable_cpus().is_empty());
+    assert!(managers.allocatable_memory().is_empty());
+}
+
+#[tokio::test]
+async fn whole_cpus_of_guaranteed_pods_are_their_own() {
+    let machine = Machine::new();
+    let managers = machine.managers(&pinning(TopologyPolicy::None));
+    let exclusive = pod("a", &json!([guaranteed("main", "2", "1Gi")]));
+    managers.admit(&exclusive, &[]).await.unwrap();
+    assert_eq!(
+        cpuset(&managers, &exclusive, "main"),
+        (Some("2-3".to_owned()), Some("0".to_owned()))
+    );
+    assert_eq!(managers.container_cpus("a", "main"), [2, 3]);
+    assert_eq!(managers.container_memory("a", "main")[0].size(), 1 << 30);
+
+    // Part of a CPU, or a pod that is not Guaranteed: the shared pool, memory anywhere.
+    let fraction = pod("b", &json!([guaranteed("main", "1500m", "1Gi")]));
+    managers.admit(&fraction, &["a"]).await.unwrap();
+    assert_eq!(
+        cpuset(&managers, &fraction, "main").0,
+        Some("0-1,4-7".to_owned())
+    );
+    let burstable = pod(
+        "c",
+        &json!([{"name": "main", "resources": {"requests": {"cpu": "2"}}}]),
+    );
+    managers.admit(&burstable, &["a", "b"]).await.unwrap();
+    assert_eq!(
+        cpuset(&managers, &burstable, "main"),
+        (Some("0-1,4-7".to_owned()), None)
+    );
+
+    let greedy = pod("d", &json!([guaranteed("main", "6", "1Gi")]));
+    let refused = managers.admit(&greedy, &["a", "b", "c"]).await.unwrap_err();
+    assert_eq!(refused.reason, "UnexpectedAdmissionError");
+    assert_eq!(
+        refused.message,
+        "Allocate failed due to not enough cpus available to satisfy request: requested=6, \
+         available=5, which is unexpected"
+    );
+    // Once the first pod is gone its CPUs are in the pool again.
+    managers.admit(&burstable, &["b"]).await.unwrap();
+    assert_eq!(
+        cpuset(&managers, &burstable, "main").0,
+        Some("0-7".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_pod_that_cannot_be_aligned_is_refused_as_the_policy_says() {
+    let machine = Machine::new();
+    // Six CPUs are on no single node.
+    let wide = pod("a", &json!([guaranteed("main", "6", "1Gi")]));
+    let strict = machine.managers(&pinning(TopologyPolicy::SingleNumaNode));
+    let refused = strict.admit(&wide, &[]).await.unwrap_err();
+    assert_eq!(refused.reason, "TopologyAffinityError");
+    assert_eq!(
+        refused.message,
+        "Resources cannot be allocated with Topology locality"
+    );
+    assert!(strict.container_cpus("a", "main").is_empty());
+
+    let lenient = Machine::new();
+    let lenient = lenient.managers(&pinning(TopologyPolicy::BestEffort));
+    lenient.admit(&wide, &[]).await.unwrap();
+    assert_eq!(lenient.container_cpus("a", "main").len(), 6);
+}
+
+#[tokio::test]
+async fn with_the_pod_as_scope_its_containers_share_their_nodes() {
+    let machine = Machine::new();
+    let policies = Policies {
+        topology_scope: TopologyScope::Pod,
+        ..pinning(TopologyPolicy::SingleNumaNode)
+    };
+    let managers = machine.managers(&policies);
+    let the_pod = pod(
+        "a",
+        &json!([guaranteed("one", "2", "1Gi"), guaranteed("two", "2", "1Gi")]),
+    );
+    managers.admit(&the_pod, &[]).await.unwrap();
+    let nodes = |name| cpuset(&managers, &the_pod, name).1;
+    assert_eq!(nodes("one"), nodes("two"));
+    assert!(nodes("one").is_some());
+}
+
+#[tokio::test]
+async fn policies_the_machine_cannot_honour_keep_every_pod_out() {
+    let machine = Machine::new();
+    let unreserved = Policies {
+        cpu: CpuPolicy::Static,
+        ..Policies::default()
+    };
+    let managers = machine.managers(&unreserved);
+    let plain = pod("a", &json!([{"name": "main"}]));
+    let refused = managers.admit(&plain, &[]).await.unwrap_err();
+    assert_eq!(refused.reason, "UnexpectedAdmissionError");
+    assert!(refused.message.contains("reserved"), "{}", refused.message);
+}

@@ -36,6 +36,7 @@ use crate::dra::Dra;
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
 use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
+use crate::resource_managers::ResourceManagers;
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager};
 use crate::{Clock, Config};
@@ -137,6 +138,7 @@ pub(crate) struct Syncer<R> {
     pub(crate) static_pod_check: Option<super::static_pods::StaticPodCheck>,
     pub dra: Arc<Dra>,
     pub devices: Arc<DeviceManager>,
+    pub resources: Arc<ResourceManagers>,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
@@ -190,12 +192,26 @@ impl<R: Runtime> Syncer<R> {
         )
         .with_node_ips(config.node_ips.clone())
         .without_host_resolver(config.resolver_warning.clone());
+        let devices = DeviceManager::new(&config.root_dir);
+        let reserved_cpu_millis = config
+            .system_reserved
+            .cpu_millis
+            .saturating_add(config.kube_reserved.cpu_millis);
+        let resources = Arc::new(ResourceManagers::new(
+            &config.resource_managers,
+            Path::new("/sys"),
+            node_memory_bytes,
+            reserved_cpu_millis,
+            &config.root_dir,
+            devices.clone(),
+        ));
         Self {
             allocations: Allocations::load(&config.root_dir),
             user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone(), &config),
             dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
-            devices: DeviceManager::new(&config.root_dir),
+            devices,
+            resources,
             volumes: VolumeManager::new(
                 client.clone(),
                 clock,
@@ -1032,6 +1048,16 @@ impl<R: Runtime> Syncer<R> {
                 .mapping(uid(pod))
                 .map_err(|e| config_error(e.to_string()))?;
             userns::apply_to_container(&mut config, &user_namespace);
+        }
+        let (cpuset_cpus, cpuset_mems) = self.resources.cpuset(pod, container);
+        let limits = config.linux.as_mut().and_then(|l| l.resources.as_mut());
+        if let Some(limits) = limits {
+            if let Some(cpus) = cpuset_cpus {
+                limits.cpuset_cpus = cpus;
+            }
+            if let Some(mems) = cpuset_mems {
+                limits.cpuset_mems = mems;
+            }
         }
 
         let failed = |reason: &str, error: RuntimeError| {

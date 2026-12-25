@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::eviction::EvictionConfig;
+use crate::resource_managers::Policies;
 use crate::swap::SwapBehavior;
 
 /// The Kubernetes version whose node behaviour the agent implements, reported as the node's
@@ -102,6 +103,8 @@ pub struct Config {
     pub image_credential_provider_bin_dir: Option<PathBuf>,
     /// Whether the kubelet API serves the files of `/var/log` under `/logs/`.
     pub enable_system_log_handler: bool,
+    /// Where on the machine containers get their CPUs, memory and devices from.
+    pub resource_managers: Policies,
 }
 
 impl Config {
@@ -147,6 +150,7 @@ impl Config {
             image_credential_provider_config: None,
             image_credential_provider_bin_dir: None,
             enable_system_log_handler: false,
+            resource_managers: Policies::default(),
         }
     }
 }

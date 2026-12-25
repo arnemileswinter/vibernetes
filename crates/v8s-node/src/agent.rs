@@ -263,6 +263,8 @@ impl<R: Runtime> Agent<R> {
             tls,
         ));
         let directory = self.pods;
+        let resources = syncer.resources.clone();
+        let (placed_runtime, placed_pods) = (self.runtime.clone(), directory.clone());
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
             self.runtime.clone(),
@@ -325,6 +327,9 @@ impl<R: Runtime> Agent<R> {
                 supervision::restarting("CSI plugin registration", || csi.run(&plugin_handlers)),
                 supervision::restarting("dynamic resources", || dra.run()),
                 supervision::restarting("device plugins", || devices.run()),
+                supervision::restarting("resource managers", || {
+                    resources.run(&*placed_runtime, &placed_pods)
+                }),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()

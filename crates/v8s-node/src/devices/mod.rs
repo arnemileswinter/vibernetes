@@ -33,6 +33,7 @@ use self::proto::v1beta1::registration_server::{Registration, RegistrationServer
 use crate::cri::v1 as cri;
 use crate::node::is_extended_resource;
 use crate::pod::runtime_pod::uid;
+use crate::resource_managers::{Hint, Hints, Mask, topology_bit};
 use crate::supervision;
 use crate::volume::csi::PluginHandler;
 
@@ -73,6 +74,17 @@ struct Device {
     numa_nodes: Vec<i64>,
 }
 
+impl Device {
+    // Whether the device is on these NUMA nodes; one that tells of none is anywhere.
+    fn within(&self, nodes: Option<Mask>) -> bool {
+        nodes.is_none_or(|nodes| self.numa_nodes.iter().all(|node| nodes & bit(*node) != 0))
+    }
+}
+
+fn bit(node: i64) -> Mask {
+    u32::try_from(node).map_or(0, topology_bit)
+}
+
 #[derive(Default)]
 struct Resource {
     plugin: Option<Plugin>,
@@ -106,22 +118,25 @@ impl State {
         })
     }
 
-    // Healthy devices of the resource that no container holds.
-    fn free(&self, resource: &str) -> Vec<String> {
+    // Healthy devices of the resource that no container holds, those on `nodes` first.
+    fn free(&self, resource: &str, nodes: Option<Mask>) -> Vec<String> {
         let held: HashSet<&str> = self
             .allocations
             .iter()
             .filter(|a| a.resource == resource)
             .flat_map(|a| a.device_ids.iter().map(String::as_str))
             .collect();
-        self.resources
+        let mut free: Vec<(bool, String)> = self
+            .resources
             .get(resource)
             .filter(|known| known.plugin.is_some())
             .into_iter()
             .flat_map(|known| &known.devices)
             .filter(|(id, device)| device.healthy && !held.contains(id.as_str()))
-            .map(|(id, _)| id.clone())
-            .collect()
+            .map(|(id, device)| (!device.within(nodes), id.clone()))
+            .collect();
+        free.sort_unstable();
+        free.into_iter().map(|(_, id)| id).collect()
     }
 }
 
@@ -452,13 +467,19 @@ impl DeviceManager {
 
     /// Gives every container of the pod the devices it asks for, or says which
     /// resource has too few. `active` are the UIDs of the pods that run on the node or
-    /// are about to; what other pods held is free again. A container that has its
-    /// devices keeps them.
+    /// are about to; what other pods held is free again. `affinity` names, by
+    /// container, the NUMA nodes its devices come from as far as they are there. A
+    /// container that has its devices keeps them.
     ///
     /// # Errors
     /// With upstream's words for a pod that asks for more devices than there are, or
     /// with the plugin's refusal.
-    pub(crate) async fn admit(&self, pod: &Pod, active: &[&str]) -> Result<(), String> {
+    pub(crate) async fn admit(
+        &self,
+        pod: &Pod,
+        active: &[&str],
+        affinity: &BTreeMap<String, Mask>,
+    ) -> Result<(), String> {
         let _one_at_a_time = self.admitting.lock().await;
         let pod_uid = uid(pod);
         {
@@ -478,8 +499,9 @@ impl DeviceManager {
                 if !self.manages(resource) {
                     continue;
                 }
+                let nodes = affinity.get(&container.name).copied();
                 let held = self
-                    .allocate(pod_uid, &container.name, resource, amount, &reusable)
+                    .allocate(pod_uid, &container.name, resource, amount, nodes, &reusable)
                     .await?;
                 let pool = reusable.entry(resource.to_owned()).or_default();
                 if ends_first {
@@ -503,6 +525,7 @@ impl DeviceManager {
         container: &str,
         resource: &str,
         amount: i64,
+        nodes: Option<Mask>,
         reusable: &BTreeMap<String, Vec<String>>,
     ) -> Result<Vec<String>, String> {
         let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
@@ -518,7 +541,7 @@ impl DeviceManager {
                 .take(wanted)
                 .cloned()
                 .collect();
-            let free = state.free(resource);
+            let free = state.free(resource, nodes);
             let known = state.resources.get(resource);
             let plugin = known.and_then(|known| known.plugin.clone());
             let available = reused.len() + free.len();
@@ -602,6 +625,61 @@ impl DeviceManager {
         });
         self.checkpoint(&state)?;
         Ok(picked)
+    }
+
+    /// Where the devices of each plugin resource the container asks for can come from,
+    /// one entry per resource; `masks` are the sets of NUMA nodes to choose from. A
+    /// resource whose devices tell of no NUMA nodes has no say.
+    pub(crate) fn hints(&self, pod_uid: &str, container: &Container, masks: &[Mask]) -> Vec<Hints> {
+        let state = self.state();
+        let mut all = Vec::new();
+        for (resource, amount) in requested(container) {
+            let Some(known) = state.resources.get(resource) else {
+                continue;
+            };
+            let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
+            if let Some(held) = state.allocation(pod_uid, &container.name, resource) {
+                let nodes = held.numa_nodes.iter().fold(0, |mask, node| mask | bit(*node));
+                all.push((nodes != 0).then(|| {
+                    vec![Hint {
+                        nodes: Some(nodes),
+                        preferred: true,
+                    }]
+                }));
+                continue;
+            }
+            if known.devices.values().all(|device| device.numa_nodes.is_empty()) {
+                all.push(None);
+                continue;
+            }
+            let free = state.free(resource, None);
+            let on = |mask: Mask, only_free: bool| {
+                known
+                    .devices
+                    .iter()
+                    .filter(|(id, device)| {
+                        device.healthy
+                            && device.within(Some(mask))
+                            && (!only_free || free.contains(*id))
+                    })
+                    .count()
+            };
+            let narrowest = masks
+                .iter()
+                .filter(|mask| on(**mask, false) >= wanted)
+                .map(|mask| mask.count_ones())
+                .min();
+            let hints = masks
+                .iter()
+                .filter(|mask| on(**mask, true) >= wanted)
+                .map(|mask| Hint {
+                    nodes: Some(*mask),
+                    preferred: Some(mask.count_ones()) == narrowest,
+                })
+                .collect();
+            all.push(Some(hints));
+        }
+        all
     }
 
     /// What the container's configuration gets for the devices the container holds.

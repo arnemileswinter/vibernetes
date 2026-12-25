@@ -1,5 +1,5 @@
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use prometheus_client::encoding::{EncodeLabel, EncodeLabelSet, LabelSetEncoder};
 use prometheus_client::metrics::family::{self, MetricConstructor};
@@ -57,6 +57,8 @@ pub struct Family<M: Metric, const N: usize> {
 
 struct Inner<M: Metric, const N: usize> {
     series: family::Family<Labels<N>, M, Make<M>>,
+    /// Series made so far; none is ever removed.
+    made: Arc<AtomicUsize>,
     sink: M,
 }
 
@@ -75,17 +77,25 @@ impl<const N: usize> EncodeLabelSet for Labels<N> {
     }
 }
 
-struct Make<M: Metric>(M::Spec);
+/// Makes the series of a family and counts them, which the family itself does not tell.
+struct Make<M: Metric> {
+    spec: M::Spec,
+    made: Arc<AtomicUsize>,
+}
 
 impl<M: Metric> Clone for Make<M> {
     fn clone(&self) -> Self {
-        Self(self.0)
+        Self {
+            spec: self.spec,
+            made: self.made.clone(),
+        }
     }
 }
 
 impl<M: Metric> MetricConstructor<M> for Make<M> {
     fn new_metric(&self) -> M {
-        M::new(self.0)
+        self.made.fetch_add(1, Relaxed);
+        M::new(self.spec)
     }
 }
 
@@ -122,9 +132,12 @@ impl<M: Metric, const N: usize> Family<M, N> {
             names: self.labels,
             values: values.map(Box::from),
         };
-        // Two threads may both pass the check with one place left; the family then holds
-        // one series more than its capacity for each such race, never more.
-        if inner.series.len() >= self.capacity.max(1) && !inner.series.contains(&labels) {
+        if let Some(series) = inner.series.get(&labels) {
+            return M::clone(&series);
+        }
+        // Threads that pass this check together each add a series, so a family can end
+        // up over its capacity by the number of threads racing here, never by more.
+        if inner.made.load(Relaxed) >= self.capacity.max(1) {
             DROPPED.fetch_add(1, Relaxed);
             return inner.sink.clone();
         }
@@ -133,7 +146,7 @@ impl<M: Metric, const N: usize> Family<M, N> {
 
     /// Series currently exposed.
     pub fn len(&self) -> usize {
-        self.inner().series.len()
+        self.inner().made.load(Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -141,9 +154,17 @@ impl<M: Metric, const N: usize> Family<M, N> {
     }
 
     fn inner(&self) -> &Inner<M, N> {
-        self.inner.get_or_init(|| Inner {
-            series: family::Family::new_with_constructor(Make(self.spec)),
-            sink: M::new(self.spec),
+        self.inner.get_or_init(|| {
+            let made = Arc::new(AtomicUsize::new(0));
+            let make = Make {
+                spec: self.spec,
+                made: made.clone(),
+            };
+            Inner {
+                series: family::Family::new_with_constructor(make),
+                made,
+                sink: M::new(self.spec),
+            }
         })
     }
 }

@@ -97,14 +97,6 @@ impl Histogram {
     pub fn observe(&self, value: f64) {
         self.0.observe(value);
     }
-
-    pub fn count(&self) -> u64 {
-        self.0.count()
-    }
-
-    pub fn sum(&self) -> f64 {
-        self.0.sum()
-    }
 }
 
 encoded_as!(Histogram, MetricType::Histogram);

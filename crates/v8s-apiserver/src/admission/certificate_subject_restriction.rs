@@ -6,12 +6,13 @@ use v8s_crypto::csr::RequestSubject;
 
 use super::certificate_approval::signer_name;
 use super::{Operation, Outcome, Plugin, Request};
+use crate::authz::{OWN_PREFIX, PRIVILEGED_GROUP};
 use crate::pki::request_der;
 
 const CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
-const PRIVILEGED_GROUP: &str = "system:masters";
 
-/// Nobody gets a client certificate for the group that bypasses authorization.
+/// Nobody gets a client certificate for the group that bypasses authorization, or for a
+/// user or group of the distribution itself.
 pub struct CertificateSubjectRestriction;
 
 /// The subject of a certificate request, given as the API carries it: base64 of the PEM
@@ -58,6 +59,16 @@ impl Plugin for CertificateSubjectRestriction {
                 object,
                 format_args!(
                     "use of {CLIENT_SIGNER} signer with {PRIVILEGED_GROUP} group is not allowed"
+                ),
+            ));
+        }
+        let mut names = subject.organizations.iter().chain(&subject.common_name);
+        if let Some(name) = names.find(|name| name.starts_with(OWN_PREFIX)) {
+            return Err(request.forbidden(
+                object,
+                format_args!(
+                    "use of {CLIENT_SIGNER} signer with {name:?} is not allowed: names that begin \
+                     with {OWN_PREFIX:?} are the server's own"
                 ),
             ));
         }

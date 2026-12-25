@@ -16,6 +16,9 @@ mod webhook;
 
 /// The group whose members may do anything.
 pub const PRIVILEGED_GROUP: &str = "system:masters";
+/// What the names of this distribution's own users and groups begin with. Some of them are
+/// bound to cluster-admin, so nobody else gets such a name.
+pub const OWN_PREFIX: &str = "vibernetes:";
 
 /// What is being asked, by whom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

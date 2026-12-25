@@ -376,6 +376,14 @@ fn some_groups_and_extra_fields_are_never_allowed_narrowly() {
             "impersonating the system:masters group is not allowed",
         ),
         (
+            with_groups(&["a", "b", "c", "vibernetes:cluster-admins"]),
+            "impersonating a group of the server itself is not allowed",
+        ),
+        (
+            identity("vibernetes:manifests", &[]),
+            "impersonating a user of the server itself is not allowed",
+        ),
+        (
             with_extra(&[("", &["v"])]),
             "impersonating the empty string key in extra is not allowed",
         ),

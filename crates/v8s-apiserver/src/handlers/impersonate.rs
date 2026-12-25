@@ -15,7 +15,7 @@ use v8s_api::status::Status;
 use v8s_api::status::field::Path;
 
 use crate::authn::{ANONYMOUS_USER, AUTHENTICATED_GROUP, UNAUTHENTICATED_GROUP, UserInfo};
-use crate::authz::{Attributes, Authorizer, PRIVILEGED_GROUP, forbidden_message};
+use crate::authz::{Attributes, Authorizer, OWN_PREFIX, PRIVILEGED_GROUP, forbidden_message};
 use crate::registry::strategy::domain_prefixed_path;
 
 const USER: &str = "impersonate-user";
@@ -263,6 +263,10 @@ impl Check<'_> {
     /// Checks the name and returns the groups that come with it.
     fn name(&self, name: &str) -> Result<Vec<String>, Status> {
         let group = self.identity_group();
+        if self.is_constrained() && name.starts_with(OWN_PREFIX) {
+            let reason = "impersonating a user of the server itself is not allowed";
+            return Err(refused(&self.attributes(group, "users", name), reason));
+        }
         if self.is_constrained()
             && let Some(node) = node(name)
         {
@@ -299,6 +303,10 @@ impl Check<'_> {
             if groups.iter().any(|group| group == PRIVILEGED_GROUP) {
                 let reason = "impersonating the system:masters group is not allowed";
                 return Err(refused(&named(PRIVILEGED_GROUP), reason));
+            }
+            if let Some(own) = groups.iter().find(|group| group.starts_with(OWN_PREFIX)) {
+                let reason = "impersonating a group of the server itself is not allowed";
+                return Err(refused(&named(own), reason));
             }
             if groups.len() >= MANY && self.allowed(&named("*")).is_ok() {
                 return Ok(());

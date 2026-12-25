@@ -9,13 +9,14 @@ use v8s_cel::{Activation, Budget, Env, Program, RUNTIME_BUDGET, Type};
 
 use super::super::{CREDENTIAL_ID_KEY, UserInfo};
 use super::token::Claims;
+use crate::authz::OWN_PREFIX;
 
 const CLAIMS: &str = "claims";
 const USER: &str = "user";
 
 /// Names the cluster gives meaning to itself. No token of another issuer gets one,
 /// whatever its claims and the configuration make of them.
-const RESERVED: [&str; 2] = ["system:", "vibernetes:"];
+const RESERVED: [&str; 2] = ["system:", OWN_PREFIX];
 
 pub(super) fn is_reserved(name: &str) -> bool {
     RESERVED.iter().any(|reserved| name.starts_with(reserved))

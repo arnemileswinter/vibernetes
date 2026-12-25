@@ -222,7 +222,7 @@ or repeated field stops the server.
 | Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
 | NetworkPolicy | enforced without an addon |
 | Seccomp | containers without a profile run under the runtime's default profile |
-| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding; `system:masters` is all-powerful as upstream, but no credential with it is issued |
+| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding; `system:masters` is all-powerful as upstream, but no credential with it is issued. Users and groups named `vibernetes:…` are the server's own: a request for a client certificate and constrained impersonation are refused for them as for `system:masters` |
 | Audit | always on: without `--audit-policy-file` level Metadata for every request, in `<data-dir>/audit.log`, a request that failed authentication included. An object above 1 MiB is left out of its event, which `audit.k8s.io/truncated` says. `--audit-log-maxsize` and `--audit-log-maxbackup` take no `0`. `responseStatus` holds the code alone |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Node identity | a node name belongs to the keys of the machine that joined first; a certificate of `system:node:<name>` for another key is refused, whoever signed it, and signers issue none; `vibernetes node revoke` and `allow` change it ([security.md](security.md#node-identity)) |

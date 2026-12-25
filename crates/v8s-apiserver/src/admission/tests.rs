@@ -973,6 +973,21 @@ async fn client_certificates_for_the_privileged_group_are_refused() {
          kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"
     );
     // The group is the same group in whatever string type the request spells it.
+    for (organizations, common_name) in [
+        (["team", "vibernetes:cluster-admins"], "alice"),
+        (["team", "ops"], "vibernetes:manifests"),
+    ] {
+        let refused = f
+            .create(&CSRS, None, csr("own", client, &organizations, common_name))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403);
+        assert!(
+            refused.message.contains("the server's own"),
+            "{}",
+            refused.message
+        );
+    }
     let mut wide = csr("wide", client, &[], "alice");
     wide["spec"]["request"] =
         certificate_subject_restriction::tests::csr_bmp("system:masters", "alice").into();

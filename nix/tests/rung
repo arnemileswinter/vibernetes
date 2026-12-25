@@ -215,7 +215,7 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
     if args.parallel > 1:
         # Serial tests cannot share the cluster with others: run them in a second pass.
         passes = [
-            [tool("ginkgo"), f"--procs={args.parallel}", "--no-color", "--label-filter=!Serial"]
+            [tool("ginkgo"), f"--procs={args.parallel}", "--no-color", "--timeout=24h", "--label-filter=!Serial"]
             + [f.replace("--ginkgo.", "--", 1) for f in filters]
             + [tool("e2e.test"), "--"] + common + extra,
             [tool("e2e.test")] + common + filters

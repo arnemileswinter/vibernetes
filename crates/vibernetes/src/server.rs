@@ -88,6 +88,11 @@ usage: vibernetes server [flags]
   --node-name=<name>                name of the node this machine is (default: the host
                                     name)
   --cri-socket=<path>               socket of the container runtime
+  --fail-swap-on=<bool>             as a node, do not start on a machine with swap on
+                                    (default true)
+  --swap-behavior=<name>            what pods get of the swap of a machine started on
+                                    with --fail-swap-on=false: NoSwap (default) or
+                                    LimitedSwap
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -130,6 +135,8 @@ struct Options {
     token_file: Option<PathBuf>,
     node_name: Option<String>,
     cri_socket: PathBuf,
+    fail_swap_on: bool,
+    swap_behavior: v8s_node::SwapBehavior,
     disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
@@ -162,6 +169,8 @@ impl Options {
             token_file: None,
             node_name: None,
             cri_socket: node::DEFAULT_CRI_SOCKET.into(),
+            fail_swap_on: true,
+            swap_behavior: v8s_node::SwapBehavior::NoSwap,
             disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
@@ -192,6 +201,8 @@ impl Options {
                 "token-file" => options.token_file = Some(flag.value()?.into()),
                 "node-name" => options.node_name = Some(flag.value()?),
                 "cri-socket" => options.cri_socket = flag.value()?.into(),
+                "fail-swap-on" => options.fail_swap_on = flag.parse()?,
+                "swap-behavior" => options.swap_behavior = flag.parse()?,
                 "disable-agent" => options.disable_agent = flag.switch()?,
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
@@ -379,6 +390,8 @@ async fn own_node(
             wireguard_port: None,
             cluster_port: Some(options.cluster_port),
             mtu: None,
+            fail_swap_on: options.fail_swap_on,
+            swap_behavior: options.swap_behavior,
             cluster_dns: Some(dns),
             kubelet_serving: Some(node::KubeletServing {
                 certificate: file.clone(),

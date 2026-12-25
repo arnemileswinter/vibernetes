@@ -24,6 +24,7 @@ use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
 use crate::supervision;
+use crate::swap::{self, SwapError};
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
 use crate::volume::csi::{PluginHandler, Sha256};
@@ -146,6 +147,15 @@ impl<R: Runtime> Agent<R> {
         pods_cgroup::check_setup_now(&*self.runtime, &self.config.cgroup_root).await
     }
 
+    /// Checks that the machine has no swap on, unless the node is configured to start
+    /// with it. To be called before [`Agent::run`].
+    ///
+    /// # Errors
+    /// When swap is on, or cannot be told to be off.
+    pub fn check_swap(&self) -> Result<(), SwapError> {
+        swap::check(&self.config, std::path::Path::new("/"))
+    }
+
     /// Runs the agent until the returned future is dropped. Containers keep running when it
     /// stops and are adopted again by the next start.
     ///
@@ -188,6 +198,7 @@ impl<R: Runtime> Agent<R> {
             self.sha256,
         );
         syncer.pod_network.clone_from(&self.pod_network);
+        syncer.shared_swap_bytes = swap::shared_bytes(&self.config, self.machine.swap_bytes);
         let syncer = Arc::new(syncer);
         health.await_cgroup_check();
         let cgroups_checked = {

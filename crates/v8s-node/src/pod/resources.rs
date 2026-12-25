@@ -60,14 +60,16 @@ pub(crate) fn qos_class(pod: &Pod) -> QosClass {
     QosClass::from_status(pod).unwrap_or_else(|| computed_qos_class(pod))
 }
 
-/// With swap not in use and memory protection not configured, `unified` carries
-/// `memory.oom.group`, `memory.swap.max`, `memory.min` and `memory.low`.
+/// With memory protection not configured, `unified` carries `memory.oom.group`,
+/// `memory.swap.max`, `memory.min` and `memory.low`. `shared_swap_bytes` is the swap the
+/// node shares among its pods, of which the container may use its part.
 /// `hugepage_limits` lists only the sizes the pod or container limits; the sizes the
 /// node supports beyond those have to be limited to zero by the caller.
 pub(crate) fn container_resources(
     pod: &Pod,
     container: &Container,
     node_memory_capacity_bytes: i64,
+    shared_swap_bytes: u64,
 ) -> v1::LinuxContainerResources {
     let own = container.resources.as_ref();
     let pod_level = pod.spec.as_ref().and_then(|s| s.resources.as_ref());
@@ -86,12 +88,20 @@ pub(crate) fn container_resources(
     let mut resources = linux_resources(Some(cpu_request), cpu_limit, memory_limit);
     resources.oom_score_adj = oom_score_adjust(pod, container, node_memory_capacity_bytes);
     resources.hugepage_limits = hugepage_limits(limits(pod_level), limits(own));
+    let memory_request = amount(requests(own), MEMORY).map_or(memory_limit, |q| q.value());
+    let swap = crate::swap::limit_bytes(
+        pod,
+        memory_request,
+        memory_limit,
+        node_memory_capacity_bytes,
+        shared_swap_bytes,
+    );
     for (key, value) in [
-        ("memory.swap.max", "0"),
-        ("memory.min", "0"),
-        ("memory.low", "0"),
+        ("memory.swap.max", swap.to_string()),
+        ("memory.min", "0".to_owned()),
+        ("memory.low", "0".to_owned()),
     ] {
-        resources.unified.insert(key.to_owned(), value.to_owned());
+        resources.unified.insert(key.to_owned(), value);
     }
     resources
 }
@@ -1078,7 +1088,7 @@ mod tests {
         for (desc, limits, requests, (shares, quota, memory, oom)) in cases {
             let pod = pod_of(vec![container("c1", requirements(requests, limits))]);
             assert_eq!(
-                container_resources(&pod, &spec(&pod).containers[0], CAPACITY),
+                container_resources(&pod, &spec(&pod).containers[0], CAPACITY, 0),
                 v1::LinuxContainerResources {
                     cpu_shares: shares,
                     cpu_quota: quota,
@@ -1101,7 +1111,7 @@ mod tests {
                 resources: pod_level,
                 ..Default::default()
             });
-            let r = container_resources(&pod, &spec(&pod).containers[0], 16 * 1024 * MI);
+            let r = container_resources(&pod, &spec(&pod).containers[0], 16 * 1024 * MI, 0);
             (
                 r.cpu_shares,
                 r.cpu_quota,

@@ -30,6 +30,7 @@ fn machine() -> Machine {
         kernel_version: String::new(),
         os_image: String::new(),
         hugepages: Vec::new(),
+        swap_bytes: 0,
     }
 }
 

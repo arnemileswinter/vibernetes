@@ -138,6 +138,8 @@ pub(crate) struct Syncer<R> {
     backoff: Backoff,
     dns: DnsConfigurer,
     node_memory_bytes: i64,
+    /// The swap the node shares among its pods; none unless the agent sets it.
+    pub(crate) shared_swap_bytes: u64,
     tls: Option<Arc<dyn TlsConnector>>,
     user_namespaces: UserNamespaces,
 }
@@ -208,6 +210,7 @@ impl<R: Runtime> Syncer<R> {
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
             dns,
             node_memory_bytes: i64::try_from(node_memory_bytes).unwrap_or(i64::MAX),
+            shared_swap_bytes: 0,
             tls,
         }
     }
@@ -991,6 +994,7 @@ impl<R: Runtime> Syncer<R> {
             hosts_file: hosts_file.as_deref(),
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,
+            shared_swap_bytes: self.shared_swap_bytes,
             seccomp_default: self.config.seccomp_default,
             target_id,
         })

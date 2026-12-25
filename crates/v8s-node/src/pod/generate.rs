@@ -156,6 +156,8 @@ pub(crate) struct ContainerInputs<'a> {
     /// The host file the container's termination message is written to.
     pub termination_log: Option<&'a Path>,
     pub node_memory_bytes: i64,
+    /// The swap the node shares among its pods.
+    pub shared_swap_bytes: u64,
     /// Containers that name no seccomp profile get the runtime's default one.
     pub seccomp_default: bool,
     /// The container whose process namespace an ephemeral container joins.
@@ -290,6 +292,7 @@ pub(crate) fn container_config(
                 pod,
                 container,
                 inputs.node_memory_bytes,
+                inputs.shared_swap_bytes,
             )),
             security_context: Some(security_context),
         }),

@@ -18,6 +18,8 @@ pub struct Machine {
     pub os_image: String,
     /// Each huge page size of the machine in bytes with the number of pages reserved.
     pub hugepages: Vec<(u64, u64)>,
+    /// Size of the machine's swap, 0 without any.
+    pub swap_bytes: u64,
 }
 
 /// The architecture name Kubernetes uses for the one this binary was built for.
@@ -95,8 +97,8 @@ impl Machine {
         let cpus = count_cpu_list(&std::fs::read_to_string(
             host_root.join("sys/devices/system/cpu/online"),
         )?);
-        let memory_bytes =
-            mem_total_bytes(&std::fs::read_to_string(host_root.join("proc/meminfo"))?);
+        let meminfo = std::fs::read_to_string(host_root.join("proc/meminfo"))?;
+        let memory_bytes = mem_total_bytes(&meminfo);
         let (Some(memory_bytes), true) = (memory_bytes, cpus > 0) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -120,6 +122,7 @@ impl Machine {
             os_image: pretty_name(&read_trimmed(&host_root.join("etc/os-release")))
                 .unwrap_or_default(),
             hugepages: hugepages(&host_root.join("sys/kernel/mm/hugepages")),
+            swap_bytes: crate::swap::capacity_bytes(&meminfo),
         })
     }
 }

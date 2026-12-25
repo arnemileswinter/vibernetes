@@ -248,6 +248,7 @@ mod tests {
             kernel_version: String::new(),
             os_image: String::new(),
             hugepages: Vec::new(),
+            swap_bytes: 0,
         };
         let pods = Arc::new(PodDirectory::default());
         for (name, cpu) in [("a", "250m"), ("b", "750m")] {

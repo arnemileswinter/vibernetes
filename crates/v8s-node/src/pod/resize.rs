@@ -355,8 +355,12 @@ impl<R: Runtime> Actuation<'_, R> {
             let resources = container.resources.get_or_insert_with(Default::default);
             resources.limits = Some(quantities(next.cpu_limit, next.memory_limit));
             resources.requests = Some(quantities(next.cpu_request, next.memory_request));
-            let resources =
-                container_resources(self.pod, &container, self.syncer.node_memory_bytes());
+            let resources = container_resources(
+                self.pod,
+                &container,
+                self.syncer.node_memory_bytes(),
+                self.syncer.shared_swap_bytes,
+            );
             self.syncer
                 .runtime
                 .update_container_resources(&update.id, resources)

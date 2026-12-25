@@ -19,7 +19,7 @@ use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config};
+use v8s_node::{Agent, Clock, Config, SwapBehavior};
 use v8s_proxy::ProxyConfig;
 
 use crate::{Error, cluster_dns};
@@ -44,6 +44,10 @@ pub struct Options {
     pub cluster_dns: Option<cluster_dns::Settings>,
     /// Without it the node has no API of its own: no logs, exec or port forwarding.
     pub kubelet_serving: Option<KubeletServing>,
+    /// Whether the node refuses a machine with swap on, and what pods get of the swap
+    /// of one it starts on.
+    pub fail_swap_on: bool,
+    pub swap_behavior: SwapBehavior,
 }
 
 /// The identity of the node's own API.
@@ -139,6 +143,8 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
         }
         None => warn!("the cluster publishes no DNS settings; pods resolve as the node does"),
     }
+    config.fail_swap_on = options.fail_swap_on;
+    config.swap_behavior = options.swap_behavior;
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let settings = Settings::new(&config);
@@ -164,6 +170,7 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);
     let node_shutdown = agent.shutdown();
+    agent.check_swap()?;
     agent.check_cgroups().await?;
     let running = async {
         tokio::select! {

@@ -33,6 +33,9 @@ usage: vibernetes agent [flags]
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
   --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
+  --fail-swap-on=<bool>      do not start on a machine with swap on (default true)
+  --swap-behavior=<name>     what pods get of the swap of a machine started on with
+                             --fail-swap-on=false: NoSwap (default) or LimitedSwap
   --cluster-dns=<ip>         address pods resolve names at (default: what the cluster
                              publishes)
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
@@ -57,6 +60,8 @@ struct Options {
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
+    fail_swap_on: Option<bool>,
+    swap_behavior: Option<v8s_node::SwapBehavior>,
     log_level: Option<String>,
     cluster_dns: Option<IpAddr>,
     cluster_domain: Option<String>,
@@ -80,6 +85,8 @@ impl Options {
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
+                "fail-swap-on" => options.fail_swap_on = Some(flag.parse()?),
+                "swap-behavior" => options.swap_behavior = Some(flag.parse()?),
                 "log-level" => options.log_level = Some(flag.value()?),
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = Some(flag.value()?),
@@ -214,6 +221,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             wireguard_port: options.wireguard_port,
             cluster_port: None,
             mtu: options.mtu,
+            fail_swap_on: options.fail_swap_on.unwrap_or(true),
+            swap_behavior: options.swap_behavior.unwrap_or_default(),
             cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
                 address,
                 domain: options

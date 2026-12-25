@@ -10,7 +10,7 @@ use std::time::Duration;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{
     ContainerImage, DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
-    NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus, NodeSystemInfo,
+    NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeSwapStatus, NodeStatus, NodeSystemInfo,
     ObjectReference, Taint,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -516,6 +516,9 @@ impl<R: Runtime> NodeLifecycle<R> {
                 kube_proxy_version: String::new(),
                 operating_system: "linux".to_owned(),
                 architecture: architecture().to_owned(),
+                swap: (self.machine.swap_bytes > 0).then(|| NodeSwapStatus {
+                    capacity: Some(i64::try_from(self.machine.swap_bytes).unwrap_or(i64::MAX)),
+                }),
                 ..NodeSystemInfo::default()
             }),
             ..NodeStatus::default()

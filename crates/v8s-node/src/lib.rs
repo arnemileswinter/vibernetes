@@ -21,6 +21,7 @@ mod shutdown;
 mod spdy;
 mod stats;
 mod supervision;
+mod swap;
 mod sys;
 mod volume;
 
@@ -31,4 +32,5 @@ pub use eviction::{Amount, EvictionConfig, Signal, Threshold};
 pub use pod::host::PodView;
 pub use pods_cgroup::CgroupSetupError;
 pub use shutdown::NodeShutdown;
+pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};
 pub use volume::csi::Sha256;

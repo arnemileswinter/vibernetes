@@ -18,6 +18,7 @@ fn machine() -> Machine {
         kernel_version: "6.12.1".to_owned(),
         os_image: "NixOS".to_owned(),
         hugepages: Vec::new(),
+        swap_bytes: 0,
     }
 }
 

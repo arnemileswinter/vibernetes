@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::eviction::EvictionConfig;
+use crate::swap::SwapBehavior;
 
 /// The Kubernetes version whose node behaviour the agent implements, reported as the node's
 /// kubelet version.
@@ -81,6 +82,10 @@ pub struct Config {
     /// it belongs to the critical pods.
     pub shutdown_grace_period: Duration,
     pub shutdown_grace_period_critical_pods: Duration,
+    /// The node does not start on a machine with swap on.
+    pub fail_swap_on: bool,
+    /// What pods get of the swap of a machine the node does start on.
+    pub swap_behavior: SwapBehavior,
 }
 
 impl Config {
@@ -117,6 +122,8 @@ impl Config {
             container_log_max_files: 5,
             shutdown_grace_period: Duration::from_secs(30),
             shutdown_grace_period_critical_pods: Duration::from_secs(10),
+            fail_swap_on: true,
+            swap_behavior: SwapBehavior::NoSwap,
         }
     }
 }

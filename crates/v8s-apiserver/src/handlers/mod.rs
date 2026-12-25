@@ -261,11 +261,13 @@ impl Rendering<'_> {
         Ok(response)
     }
 
-    fn deleted(&self, deleted: Deleted) -> Result<Response<Body>, Status> {
-        if deleted.pending {
+    /// An object that outlives its delete, for finalizers or a grace period, is the
+    /// answer; `accepted` says the client asked in the one way that is told so by code.
+    fn deleted(&self, deleted: Deleted, accepted: bool) -> Result<Response<Body>, Status> {
+        if deleted.pending && accepted {
             return self.object(StatusCode::ACCEPTED, deleted.object);
         }
-        if deleted.returns_object {
+        if deleted.pending || deleted.returns_object {
             return self.object(StatusCode::OK, deleted.object);
         }
         let meta = ObjectMeta::from_json(&deleted.object).map_err(Status::internal_error)?;
@@ -563,8 +565,10 @@ impl Api {
                 rendering.written(written)
             }
             "delete" if addressed && !info.name.is_empty() => {
-                let options = query.delete(&read_object(parts, body, delete_options).await?)?;
-                rendering.deleted(registry.delete(user, &target(), &options).await?)
+                let body = read_object(parts, body, delete_options).await?;
+                let options = query.delete(&body)?;
+                let deleted = registry.delete(user, &target(), &options).await?;
+                rendering.deleted(deleted, query.keeps_no_orphans(&body))
             }
             "deletecollection" => {
                 let selection = query.list()?;

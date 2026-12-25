@@ -129,6 +129,19 @@ impl<'a> Query<'a> {
         })
     }
 
+    /// Whether the delete names `orphanDependents: false`: only then is a delete that
+    /// leaves the object behind answered as accepted rather than done.
+    pub fn keeps_no_orphans(self, body: &[u8]) -> bool {
+        let asked = if body.iter().all(u8::is_ascii_whitespace) {
+            self.flag("orphanDependents")
+        } else {
+            serde_json::from_slice::<DeleteBody>(body)
+                .ok()
+                .and_then(|wire| wire.orphan_dependents)
+        };
+        asked == Some(false)
+    }
+
     /// Delete options from the body if there is one, else from the query.
     pub fn delete(self, body: &[u8]) -> Result<DeleteOptions, Status> {
         const KIND: &str = "DeleteOptions";
@@ -266,6 +279,10 @@ mod tests {
             .unwrap();
         assert_eq!(options.propagation_policy, Some(PropagationPolicy::Orphan));
         assert_eq!(options.grace_period_seconds, Some(3));
+        assert!(!Query("orphanDependents=true").keeps_no_orphans(b""));
+        assert!(Query("orphanDependents=false").keeps_no_orphans(b""));
+        assert!(Query("").keeps_no_orphans(br#"{"orphanDependents":false}"#));
+        assert!(!Query("").keeps_no_orphans(br#"{"propagationPolicy":"Background"}"#));
         assert_eq!(
             Query("propagationPolicy=Never")
                 .delete(b"")

@@ -602,7 +602,11 @@ async fn finalizers_gate_deletion() {
     let path = format!("{CONFIGMAPS}/held");
 
     let pending = client.delete(&path).await;
-    assert_eq!(pending.status, StatusCode::ACCEPTED);
+    assert_eq!(pending.status, StatusCode::OK);
+    let accepted = client
+        .call(Method::DELETE, &format!("{path}?orphanDependents=false"), &[], "")
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED);
     let mut object = pending.json();
     assert_eq!(object["kind"], "ConfigMap");
     assert!(object["metadata"]["deletionTimestamp"].is_string());

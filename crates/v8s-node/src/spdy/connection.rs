@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -139,9 +140,6 @@ enum Command {
         data: Bytes,
         fin: bool,
     },
-    Reset {
-        stream: u32,
-    },
 }
 
 /// The handle of a connection. Dropping it closes the connection and every stream.
@@ -239,12 +237,6 @@ impl SendStream {
         })
         .await
     }
-
-    /// Abandons the stream in both directions.
-    pub async fn reset(&self) -> Result<(), Error> {
-        let stream = self.stream;
-        self.send(Command::Reset { stream }).await
-    }
 }
 
 /// The receiving half of a stream.
@@ -296,9 +288,18 @@ where
         buffer: BytesMut::new(),
     };
     let mut grace = closed.clone();
+    let mut reading = pin!(reader.run());
     let result = tokio::select! {
-        result = reader.run() => result,
-        result = writer.run(commands, reply_queue, closed) => result,
+        result = &mut reading => result,
+        result = writer.run(commands, reply_queue, closed) => match result {
+            // A peer that closed after its last frame fails our writes while that
+            // frame is still unread: what it sent is delivered before the error counts.
+            Err(Error::Io(error)) => match timeout(CLOSE_GRACE, reading).await {
+                Ok(read) => read.and(Err(Error::Io(error))),
+                Err(_) => Err(Error::Io(error)),
+            },
+            result => result,
+        },
         () = async {
             let _ = grace.changed().await;
             tokio::time::sleep(CLOSE_GRACE).await;
@@ -331,7 +332,7 @@ impl<IO: AsyncRead> Reader<IO> {
                     let mut payload = vec![0; len];
                     self.io.read_exact(&mut payload).await?;
                     let frame = parse_control(kind, flags, &payload, &mut self.inflater)?;
-                    if !self.control(frame).await? {
+                    if !self.control(frame).await {
                         return Ok(());
                     }
                 }
@@ -345,17 +346,16 @@ impl<IO: AsyncRead> Reader<IO> {
         }
     }
 
-    async fn reply(&self, encode: impl FnOnce(&mut BytesMut)) -> Result<(), Error> {
+    /// Queues an answer to the peer. Once the writer is gone there is nobody to answer,
+    /// and reading goes on to the end.
+    async fn reply(&mut self, encode: impl FnOnce(&mut BytesMut)) {
         let mut frame = BytesMut::with_capacity(16);
         encode(&mut frame);
-        self.replies
-            .send(frame.freeze())
-            .await
-            .map_err(|_| Error::Closed)
+        let _ = self.replies.send(frame.freeze()).await;
     }
 
     /// Returns whether the connection goes on.
-    async fn control(&mut self, frame: Control) -> Result<bool, Error> {
+    async fn control(&mut self, frame: Control) -> bool {
         match frame {
             Control::SynReply { stream, fin, .. } => {
                 let accepted = self
@@ -381,7 +381,7 @@ impl<IO: AsyncRead> Reader<IO> {
             // Only the peer that accepted the connection takes streams.
             Control::SynStream { stream, .. } => {
                 self.reply(|out| encode_rst_stream(out, stream, RST_REFUSED_STREAM))
-                    .await?;
+                    .await;
             }
             Control::Ping(id) => {
                 if id % 2 == 1 {
@@ -391,13 +391,13 @@ impl<IO: AsyncRead> Reader<IO> {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = id;
                 } else {
-                    self.reply(|out| encode_ping(out, id)).await?;
+                    self.reply(|out| encode_ping(out, id)).await;
                 }
             }
-            Control::GoAway { .. } => return Ok(false),
+            Control::GoAway { .. } => return false,
             Control::Settings | Control::WindowUpdate { .. } | Control::Unknown => {}
         }
-        Ok(true)
+        true
     }
 
     async fn data(&mut self, stream: u32, len: usize) -> Result<(), Error> {
@@ -408,7 +408,7 @@ impl<IO: AsyncRead> Reader<IO> {
             .map(|entry| entry.inbound.clone());
         if inbound.is_none() && len > 0 {
             self.reply(|out| encode_rst_stream(out, stream, RST_PROTOCOL_ERROR))
-                .await?;
+                .await;
         }
         let mut remaining = len;
         while remaining > 0 {
@@ -425,19 +425,18 @@ impl<IO: AsyncRead> Reader<IO> {
                     entry.inbound = None;
                 }
                 self.reply(|out| encode_rst_stream(out, stream, RST_CANCEL))
-                    .await?;
+                    .await;
             }
-            self.consumed(stream, size as u32).await?;
+            self.consumed(stream, size as u32).await;
         }
         Ok(())
     }
 
-    async fn consumed(&mut self, stream: u32, size: u32) -> Result<(), Error> {
+    async fn consumed(&mut self, stream: u32, size: u32) {
         self.session_consumed += size;
         if self.session_consumed >= WINDOW_UPDATE_AT {
             let delta = std::mem::take(&mut self.session_consumed);
-            self.reply(|out| encode_window_update(out, 0, delta))
-                .await?;
+            self.reply(|out| encode_window_update(out, 0, delta)).await;
         }
         let delta = self.shared.streams().get_mut(&stream).and_then(|entry| {
             entry.consumed += size;
@@ -445,9 +444,8 @@ impl<IO: AsyncRead> Reader<IO> {
         });
         if let Some(delta) = delta {
             self.reply(|out| encode_window_update(out, stream, delta))
-                .await?;
+                .await;
         }
-        Ok(())
     }
 }
 
@@ -483,13 +481,13 @@ impl<IO: AsyncWrite> Writer<IO> {
                 },
                 now = pings.tick() => {
                     let answered = *self.shared.pong.lock().unwrap_or_else(PoisonError::into_inner);
-                    match unanswered {
-                        Some(_) if answered == ping_id => unanswered = None,
-                        Some(sent) if now.duration_since(sent) >= self.config.ping_timeout => {
+                    if let Some(sent) = unanswered
+                        && answered != ping_id
+                    {
+                        if now.duration_since(sent) >= self.config.ping_timeout {
                             return Err(Error::PingTimeout);
                         }
-                        Some(_) => continue,
-                        None => {}
+                        continue;
                     }
                     ping_id = if ping_id >= 0x7fff_fffd { 1 } else { ping_id + 2 };
                     self.buffer.clear();
@@ -563,11 +561,6 @@ impl<IO: AsyncWrite> Writer<IO> {
                 if fin {
                     self.shared.finish_local(stream);
                 }
-            }
-            Command::Reset { stream } => {
-                self.shared.streams().remove(&stream);
-                encode_rst_stream(&mut self.buffer, stream, RST_CANCEL);
-                self.io.write_all(&self.buffer).await?;
             }
         }
         Ok(())

@@ -352,3 +352,33 @@ impl futures_core::Stream for Events {
             .map(|item| item.map(|event| event.map_err(RuntimeError::from)))
     }
 }
+
+impl crate::kubelet_api::StreamingRuntime for GrpcRuntime {
+    async fn exec(&self, request: v1::ExecRequest) -> Result<String> {
+        let mut client = self.runtime.clone();
+        let response = call(request, REQUEST_TIMEOUT, async |r| client.exec(r).await).await?;
+        Ok(response.url)
+    }
+
+    async fn attach(&self, request: v1::AttachRequest) -> Result<String> {
+        let mut client = self.runtime.clone();
+        let response = call(request, REQUEST_TIMEOUT, async |r| client.attach(r).await).await?;
+        Ok(response.url)
+    }
+
+    async fn port_forward(&self, request: v1::PortForwardRequest) -> Result<String> {
+        let mut client = self.runtime.clone();
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.port_forward(r).await
+        })
+        .await?;
+        Ok(response.url)
+    }
+
+    async fn container_running(&self, container_id: &str) -> bool {
+        match self.container_status(container_id).await {
+            Ok(status) => status.state == v1::ContainerState::ContainerRunning as i32,
+            Err(error) => error.kind == ErrorKind::Unavailable,
+        }
+    }
+}

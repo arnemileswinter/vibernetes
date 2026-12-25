@@ -56,6 +56,7 @@ impl Deflater {
 /// Reads the header blocks of one connection, which share one deflate stream. The output
 /// buffer starts with the dictionary so that matches can reach into it, and keeps the
 /// last window of what was decompressed.
+#[derive(Default)]
 pub struct Inflater {
     state: Box<DecompressorOxide>,
     started: bool,
@@ -66,17 +67,6 @@ pub struct Inflater {
 impl std::fmt::Debug for Inflater {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Inflater").finish_non_exhaustive()
-    }
-}
-
-impl Default for Inflater {
-    fn default() -> Self {
-        Self {
-            state: Box::default(),
-            started: false,
-            out: Vec::new(),
-            pos: 0,
-        }
     }
 }
 

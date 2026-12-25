@@ -225,6 +225,7 @@ pub fn encode_syn_stream(
     out.put_slice(&block);
 }
 
+#[cfg(test)]
 pub fn encode_syn_reply(
     out: &mut BytesMut,
     deflater: &mut Deflater,

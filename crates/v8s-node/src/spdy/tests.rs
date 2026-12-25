@@ -401,7 +401,7 @@ fn arbitrary_control_payloads_never_panic() {
         let len = (noise.next() % 64) as usize;
         let mut payload = noise.bytes(len);
         // Half of the header blocks start like a real one so that the inflater runs.
-        if noise.next() % 2 == 0 && payload.len() >= 16 {
+        if noise.next().is_multiple_of(2) && payload.len() >= 16 {
             payload[10..16].copy_from_slice(&[0x78, 0xbb, 0xe3, 0xc6, 0xa7, 0xc2]);
             payload[4..10].copy_from_slice(&[0x78, 0xbb, 0xe3, 0xc6, 0xa7, 0xc2]);
         }
@@ -666,4 +666,35 @@ async fn go_away_and_a_lost_connection_end_the_streams() {
     server.data(stream, b"last", false).await;
     server.go_away().await;
     client.await.unwrap();
+}
+
+#[tokio::test]
+async fn what_a_peer_sent_before_it_closed_is_delivered() {
+    let (client, server) = duplex(16 * 1024);
+    let (connection, driver) = Connection::start(client, Config::default());
+    let driver = tokio::spawn(driver);
+    let mut server = Server::new(server);
+    let total = 512 * 1024;
+    let serve = tokio::spawn(async move {
+        let (stream, _) = server.accept_next().await;
+        let (mut read, mut write) = tokio::io::split(server.io);
+        let payload = vec![7u8; total];
+        let mut out = BytesMut::new();
+        encode_data_head(&mut out, stream, true, payload.len());
+        // The peer reads nothing more: every window update of the client fails.
+        drop(read.read(&mut [0; 1]));
+        write.write_all(&out).await.unwrap();
+        write.write_all(&payload).await.unwrap();
+        drop(read);
+    });
+    let (_send, mut recv) = connection.open(&[]).await.unwrap();
+    let mut received = 0;
+    while let Some(chunk) = recv.read().await.unwrap() {
+        received += chunk.len();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(received, total);
+    serve.await.unwrap();
+    drop(connection);
+    let _ = driver.await.unwrap();
 }

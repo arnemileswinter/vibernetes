@@ -1,0 +1,124 @@
+//! Requests to the runtime's streaming server: one HTTP/1.1 request per connection that
+//! asks for an upgrade, to the one-shot URL a CRI call returned.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{CONNECTION, HOST, UPGRADE};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::client::conn::http1;
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+pub(crate) const SPDY_31: &str = "SPDY/3.1";
+pub(crate) const STREAM_PROTOCOL: &str = "x-stream-protocol-version";
+
+/// Time for connecting and for the answer to the upgrade request.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Body of an answer that refuses the upgrade, as passed on to the caller.
+const MAX_REFUSAL: usize = 64 * 1024;
+
+#[derive(Debug, Error)]
+pub(crate) enum Error {
+    #[error("streaming URL {0:?} of the runtime is not an http URL")]
+    Url(String),
+    #[error("connecting to the runtime's streaming server: {0}")]
+    Connect(std::io::Error),
+    #[error("runtime's streaming server: {0}")]
+    Http(#[from] hyper::Error),
+    #[error("runtime's streaming server did not answer in time")]
+    Timeout,
+    #[error("runtime's streaming server refused the upgrade: {0}")]
+    Refused(String),
+}
+
+pub(crate) type Stream = TokioIo<Upgraded>;
+
+pub(crate) enum Answer {
+    /// The connection switched protocols; these are the headers of the 101 response.
+    Upgraded(HeaderMap, Stream),
+    Refused(StatusCode, HeaderMap, Bytes),
+}
+
+/// Sends `method` with `headers` to `url` and takes the connection over when the server
+/// switches protocols.
+pub(crate) async fn request(
+    url: &str,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Answer, Error> {
+    timeout(DIAL_TIMEOUT, dial(url, method, headers))
+        .await
+        .unwrap_or(Err(Error::Timeout))
+}
+
+async fn dial(url: &str, method: Method, mut headers: HeaderMap) -> Result<Answer, Error> {
+    let uri: Uri = url.parse().map_err(|_| Error::Url(url.to_owned()))?;
+    let (Some("http"), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(Error::Url(url.to_owned()));
+    };
+    let address = (
+        authority.host().trim_matches(['[', ']']),
+        authority.port_u16().unwrap_or(80),
+    );
+    let tcp = TcpStream::connect(address).await.map_err(Error::Connect)?;
+    let _ = tcp.set_nodelay(true);
+    let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
+    tokio::spawn(connection.with_upgrades());
+
+    let host = HeaderValue::from_str(authority.as_str()).map_err(|_| Error::Url(url.to_owned()))?;
+    headers.insert(HOST, host);
+    let target = uri.path_and_query().map_or("/", |target| target.as_str());
+    let mut request = Request::new(Empty::<Bytes>::new());
+    *request.method_mut() = method;
+    *request.uri_mut() = target.parse().map_err(|_| Error::Url(url.to_owned()))?;
+    *request.headers_mut() = headers;
+
+    let response = sender.send_request(request).await?;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers().clone();
+        let upgraded = hyper::upgrade::on(response).await?;
+        return Ok(Answer::Upgraded(headers, TokioIo::new(upgraded)));
+    }
+    let (head, body) = response.into_parts();
+    let body = Limited::new(body, MAX_REFUSAL)
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .unwrap_or_default();
+    Ok(Answer::Refused(head.status, head.headers, body))
+}
+
+/// The headers that ask for an upgrade to SPDY, offering `protocols` on top of it.
+pub(crate) fn spdy_headers(protocols: &[&str]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static(SPDY_31));
+    for protocol in protocols {
+        if let Ok(value) = HeaderValue::from_str(protocol) {
+            headers.append(STREAM_PROTOCOL, value);
+        }
+    }
+    headers
+}
+
+/// Opens a SPDY connection that speaks `protocol`.
+pub(crate) async fn spdy(url: &str, protocol: &str) -> Result<Stream, Error> {
+    match request(url, Method::POST, spdy_headers(&[protocol])).await? {
+        Answer::Upgraded(headers, stream) => {
+            let chosen = headers.get(STREAM_PROTOCOL).map(HeaderValue::as_bytes);
+            if chosen != Some(protocol.as_bytes()) {
+                return Err(Error::Refused(format!("{protocol} is not supported")));
+            }
+            Ok(stream)
+        }
+        Answer::Refused(status, _, body) => Err(Error::Refused(format!(
+            "{status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ))),
+    }
+}

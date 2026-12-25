@@ -1,0 +1,90 @@
+//! The kubelet API: the node's HTTPS endpoint the API server calls for container logs,
+//! exec, attach, port forwarding and the node's pod list.
+//!
+//! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, and the
+//! two seams it reads the node through, [`PodHost`] and [`StreamingRuntime`].
+//!
+//! Every caller presents a client certificate of the cluster CA and is authorized by the
+//! API server for a subresource of this node's Node object. Streaming requests are
+//! carried to the runtime's streaming server: translated for WebSocket
+//! `v5.channel.k8s.io` and the WebSocket tunnel for port forwarding, byte for byte for
+//! everything the runtime speaks itself (SPDY and the older WebSocket protocols).
+
+mod auth;
+mod exec;
+mod logs;
+mod server;
+mod splice;
+#[cfg(test)]
+mod tests;
+mod tls;
+mod tunnel;
+mod upstream;
+mod websocket;
+
+use std::future::Future;
+use std::path::PathBuf;
+
+use bytes::Bytes;
+
+pub use server::{KubeletApi, Settings};
+pub use tls::{Tls, TlsError};
+
+use crate::cri::{self, v1};
+
+/// One container of a pod on this node, as far as it exists in the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContainerInstances {
+    /// Runtime id of the current instance.
+    pub id: Option<String>,
+    pub log_path: Option<PathBuf>,
+    /// Runtime id and log of the instance before the current one.
+    pub previous: Option<(String, PathBuf)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupError {
+    NoSuchPod,
+    NoSuchContainer,
+}
+
+/// What the kubelet API asks the pod lifecycle.
+pub trait PodHost: Send + Sync + 'static {
+    /// The pods bound to this node, each as the JSON of its API object.
+    fn pods(&self) -> Vec<Bytes>;
+
+    /// The UID of the pod with this name.
+    fn pod_uid(&self, namespace: &str, pod: &str) -> Option<String>;
+
+    fn container(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+    ) -> Result<ContainerInstances, LookupError>;
+
+    /// Runtime id of the pod's running sandbox.
+    fn sandbox(&self, namespace: &str, pod: &str) -> Option<String>;
+
+    /// Why the pod lifecycle is unhealthy, if it is.
+    fn health(&self) -> Result<(), String>;
+}
+
+/// The CRI calls behind the streaming endpoints. Each of the first three returns the
+/// one-shot URL on the runtime's streaming server that serves the session.
+pub trait StreamingRuntime: Send + Sync + 'static {
+    fn exec(&self, request: v1::ExecRequest) -> impl Future<Output = cri::Result<String>> + Send;
+
+    fn attach(
+        &self,
+        request: v1::AttachRequest,
+    ) -> impl Future<Output = cri::Result<String>> + Send;
+
+    fn port_forward(
+        &self,
+        request: v1::PortForwardRequest,
+    ) -> impl Future<Output = cri::Result<String>> + Send;
+
+    /// Whether the container still runs; a runtime that cannot be asked counts as yes.
+    fn container_running(&self, container_id: &str) -> impl Future<Output = bool> + Send;
+}

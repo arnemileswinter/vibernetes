@@ -1014,7 +1014,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         })
     });
     let registry = Registry::new(store.clone());
-    options.access.authorize(&registry)?;
+    options
+        .access
+        .authorize(&registry)
+        .map_err(|error| exit::unusable(format!("--authorization-config: {error}")))?;
     let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
     let service_ranges: Vec<&str> = service_ranges.iter().map(String::as_str).collect();
     let service_network = ServiceNetwork::new(&service_ranges, options.node_ports.0.clone())?;
@@ -1071,7 +1074,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .copied()
         .chain([Cidr::host(address.ip())])
         .collect();
-    let others = options.access.token_authenticators(&issuer, internal)?;
+    let others = options
+        .access
+        .token_authenticators(&issuer, internal)
+        .map_err(exit::unusable)?;
     let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let audiences = vec![issuer.clone()];
         let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![

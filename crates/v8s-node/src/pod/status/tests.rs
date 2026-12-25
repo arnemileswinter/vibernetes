@@ -754,6 +754,26 @@ fn the_user_of_a_container_is_told_as_far_as_the_runtime_tells_it() {
 }
 
 #[test]
+fn a_pod_of_whose_containers_nothing_is_known_is_not_ready() {
+    let told = |condition: PodCondition| {
+        let reason = condition.reason.unwrap_or_default();
+        (condition.status, reason, condition.message)
+    };
+    let unknown = ("False".to_owned(), UNKNOWN_STATUSES.to_owned(), None);
+    let p = pod("Always", &["i"], &["a"]);
+    let spec = p.spec.as_ref().unwrap();
+    for type_ in ["Ready", "ContainersReady"] {
+        let condition = containers_ready(spec, &[], "Running", type_, None);
+        assert_eq!(told(condition), unknown);
+    }
+    assert_eq!(told(pod_ready(spec, &[], &[], "Running", None)), unknown);
+    assert_eq!(told(initialized(spec, &[], "Pending", None)), unknown);
+    let without_init = pod("Always", &[], &["a"]);
+    let spec = without_init.spec.as_ref().unwrap();
+    assert_eq!(initialized(spec, &[], "Pending", None).status, "True");
+}
+
+#[test]
 fn finalize_keeps_transition_and_start_times() {
     let p = pod("Always", &[], &["a"]);
     let rt = RuntimePod::default();

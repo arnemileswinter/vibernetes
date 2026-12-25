@@ -758,6 +758,9 @@ fn list(names: &[&str]) -> String {
     format!("[{}]", names.join(" "))
 }
 
+/// The reason when nothing is known of any container.
+const UNKNOWN_STATUSES: &str = "UnknownContainerStatuses";
+
 fn containers_ready(
     spec: &PodSpec,
     statuses: &[&ContainerStatus],
@@ -765,6 +768,9 @@ fn containers_ready(
     type_: &str,
     generation: Option<i64>,
 ) -> PodCondition {
+    if statuses.is_empty() {
+        return condition(type_, false, UNKNOWN_STATUSES, String::new(), generation);
+    }
     let mut unknown = Vec::new();
     let mut unready = Vec::new();
     let sidecars = spec
@@ -856,6 +862,9 @@ fn initialized(
     generation: Option<i64>,
 ) -> PodCondition {
     let type_ = "Initialized";
+    if statuses.is_empty() && spec.init_containers.iter().flatten().next().is_some() {
+        return condition(type_, false, UNKNOWN_STATUSES, String::new(), generation);
+    }
     let mut unknown = Vec::new();
     let mut incomplete = Vec::new();
     for container in spec.init_containers.iter().flatten() {

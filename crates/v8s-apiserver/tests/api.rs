@@ -610,6 +610,48 @@ async fn watch_delivers_changes_in_order() {
 }
 
 #[tokio::test]
+async fn a_watch_granted_for_one_name_shows_no_other_object() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "devs"))).await;
+    let secrets = "/api/v1/namespaces/default/secrets";
+    for name in ["hers", "theirs"] {
+        let secret = json!({"metadata": {"name": name}, "type": "Opaque"});
+        let created = admin.post(secrets, &secret).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    }
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let role = json!({
+        "metadata": {"name": "watches-hers"},
+        "rules": [{
+            "apiGroups": [""], "resources": ["secrets"],
+            "resourceNames": ["hers"], "verbs": ["watch"],
+        }],
+    });
+    let created = admin.post(&format!("{rbac}/roles"), &role).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let grant = json!({
+        "metadata": {"name": "eve-watches-hers"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "watches-hers",
+        },
+        "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "eve"}],
+    });
+    let created = admin.post(&format!("{rbac}/rolebindings"), &grant).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    let named = "/api/v1/watch/namespaces/default/secrets/hers?timeoutSeconds=1";
+    for away in ["type%3DOpaque", "metadata.name%3Dtheirs"] {
+        let path = format!("{named}&fieldSelector={away}");
+        let refused = eve.get(&path).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{away}");
+    }
+    let mut events = Events::new(eve.send(Method::GET, named, &[], "").await);
+    events.expect("ADDED", "hers").await;
+    assert_eq!(events.next().await, None);
+}
+
+#[tokio::test]
 async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
     let server = server().await;
     let mut client = server.admin().await;

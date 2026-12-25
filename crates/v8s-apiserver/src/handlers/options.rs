@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::GroupKind;
+use v8s_api::selector::FieldSelector;
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, Path};
 
@@ -199,6 +200,29 @@ impl<'a> Query<'a> {
     }
 }
 
+/// Restricts a watch to the object its path names, the one the request was authorized for:
+/// a field selector may narrow it further and not lead away from it.
+pub(super) fn pin_name(options: &mut ListOptions, name: &str) -> Result<(), Status> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    let selector = match options.field_selector.as_deref() {
+        Some(text) => FieldSelector::parse(text).map_err(|e| Status::bad_request(e.to_string()))?,
+        None => FieldSelector::everything(),
+    };
+    if selector.is_empty() {
+        options.field_selector =
+            Some(FieldSelector::one_term_equal("metadata.name", name).to_string());
+        return Ok(());
+    }
+    if selector.requires_exact_match("metadata.name") == Some(name) {
+        return Ok(());
+    }
+    Err(Status::bad_request(
+        "fieldSelector metadata.name doesn't match requested name",
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeleteBody {
@@ -241,6 +265,28 @@ mod tests {
                 .unwrap(),
             Some(i64::MAX.unsigned_abs())
         );
+    }
+
+    #[test]
+    fn a_named_watch_stays_with_its_object() {
+        let pinned = |query: &'static str, name: &str| {
+            let mut options = Query(query).list().unwrap();
+            pin_name(&mut options, name).map(|()| options.field_selector)
+        };
+        assert_eq!(pinned("", "").unwrap(), None);
+        assert_eq!(pinned("", "a").unwrap().as_deref(), Some("metadata.name=a"));
+        let narrowed = "fieldSelector=metadata.name%3Da,type%3DOpaque";
+        assert_eq!(
+            pinned(narrowed, "a").unwrap().as_deref(),
+            Some("metadata.name=a,type=Opaque")
+        );
+        for away in [
+            "fieldSelector=type%3DOpaque",
+            "fieldSelector=metadata.name%3Db",
+            "fieldSelector=metadata.name!%3Da",
+        ] {
+            assert_eq!(pinned(away, "a").unwrap_err().code, 400, "{away}");
+        }
     }
 
     #[test]

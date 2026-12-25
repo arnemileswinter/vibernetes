@@ -714,10 +714,11 @@ impl Api {
                 }
             }
             "watch" => {
-                let mut options = query.list()?;
-                if !info.name.is_empty() && options.field_selector.is_none() {
-                    options.field_selector = Some(format!("metadata.name={}", info.name));
+                if !info.subresource.is_empty() {
+                    return Err(not_served());
                 }
+                let mut options = query.list()?;
+                options::pin_name(&mut options, &info.name)?;
                 let timeout = watch_timeout(query.timeout_seconds()?);
                 let mut watch = registry.watch(&scope, &options)?;
                 let mut encodings = self.encodings.clone();

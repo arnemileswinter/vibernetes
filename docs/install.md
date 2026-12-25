@@ -17,7 +17,7 @@ Every machine, server or agent, runs a node unless the server has
 | What | Detail |
 | --- | --- |
 | Architecture | x86-64 (baseline, no x86-64-v2) or aarch64 |
-| Service manager | systemd, 253 or newer for all features ([older versions](#systemd-before-253)). The unit needs `Delegate=true` and `KillMode=process`; the agent has systemd make the slices of pods and asks it whether the machine goes down, as root on `/run/systemd/private` |
+| Service manager | systemd, 253 or newer for all features ([older versions](#systemd-before-253)). The unit needs `Delegate=true`, `KillMode=process` and a `LimitNOFILE` whose hard limit is 4096 or more, up to which the process raises its own; the agent has systemd make the slices of pods and asks it whether the machine goes down, as root on `/run/systemd/private` |
 | cgroups | cgroup v2 at `/sys/fs/cgroup`, systemd cgroup driver in the runtime (`SystemdCgroup = true`) |
 | Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth`; for pods with bandwidth annotations also `ifb`, `sch_tbf`, `sch_ingress`, `cls_u32` and `act_mirred`, which the kernel loads on demand |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |

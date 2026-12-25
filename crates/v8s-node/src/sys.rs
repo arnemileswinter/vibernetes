@@ -241,6 +241,7 @@ fn finish_within(mut command: std::process::Command, limit: Duration) -> io::Res
         // with it.
         .process_group(0);
     let mut child = command.spawn()?;
+    v8s_proxy::open_files::give_back(child.id());
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {

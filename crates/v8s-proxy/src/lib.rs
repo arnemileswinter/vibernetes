@@ -15,6 +15,7 @@ mod listeners;
 mod metrics;
 mod netfilter;
 mod nft;
+pub mod open_files;
 mod plan;
 mod proxy;
 mod proxy_health;

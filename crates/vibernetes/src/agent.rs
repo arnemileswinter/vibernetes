@@ -600,6 +600,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let options = Options::parse(args)?;
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
+    v8s_proxy::open_files::raise(node::OPEN_FILES);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

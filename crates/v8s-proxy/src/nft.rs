@@ -15,6 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use v8s_api::client::BoxFuture;
 
+use crate::open_files;
 use crate::ruleset::{self, Family, Name, Op};
 use crate::tables::TableId;
 
@@ -100,10 +101,13 @@ impl Nft for NftCommand {
             let listing = command("nft")
                 .args(["-j", "list", "table", family.nft(), ruleset::TABLE])
                 .stdin(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
-                .output();
-            let output = tokio::time::timeout(NFT_TIMEOUT, listing)
+                .spawn()
+                .ok()?;
+            open_files::give_back(listing.id());
+            let output = tokio::time::timeout(NFT_TIMEOUT, listing.wait_with_output())
                 .await
                 .ok()?
                 .ok()?;
@@ -147,6 +151,7 @@ async fn feed(program: &str, script: &str, limit: Duration) -> Result<(), NftErr
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    open_files::give_back(child.id());
     let finished = async {
         if let Some(mut stdin) = child.stdin.take() {
             // nft may stop reading at the first error; its exit status tells.

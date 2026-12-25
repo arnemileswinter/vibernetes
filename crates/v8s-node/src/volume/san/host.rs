@@ -92,12 +92,22 @@ impl Host {
             None => PathBuf::from(program),
         };
         let mut command = tokio::process::Command::new(path);
-        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         for variable in PASSED_FILES {
             command.env_remove(variable);
         }
+        let finished = async {
+            let child = command.spawn()?;
+            v8s_proxy::open_files::give_back(child.id());
+            child.wait_with_output().await
+        };
         let output = match limit {
-            Some(limit) => tokio::time::timeout(limit, command.output())
+            Some(limit) => tokio::time::timeout(limit, finished)
                 .await
                 .unwrap_or_else(|_| {
                     Err(io::Error::new(
@@ -105,7 +115,7 @@ impl Host {
                         format!("no answer within {limit:?}"),
                     ))
                 }),
-            None => command.output().await,
+            None => finished.await,
         }
         .map_err(io_error(format!("running {program}")))?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();

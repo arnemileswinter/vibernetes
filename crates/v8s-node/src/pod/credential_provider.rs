@@ -635,6 +635,7 @@ impl Providers {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("starting: {error}"))?;
+        v8s_proxy::open_files::give_back(child.id());
         let finished = async {
             if let Some(mut stdin) = child.stdin.take() {
                 // A program that does not read its input is judged by what it answers.

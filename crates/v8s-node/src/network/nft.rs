@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use v8s_proxy::TableId;
+use v8s_proxy::{TableId, open_files};
 
 use super::cidr::{Cidr, Family};
 use super::hostport::SandboxPorts;
@@ -389,6 +389,7 @@ async fn feed(program: &str, script: &str, limit: Duration) -> io::Result<()> {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    open_files::give_back(child.id());
     let finished = async {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(script.as_bytes()).await?;

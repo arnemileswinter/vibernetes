@@ -156,11 +156,15 @@ async fn a_service_range_without_a_second_address_is_an_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn run_reconciles_at_once_and_then_every_interval() {
+async fn run_reconciles_at_once_and_every_interval_and_withdraws_on_shutdown() {
     let f = fixture(config("192.168.1.10", "10.96.0.0/12"));
     let client = f.client.clone();
-    let controller = f.controller;
-    let running = tokio::spawn(async move { controller.run().await });
+    let controller = Arc::new(f.controller);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.run(stopped).await }
+    });
     tokio::time::sleep(Duration::from_millis(10)).await;
     let target = ResourceScope::namespaced(ENDPOINT_SLICES, NAMESPACE).object(NAME);
     assert!(client.get(&target).await.is_ok());
@@ -170,5 +174,12 @@ async fn run_reconciles_at_once_and_then_every_interval() {
         .unwrap();
     tokio::time::sleep(INTERVAL).await;
     assert!(client.get(&target).await.is_ok());
-    running.abort();
+
+    stop.send_replace(true);
+    running.await.unwrap();
+    let slice = controller.get(ENDPOINT_SLICES).await.unwrap().unwrap();
+    assert_eq!(slice["endpoints"], json!([]));
+    let endpoints = controller.get(ENDPOINTS).await.unwrap().unwrap();
+    assert_eq!(endpoints["subsets"], json!([]));
+    assert!(controller.get(SERVICES).await.unwrap().is_some());
 }

@@ -15,6 +15,7 @@ use crate::cidr::Cidr;
 use crate::endpoints::ENDPOINTS;
 use crate::endpointslice::{ENDPOINT_SLICES, LABEL_SERVICE_NAME};
 use crate::endpointslice_mirroring::LABEL_SKIP_MIRROR;
+use crate::framework::Shutdown;
 
 const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
 const NAMESPACE: &str = "default";
@@ -137,15 +138,59 @@ impl KubernetesService {
         Self { client, config }
     }
 
-    /// Reconciles every [`INTERVAL`] until dropped.
-    pub async fn run(&self) {
+    /// Reconciles every [`INTERVAL`] until shutdown, then takes this server out of the
+    /// Endpoints and the EndpointSlice.
+    pub async fn run(&self, mut shutdown: Shutdown) {
         let mut ticks = tokio::time::interval(INTERVAL);
         loop {
-            ticks.tick().await;
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = shutdown.wait_for(|stop| *stop) => break,
+            }
             if let Err(error) = self.reconcile().await {
                 tracing::warn!(%error, "unable to sync kubernetes service");
             }
         }
+        // A store that cannot be reached must not hold up the shutdown for long.
+        match tokio::time::timeout(2 * INTERVAL, self.remove_endpoints()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "unable to remove endpoints from kubernetes service");
+            }
+            Err(_) => tracing::warn!("removing endpoints from kubernetes service timed out"),
+        }
+    }
+
+    /// Leaves the Endpoints and the EndpointSlice without this server's address.
+    async fn remove_endpoints(&self) -> Result<(), Status> {
+        let options = WriteOptions::default();
+        let address = self.config.advertise_address.to_string();
+        if let Some(mut endpoints) = self.get(ENDPOINTS).await? {
+            for subset in endpoints["subsets"].as_array_mut().into_iter().flatten() {
+                if let Some(addresses) = subset["addresses"].as_array_mut() {
+                    addresses.retain(|a| a["ip"] != *address);
+                }
+            }
+            if let Some(subsets) = endpoints["subsets"].as_array_mut() {
+                subsets.retain(|s| s["addresses"].as_array().is_some_and(|a| !a.is_empty()));
+            }
+            let target = ResourceScope::namespaced(ENDPOINTS, NAMESPACE).object(NAME);
+            self.client
+                .update(&target, body(&endpoints), &options)
+                .await?;
+        }
+        if let Some(mut slice) = self.get(ENDPOINT_SLICES).await? {
+            if let Some(endpoints) = slice["endpoints"].as_array_mut() {
+                endpoints.retain(|e| {
+                    !e["addresses"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|a| a == &*address))
+                });
+            }
+            let target = ResourceScope::namespaced(ENDPOINT_SLICES, NAMESPACE).object(NAME);
+            self.client.update(&target, body(&slice), &options).await?;
+        }
+        Ok(())
     }
 
     async fn get(&self, gvr: GroupVersionResource) -> Result<Option<Value>, Status> {

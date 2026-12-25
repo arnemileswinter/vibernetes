@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, UnmountFlags};
 
+/// The mount option of a tmpfs that is never swapped out.
+const NO_SWAP: &str = "noswap";
+
 /// Size in bytes of the filesystem that holds `path`.
 pub(crate) fn filesystem_capacity(path: &Path) -> io::Result<u64> {
     let stat = rustix::fs::statvfs(path)?;
@@ -51,20 +54,47 @@ pub(crate) fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
-/// Mounts a tmpfs at `target`, limited to `size_bytes` when given.
-pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<()> {
-    let data = size_bytes
-        .map(|size| CString::new(format!("size={size}")))
-        .transpose()
-        .map_err(io::Error::other)?;
+fn mount_tmpfs_with(target: &Path, options: &[&str]) -> rustix::io::Result<()> {
+    let data = CString::new(options.join(",")).map_err(|_| rustix::io::Errno::INVAL)?;
     rustix::mount::mount(
         "tmpfs",
         target,
         "tmpfs",
         MountFlags::NOSUID | MountFlags::NODEV,
-        data.as_deref(),
-    )?;
+        Some(data.as_c_str()),
+    )
+}
+
+/// Mounts a tmpfs at `target`, limited to `size_bytes` when given. What it holds stays
+/// out of swap where the kernel can do that.
+pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<()> {
+    let size = size_bytes.map(|size| format!("size={size}"));
+    let options: Vec<&str> = size.as_deref().into_iter().collect();
+    let without_swap = [options.as_slice(), &[NO_SWAP]].concat();
+    match mount_tmpfs_with(target, &without_swap) {
+        // Kernels before 6.4 do not know the option, and later ones refuse it in a user
+        // namespace.
+        Err(rustix::io::Errno::INVAL) => mount_tmpfs_with(target, &options)?,
+        mounted => mounted?,
+    }
     Ok(())
+}
+
+/// Whether a tmpfs can be kept out of swap, tried out on a new directory in `dir`.
+pub(crate) fn tmpfs_avoids_swap(dir: &Path) -> bool {
+    let probe = dir.join("tmpfs-noswap-test");
+    if let Err(error) = std::fs::create_dir(&probe)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return false;
+    }
+    let mounted = mount_tmpfs_with(&probe, &[NO_SWAP]).is_ok();
+    if mounted && let Err(error) = unmount_below(&probe) {
+        tracing::warn!(%error, dir = %probe.display(), "test mount not removed");
+        return true;
+    }
+    let _ = std::fs::remove_dir(&probe);
+    mounted
 }
 
 /// Mounts a filesystem at `target` whose files are made of huge pages of `page_bytes`.
@@ -622,5 +652,25 @@ mod tests {
         assert_eq!(mode(&dir.join("volume/sub/file")) & 0o060, 0o060);
         assert_eq!(mode(&dir.join("volume/sub")) & 0o2070, 0o2070);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_backed_volumes_stay_out_of_swap() {
+        let dir = std::env::temp_dir().join(format!("v8s-tmpfs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let avoids_swap = tmpfs_avoids_swap(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // Mounting takes privileges that tests rarely have.
+        if mount_tmpfs(&dir, Some(1 << 20)).is_ok() {
+            let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let target = dir.to_string_lossy();
+            let mount = table.lines().find(|line| line.contains(&*target)).unwrap();
+            assert_eq!(mount.contains(NO_SWAP), avoids_swap, "{mount}");
+            resize_tmpfs(&dir, 2 << 20).unwrap();
+            unmount_below(&dir).unwrap();
+        } else {
+            assert!(!avoids_swap);
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

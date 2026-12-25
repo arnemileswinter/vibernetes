@@ -1,7 +1,8 @@
 //! What a node is shown of pods it does not run. Its pod network enforces NetworkPolicies
-//! and needs every pod's labels, addresses and named ports for that, so a node may list
-//! and watch all pods; what it is served of them is this view and nothing else of their
-//! specs. Only a request confined to the node's own pods is answered in full.
+//! and needs every pod's labels, addresses and named ports for that, so the network
+//! identity of a node may list and watch all pods; what it is served of them is this view
+//! and nothing else of their specs. The node identity is served the same of any pod
+//! outside a request confined to its own.
 
 use bytes::Bytes;
 use serde_json::{Map, Value};
@@ -23,6 +24,8 @@ const METADATA: &[&str] = &[
 const SPEC: &[&str] = &["nodeName", "hostNetwork"];
 const CONTAINER: &[&str] = &["name", "restartPolicy", "ports"];
 const STATUS: &[&str] = &["phase", "podIP", "podIPs"];
+/// The group of the credentials that the pod network and the service proxy of a node use.
+const NODE_NETWORKS_GROUP: &str = "system:node-networks";
 
 /// Whether a list or watch of `resource` by `user` is answered with the view.
 pub(super) fn applies(
@@ -30,12 +33,15 @@ pub(super) fn applies(
     resource: &GroupVersionResource,
     field_selector: Option<&str>,
 ) -> bool {
-    let Some(node) = node_name(user) else {
+    if !resource.group.as_str().is_empty() || resource.resource.as_str() != "pods" {
         return false;
-    };
-    resource.group.as_str().is_empty()
-        && resource.resource.as_str() == "pods"
-        && !(!node.is_empty() && confined_to_node(field_selector.unwrap_or_default(), node))
+    }
+    if user.groups.iter().any(|group| group == NODE_NETWORKS_GROUP) {
+        return true;
+    }
+    node_name(user).is_some_and(|node| {
+        node.is_empty() || !confined_to_node(field_selector.unwrap_or_default(), node)
+    })
 }
 
 fn kept(source: Option<&Value>, keys: &[&str]) -> Map<String, Value> {
@@ -116,6 +122,11 @@ mod tests {
         ));
         assert!(!applies(&user("system:node:n1", &[]), &pods, None));
         assert!(!applies(&user("admin", &["system:masters"]), &pods, None));
+
+        let network = user("system:node-network:n1", &["system:node-networks"]);
+        assert!(applies(&network, &pods, None));
+        assert!(applies(&network, &pods, Some("spec.nodeName=n1")));
+        assert!(!applies(&network, &secrets, None));
     }
 
     #[test]

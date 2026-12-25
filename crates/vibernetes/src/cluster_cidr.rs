@@ -181,7 +181,8 @@ mod tests {
             .await
             .unwrap();
         let events = async |own: &[&str]| {
-            let compared = compare(&client, "n1", &ranges(own));
+            let own = ranges(own);
+            let compared = compare(&client, "n1", &own);
             let _ = tokio::time::timeout(COMPARE * 3, compared).await;
             let scope = ResourceScope::namespaced(EVENTS.clone(), "default");
             let listed = client.list(&scope, &ListOptions::default()).await.unwrap();

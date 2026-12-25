@@ -462,7 +462,7 @@ impl Paths<'_> {
         self.registry.bootstrap_cluster_dns(true).await.unwrap();
         let addons = InProcess::user(self.registry.clone(), "vibernetes:addons");
         let dns = cluster_dns::Settings {
-            address: "10.43.0.10".parse().unwrap(),
+            address: Some("10.43.0.10".parse().unwrap()),
             domain: "cluster.local".to_owned(),
         };
         let tokens = InProcess::user(self.registry.clone(), "vibernetes:join-token");

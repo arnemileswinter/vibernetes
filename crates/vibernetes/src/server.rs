@@ -44,6 +44,7 @@ use v8s_controllers::kubernetes_service::{
     ControlPorts, KubernetesService, KubernetesServiceConfig,
 };
 use v8s_crypto::alg::{Aead, KeyType};
+use v8s_crypto::cert::Validity;
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_node::{NodeFlags, Policies, Reserved};
 use v8s_store::{Backend, Config, Memory, Redb, Sealer, Store};
@@ -62,8 +63,8 @@ use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
-    address, admission, children, cluster_cidr, cluster_dns, config_file, controllers, exit,
-    logging, manifests, node, private, scheduling, server_label, token,
+    address, admission, audit_log, children, cluster_cidr, cluster_dns, config_file, controllers,
+    exit, logging, manifests, node, private, scheduling, server_label, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;

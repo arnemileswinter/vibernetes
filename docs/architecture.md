@@ -155,7 +155,7 @@ The registry is generic over tables and strategies. Adding a resource means addi
 - Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.
 - Admission: a fixed chain of the upstream plugins, then admission policies (CEL), webhooks and ResourceQuota; the order is in [differences.md § Admission](differences.md#admission).
 - Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; a node renews both by itself.
-- There is no network-reachable implicit admin and no `system:masters` credential. The admin kubeconfig is written to a root-only file on the server; its certificate names the group `vibernetes:cluster-admins`, which a ClusterRoleBinding binds to `cluster-admin`, so the access is visible in RBAC and revocable there.
+- The group `system:masters` may do everything: an authorizer ahead of RBAC allows it, as upstream, and removing its ClusterRoleBinding does not revoke it. The server issues no credential with that group; an identity carries it through a client certificate of the cluster CA with that organization, front-proxy headers or impersonation. The admin kubeconfig is written to a root-only file on the server; its certificate names the group `vibernetes:cluster-admins`, which a ClusterRoleBinding binds to `cluster-admin`, so the access is visible in RBAC and revocable there.
 - Request size, header size, connection count and watch count are limited. Audit logging never blocks a request.
 
 ## Cryptography

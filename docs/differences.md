@@ -95,7 +95,7 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 | Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
 | NetworkPolicy | enforced without an addon |
 | Seccomp | containers without a profile run under the runtime's default profile |
-| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding |
+| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding; `system:masters` is all-powerful as upstream, but no credential with it is issued |
 | Audit | always on, level Metadata, `<data-dir>/audit.log` |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |

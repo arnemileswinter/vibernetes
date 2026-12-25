@@ -178,7 +178,7 @@ async fn read_pods(mut pods: ListWatch, updates: mpsc::Sender<ListWatchEvent>) -
 }
 
 /// Resolves with the next change of `identity`; never when nobody is left to tell of one.
-async fn changed(identity: &mut Option<watch::Receiver<()>>) {
+async fn next_change(identity: &mut Option<watch::Receiver<()>>) {
     if let Some(identity) = identity
         && identity.changed().await.is_ok()
     {
@@ -292,7 +292,7 @@ impl<R: Runtime> PodManager<R> {
                 }
                 _ = pending_retry.tick() => self.retry_pending().await,
                 _ = mirror_retry.tick() => self.reconcile_mirrors().await,
-                () = changed(&mut self.identity) => {
+                () = next_change(&mut self.identity) => {
                     syncer.volumes.identity_changed();
                     for handle in self.workers.values() {
                         handle.poke.notify_one();

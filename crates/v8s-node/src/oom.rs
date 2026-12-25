@@ -107,6 +107,10 @@ async fn follow(events: &EventRecorder, node_name: &str) -> io::Result<()> {
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    #[expect(
+        deprecated,
+        reason = "an OwnedFd holds its descriptor open, which is all the unsafe replacement asks for"
+    )]
     let log = AsyncFd::with_interest(log, Interest::READABLE)?;
     let mut buffer = vec![0; RECORD_BYTES];
     let mut parser = Parser::default();

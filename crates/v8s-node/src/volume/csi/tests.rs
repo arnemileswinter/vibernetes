@@ -1150,7 +1150,7 @@ async fn a_driver_is_told_about_the_pod_and_given_its_tokens_again_and_again() {
 
     node.csi.identity_changed();
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     let calls = driver.take_calls();
@@ -1289,7 +1289,7 @@ async fn containers_cannot_write_to_a_read_only_inline_volume() {
     let mounted = volumes.set_up(&pod).await.unwrap();
     let container = &pod.spec.as_ref().unwrap().containers[0];
     let mounts = volumes
-        .container_mounts(&pod, container, &[], &mounted, &BTreeMap::new())
+        .container_mounts(&pod, container, &[], &mounted, &BTreeMap::new(), true)
         .unwrap();
     let read_only: Vec<_> = mounts
         .iter()

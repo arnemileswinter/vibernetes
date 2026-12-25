@@ -6,6 +6,7 @@ use std::path::Path;
 use k8s_openapi::api::core::v1::{Container, ContainerUser, LinuxContainerUser, Pod};
 
 use super::resources::{quota_to_milli_cpu, shares_to_milli_cpu};
+use super::stop_signal;
 use crate::cri::v1::{ContainerState, PodSandboxState};
 use crate::cri::{self, Runtime, v1};
 use crate::sys;

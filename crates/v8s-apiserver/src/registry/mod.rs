@@ -7,17 +7,19 @@ mod bootstrap;
 mod decode;
 mod delete;
 mod list;
+mod lookups;
+mod node_graph;
 mod objectmeta;
 mod patch;
 mod resource;
+mod rules;
 pub mod strategy;
 #[cfg(test)]
 mod tests;
 mod watch;
 mod write;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -32,30 +34,22 @@ pub use self::bootstrap::BootstrapError;
 pub use self::delete::Deleted;
 pub use self::list::{List, ListOptions, inconsistent_continue};
 pub use self::resource::{Catalog, ResourceInfo, StorageClass};
+pub use self::rules::RegistryAuthorizer;
 pub use self::watch::{Watch, WatchEvent};
 pub use self::write::{Transform, WriteOptions, Written};
 
-/// The identity a request acts as.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct UserInfo {
-    pub name: String,
-    pub uid: String,
-    pub groups: Vec<String>,
-    pub extra: BTreeMap<String, Vec<String>>,
-}
+pub use crate::authn::UserInfo;
+use crate::authn::{AUTHENTICATED_GROUP, TokenAuthenticator, TokenIssuer};
+use crate::authz::PRIVILEGED_GROUP;
+use crate::authz::rbac::PolicyRule;
 
-pub const GROUP_MASTERS: &str = "system:masters";
-pub const GROUP_AUTHENTICATED: &str = "system:authenticated";
-
-impl UserInfo {
-    /// The identity of the server's own components.
-    #[must_use]
-    pub fn system(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            groups: vec![GROUP_MASTERS.to_owned(), GROUP_AUTHENTICATED.to_owned()],
-            ..Self::default()
-        }
+/// The identity of one of the server's own components.
+#[must_use]
+pub fn system_user(name: &str) -> UserInfo {
+    UserInfo {
+        name: name.to_owned(),
+        groups: vec![PRIVILEGED_GROUP.to_owned(), AUTHENTICATED_GROUP.to_owned()],
+        ..UserInfo::default()
     }
 }
 
@@ -77,6 +71,18 @@ pub struct Registry {
 struct Inner {
     store: Store,
     catalog: Catalog,
+    rules: rules::Rules,
+    node_rules: OnceLock<Vec<PolicyRule>>,
+    tokens: OnceLock<Tokens>,
+}
+
+/// How tokens are checked by TokenReview and issued to service accounts.
+pub struct Tokens {
+    /// Tried in order; the first that knows the token decides.
+    pub authenticators: Vec<Box<dyn TokenAuthenticator>>,
+    /// The audiences the server itself answers to.
+    pub audiences: Vec<String>,
+    pub issuer: TokenIssuer,
 }
 
 impl Registry {
@@ -86,6 +92,9 @@ impl Registry {
             inner: Arc::new(Inner {
                 store,
                 catalog: Catalog::builtin(),
+                rules: rules::Rules::default(),
+                node_rules: OnceLock::new(),
+                tokens: OnceLock::new(),
             }),
         }
     }
@@ -115,6 +124,15 @@ impl Registry {
     /// 404 when the resource does not exist or is not served at that version.
     pub fn resource(&self, gvr: &GroupVersionResource) -> Result<&ResourceInfo, Status> {
         self.inner.catalog.get(gvr).ok_or_else(not_served)
+    }
+
+    /// Sets how tokens are checked and issued; the first call wins.
+    pub fn set_tokens(&self, tokens: Tokens) {
+        let _ = self.inner.tokens.set(tokens);
+    }
+
+    fn tokens(&self) -> Option<&Tokens> {
+        self.inner.tokens.get()
     }
 
     /// The stored bytes of one object.
@@ -166,7 +184,7 @@ pub fn not_served() -> Status {
     }
 }
 
-fn now() -> Time {
+pub(crate) fn now() -> Time {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -179,6 +197,14 @@ fn store_error(error: &TxnError) -> Status {
         TxnError::VolatileFull => {
             Status::too_many_requests("storage for volatile objects is full", 1)
         }
+        // Until writes are forwarded to the leader, the client is sent to try again; a
+        // load balancer in front of several servers then reaches the leader.
+        TxnError::Following => Status {
+            code: 503,
+            reason: v8s_api::status::Reason::ServiceUnavailable,
+            message: "this server does not lead the store; retry".to_owned(),
+            details: None,
+        },
         other => Status::internal_error(other),
     }
 }

@@ -26,7 +26,7 @@ async fn fixture_with(config: Config) -> Fixture {
     registry.bootstrap().await.unwrap();
     Fixture {
         registry,
-        user: UserInfo::system("test"),
+        user: system_user("test"),
     }
 }
 

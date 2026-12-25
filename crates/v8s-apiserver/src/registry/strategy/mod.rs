@@ -17,9 +17,16 @@ mod node;
 mod priorityclass;
 mod resourcequota;
 mod resources;
+mod role;
+mod rolebinding;
 mod runtimeclass;
 mod secret;
+mod selfsubjectaccessreview;
+mod selfsubjectreview;
+mod selfsubjectrulesreview;
 mod serviceaccount;
+mod subjectaccessreview;
+mod tokenreview;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -298,8 +305,30 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
+        ("authentication.k8s.io", "selfsubjectreviews") => &selfsubjectreview::SelfSubjectReview,
+        ("authentication.k8s.io", "tokenreviews") => &tokenreview::TokenReview,
+        ("authorization.k8s.io", "localsubjectaccessreviews") => {
+            &subjectaccessreview::SubjectAccessReview { local: true }
+        }
+        ("authorization.k8s.io", "selfsubjectaccessreviews") => {
+            &selfsubjectaccessreview::SelfSubjectAccessReview
+        }
+        ("authorization.k8s.io", "selfsubjectrulesreviews") => {
+            &selfsubjectrulesreview::SelfSubjectRulesReview
+        }
+        ("authorization.k8s.io", "subjectaccessreviews") => {
+            &subjectaccessreview::SubjectAccessReview { local: false }
+        }
         ("coordination.k8s.io", "leases") => &lease::Lease,
         ("node.k8s.io", "runtimeclasses") => &runtimeclass::RuntimeClass,
+        ("rbac.authorization.k8s.io", "clusterrolebindings") => {
+            &rolebinding::RoleBinding { cluster: true }
+        }
+        ("rbac.authorization.k8s.io", "clusterroles") => &role::Role { cluster: true },
+        ("rbac.authorization.k8s.io", "rolebindings") => {
+            &rolebinding::RoleBinding { cluster: false }
+        }
+        ("rbac.authorization.k8s.io", "roles") => &role::Role { cluster: false },
         ("scheduling.k8s.io", "priorityclasses") => &priorityclass::PriorityClass,
         _ => &Plain,
     }

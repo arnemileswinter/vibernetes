@@ -149,6 +149,12 @@ impl Catalog {
             .filter(|info| info.gvr.version == gvr.version)
     }
 
+    /// The resource at whatever version it is served.
+    #[must_use]
+    pub fn served(&self, group: &str, resource: &str) -> Option<&ResourceInfo> {
+        self.resources.get(&GroupResource::new(group, resource))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ResourceInfo> {
         self.resources.values()
     }

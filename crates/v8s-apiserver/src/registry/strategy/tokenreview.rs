@@ -1,0 +1,65 @@
+//! TokenReview: checks a bearer token with the server's token authenticators.
+
+use serde_json::json;
+use v8s_api::ident::GroupKind;
+use v8s_api::status::Status;
+use v8s_api::status::field::{Error, Path};
+use v8s_api::value::Value;
+
+use super::selfsubjectreview::user_info;
+use super::{Context, Strategy};
+
+pub struct TokenReview;
+
+impl Strategy for TokenReview {
+    fn review(&self, ctx: &Context<'_>, object: &mut Value) -> Option<Result<(), Status>> {
+        let token = object
+            .pointer("/spec/token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if token.is_empty() {
+            let error = Error::required(&Path::new("spec").child("token"), "");
+            let kind = GroupKind::new("authentication.k8s.io", "TokenReview");
+            return Some(Err(Status::invalid(&kind, "", &error.into())));
+        }
+        let wanted: Vec<&str> = object
+            .pointer("/spec/audiences")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let Some(tokens) = ctx.registry.tokens() else {
+            object["status"] = json!({"user": {}, "error": "token authentication is not set up"});
+            return Some(Ok(()));
+        };
+        let audiences: Vec<&str> = tokens
+            .audiences
+            .iter()
+            .map(String::as_str)
+            .filter(|audience| wanted.is_empty() || wanted.contains(audience))
+            .collect();
+        let now = std::time::SystemTime::now();
+        let mut outcome = Ok(None);
+        for authenticator in &tokens.authenticators {
+            outcome = authenticator.authenticate_token(token, now);
+            if !matches!(outcome, Ok(None)) {
+                break;
+            }
+        }
+        object["status"] = match outcome {
+            Ok(Some(_)) if audiences.is_empty() => json!({
+                "user": {},
+                "error": "token audiences are not among the requested audiences",
+            }),
+            Ok(Some(user)) => json!({
+                "authenticated": true,
+                "user": user_info(&user),
+                "audiences": audiences,
+            }),
+            Ok(None) => json!({"user": {}}),
+            Err(error) => json!({"user": {}, "error": error.to_string()}),
+        };
+        Some(Ok(()))
+    }
+}

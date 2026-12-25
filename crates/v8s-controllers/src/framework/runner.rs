@@ -6,6 +6,7 @@ use tokio::time::Instant;
 use v8s_api::client::BoxFuture;
 use v8s_api::client::cache::ObjectKey;
 use v8s_api::client::queue::WorkQueue;
+use v8s_api::contain::contained;
 
 use super::{Error, Informer, Informers, Shutdown, metrics};
 
@@ -96,6 +97,29 @@ async fn work(controller: Arc<dyn Reconciler>) {
 /// [`RESTART_MAX`] and starts over once a worker has run for [`RESTART_MAX`].
 pub const RESTART_MIN: Duration = Duration::from_secs(1);
 pub const RESTART_MAX: Duration = Duration::from_secs(60);
+
+/// Runs what `make` makes and, when a panic ends it, makes it again after a wait that grows
+/// while that keeps happening. For the followers inside a controller, whose end nobody else
+/// would notice.
+pub(crate) async fn restarted_on_panic<Fut>(name: &str, make: impl Fn() -> Fut)
+where
+    Fut: Future<Output = ()>,
+{
+    let mut wait = RESTART_MIN;
+    loop {
+        let started = Instant::now();
+        let Err(error) = contained(make()).await else {
+            return;
+        };
+        tracing::error!(controller = name, %error, "a part of a controller ended; starting it again");
+        metrics::worker_restarted(name);
+        if started.elapsed() >= RESTART_MAX {
+            wait = RESTART_MIN;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RESTART_MAX);
+    }
+}
 
 fn first_resync(name: &str) -> Duration {
     let sum: u64 = name.bytes().map(|byte| u64::from(byte) * 37).sum();

@@ -30,7 +30,9 @@ use self::evaluator::{
     resource_names,
 };
 use crate::discovery::{ApiResource, Discovery, Verbs};
-use crate::framework::{Clock, Context, Error, Informer, Informers, Reconciler, Shutdown};
+use crate::framework::{
+    Clock, Context, Error, Informer, Informers, Reconciler, Shutdown, restarted_on_panic,
+};
 
 static RESOURCE_QUOTAS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "resourcequotas");
@@ -47,6 +49,8 @@ const FULL_RESYNC: Duration = Duration::from_secs(300);
 /// How often the set of watched resources is checked against discovery, so that quotas on
 /// resources that appear later start to be replenished.
 const DISCOVERY_RESYNC: Duration = Duration::from_secs(30);
+/// The name under which the followers of limited resources are reported.
+const MONITOR: &str = "resourcequota-monitor";
 
 const RETRY_MIN: Duration = Duration::from_millis(800);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -265,7 +269,7 @@ impl ResourceQuotaController {
             }
         };
         let own_informers = self.own_informers.run(shutdown.clone());
-        let monitoring = self.clone().run_monitors();
+        let monitoring = restarted_on_panic(MONITOR, || self.clone().run_monitors());
         tokio::select! {
             ((), (), ()) = async { tokio::join!(resyncing, monitoring, own_informers) } => {}
             _ = shutdown.wait_for(|stop| *stop) => {}
@@ -405,9 +409,12 @@ impl ResourceQuotaController {
                 keep
             });
             for (gvr, resource) in wanted {
-                running
-                    .entry(gvr)
-                    .or_insert_with(|| tasks.spawn(self.clone().monitor(resource)));
+                let controller = self.clone();
+                running.entry(gvr).or_insert_with(|| {
+                    tasks.spawn(async move {
+                        restarted_on_panic(MONITOR, || controller.monitor(&resource)).await;
+                    })
+                });
             }
             while tasks.try_join_next().is_some() {}
             tokio::select! {
@@ -417,8 +424,8 @@ impl ResourceQuotaController {
         }
     }
 
-    async fn monitor(self: Arc<Self>, resource: ApiResource) {
-        let evaluator = self.evaluator(&resource);
+    async fn monitor(&self, resource: &ApiResource) {
+        let evaluator = self.evaluator(resource);
         let mut source = ListWatch::new(
             self.follower.clone(),
             ResourceScope::all(resource.gvr.clone()),

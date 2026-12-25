@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::{Client, Object, Patch, WriteOptions};
+use v8s_api::contain::contained;
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
@@ -562,10 +563,14 @@ impl NodeLifecycleController {
             state.retry.remove(&name);
         }
         for name in changed {
-            self.node_changed(&name).await;
+            if let Err(error) = contained(self.node_changed(&name)).await {
+                tracing::error!(node = &*name, %error, "updating condition taints");
+            }
         }
         for pod in landed {
-            self.pod_landed(state, &pod).await;
+            if let Err(error) = contained(self.pod_landed(state, &pod)).await {
+                tracing::error!(%pod, %error, "marking pod not ready");
+            }
         }
     }
 
@@ -633,61 +638,74 @@ impl NodeLifecycleController {
 
         let mut ready_by_zone: HashMap<Box<str>, Vec<bool>> = HashMap::new();
         for node in &nodes {
-            let name = &*node.meta.name;
-            let zone = zone_key(&node.meta.labels);
-            let rate = self.config.eviction_rate;
-            if state.zones.place(name, zone.clone(), rate, Instant::now()) {
-                self.record(
-                    &node.meta,
-                    "RegisteredNode",
-                    format!("Node {name} event: Registered Node {name} in Controller"),
-                );
-                self.mark_reachable(&mut state.zones, node).await;
+            // What the others are owed does not hang on this one.
+            let look = self.monitor_node(state, node, &mut ready_by_zone);
+            if let Err(error) = contained(look).await {
+                tracing::error!(node = &*node.meta.name, %error, "looking at a node");
             }
-            let _timer = Timer::node();
-            let Some((observed, current)) = self.update_health(state, node).await else {
-                continue;
-            };
-            if !node.meta.labels.contains_key(EXCLUDE_DISRUPTION_LABEL) {
-                let ready = current.as_ref().is_some_and(|c| c.status == "True");
-                ready_by_zone.entry(zone).or_default().push(ready);
-            }
-            let Some(current) = current else {
-                state.retry.remove(name);
-                continue;
-            };
-            self.taint_by_readiness(&mut state.zones, node, &current.status)
-                .await;
-            let went_down = current.status != "True" && observed.status == "True";
-            if went_down {
-                self.record(
-                    &node.meta,
-                    "NodeNotReady",
-                    format!("Node {name} status is now: NodeNotReady"),
-                );
-            }
-            if went_down || (state.retry.contains(name) && observed.status != "True") {
-                let assigned: Vec<ObjectKey> = self
-                    .inbox()
-                    .by_node
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
-                let pods: Vec<Object> = assigned
-                    .iter()
-                    .filter_map(|key| self.pods.get_key(key))
-                    .collect();
-                if let Err(error) = self.mark_pods_not_ready(&pods).await {
-                    tracing::warn!(node = name, %error, "marking pods not ready; will retry");
-                    state.retry.insert(name.into());
-                    continue;
-                }
-            }
-            state.retry.remove(name);
         }
         self.handle_disruption(state, &nodes, &ready_by_zone).await;
+    }
+
+    async fn monitor_node(
+        &self,
+        state: &mut State,
+        node: &Object,
+        ready_by_zone: &mut HashMap<Box<str>, Vec<bool>>,
+    ) {
+        let name = &*node.meta.name;
+        let zone = zone_key(&node.meta.labels);
+        let rate = self.config.eviction_rate;
+        if state.zones.place(name, zone.clone(), rate, Instant::now()) {
+            self.record(
+                &node.meta,
+                "RegisteredNode",
+                format!("Node {name} event: Registered Node {name} in Controller"),
+            );
+            self.mark_reachable(&mut state.zones, node).await;
+        }
+        let _timer = Timer::node();
+        let Some((observed, current)) = self.update_health(state, node).await else {
+            return;
+        };
+        if !node.meta.labels.contains_key(EXCLUDE_DISRUPTION_LABEL) {
+            let ready = current.as_ref().is_some_and(|c| c.status == "True");
+            ready_by_zone.entry(zone).or_default().push(ready);
+        }
+        let Some(current) = current else {
+            state.retry.remove(name);
+            return;
+        };
+        self.taint_by_readiness(&mut state.zones, node, &current.status)
+            .await;
+        let went_down = current.status != "True" && observed.status == "True";
+        if went_down {
+            self.record(
+                &node.meta,
+                "NodeNotReady",
+                format!("Node {name} status is now: NodeNotReady"),
+            );
+        }
+        if went_down || (state.retry.contains(name) && observed.status != "True") {
+            let assigned: Vec<ObjectKey> = self
+                .inbox()
+                .by_node
+                .get(name)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let pods: Vec<Object> = assigned
+                .iter()
+                .filter_map(|key| self.pods.get_key(key))
+                .collect();
+            if let Err(error) = self.mark_pods_not_ready(&pods).await {
+                tracing::warn!(node = name, %error, "marking pods not ready; will retry");
+                state.retry.insert(name.into());
+                return;
+            }
+        }
+        state.retry.remove(name);
     }
 
     /// Looks at one node. Returns its `Ready` condition as observed and as it is after this
@@ -925,7 +943,8 @@ impl NodeLifecycleController {
     async fn mark_pods_not_ready(&self, pods: &[Object]) -> Result<(), Status> {
         let mut failure = None;
         for pod in pods.iter().filter(|pod| claims_ready(pod)) {
-            match self.mark_pod_not_ready(pod).await {
+            let marked = contained(self.mark_pod_not_ready(pod)).await;
+            match marked.unwrap_or_else(|panicked| Err(Status::internal_error(panicked))) {
                 Ok(()) => {}
                 Err(status) if status.is_not_found() => {}
                 Err(status) => failure = Some(status),

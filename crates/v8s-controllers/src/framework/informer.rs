@@ -5,6 +5,7 @@
 //! and must not block: they turn a change into work queue keys.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -146,7 +147,12 @@ impl Informer {
     fn dispatch(&self, change: &Change<ObjectKey>) {
         self.index(change);
         for handler in &*self.handlers.read().unwrap_or_else(PoisonError::into_inner) {
-            handler(change);
+            // A handler that an object breaks misses that one change; the other handlers
+            // and the later changes are not to miss anything for it.
+            if catch_unwind(AssertUnwindSafe(|| handler(change))).is_err() {
+                let (resource, key) = (&self.gvr, change.key());
+                tracing::error!(%resource, %key, "a handler panicked at a change and missed it");
+            }
         }
     }
 

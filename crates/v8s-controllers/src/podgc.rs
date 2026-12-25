@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use v8s_api::client::cache::ObjectKey;
 use v8s_api::client::{Client, DeleteOptions, Object, Preconditions, WriteOptions};
+use v8s_api::contain::contained;
 use v8s_api::ident::ResourceRef;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
@@ -348,7 +349,8 @@ impl PodGcController {
     }
 
     async fn delete(&self, pod: &Pod, condition: Option<Value>, why: &str) {
-        match self.mark_failed_and_delete(pod, condition).await {
+        let deleted = contained(self.mark_failed_and_delete(pod, condition)).await;
+        match deleted.unwrap_or_else(|panicked| Err(Status::internal_error(panicked))) {
             Ok(()) => tracing::info!(pod = %pod.key, why, "garbage collected pod"),
             Err(status) if status.is_not_found() => {}
             Err(error) => tracing::warn!(pod = %pod.key, why, %error, "pod garbage collection"),

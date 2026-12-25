@@ -8,7 +8,8 @@ use std::time::Duration;
 use k8s_openapi::api::certificates::v1::CertificateSigningRequest;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
-use v8s_api::client::{Client, DeleteOptions, Preconditions};
+use v8s_api::client::{Client, DeleteOptions, Object, Preconditions};
+use v8s_api::contain::contained;
 use v8s_api::ident::ResourceRef;
 
 use crate::certificates::{self, APPROVED, DENIED, FAILED, Pki};
@@ -75,29 +76,37 @@ impl CsrCleanerController {
 
     async fn sweep(&self) {
         let now = self.clock.now();
-        for cached in self.requests.list() {
-            let Ok(csr) = cached.decode::<CertificateSigningRequest>() else {
-                continue;
-            };
-            let Some(reason) = expired(&csr, &*self.pki, now) else {
-                continue;
-            };
-            let name = &*cached.meta.name;
-            tracing::debug!(name, reason, "cleaning certificate signing request");
-            let target = ResourceRef::cluster(CERTIFICATE_SIGNING_REQUESTS.clone(), name);
-            let options = DeleteOptions {
-                preconditions: Preconditions {
-                    uid: Some(cached.meta.uid.to_string()),
-                    resource_version: None,
-                },
-                ..DeleteOptions::default()
-            };
-            match self.client.delete(&target, &options).await {
-                Ok(_) => {}
-                Err(status) if status.is_not_found() => {}
-                Err(status) => {
-                    tracing::warn!(name, error = %status, "unable to delete certificate signing request");
-                }
+        for request in self.requests.list() {
+            // Its certificate is whatever the signer, or who may act as one, wrote there.
+            if let Err(error) = contained(self.clean(&request, now)).await {
+                let name = &*request.meta.name;
+                tracing::error!(name, %error, "looking at a certificate signing request");
+            }
+        }
+    }
+
+    async fn clean(&self, request: &Object, now: Timestamp) {
+        let Ok(csr) = request.decode::<CertificateSigningRequest>() else {
+            return;
+        };
+        let Some(reason) = expired(&csr, &*self.pki, now) else {
+            return;
+        };
+        let name = &*request.meta.name;
+        tracing::debug!(name, reason, "cleaning certificate signing request");
+        let target = ResourceRef::cluster(CERTIFICATE_SIGNING_REQUESTS.clone(), name);
+        let options = DeleteOptions {
+            preconditions: Preconditions {
+                uid: Some(request.meta.uid.to_string()),
+                resource_version: None,
+            },
+            ..DeleteOptions::default()
+        };
+        match self.client.delete(&target, &options).await {
+            Ok(_) => {}
+            Err(status) if status.is_not_found() => {}
+            Err(status) => {
+                tracing::warn!(name, error = %status, "unable to delete certificate signing request");
             }
         }
     }

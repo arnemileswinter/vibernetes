@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use v8s_api::client::{Client, DeleteOptions, Object, Preconditions};
+use v8s_api::contain::contained;
 use v8s_api::ident::ResourceRef;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
@@ -79,7 +80,9 @@ impl PodCertificateRequestCleaner {
         }
         self.informers.begin(COMPONENT);
         loop {
-            self.sweep().await;
+            if let Err(error) = contained(self.sweep()).await {
+                tracing::error!(%error, "cleaning PodCertificateRequests");
+            }
             tokio::select! {
                 () = tokio::time::sleep(POLLING_INTERVAL) => {}
                 _ = shutdown.wait_for(|stop| *stop) => return,

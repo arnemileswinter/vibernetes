@@ -13,6 +13,7 @@ use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
     Client, DeleteOptions, ListWatch, ListWatchOptions, Object, Preconditions, WriteOptions,
 };
+use v8s_api::contain::contained;
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta;
 use v8s_api::status::Status;
@@ -229,11 +230,16 @@ impl ServiceAccountTokenController {
             self.secrets.wait_synced().await;
             self.informers.begin(COMPONENT);
             while let Some(work) = self.queue.get().await {
-                let result = match &work {
-                    Work::Secret(key) => self.sync_secret(key).await,
-                    Work::Account(key) => self.sync_service_account(key).await,
-                };
-                match result {
+                let result = contained(async {
+                    match &work {
+                        Work::Secret(key) => self.sync_secret(key).await,
+                        Work::Account(key) => self.sync_service_account(key).await,
+                    }
+                });
+                match result
+                    .await
+                    .unwrap_or_else(|panicked| Err(internal(panicked)))
+                {
                     Ok(()) => self.queue.forget(&work),
                     Err(error) => {
                         tracing::warn!(?work, %error, "service account token sync failed");

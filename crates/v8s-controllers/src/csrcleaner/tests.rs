@@ -171,3 +171,47 @@ async fn sweeps_delete_what_expired_and_come_back_every_hour() {
     );
     h.stop().await;
 }
+
+/// Panics at a certificate that says `broken`.
+struct Breaking;
+
+impl Pki for Breaking {
+    fn inspect(&self, request: &[u8]) -> Result<crate::certificates::Request, String> {
+        FakePki.inspect(request)
+    }
+
+    fn sign(
+        &self,
+        signer_name: &str,
+        request: &[u8],
+        usages: &[String],
+        ttl: Duration,
+        now: Timestamp,
+    ) -> Result<Vec<u8>, String> {
+        FakePki.sign(signer_name, request, usages, ttl, now)
+    }
+
+    fn expiry(&self, certificate: &[u8]) -> Option<Timestamp> {
+        assert_ne!(certificate, b"broken", "it breaks its reader");
+        FakePki.expiry(certificate)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_certificate_that_panics_its_reader_keeps_no_other_request_from_its_end() {
+    let mut h = Harness::new();
+    let cleaner = CsrCleanerController::new(&h.ctx, Arc::new(Breaking));
+    let mut broken = request("a-broken", 5, &[("Approved", -5)], None);
+    let certificate = k8s_openapi::ByteString(b"broken".to_vec());
+    broken["status"]["certificate"] = json!(certificate);
+    let old = request("b", 5, &[("Approved", -5)], Some(-1));
+    for request in [broken, old] {
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.spawn(move |shutdown| async move { cleaner.run(shutdown).await });
+    h.settle().await;
+    let left = h.list(&CERTIFICATE_SIGNING_REQUESTS, "").await;
+    let names: Vec<&str> = left.iter().map(|request| &*request.meta.name).collect();
+    assert_eq!(names, ["a-broken"]);
+    h.stop().await;
+}

@@ -440,3 +440,26 @@ fn the_absent_owner_cache_forgets_its_oldest_entries() {
     assert!(!absent.known.contains(&place(0)));
     assert!(absent.known.contains(&place(1)) && absent.known.contains(&place(ABSENT_OWNERS)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_object_that_panics_a_worker_costs_no_worker_and_is_tried_again() {
+    let f = Fixture::new();
+    f.h.break_at(Some("broken"));
+    let owner = f.create(&REPLICA_SETS, "ns", "web", &[]).await;
+    let owned = owned_by("apps/v1", "ReplicaSet", &owner, false);
+    f.create(&PODS, "ns", "broken", std::slice::from_ref(&owned))
+        .await;
+    f.work().await;
+    f.delete(&REPLICA_SETS, "ns", "web", PropagationPolicy::Background)
+        .await;
+    // It has panicked more often by now than there are workers.
+    f.work().await;
+    f.create(&PODS, "ns", "late", &[owned]).await;
+    f.work().await;
+    assert_eq!(f.names(&PODS, "ns").await, ["broken"]);
+
+    f.h.break_at(None);
+    f.h.advance(Duration::from_secs(60)).await;
+    assert!(f.names(&PODS, "ns").await.is_empty());
+    f.stop().await;
+}

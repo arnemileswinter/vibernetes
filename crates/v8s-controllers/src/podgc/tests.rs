@@ -1,7 +1,7 @@
 use v8s_api::client::fake::FakeClient;
 
 use super::*;
-use crate::framework::testing::FakeClock;
+use crate::framework::testing::{FakeClock, Harness};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 
 fn info(name: &str, phase: &str, reason: &str, created: i64) -> Pod {
@@ -424,4 +424,27 @@ async fn stuck_terminating_pods_are_removed() {
     assert_eq!(phase(cluster.get("nowhere").await), "Failed");
     assert_eq!(phase(cluster.get("on-down").await), "Running");
     assert_eq!(phase(cluster.get("running-on-out").await), "Running");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_panics_its_collection_holds_up_no_other() {
+    let mut h = Harness::new();
+    let config = PodGcConfig {
+        terminated_pod_threshold: 1,
+        ..PodGcConfig::default()
+    };
+    let controller = PodGcController::new(&h.ctx, config);
+    h.break_at(Some("a-broken"));
+    for name in ["a-broken", "b", "c"] {
+        h.create(&PODS, "default", &json!({"metadata": {"name": name}}))
+            .await;
+        h.finish_pod("default", name, "Failed").await;
+        h.advance(Duration::from_secs(2)).await;
+    }
+    h.spawn(move |shutdown| controller.run(shutdown));
+    h.settle().await;
+    assert!(h.try_get(&PODS, "default", "a-broken").await.is_some());
+    assert!(h.try_get(&PODS, "default", "b").await.is_none());
+    assert!(h.try_get(&PODS, "default", "c").await.is_some());
+    h.stop().await;
 }

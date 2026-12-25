@@ -18,13 +18,16 @@ use v8s_api::client::{
     Client, DeleteOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
     Preconditions, PropagationPolicy, WriteOptions,
 };
+use v8s_api::contain::{Panicked, contained};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope, parse_api_version};
 use v8s_api::meta::{ObjectMeta, OwnerReference};
 use v8s_api::status::Status;
 
 use self::graph::{Effect, Graph, Identity, Kind, Snapshot, Uid};
 use crate::discovery::{ApiResource, Discovery, Verbs};
-use crate::framework::{Context, EventRecorder, EventType, Informers, Owner, Shutdown};
+use crate::framework::{
+    Context, EventRecorder, EventType, Informers, Owner, Shutdown, restarted_on_panic,
+};
 
 const COMPONENT: &str = "garbage-collector-controller";
 const FINALIZER_ORPHAN: &str = "orphan";
@@ -71,6 +74,8 @@ enum AttemptError {
     Api(#[from] Status),
     #[error("malformed object: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error(transparent)]
+    Panicked(#[from] Panicked),
     #[error("no resource is known for kind {kind} of {api_version}")]
     UnknownKind {
         api_version: Box<str>,
@@ -238,13 +243,15 @@ impl GarbageCollector {
                 .kind(&gvr.api_version(), resource.kind.as_str());
             let collector = self.clone();
             let monitored = (gvr.clone(), kind.clone());
-            let monitor =
-                tasks.spawn(async move { collector.monitor(monitored.0, monitored.1).await });
+            let monitor = tasks.spawn(async move {
+                let (resource, kind) = &monitored;
+                restarted_on_panic(COMPONENT, || collector.monitor(resource, kind)).await;
+            });
             monitors.insert(gvr.clone(), (kind, monitor));
         }
     }
 
-    async fn monitor(&self, resource: GroupVersionResource, kind: Arc<Kind>) {
+    async fn monitor(&self, resource: &GroupVersionResource, kind: &Arc<Kind>) {
         let mut source = ListWatch::new(
             self.follower.clone(),
             ResourceScope::all(resource.clone()),
@@ -252,11 +259,11 @@ impl GarbageCollector {
         );
         loop {
             match source.next().await {
-                Ok(ListWatchEvent::Replace(objects)) => self.replace(&kind, &objects),
-                Ok(ListWatchEvent::Apply(object)) => self.observe(&kind, &object.meta),
+                Ok(ListWatchEvent::Replace(objects)) => self.replace(kind, &objects),
+                Ok(ListWatchEvent::Apply(object)) => self.observe(kind, &object.meta),
                 Ok(ListWatchEvent::Delete(object)) => {
                     let mut state = self.state();
-                    let deleted = state.graph.identity_of(&kind, &object.meta);
+                    let deleted = state.graph.identity_of(kind, &object.meta);
                     self.removed(state, &deleted, false);
                 }
                 Err(status) => {
@@ -395,7 +402,8 @@ impl GarbageCollector {
 
     async fn delete_worker(&self) {
         while let Some(uid) = self.attempt_to_delete.get().await {
-            match self.attempt_to_delete(&uid).await {
+            let attempt = contained(self.attempt_to_delete(&uid)).await;
+            match attempt.unwrap_or_else(|panicked| Err(panicked.into())) {
                 Ok(Attempt::Done) => self.attempt_to_delete.forget(&uid),
                 Ok(Attempt::Unobserved) => self.attempt_to_delete.add_rate_limited(uid.clone()),
                 Err(error @ AttemptError::NamespacedOwnerOfClusterScoped(_)) => {
@@ -413,7 +421,8 @@ impl GarbageCollector {
 
     async fn orphan_worker(&self) {
         while let Some(uid) = self.attempt_to_orphan.get().await {
-            match self.attempt_to_orphan(&uid).await {
+            let attempt = contained(self.attempt_to_orphan(&uid)).await;
+            match attempt.unwrap_or_else(|panicked| Err(panicked.into())) {
                 Ok(()) => self.attempt_to_orphan.forget(&uid),
                 Err(error) => {
                     tracing::debug!(%uid, %error, "orphaning dependents failed");

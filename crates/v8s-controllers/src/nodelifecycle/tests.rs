@@ -4,6 +4,7 @@ use v8s_api::time::MicroTime as ApiMicroTime;
 use v8s_metrics::{Format, parse, render};
 
 use super::*;
+use crate::framework::testing::Harness;
 use v8s_api::ident::ResourceScope;
 
 const START: i64 = 100_000;
@@ -905,4 +906,32 @@ async fn the_state_of_each_zone_and_its_evictions_are_measured() {
             "{name}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_panics_the_look_at_it_leaves_the_others_watched_over() {
+    let mut h = Harness::new();
+    let controller = NodeLifecycleController::new(&h.ctx, NodeLifecycleConfig::default());
+    h.spawn(move |shutdown| controller.run(shutdown));
+    h.break_at(Some("a-broken"));
+    for name in ["a-broken", "b"] {
+        h.create(&NODES, "", &json!({"metadata": {"name": name}}))
+            .await;
+    }
+    // Neither ever reports: the lease of each is looked up before it is declared silent.
+    h.advance(Duration::from_secs(70)).await;
+    let ready = async |name: &str| {
+        let node: Value = h.get(&NODES, "", name).await;
+        let conditions = node["status"]["conditions"].as_array();
+        let mut conditions = conditions.into_iter().flatten();
+        let ready = conditions.find(|condition| condition["type"] == "Ready");
+        ready.map(|ready| ready["status"].clone())
+    };
+    assert_eq!(ready("b").await, Some(json!("Unknown")));
+    assert_eq!(ready("a-broken").await, None);
+
+    h.break_at(None);
+    h.advance(Duration::from_secs(10)).await;
+    assert_eq!(ready("a-broken").await, Some(json!("Unknown")));
+    h.stop().await;
 }

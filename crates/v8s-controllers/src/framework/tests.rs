@@ -398,3 +398,37 @@ async fn the_age_of_the_syncs_under_way_is_measured() {
     assert_eq!(ages(), [0, 0]);
     h.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_that_panics_misses_one_change_and_the_others_none() {
+    let h = Harness::new();
+    let informer = h.ctx.informers.informer(&PODS);
+    informer.on_change(|change| {
+        assert_ne!(&*change.key().name, "broken", "it breaks its handler");
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    informer.on_change(move |change| log.lock().unwrap().push(change.key().name.to_string()));
+    let before = metrics::worker_restarts("/v1, Resource=pods");
+    for name in ["a", "broken", "c"] {
+        h.create(&PODS, "ns", &pod(name, "web", None)).await;
+    }
+    h.settle().await;
+    let mut names = seen.lock().unwrap().clone();
+    names.sort_unstable();
+    assert_eq!(names, ["a", "broken", "c"]);
+    assert_eq!(metrics::worker_restarts("/v1, Resource=pods"), before);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_panics_begins_again_after_growing_waits() {
+    let runs = AtomicUsize::new(0);
+    restarted_on_panic("follower", || async {
+        let run = runs.fetch_add(1, Ordering::Relaxed);
+        assert!(run >= 3, "run {run} panics");
+    })
+    .await;
+    assert_eq!(runs.load(Ordering::Relaxed), 4);
+    assert_eq!(metrics::worker_restarts("follower"), 3);
+}

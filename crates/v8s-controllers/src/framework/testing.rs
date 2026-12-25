@@ -49,12 +49,13 @@ impl Clock for FakeClock {
     }
 }
 
-/// The fake API with switches that make creates of one resource or all deletes fail, and
-/// with `scale` subresources a test puts there.
+/// The fake API with switches that make creates of one resource or all deletes fail or a
+/// read of one object panic, and with `scale` subresources a test puts there.
 struct Faulty {
     inner: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
 }
@@ -64,6 +65,12 @@ pub(crate) type AccessRule = Box<dyn Fn(&Value) -> bool + Send>;
 
 impl Client for Faulty {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
+        let breaking = self.breaking.lock().unwrap().clone();
+        assert_ne!(
+            breaking.as_deref(),
+            Some(&*target.name),
+            "it breaks who reads it"
+        );
         let scales = self.scales.lock().unwrap();
         match scales.iter().find(|(served, _)| served == target) {
             Some((_, scale)) => Box::pin(std::future::ready(Ok(scale.clone()))),
@@ -171,6 +178,7 @@ pub(crate) struct Harness {
     pub(crate) client: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
     pub(crate) ctx: Arc<Context>,
@@ -192,12 +200,14 @@ impl Harness {
         let client = Arc::new(FakeClient::new());
         let failing_deletes = Arc::new(AtomicBool::new(false));
         let failing_creates = Arc::new(Mutex::new(None));
+        let breaking = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
         let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
         let faulty = Arc::new(Faulty {
             inner: client.clone(),
             failing_deletes: failing_deletes.clone(),
             failing_creates: failing_creates.clone(),
+            breaking: breaking.clone(),
             scales: scales.clone(),
             access: access.clone(),
         });
@@ -210,6 +220,7 @@ impl Harness {
             client,
             failing_deletes,
             failing_creates,
+            breaking,
             scales,
             access,
             ctx,
@@ -245,6 +256,11 @@ impl Harness {
     /// Makes the controllers' deletes fail, or work again.
     pub(crate) fn fail_deletes(&self, fail: bool) {
         self.failing_deletes.store(fail, Ordering::Relaxed);
+    }
+
+    /// Makes the controllers panic when they read an object called `name`, or no more.
+    pub(crate) fn break_at(&self, name: Option<&str>) {
+        *self.breaking.lock().unwrap() = name.map(str::to_owned);
     }
 
     /// Serves a `scale` subresource for `owner`, as a resource outside the fake API would.

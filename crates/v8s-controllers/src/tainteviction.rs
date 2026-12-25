@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::{Client, DeleteOptions, Object, WriteOptions};
+use v8s_api::contain::contained;
 use v8s_api::ident::ResourceRef;
 use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
@@ -474,7 +475,8 @@ impl TaintEvictionController {
         self.record(pod, "Marking for deletion Pod");
         let mut failure = None;
         for _ in 0..DELETE_RETRIES {
-            match self.mark_and_delete(pod).await {
+            let deleted = contained(self.mark_and_delete(pod)).await;
+            match deleted.unwrap_or_else(|panicked| Err(Status::internal_error(panicked))) {
                 Ok(()) => return,
                 Err(status) if status.is_not_found() => return,
                 Err(status) => failure = Some(status),

@@ -573,3 +573,23 @@ async fn evictions_and_cancellations_are_recorded() {
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_panics_its_eviction_is_tried_again_and_holds_up_no_other() {
+    let mut h = Harness::new();
+    let controller = TaintEvictionController::new(&h.ctx);
+    h.spawn(move |shutdown| controller.run(shutdown));
+    h.break_at(Some("a-broken"));
+    h.create(&NODES, "", &node("n1", &[taint(1)])).await;
+    for name in ["a-broken", "b"] {
+        h.create(&PODS, "default", &pod(name, "n1", &[])).await;
+    }
+    h.advance(Duration::from_secs(1)).await;
+    assert!(h.try_get(&PODS, "default", "a-broken").await.is_some());
+    assert!(h.try_get(&PODS, "default", "b").await.is_none());
+
+    h.break_at(None);
+    h.advance(EVICTION_RETRY).await;
+    assert!(h.try_get(&PODS, "default", "a-broken").await.is_none());
+    h.stop().await;
+}

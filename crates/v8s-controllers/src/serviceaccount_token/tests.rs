@@ -392,3 +392,36 @@ async fn the_running_controller_fills_and_removes_token_secrets() {
     running.await.unwrap();
     h.stop().await;
 }
+
+/// Panics for one Secret.
+struct Breaking;
+
+impl TokenSigner for Breaking {
+    fn sign_legacy(&self, claims: &LegacyTokenClaims<'_>) -> Result<String, TokenSignError> {
+        assert_ne!(claims.secret_name, "a-broken", "it breaks its signer");
+        Signer.sign_legacy(claims)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_that_panics_its_sync_keeps_no_other_from_its_token() {
+    let mut h = Harness::new();
+    let (_root_ca, receiver) = watch::channel(Arc::from("ROOT CA"));
+    let controller = ServiceAccountTokenController::new(&h.ctx, Arc::new(Breaking), receiver);
+    h.spawn(move |shutdown| controller.run(shutdown));
+    let account = json!({"metadata": {"name": "builder"}});
+    h.create(&SERVICE_ACCOUNTS, "n", &account).await;
+    for name in ["a-broken", "b"] {
+        let secret = json!({
+            "metadata": {"name": name, "annotations": {NAME_ANNOTATION: "builder"}},
+            "type": SECRET_TYPE,
+        });
+        h.create(&SECRETS, "n", &secret).await;
+    }
+    h.advance(Duration::from_secs(5)).await;
+    let filled: Secret = h.get(&SECRETS, "n", "b").await;
+    assert!(text(&filled, "token").starts_with("signed:n:builder:"));
+    let broken: Secret = h.get(&SECRETS, "n", "a-broken").await;
+    assert!(broken.data.is_none());
+    h.stop().await;
+}

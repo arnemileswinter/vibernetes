@@ -1,6 +1,7 @@
 //! Delete and delete-collection.
 
 use bytes::Bytes;
+use serde_json::json;
 use v8s_api::client::{DeleteOptions, PropagationPolicy};
 use v8s_api::ident::{GroupKind, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
@@ -17,7 +18,7 @@ use super::strategy::Context;
 use super::write::encode;
 use super::{
     Registry, ResourceInfo, UserInfo, convert, now, parse_resource_version, parse_stored,
-    store_error,
+    store_error, stored_meta,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 
@@ -264,6 +265,80 @@ impl Registry {
                          version and try again",
                     ));
                 }
+                Err(TxnError::Conflict { .. }) => {}
+                Err(error) => return Err(store_error(&error)),
+            }
+        }
+        Err(Status::conflict(
+            &resource,
+            name,
+            "the object is being modified too quickly to delete it",
+        ))
+    }
+
+    /// Deletes an object whose stored bytes cannot be read, past everything a delete
+    /// looks at in the object: admission, finalizers, preconditions and what else goes
+    /// with it. The caller has checked that the client may.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive; 409 for an object that can be read.
+    pub async fn delete_unreadable(
+        &self,
+        target: &ResourceRef,
+        dry_run: bool,
+    ) -> Result<Deleted, Status> {
+        if let Some(alias) = self.aliased(&target.gvr) {
+            let target = alias.target(target);
+            let deleted = Box::pin(self.delete_unreadable(&target, dry_run)).await?;
+            return Ok(alias.deleted(deleted));
+        }
+        let info = self.resource(&target.gvr)?;
+        let resource = info.group_resource();
+        let name = target.name.as_str();
+        if !info.has_verb("delete") || target.subresource.is_some() {
+            return Err(Status::method_not_supported(&resource, "delete"));
+        }
+        let namespace = target.namespace.as_deref().filter(|_| info.namespaced);
+        let key = info.key(namespace, name);
+        // What watchers and the response get in place of the object.
+        let mut stand_in = json!({
+            "kind": &*info.gvk.kind,
+            "apiVersion": info.gvk.api_version(),
+            "metadata": {"name": name},
+        });
+        if let Some(namespace) = namespace {
+            set_meta(&mut stand_in, "namespace", Some(namespace.into()));
+        }
+        let stand_in = encode(&stand_in)?;
+        for _ in 0..DELETE_ATTEMPTS {
+            let Some(current) = self.store().get(&key) else {
+                return Err(Status::not_found(&resource, name));
+            };
+            if parse_stored(&current.bytes).is_ok() && stored_meta(&current.bytes).is_ok() {
+                return Err(Status::conflict(
+                    &resource,
+                    name,
+                    "unsafe deletion is not allowed because the object is decodable from storage",
+                ));
+            }
+            let deleted = |revision| Deleted {
+                object: stand_in.with_revision(revision),
+                pending: false,
+                returns_object: false,
+                warnings: Vec::new(),
+                audit_annotations: Vec::new(),
+            };
+            if dry_run {
+                return Ok(deleted(current.mod_revision));
+            }
+            let op = Op::Delete {
+                key: key.clone(),
+                last: Some(stand_in.bytes.clone()),
+                revision_at: Some(stand_in.rv_offset),
+                expect: Expect::ModRevision(current.mod_revision),
+            };
+            match self.commit(vec![op]).await {
+                Ok(revision) => return Ok(deleted(revision)),
                 Err(TxnError::Conflict { .. }) => {}
                 Err(error) => return Err(store_error(&error)),
             }

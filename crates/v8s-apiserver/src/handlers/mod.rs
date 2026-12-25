@@ -440,7 +440,7 @@ impl Rendering<'_> {
             return self.object(StatusCode::OK, deleted.object);
         }
         let meta = ObjectMeta::from_json(&deleted.object).map_err(Status::internal_error)?;
-        let success = json!({
+        let mut success = json!({
             "kind": "Status",
             "apiVersion": "v1",
             "metadata": {},
@@ -449,9 +449,11 @@ impl Rendering<'_> {
                 "name": &*meta.name,
                 "group": self.resource.gvr.group.as_str(),
                 "kind": self.resource.gvr.resource.as_str(),
-                "uid": &*meta.uid,
             },
         });
+        if !meta.uid.is_empty() {
+            success["details"]["uid"] = (&*meta.uid).into();
+        }
         Ok(value_response(StatusCode::OK, &success, self.pretty))
     }
 }
@@ -598,6 +600,38 @@ impl Api {
             return found;
         }
         Err(not_served())
+    }
+
+    /// Whether `user` may delete the object of the request without it being read.
+    fn allow_unread_delete(
+        &self,
+        info: &RequestInfo,
+        user: &UserInfo,
+    ) -> Result<(), Status> {
+        const VERB: &str = "unsafe-delete-ignore-read-errors";
+        remarks::annotate("apiserver.k8s.io/unsafe-delete-ignore-read-error", "");
+        let refused = |why: String| {
+            let resource = GroupResource::new(info.api_group.as_str(), info.resource.as_str());
+            Status::forbidden(&resource, &info.name, why)
+        };
+        if !info.subresource.is_empty() {
+            return Err(refused(
+                "ignoreStoreReadErrorWithClusterBreakingPotential delete option is not allowed \
+                 on a subresource or non-resource request"
+                    .to_owned(),
+            ));
+        }
+        let authorization = self.authorizer.authorize(&Attributes {
+            verb: VERB,
+            ..Attributes::new(user, info)
+        });
+        if authorization.is_allowed() {
+            return Ok(());
+        }
+        let reason = authorization.reason;
+        Err(refused(format!(
+            "not permitted to do {VERB:?}, reason: {reason}"
+        )))
     }
 
     async fn resource(
@@ -780,13 +814,20 @@ impl Api {
             "delete" if addressed && !info.name.is_empty() => {
                 let body = read_object(parts, body, delete_options).await?;
                 let options = query.delete(&body)?;
-                let deleted = registry.delete(user, &target(), &options).await?;
+                let deleted = if query.ignores_read_errors(&body)? {
+                    self.allow_unread_delete(info, user)?;
+                    let target = target();
+                    registry.delete_unreadable(&target, options.dry_run).await?
+                } else {
+                    registry.delete(user, &target(), &options).await?
+                };
                 rendering.deleted(deleted, query.keeps_no_orphans(&body))
             }
             "deletecollection" => {
                 let selection = query.list()?;
                 let shard = selection.shard()?;
-                let options = query.delete(&read_object(parts, body, delete_options).await?)?;
+                let body = read_object(parts, body, delete_options).await?;
+                let options = query.delete_collection(&body)?;
                 let items = registry
                     .delete_collection(user, &scope, &selection, &options)
                     .await?;

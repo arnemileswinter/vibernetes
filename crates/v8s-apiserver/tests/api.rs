@@ -728,6 +728,67 @@ async fn a_follower_answers_current_reads_with_what_was_acknowledged_before_them
 }
 
 #[tokio::test]
+async fn an_object_that_cannot_be_read_is_deleted_by_who_may() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "devs"))).await;
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let role = json!({
+        "metadata": {"name": "deletes"},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["delete"]}],
+    });
+    admin.post(&format!("{rbac}/roles"), &role).await;
+    let grant = json!({
+        "metadata": {"name": "eve-deletes"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "deletes"},
+        "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "eve"}],
+    });
+    let bound = admin.post(&format!("{rbac}/rolebindings"), &grant).await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+
+    let write = Op::Put {
+        key: Bytes::from_static(b"/core/configmaps/default/broken"),
+        value: Bytes::from_static(b"{\"metadata\":{\"name\":"),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    let broken_at = server.store.commit(vec![write]).await.unwrap();
+    let watch = format!("{CONFIGMAPS}?watch=1&timeoutSeconds=2&resourceVersion={broken_at}");
+    let mut watcher = server.admin().await;
+    let mut events = Events::new(watcher.send(Method::GET, &watch, &[], "").await);
+    let path = format!("{CONFIGMAPS}/broken");
+    assert_eq!(
+        admin.delete(&path).await.status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let unread = format!("{path}?ignoreStoreReadErrorWithClusterBreakingPotential=true");
+    let refused = eve.delete(&unread).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let message = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("unsafe-delete-ignore-read-errors"));
+    let event = server.audited(&unread).await;
+    let attempted = "apiserver.k8s.io/unsafe-delete-ignore-read-error";
+    assert_eq!(event["annotations"][attempted], "");
+
+    let dry = admin.delete(&format!("{unread}&dryRun=All")).await;
+    assert_eq!(dry.status, StatusCode::OK);
+    let deleted = admin.delete(&unread).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.body);
+    assert_eq!(deleted.json()["status"], "Success");
+    events.expect("DELETED", "broken").await;
+    assert_eq!(admin.delete(&unread).await.status, StatusCode::NOT_FOUND);
+
+    admin.create_configmap("whole", &json!({})).await;
+    let whole = unread.replace("broken", "whole");
+    assert_eq!(admin.delete(&whole).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        admin.get(&format!("{CONFIGMAPS}/whole")).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn a_list_says_which_share_of_the_collection_it_is() {
     let server = server().await;
     let mut client = server.admin().await;

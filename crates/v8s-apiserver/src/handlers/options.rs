@@ -7,13 +7,14 @@ use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::GroupKind;
 use v8s_api::selector::FieldSelector;
 use v8s_api::status::Status;
-use v8s_api::status::field::{Error, Path};
+use v8s_api::status::field::{Error, ErrorList, Path};
 
 use crate::query;
 use crate::registry::{FieldValidation, ListOptions, WriteOptions};
 
 /// The longest field manager name, as upstream.
 const FIELD_MANAGER_MAX_LENGTH: usize = 128;
+const IGNORE_READ_ERRORS: &str = "ignoreStoreReadErrorWithClusterBreakingPotential";
 
 #[derive(Clone, Copy)]
 pub(super) struct Query<'a>(pub &'a str);
@@ -144,6 +145,67 @@ impl<'a> Query<'a> {
         asked == Some(false)
     }
 
+    /// Whether the delete is to go ahead when the object cannot be read.
+    ///
+    /// # Errors
+    /// 422 for a request that also says how such an object is to be deleted.
+    pub fn ignores_read_errors(self, body: &[u8]) -> Result<bool, Status> {
+        let (ignores, others) = if body.iter().all(u8::is_ascii_whitespace) {
+            let others = [
+                (
+                    "propagationPolicy",
+                    self.text("propagationPolicy").is_some(),
+                ),
+                ("orphanDependents", self.flag("orphanDependents").is_some()),
+                (
+                    "gracePeriodSeconds",
+                    self.first("gracePeriodSeconds").is_some(),
+                ),
+                ("preconditions", false),
+            ];
+            (self.flag(IGNORE_READ_ERRORS), others)
+        } else {
+            let Ok(wire) = serde_json::from_slice::<DeleteBody>(body) else {
+                return Ok(false);
+            };
+            let others = [
+                ("propagationPolicy", wire.propagation_policy.is_some()),
+                ("orphanDependents", wire.orphan_dependents.is_some()),
+                ("gracePeriodSeconds", wire.grace_period_seconds.is_some()),
+                ("preconditions", wire.preconditions.is_some()),
+            ];
+            (wire.ignore_read_errors, others)
+        };
+        if ignores != Some(true) {
+            return Ok(false);
+        }
+        let errors: ErrorList = others
+            .into_iter()
+            .filter(|(_, given)| *given)
+            .map(|(option, _)| {
+                let detail = format!("cannot be set together with .{option}");
+                Error::invalid(&Path::new(IGNORE_READ_ERRORS), true, detail)
+            })
+            .collect();
+        if errors.is_empty() {
+            return Ok(true);
+        }
+        let kind = GroupKind::new("meta.k8s.io", "DeleteOptions");
+        Err(Status::invalid(&kind, "", &errors))
+    }
+
+    /// [`Query::delete`] for a collection, whose objects cannot be deleted unread.
+    pub fn delete_collection(self, body: &[u8]) -> Result<DeleteOptions, Status> {
+        let options = self.delete(body)?;
+        if self.ignores_read_errors(body)? {
+            let detail =
+                "is not allowed with DELETECOLLECTION, try again after removing the option";
+            let error = Error::invalid(&Path::new(IGNORE_READ_ERRORS), true, detail);
+            return Err(invalid("DeleteOptions", error));
+        }
+        Ok(options)
+    }
+
     /// Delete options from the body if there is one, else from the query.
     pub fn delete(self, body: &[u8]) -> Result<DeleteOptions, Status> {
         const KIND: &str = "DeleteOptions";
@@ -155,6 +217,7 @@ impl<'a> Query<'a> {
                 orphan_dependents: self.flag("orphanDependents"),
                 propagation_policy: self.text("propagationPolicy"),
                 dry_run: Some(self.dry_run_values()),
+                ignore_read_errors: None,
             }
         } else {
             let wire: DeleteBody = serde_json::from_slice(body)
@@ -233,6 +296,8 @@ struct DeleteBody {
     orphan_dependents: Option<bool>,
     propagation_policy: Option<String>,
     dry_run: Option<Vec<String>>,
+    #[serde(rename = "ignoreStoreReadErrorWithClusterBreakingPotential")]
+    ignore_read_errors: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -245,6 +310,33 @@ struct WirePreconditions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delete_past_read_errors_says_nothing_else() {
+        let none = Query("");
+        let body = |more: &str| format!(r#"{{"{IGNORE_READ_ERRORS}":true{more}}}"#);
+        assert!(none.ignores_read_errors(body("").as_bytes()).unwrap());
+        let dry = body(r#","dryRun":["All"]"#);
+        assert!(none.ignores_read_errors(dry.as_bytes()).unwrap());
+        for ordinary in ["", "{}", r#"{"propagationPolicy":"Orphan"}"#] {
+            assert!(!none.ignores_read_errors(ordinary.as_bytes()).unwrap());
+        }
+        for other in [
+            r#""propagationPolicy":"Orphan""#,
+            r#""orphanDependents":false"#,
+            r#""gracePeriodSeconds":0"#,
+            r#""preconditions":{}"#,
+        ] {
+            let body = body(&format!(",{other}"));
+            let refused = none.ignores_read_errors(body.as_bytes()).unwrap_err();
+            assert_eq!(refused.code, 422, "{other}");
+        }
+        let query = format!("{IGNORE_READ_ERRORS}=true");
+        assert!(Query(&query).ignores_read_errors(b"").unwrap());
+        assert_eq!(Query(&query).delete_collection(b"").unwrap_err().code, 422);
+        let query = format!("{query}&gracePeriodSeconds=0");
+        assert!(Query(&query).ignores_read_errors(b"").is_err());
+    }
 
     #[test]
     fn list_options_come_from_the_query() {

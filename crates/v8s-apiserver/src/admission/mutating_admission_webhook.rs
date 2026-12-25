@@ -13,6 +13,7 @@ use super::webhook::{Configurations, Failure, Hook, SharedClient};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
+use crate::limits;
 use crate::settle::settled;
 
 pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
@@ -120,6 +121,7 @@ impl MutatingAdmissionWebhook {
                     outcome
                         .audit_annotations
                         .push((format!("{FAILED_OPEN_PREFIX}{place}"), hook.name.clone()));
+                    limits::in_time()?;
                 }
                 Err(Failure::Calling(reason)) => return Err(Status::internal_error(reason)),
                 Err(Failure::Rejected(status)) => return Err(status),

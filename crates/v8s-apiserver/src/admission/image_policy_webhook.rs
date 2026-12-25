@@ -11,7 +11,7 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 use super::recent::Recent;
-use super::webhook_client::{Busy, CallError, Client, Endpoint};
+use super::webhook_client::{CallError, Client, Endpoint};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 
 const API_VERSION: &str = "imagepolicy.k8s.io/v1alpha1";
@@ -133,13 +133,6 @@ fn read_answer(body: &[u8]) -> Result<Answer, String> {
     }
 }
 
-/// Why there is no answer.
-enum Unanswered {
-    /// The webhook was not asked.
-    Busy(Busy),
-    Failed(String),
-}
-
 struct Remembered {
     answer: Answer,
     until: Instant,
@@ -220,30 +213,28 @@ impl ImagePolicyWebhook {
         });
     }
 
-    async fn post(&self, review: Bytes) -> Result<Result<Bytes, CallError>, Busy> {
+    async fn post(&self, review: Bytes) -> Result<Bytes, CallError> {
         let mut wait = self.configuration.retry_backoff;
         for _ in 1..ATTEMPTS {
-            let turn = self.client.turn(&self.endpoint).await?;
-            match self.client.post(turn, review.clone(), TIMEOUT).await {
+            let call = self.client.post(&self.endpoint, TIMEOUT, || review.clone());
+            match call.await {
                 Err(error) if error.is_transient => {
                     let random = v8s_crypto::random::bytes::<4>().map_or(0, u32::from_ne_bytes);
                     let spread = f64::from(random) / f64::from(u32::MAX) * BACKOFF_JITTER;
                     tokio::time::sleep(wait.mul_f64(1.0 + spread)).await;
                     wait = wait.mul_f64(BACKOFF_FACTOR);
                 }
-                answer => return Ok(answer),
+                answer => return answer,
             }
         }
-        let turn = self.client.turn(&self.endpoint).await?;
-        Ok(self.client.post(turn, review, TIMEOUT).await)
+        let call = self.client.post(&self.endpoint, TIMEOUT, || review);
+        call.await
     }
 
-    async fn ask(&self, spec: &Value) -> Result<Answer, Unanswered> {
+    async fn ask(&self, spec: &Value) -> Result<Answer, String> {
         let review = json!({"apiVersion": API_VERSION, "kind": KIND, "spec": spec});
         let body = self.post(review.to_string().into()).await;
-        let body = body.map_err(Unanswered::Busy)?;
-        let body = body.map_err(|e| Unanswered::Failed(e.to_string()))?;
-        read_answer(&body).map_err(Unanswered::Failed)
+        read_answer(&body.map_err(|e| e.to_string())?)
     }
 
     async fn review(
@@ -261,15 +252,14 @@ impl ImagePolicyWebhook {
                     self.remember(&key, &answer);
                     answer
                 }
-                Err(Unanswered::Busy(busy)) => return Err(busy.status("ImagePolicyWebhook")),
-                Err(Unanswered::Failed(error)) if self.configuration.default_allow => {
+                Err(error) if self.configuration.default_allow => {
                     warn!(%error, "images admitted without a review");
                     outcome
                         .audit_annotations
                         .push((format!("{AUDIT_PREFIX}failed-open"), "true".to_owned()));
                     return Ok(());
                 }
-                Err(Unanswered::Failed(error)) => return Err(request.forbidden(pod, error)),
+                Err(error) => return Err(request.forbidden(pod, error)),
             },
         };
         for (key, value) in answer.audit_annotations {

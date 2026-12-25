@@ -1443,117 +1443,197 @@ fn silent(server: &Server) -> Value {
     webhook
 }
 
+/// Calls of one target at a time, as the client has it for tests.
+const CALLS: usize = 4;
+
+fn names(server: &Server) -> Vec<String> {
+    let requests = server.requests();
+    let names = requests
+        .iter()
+        .map(|(_, request)| request["name"].as_str().unwrap().to_owned());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_webhook_that_never_answers_keeps_no_request_from_another() {
-    for kind in [&VALIDATING, &MUTATING] {
+async fn a_webhook_that_never_answers_delays_and_keeps_nothing_from_another() {
+    static LEASES: GroupVersionResource =
+        GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
+    let everything = json!([{
+        "operations": ["*"],
+        "apiGroups": ["*"],
+        "apiVersions": ["*"],
+        "resources": ["*"],
+    }]);
+    for (kind, failed_open) in [
+        (&VALIDATING, "failed-open.validating"),
+        (&MUTATING, "failed-open.mutation"),
+    ] {
         let judge: Handler = Arc::new(|_, request| json!({"allowed": request["name"] != "bad"}));
         let server = Server::start(Duration::ZERO, judge).await;
-        let dialer = InMemory::new(&server);
-        let waiting = Arc::clone(&dialer.waiting);
-        let settings = WebhookConfiguration::default();
-        let client = Client::impatient(Arc::new(dialer));
-        let f = fixture_through(client, &settings, WebhookUsers::default)
-            .await
-            .unwrap();
+        let client = Client::new(Arc::new(InMemory::new(&server)));
+        let f = fixture_through(
+            client,
+            &WebhookConfiguration::default(),
+            WebhookUsers::default,
+        )
+        .await
+        .unwrap();
         let mut webhooks = [
             server.webhook("judge.example.com", "/judge"),
             silent(&server),
         ];
         for webhook in &mut webhooks {
             webhook["failurePolicy"] = "Ignore".into();
+            webhook["rules"] = everything.clone();
+            webhook["timeoutSeconds"] = 10.into();
         }
         f.create(kind, None, config("c", &webhooks)).await.unwrap();
 
-        let stuck = async { tokio::join!(create_map(&f, "a"), create_map(&f, "b")) };
-        let meanwhile = async {
-            waiting.acquire_many(2).await.unwrap().forget();
-            for name in ["c", "d", "e"] {
-                let put_off = create_map(&f, name).await.unwrap_err();
-                assert_eq!(put_off.code, 429, "{}", put_off.message);
-                assert_eq!(put_off.details.unwrap().retry_after_seconds, 1);
-            }
-            let refused = create_map(&f, "bad").await.unwrap_err();
-            assert!(
-                refused.message.contains("\"judge.example.com\" denied"),
-                "{}",
-                refused.message
-            );
-        };
-        let ((a, b), ()) = tokio::join!(stuck, meanwhile);
-        a.unwrap();
-        b.unwrap();
-        let mut seen: Vec<String> = server
-            .requests()
-            .iter()
-            .map(|(_, request)| request["name"].as_str().unwrap().to_owned())
-            .collect();
-        seen.sort();
-        assert_eq!(seen, ["a", "b", "bad", "c", "d", "e"]);
-    }
-}
+        // Twice as many as may call the dead one at a time.
+        let maps: Vec<String> = (0..2 * CALLS).map(|i| format!("m{i}")).collect();
+        let started = tokio::time::Instant::now();
+        let lease = json!({"metadata": {"name": "n1"}, "spec": {"holderIdentity": "n1"}});
+        let writes = tokio::join!(
+            create_map(&f, &maps[0]),
+            create_map(&f, &maps[1]),
+            create_map(&f, &maps[2]),
+            create_map(&f, &maps[3]),
+            create_map(&f, &maps[4]),
+            create_map(&f, &maps[5]),
+            create_map(&f, &maps[6]),
+            create_map(&f, &maps[7]),
+            create_map(&f, "bad"),
+            f.create(&LEASES, Some("default"), lease),
+        );
+        assert_eq!(started.elapsed().as_secs(), 10);
+        let (a, b, c, d, e, g, h, i, bad, lease) = writes;
+        for written in [a, b, c, d, e, g, h, i, lease] {
+            written.unwrap();
+        }
+        let refused = bad.unwrap_err();
+        assert!(
+            refused.message.contains("\"judge.example.com\" denied"),
+            "{}",
+            refused.message
+        );
+        let mut expected = maps.clone();
+        expected.extend(["bad".to_owned(), "n1".to_owned()]);
+        expected.sort();
+        assert_eq!(names(&server), expected);
 
-#[tokio::test(start_paused = true)]
-async fn waiting_for_a_turn_takes_nothing_from_the_time_of_a_call() {
-    let server = Server::start(Duration::ZERO, allow()).await;
-    let client = Client::new(Arc::new(InMemory::new(&server)));
-    let endpoint = Endpoint::parse(&silent(&server)["clientConfig"], &WebhookUsers::default());
-    let endpoint = endpoint.unwrap();
-    let call = async |timeout: u64| {
-        let turn = client
-            .turn(&endpoint)
+        let scope = v8s_api::ident::ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
+        let written = f
+            .registry
+            .create(
+                &f.user,
+                &scope,
+                map("noted").to_string().as_bytes(),
+                &WriteOptions::default(),
+            )
             .await
-            .map_err(|_| "busy".to_owned())?;
-        let timeout = Duration::from_secs(timeout);
-        let answer = client.post(turn, Bytes::new(), timeout).await;
-        answer.map_err(|e| e.to_string())
-    };
-    let started = tokio::time::Instant::now();
-    let answers = tokio::join!(call(5), call(5), call(5));
-    assert!(started.elapsed() >= Duration::from_secs(10));
-    for answer in [answers.0, answers.1, answers.2] {
-        let failed = answer.unwrap_err();
-        assert!(failed.contains("context deadline exceeded"), "{failed}");
+            .unwrap();
+        let noted = written
+            .audit_annotations
+            .iter()
+            .any(|(key, webhook)| key.starts_with(failed_open) && webhook == "silent.example.com");
+        assert!(noted, "{:?}", written.audit_annotations);
     }
-    let (_, _, third) = tokio::join!(call(30), call(30), call(30));
-    assert_eq!(third.unwrap_err(), "busy");
 }
 
 #[tokio::test(start_paused = true)]
-async fn webhooks_that_never_answer_do_not_hold_more_than_their_share() {
+async fn webhooks_of_one_target_share_its_calls() {
     let server = Server::start(Duration::ZERO, allow()).await;
-    let client = Client::impatient(Arc::new(InMemory::new(&server)));
-    let endpoint = || {
-        let config = silent(&server)["clientConfig"].take();
+    let dialer = InMemory::new(&server);
+    let dialed = Arc::clone(&dialer.waiting);
+    let client = Client::new(Arc::new(dialer));
+    let endpoint = |webhook: &Value, path: &str| {
+        let mut config = webhook["clientConfig"].clone();
+        config["service"]["path"] = path.into();
         Endpoint::parse(&config, &WebhookUsers::default()).unwrap()
     };
-    let (first, second, third) = (endpoint(), endpoint(), endpoint());
-    let _of_first = (
-        client.turn(&first).await.unwrap(),
-        client.turn(&first).await.unwrap(),
+    let dead = silent(&server);
+    let (one, other) = (endpoint(&dead, "/one"), endpoint(&dead, "/other"));
+    let healthy = endpoint(&server.webhook("w.example.com", "/"), "/");
+    let made = AtomicUsize::new(0);
+    let call = async |endpoint: &Endpoint| {
+        let started = tokio::time::Instant::now();
+        let body = || {
+            made.fetch_add(1, Ordering::SeqCst);
+            Bytes::new()
+        };
+        let timeout = Duration::from_secs(5);
+        let failed = client.post(endpoint, timeout, body).await.unwrap_err();
+        assert!(
+            failed.to_string().ends_with("context deadline exceeded"),
+            "{failed}"
+        );
+        assert!(!failed.is_transient);
+        assert_eq!(started.elapsed().as_secs(), 5);
+    };
+    let meanwhile = async {
+        dialed
+            .acquire_many(u32::try_from(CALLS).unwrap())
+            .await
+            .unwrap()
+            .forget();
+        let review = || Bytes::from(json!({"request": {"uid": "1"}}).to_string());
+        let timeout = Duration::from_secs(5);
+        client.post(&healthy, timeout, review).await.unwrap();
+    };
+    tokio::join!(
+        call(&one),
+        call(&other),
+        call(&one),
+        call(&other),
+        call(&one),
+        call(&other),
+        meanwhile,
     );
-    assert!(client.turn(&first).await.is_err());
-    let one = client.turn(&second).await.unwrap();
-    let _other = client.turn(&second).await.unwrap();
-    assert!(client.turn(&third).await.is_err());
-    drop(one);
-    assert!(client.turn(&third).await.is_ok());
+    // Those that waited all their time were never sent, and nothing was made to be sent.
+    assert_eq!(dialed.available_permits(), 0);
+    assert_eq!(made.load(Ordering::SeqCst), CALLS);
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_image_policy_that_was_not_asked_allows_nothing() {
-    let server = Server::start(Duration::ZERO, no_bad_images()).await;
-    let client = Client::impatient(Arc::new(InMemory::new(&server)));
-    let (settings, endpoint) = image_policy_of(&server, &json!({"defaultAllow": true}));
-    let others = endpoint.clone();
-    let client = Arc::new(client);
-    let plugin = ImagePolicyWebhook::new(settings, endpoint, Arc::clone(&client));
-    let f = Fixture::new(vec![Step::asynchronous(plugin)]).await;
-    let turns = (
-        client.turn(&others).await.unwrap(),
-        client.turn(&others).await.unwrap(),
-    );
-    let put_off = f.create(&PODS, Some("default"), pod("a")).await;
-    assert_eq!(put_off.unwrap_err().code, 429);
-    drop(turns);
-    f.create(&PODS, Some("default"), pod("a")).await.unwrap();
+async fn a_call_ends_with_the_time_of_its_request() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let client = Client::new(Arc::new(InMemory::new(&server)));
+    let config = silent(&server)["clientConfig"].take();
+    let endpoint = Endpoint::parse(&config, &WebhookUsers::default()).unwrap();
+    let started = tokio::time::Instant::now();
+    let call = client.post(&endpoint, Duration::from_secs(30), Bytes::new);
+    let failed = crate::limits::due_in(Duration::from_secs(3), call).await;
+    assert!(failed.is_err());
+    assert!(started.elapsed() <= Duration::from_secs(3) + Duration::from_millis(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_policy_that_takes_no_more_calls_does_not_answer() {
+    for (allows, code) in [(true, None), (false, Some(403))] {
+        let server = Server::start(Duration::ZERO, no_bad_images()).await;
+        let dialer = InMemory::new(&server);
+        let dialed = Arc::clone(&dialer.waiting);
+        let client = Arc::new(Client::new(Arc::new(dialer)));
+        let (settings, _) = image_policy_of(&server, &json!({"defaultAllow": allows}));
+        let config = silent(&server)["clientConfig"].take();
+        let endpoint = Endpoint::parse(&config, &WebhookUsers::default()).unwrap();
+        let others = endpoint.clone();
+        let plugin = ImagePolicyWebhook::new(settings, endpoint, Arc::clone(&client));
+        let f = Fixture::new(vec![Step::asynchronous(plugin)]).await;
+        let hour = Duration::from_secs(3600);
+        let other = || client.post(&others, hour, Bytes::new);
+        let asked = async {
+            let calls = u32::try_from(CALLS).unwrap();
+            dialed.acquire_many(calls).await.unwrap().forget();
+            f.create(&PODS, Some("default"), pod("a")).await
+        };
+        let answer = tokio::select! {
+            answer = asked => answer,
+            _ = async { tokio::join!(other(), other(), other(), other()) } => unreachable!(),
+        };
+        assert_eq!(answer.err().map(|status| status.code), code);
+        assert_eq!(dialed.available_permits(), 0);
+    }
 }

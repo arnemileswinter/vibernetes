@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use v8s_api::ident::{GroupVersionKind, GroupVersionResource};
@@ -502,18 +503,17 @@ impl Hook {
             .endpoint
             .as_ref()
             .map_err(|e| calling(format!("could not get REST client: {e}")))?;
-        let turn = client
-            .turn(endpoint)
-            .await
-            .map_err(|busy| Failure::Rejected(busy.status(&self.name)))?;
         let uid = new_uid().map_err(Failure::Rejected)?;
-        let review = json!({
-            "apiVersion": REVIEW_API_VERSION,
-            "kind": REVIEW_KIND,
-            "request": admission_request(request, object, &uid),
-        });
+        let review = || {
+            let review = json!({
+                "apiVersion": REVIEW_API_VERSION,
+                "kind": REVIEW_KIND,
+                "request": admission_request(request, object, &uid),
+            });
+            Bytes::from(review.to_string())
+        };
         let answer = client
-            .post(turn, review.to_string().into(), self.timeout)
+            .post(endpoint, self.timeout, review)
             .await
             .map_err(|e| calling(format!("failed to call webhook: {e}")))?;
         let review: Value = serde_json::from_slice(&answer)

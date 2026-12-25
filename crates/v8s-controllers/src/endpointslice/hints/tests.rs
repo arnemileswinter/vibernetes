@@ -555,7 +555,8 @@ fn overload_table() {
             n("zone-c", "100m"),
         ]
     };
-    let cases: [(&str, Vec<Object>, &[(&str, i64)], bool); 9] = [
+    type Case<'a> = (&'a str, Vec<Object>, &'a [(&'a str, i64)], bool);
+    let cases: [Case<'_>; 9] = [
         ("empty", vec![], &[], false),
         (
             "lopsided",
@@ -743,7 +744,8 @@ fn valid_hints_table() {
     let with = |zone: &str, ready, hints: &[&str]| hinted(zone, "node", ready, hints, &[]);
     let yes = Some(true);
     type Counts = &'static [(&'static str, i64)];
-    let cases: [(&str, Vec<Endpoint>, Counts, Counts, Option<Counts>); 8] = [
+    type Case = (&'static str, Vec<Endpoint>, Counts, Counts, Option<Counts>);
+    let cases: [Case; 8] = [
         ("empty", vec![], &[], &[], Some(&[])),
         (
             "single zone",

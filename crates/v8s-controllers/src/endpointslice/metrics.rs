@@ -344,7 +344,8 @@ mod tests {
     fn services_are_counted_by_traffic_distribution() {
         let mut state = State::default();
         // Each step sets the distribution of a Service, or forgets the Service.
-        let steps: [(&str, Option<&str>, &[(&str, usize)]); 9] = [
+        type Step<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, usize)]);
+        let steps: [Step<'_>; 9] = [
             ("svc1", Some("PreferClose"), &[("PreferClose", 1)]),
             ("svc1", Some("PreferClose"), &[("PreferClose", 1)]),
             ("svc2", Some("PreferClose"), &[("PreferClose", 2)]),

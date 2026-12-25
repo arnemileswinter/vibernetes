@@ -305,7 +305,8 @@ async fn a_node_name_is_signed_only_for_a_key_it_belongs_to() {
         dns_names: vec![node.to_owned()],
         ..node_request(node)
     };
-    let kinds: [(&str, &str, &dyn Fn(&str) -> Request, _); 5] = [
+    type Asked<'a> = &'a dyn Fn(&str) -> Request;
+    let kinds: [(&str, &str, Asked<'_>, _); 5] = [
         (
             "kubelet",
             KUBE_APISERVER_CLIENT_KUBELET,

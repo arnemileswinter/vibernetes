@@ -58,6 +58,8 @@ fn plugin_of(volume: &Volume) -> String {
         (volume.downward_api.is_some(), "downward-api"),
         (volume.host_path.is_some(), "host-path"),
         (volume.nfs.is_some(), "nfs"),
+        (volume.iscsi.is_some(), "iscsi"),
+        (volume.fc.is_some(), "fc"),
         (volume.image.is_some(), "image"),
     ])
 }
@@ -70,6 +72,8 @@ fn plugin_of_persistent(spec: &PersistentVolumeSpec) -> String {
         (spec.local.is_some(), "local-volume"),
         (spec.host_path.is_some(), "host-path"),
         (spec.nfs.is_some(), "nfs"),
+        (spec.iscsi.is_some(), "iscsi"),
+        (spec.fc.is_some(), "fc"),
     ])
 }
 

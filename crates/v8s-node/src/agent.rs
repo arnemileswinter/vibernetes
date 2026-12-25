@@ -14,6 +14,7 @@ use crate::metrics::{Cgroups, RuntimeCounts, Scanner, Source};
 use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
+use crate::pod::apparmor;
 use crate::pod::directory::PodDirectory;
 use crate::pod::host::PodView;
 use crate::pod::manager::PodManager;
@@ -351,6 +352,7 @@ impl<R: Runtime> Agent<R> {
                 view: self.pod_view,
             }),
             self.machine.kernel_version.clone(),
+            apparmor::is_enabled(std::path::Path::new("/")),
         );
         let node = NodeLifecycle::new(
             self.client,

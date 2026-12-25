@@ -15,9 +15,10 @@ use crate::cri::v1::security_profile::ProfileType;
 /// Where `Localhost` seccomp profiles are resolved.
 pub(crate) const SECCOMP_PROFILE_ROOT: &str = "/var/lib/kubelet/seccomp";
 
-const APPARMOR_ANNOTATION_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
+pub(super) const APPARMOR_ANNOTATION_PREFIX: &str =
+    "container.apparmor.security.beta.kubernetes.io/";
 const APPARMOR_RUNTIME_DEFAULT: &str = "runtime/default";
-const APPARMOR_UNCONFINED: &str = "unconfined";
+pub(super) const APPARMOR_UNCONFINED: &str = "unconfined";
 const APPARMOR_LOCALHOST_PREFIX: &str = "localhost/";
 
 const SYSCTL_MAX_LENGTH: usize = 253;
@@ -504,7 +505,10 @@ fn field_seccomp_profile(
 }
 
 /// The container's field, then its legacy annotation, then the pod's field.
-fn selected_apparmor_profile(pod: &Pod, container: &Container) -> Option<AppArmorProfile> {
+pub(super) fn selected_apparmor_profile(
+    pod: &Pod,
+    container: &Container,
+) -> Option<AppArmorProfile> {
     if let Some(profile) = container
         .security_context
         .as_ref()

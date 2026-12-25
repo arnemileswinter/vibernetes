@@ -142,6 +142,7 @@ mod tests {
             allocatable: &ALLOCATABLE,
             allowed_unsafe_sysctls: &[],
             kernel_release: "6.12.1-generic",
+            apparmor: true,
         };
         victims(pod, others, &[], &facts).map(|stopped| {
             stopped
@@ -195,6 +196,7 @@ mod tests {
             allocatable: &ALLOCATABLE,
             allowed_unsafe_sysctls: &[],
             kernel_release: "6.12.1-generic",
+            apparmor: true,
         };
         let critical = pod("critical", 2_000_000_000, cpu("1"));
         let waiting = pod("waiting", 2_000_000_000, cpu("800m"));

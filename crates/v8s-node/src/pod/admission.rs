@@ -10,6 +10,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use v8s_api::quantity::Quantity;
 
 use super::actions::is_restartable_init;
+use super::apparmor;
 use super::security::admit_sysctls;
 use crate::node::Allocatable;
 
@@ -415,6 +416,8 @@ pub(crate) struct NodeFacts<'a> {
     pub allocatable: &'a Allocatable,
     pub allowed_unsafe_sysctls: &'a [String],
     pub kernel_release: &'a str,
+    /// Whether the kernel enforces AppArmor profiles.
+    pub apparmor: bool,
 }
 
 /// Decides whether `pod` may run next to `others`, the pods already accepted and not
@@ -429,6 +432,10 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
             obstacle: Obstacle::Infeasible,
         });
     }
+    apparmor::admit(pod, facts.apparmor).map_err(|message| Rejection {
+        reason: "AppArmor".to_owned(),
+        message,
+    })?;
     if let Err(message) = admit_sysctls(
         pod,
         facts.allowed_unsafe_sysctls,
@@ -509,6 +516,7 @@ mod tests {
                 allocatable: &ALLOCATABLE,
                 allowed_unsafe_sysctls: &[],
                 kernel_release: "6.12.1-generic",
+                apparmor: true,
             },
         )
     }

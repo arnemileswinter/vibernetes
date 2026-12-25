@@ -165,6 +165,7 @@ struct Cluster {
     clock: Clock,
     root: PathBuf,
     config: Config,
+    apparmor: bool,
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
     /// The swap the node shares among its pods.
@@ -209,6 +210,7 @@ impl Cluster {
             clock,
             root,
             config,
+            apparmor: true,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
             swap_bytes: 0,
@@ -262,7 +264,7 @@ impl Cluster {
         });
         self.agent.spawn(write_events);
         self.agent
-            .spawn(PodManager::new(shared, "6.12.0".to_owned()).run());
+            .spawn(PodManager::new(shared, "6.12.0".to_owned(), self.apparmor).run());
     }
 
     /// Stops the agent the way a crash does: nothing is cleaned up.
@@ -2060,6 +2062,23 @@ async fn containers_are_stopped_with_the_signal_they_ask_for() {
     let asked = |name| cluster.runtime.container_config(name).unwrap().stop_signal;
     assert_eq!(asked("a"), i32::from(v1::Signal::Sigrtminplus3));
     assert_eq!(asked("b"), i32::from(v1::Signal::RuntimeDefault));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_with_an_apparmor_profile_needs_a_host_that_enforces_it() {
+    let mut cluster = Cluster::start();
+    cluster.stop_agent().await;
+    cluster.apparmor = false;
+    cluster.start_agent();
+    let spec = json!({"containers": [{"name": "a", "securityContext": {
+        "appArmorProfile": {"type": "RuntimeDefault"}}}]});
+    cluster.create_pod("confined", spec).await;
+    let pod = cluster.wait_for_phase("confined", "Failed").await;
+    let status = pod.status.unwrap();
+    assert_eq!(status.reason.as_deref(), Some("AppArmor"));
+    let message = "Cannot enforce AppArmor: AppArmor is not enabled on the host";
+    assert!(status.message.unwrap().ends_with(message));
+    assert!(cluster.calls_of("RunPodSandbox").is_empty());
 }
 
 #[tokio::test(start_paused = true)]

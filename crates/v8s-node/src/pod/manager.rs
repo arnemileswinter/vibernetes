@@ -94,6 +94,7 @@ const ROOM_MARGIN: Duration = Duration::from_secs(10);
 pub(crate) struct PodManager<R> {
     shared: Arc<Shared<R>>,
     kernel_release: String,
+    apparmor: bool,
     workers: HashMap<String, Handle>,
     /// Pods of the runtime that no worker owns and that are being removed.
     cleaning: HashSet<String>,
@@ -168,10 +169,12 @@ async fn read_pods(mut pods: ListWatch, updates: mpsc::Sender<ListWatchEvent>) -
 }
 
 impl<R: Runtime> PodManager<R> {
-    pub(crate) fn new(shared: Arc<Shared<R>>, kernel_release: String) -> Self {
+    /// `apparmor` is whether the kernel enforces AppArmor profiles.
+    pub(crate) fn new(shared: Arc<Shared<R>>, kernel_release: String, apparmor: bool) -> Self {
         Self {
             shared,
             kernel_release,
+            apparmor,
             workers: HashMap::new(),
             cleaning: HashSet::new(),
             fingerprints: HashMap::new(),
@@ -603,6 +606,7 @@ impl<R: Runtime> PodManager<R> {
             allocatable: &syncer.allocatable,
             allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
             kernel_release: &self.kernel_release,
+            apparmor: self.apparmor,
         };
         let admitted = admit(pod, &others, &facts);
         if make_room

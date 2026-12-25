@@ -432,6 +432,7 @@ impl Api {
         body: Incoming,
         info: &RequestInfo,
         user: &UserInfo,
+        connection: &Arc<ConnectionInfo>,
     ) -> Result<Response<Body>, Status> {
         if let Some(metrics) = &self.resource_metrics
             && ResourceMetrics::serves(info)
@@ -541,7 +542,7 @@ impl Api {
                     output: rendering.output,
                     include: rendering.include,
                 };
-                Ok(watch::respond(watch, rendering, timeout))
+                Ok(watch::respond(watch, rendering, timeout, connection.clone()))
             }
             "create" if addressed && info.name.is_empty() => {
                 let options = write_options(parts, query, "CreateOptions")?;
@@ -742,7 +743,7 @@ impl Api {
                     .connect(parts, body, info, user, &*self.authorizer, connection)
                     .await
             }
-            _ => self.resource(parts, body, info, user).await,
+            _ => self.resource(parts, body, info, user, connection).await,
         }
     }
 }

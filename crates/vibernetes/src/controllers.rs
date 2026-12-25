@@ -4,6 +4,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -56,7 +57,7 @@ const WORKERS: usize = 5;
 /// Prefix lengths of the pod subnet of a node, as upstream.
 const NODE_MASK_IPV4: u8 = 24;
 const NODE_MASK_IPV6: u8 = 64;
-const SERVICE_PORT: u16 = 443;
+pub const SERVICE_PORT: u16 = 443;
 /// The identity the autoscaler reads custom and external metrics as, as upstream.
 const HPA_USER: &str = "system:serviceaccount:kube-system:horizontal-pod-autoscaler";
 
@@ -66,6 +67,8 @@ pub struct Settings {
     pub aggregator: Arc<Aggregator>,
     pub advertise_address: IpAddr,
     pub secure_port: u16,
+    /// Set when this server is on its way out of the `kubernetes` Service.
+    pub leaving: Arc<AtomicBool>,
     pub service_cidr: Cidr,
     pub cluster_cidr: Cidr,
     /// The certificates clients in the cluster trust the API server by, as PEM.
@@ -250,7 +253,8 @@ fn start(
             service_cidr: settings.service_cidr,
             service_port: SERVICE_PORT,
         },
-    );
+    )
+    .leaving_with(settings.leaving.clone());
     let stopped = stop.clone();
     tasks.spawn(async move { kubernetes.run(stopped).await });
 

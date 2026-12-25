@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -130,12 +131,38 @@ fn body(value: &Value) -> Bytes {
 pub struct KubernetesService {
     client: Arc<dyn Client>,
     config: KubernetesServiceConfig,
+    /// Set once this server is on its way out: its address is not put back.
+    leaving: Arc<AtomicBool>,
 }
 
 impl KubernetesService {
     #[must_use]
     pub fn new(client: Arc<dyn Client>, config: KubernetesServiceConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            leaving: Arc::default(),
+        }
+    }
+
+    /// Shares the signal that this server is leaving with whoever else holds `leaving`.
+    #[must_use]
+    pub fn leaving_with(mut self, leaving: Arc<AtomicBool>) -> Self {
+        self.leaving = leaving;
+        self
+    }
+
+    /// Takes this server out of the Endpoints and the EndpointSlice for good, before it
+    /// stops accepting connections, so that clients are sent elsewhere first.
+    pub async fn leave(&self) {
+        self.leaving.store(true, Ordering::Relaxed);
+        match tokio::time::timeout(INTERVAL, self.remove_endpoints()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "unable to remove endpoints from kubernetes service");
+            }
+            Err(_) => tracing::warn!("removing endpoints from kubernetes service timed out"),
+        }
     }
 
     /// Reconciles every [`INTERVAL`] until shutdown, then takes this server out of the
@@ -146,6 +173,9 @@ impl KubernetesService {
             tokio::select! {
                 _ = ticks.tick() => {}
                 _ = shutdown.wait_for(|stop| *stop) => break,
+            }
+            if self.leaving.load(Ordering::Relaxed) {
+                continue;
             }
             if let Err(error) = self.reconcile().await {
                 tracing::warn!(%error, "unable to sync kubernetes service");

@@ -83,7 +83,18 @@ pub fn on_upgrade(
 pub struct ConnectionInfo {
     pub remote_addr: SocketAddr,
     pub peer_certificate: Option<PeerCertificate>,
+    phases: watch::Receiver<Phase>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl ConnectionInfo {
+    /// Resolves when the server stops serving. A response without an end of its own, a
+    /// watch, finishes on it, so that the client sees a complete stream and not a reset.
+    pub async fn draining(&self) {
+        let mut phases = self.phases.clone();
+        // A sender that is gone means the same: nobody serves any more.
+        let _ = phases.wait_for(|phase| *phase >= Phase::Draining).await;
+    }
 }
 
 pub trait Handler: Send + Sync + 'static {
@@ -252,6 +263,7 @@ impl<H: Handler> Connection<H> {
         let info = Arc::new(ConnectionInfo {
             remote_addr,
             peer_certificate,
+            phases: self.phases.clone(),
             _permit: permit,
         });
         let handler = self.handler;

@@ -4,6 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use tokio::net::TcpListener;
@@ -34,6 +35,7 @@ use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_client::JoinToken;
 use v8s_controllers::cidr::{Cidr, CidrError};
+use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
@@ -545,6 +547,25 @@ async fn run(mut options: Options) -> Result<(), Error> {
         "serving the Kubernetes API"
     );
 
+    // Asked to stop, the server first takes itself out of the `kubernetes` Service, so
+    // that clients are sent elsewhere, and only then stops accepting.
+    let leaving = Arc::new(AtomicBool::new(false));
+    let leave = KubernetesService::new(
+        Arc::new(InProcess::new(registry.clone(), "system:apiserver")),
+        KubernetesServiceConfig {
+            advertise_address: options.advertised(),
+            secure_port: options.secure_port,
+            service_cidr,
+            service_port: controllers::SERVICE_PORT,
+        },
+    )
+    .leaving_with(leaving.clone());
+    let stopping = async {
+        node::terminated().await;
+        info!("asked to stop: leaving the kubernetes Service, then draining connections");
+        leave.leave().await;
+    };
+
     let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, dns, now);
 
     // Alone, this server always leads; in a replicated control plane the signal follows
@@ -555,6 +576,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         aggregator: aggregator.clone(),
         advertise_address: options.advertised(),
         secure_port: options.secure_port,
+        leaving: leaving.clone(),
         service_cidr,
         cluster_cidr,
         root_ca: pki.cluster_ca().trust_pem().into(),
@@ -597,7 +619,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
-        served = serve(listener, tls, Limits::default(), api, node::terminated()) => served?,
+        served = serve(listener, tls, Limits::default(), api, stopping) => served?,
         ended = &mut this_node => {
             node_ended = true;
             ended?;

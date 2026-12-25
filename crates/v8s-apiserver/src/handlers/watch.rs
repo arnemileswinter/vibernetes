@@ -1,5 +1,6 @@
 //! Watch responses: one JSON document or one protobuf frame per event, sent as it happens.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +18,7 @@ use super::negotiate::{Output, Transform};
 use super::protobuf::{self, Encodings, WATCH_CONTENT_TYPE};
 use super::table::{self, IncludeObject};
 use crate::registry::{Registry, Watch, WatchEvent};
-use crate::serve::Body;
+use crate::serve::{Body, ConnectionInfo};
 
 /// Frames a slow client may leave unread before the watch waits for it; the store closes
 /// a watch that waits too long.
@@ -128,12 +129,17 @@ async fn pump(
     rendering: Rendering,
     frames: mpsc::Sender<Bytes>,
     deadline: Instant,
+    connection: Arc<ConnectionInfo>,
 ) {
+    let draining = connection.draining();
+    tokio::pin!(draining);
     loop {
         let event = tokio::select! {
             event = watch.next() => event,
             () = frames.closed() => return,
             () = sleep_until(deadline) => return,
+            // The client watches again, from another server or after the restart.
+            () = &mut draining => return,
         };
         let Some(event) = event else { return };
         let last = matches!(event, WatchEvent::Error(_));
@@ -150,14 +156,20 @@ async fn pump(
 
 /// Starts streaming `watch` and returns the response whose body carries the events. The
 /// stream ends after `timeout`, when the watch ends, or when the client goes away.
-pub(super) fn respond(watch: Watch, rendering: Rendering, timeout: Duration) -> Response<Body> {
+pub(super) fn respond(
+    watch: Watch,
+    rendering: Rendering,
+    timeout: Duration,
+    connection: Arc<ConnectionInfo>,
+) -> Response<Body> {
     let (sender, receiver) = mpsc::channel(FRAME_BUFFER);
     let media_type = if rendering.output.protobuf() {
         WATCH_CONTENT_TYPE
     } else {
         rendering.output.media_type
     };
-    tokio::spawn(pump(watch, rendering, sender, Instant::now() + timeout));
+    let deadline = Instant::now() + timeout;
+    tokio::spawn(pump(watch, rendering, sender, deadline, connection));
     let mut response = Response::new(body::stream(receiver));
     response
         .headers_mut()

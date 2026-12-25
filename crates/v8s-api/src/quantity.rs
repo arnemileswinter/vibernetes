@@ -135,6 +135,16 @@ impl Quantity {
         }
     }
 
+    /// Bytes the digits of the value take: more than a few only after arithmetic on values
+    /// of very different scale.
+    #[must_use]
+    pub fn digit_bytes(&self) -> usize {
+        match &self.amount {
+            Amount::Int(_) => size_of::<i64>(),
+            Amount::Dec(d) => usize::try_from(d.unscaled.bit_len() / 8).unwrap_or(usize::MAX),
+        }
+    }
+
     #[must_use]
     pub fn as_approximate_f64(&self) -> f64 {
         let (base, exponent) = match &self.amount {

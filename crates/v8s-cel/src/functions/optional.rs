@@ -69,8 +69,10 @@ fn or_value(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
 }
 
 fn unwrap(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    let items = list(&args[0])?;
+    cx.tracker.step(items.len() as u64)?;
     let mut present = Vec::new();
-    for item in list(&args[0])? {
+    for item in items {
         if let Some(value) = inner(item)? {
             present.push(value.clone());
         }

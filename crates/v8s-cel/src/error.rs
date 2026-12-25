@@ -26,6 +26,9 @@ pub enum EvalError {
     /// The expression nests deeper than the evaluator's share of the stack holds.
     #[error("operation cancelled: nesting limit exceeded")]
     NestingLimitExceeded,
+    /// The evaluator panicked. That ends the one evaluation.
+    #[error("operation cancelled: the evaluator failed")]
+    Panicked,
     /// No candidate of a function accepts the arguments. Internal to dispatch; reaches
     /// callers as its message.
     #[error("no such overload")]

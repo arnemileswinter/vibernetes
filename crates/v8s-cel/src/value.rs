@@ -9,6 +9,7 @@ use std::sync::Arc;
 use v8s_api::quantity::Quantity;
 use v8s_api::schema::{Kind, Schema};
 
+use crate::cost::{Budget, MEMORY_LIMIT, PER_CALL_LIMIT, Tracker};
 use crate::error::EvalError;
 use crate::functions::authz::Authz;
 use crate::functions::cidr::Cidr;
@@ -223,6 +224,19 @@ impl FromIterator<(Key, Value)> for MapValue {
 #[error("{0} has no JSON representation")]
 pub struct NotJson(String);
 
+fn json_object<'v>(
+    fields: impl Iterator<Item = (&'v Arc<str>, &'v Value)>,
+    left: &mut u64,
+) -> Result<serde_json::Value, NotJson> {
+    fields
+        .map(|(name, value)| {
+            *left = left.saturating_sub(name.len() as u64);
+            Ok((name.to_string(), value.json(left)?))
+        })
+        .collect::<Result<_, NotJson>>()
+        .map(serde_json::Value::Object)
+}
+
 impl Value {
     #[must_use]
     pub fn string(text: impl AsRef<str>) -> Self {
@@ -317,9 +331,19 @@ impl Value {
     ///
     /// # Errors
     /// For values JSON cannot hold: optionals, types, non-finite numbers, maps with
-    /// keys that are not strings, and the opaque library types.
+    /// keys that are not strings, the opaque library types, and a value that holds
+    /// others so many times over that it would not fit into memory written out.
     pub fn to_json(&self) -> Result<serde_json::Value, NotJson> {
+        let mut left = MEMORY_LIMIT;
+        self.json(&mut left)
+    }
+
+    /// `left` is how many bytes the rest of the document may take.
+    fn json(&self, left: &mut u64) -> Result<serde_json::Value, NotJson> {
         use serde_json::Value as J;
+        *left = left
+            .checked_sub(32 + self.bytes())
+            .ok_or_else(|| NotJson("a value this large".to_owned()))?;
         Ok(match self {
             Self::Null => J::Null,
             Self::Bool(b) => J::Bool(*b),
@@ -330,27 +354,19 @@ impl Value {
                 .ok_or_else(|| NotJson(format!("{d}")))?,
             Self::String(s) => J::String(s.to_string()),
             Self::Bytes(b) => J::String(crate::functions::base64_encode(b)),
-            Self::List(items) => {
-                J::Array(items.iter().map(Self::to_json).collect::<Result<_, _>>()?)
-            }
+            Self::List(items) => J::Array(
+                items
+                    .iter()
+                    .map(|item| item.json(left))
+                    .collect::<Result<_, _>>()?,
+            ),
             Self::Map(entries) => {
                 if !entries.has_only_string_keys() {
                     return Err(NotJson("a map with keys that are not strings".to_owned()));
                 }
-                J::Object(
-                    entries
-                        .strings()
-                        .map(|(name, value)| Ok((name.to_string(), value.to_json()?)))
-                        .collect::<Result<_, NotJson>>()?,
-                )
+                json_object(entries.strings(), left)?
             }
-            Self::Object(object) => J::Object(
-                object
-                    .fields
-                    .iter()
-                    .map(|(name, value)| Ok((name.to_string(), value.to_json()?)))
-                    .collect::<Result<_, NotJson>>()?,
-            ),
+            Self::Object(object) => json_object(object.fields.iter(), left)?,
             Self::Timestamp(t) => J::String(t.to_string()),
             Self::Duration(d) => J::String(d.to_string()),
             Self::Quantity(q) => J::String(q.to_string()),
@@ -402,38 +418,65 @@ impl Value {
         }
     }
 
+    /// The length of the text or the digits this value consists of, if it does.
+    pub(crate) fn bytes(&self) -> u64 {
+        (match self {
+            Self::String(s) => s.len(),
+            Self::Bytes(b) => b.len(),
+            Self::Url(url) => url.len(),
+            Self::Semver(version) => version.len(),
+            Self::Authz(authz) => authz.len(),
+            Self::Quantity(quantity) => quantity.digit_bytes(),
+            _ => 0,
+        }) as u64
+    }
+
     /// Bytes this value holds, counted the way the memory guard does.
     pub(crate) fn weight(&self) -> u64 {
         match self {
-            Self::String(s) => s.len() as u64,
-            Self::Bytes(b) => b.len() as u64,
             Self::List(items) => 16 * items.len() as u64,
             Self::Map(entries) => 32 * entries.len() as u64,
-            _ => 0,
+            _ => self.bytes(),
         }
     }
 
     /// CEL equality with numbers compared across their types. Values of different kinds
-    /// are unequal rather than an error, and so are those that cannot be compared.
+    /// are unequal rather than an error, and so are those that cannot be compared or
+    /// take more than one expression may spend.
+    #[must_use]
     pub fn equals(&self, other: &Self) -> bool {
-        self.same(other).unwrap_or(false)
+        let mut budget = Budget::new(PER_CALL_LIMIT);
+        self.same(other, &mut Tracker::new(&mut budget))
+            .unwrap_or(false)
     }
 
-    /// As [`Self::equals`], with the error of comparing sets of what is no scalar.
-    pub(crate) fn same(&self, other: &Self) -> Result<bool, EvalError> {
+    /// [`Value::equals`] within an evaluation, with the error of comparing sets of what
+    /// is no scalar.
+    pub(crate) fn same(&self, other: &Self, tracker: &mut Tracker<'_>) -> Result<bool, EvalError> {
+        tracker.step(1)?;
         Ok(match (self, other) {
             (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::String(a), Self::String(b)) => a == b,
-            (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::List(a), Self::List(b)) => a.same(b)?,
+            (Self::String(a), Self::String(b)) => {
+                a.len() == b.len() && {
+                    tracker.read(self.bytes())?;
+                    a == b
+                }
+            }
+            (Self::Bytes(a), Self::Bytes(b)) => {
+                a.len() == b.len() && {
+                    tracker.read(self.bytes())?;
+                    a == b
+                }
+            }
+            (Self::List(a), Self::List(b)) => a.same(b, tracker)?,
             (Self::Map(a), Self::Map(b)) => {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
                 for (key, value) in a.iter() {
                     match b.get(&key) {
-                        Some(other) if value.same(other)? => {}
+                        Some(other) if value.same(other, tracker)? => {}
                         _ => return Ok(false),
                     }
                 }
@@ -445,7 +488,7 @@ impl Value {
                 }
                 for (key, value) in &a.fields {
                     match b.fields.get(key) {
-                        Some(other) if value.same(other)? => {}
+                        Some(other) if value.same(other, tracker)? => {}
                         _ => return Ok(false),
                     }
                 }
@@ -455,17 +498,29 @@ impl Value {
             (Self::Duration(a), Self::Duration(b)) => a == b,
             (Self::Optional(a), Self::Optional(b)) => match (a, b) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.same(b)?,
+                (Some(a), Some(b)) => a.same(b, tracker)?,
                 _ => false,
             },
             (Self::Type(a), Self::Type(b)) => a == b,
-            (Self::Quantity(a), Self::Quantity(b)) => a.cmp(b) == Ordering::Equal,
+            (Self::Quantity(a), Self::Quantity(b)) => {
+                tracker.read(self.bytes())?;
+                a.cmp(b) == Ordering::Equal
+            }
             (Self::Ip(a), Self::Ip(b)) => a == b,
             (Self::Cidr(a), Self::Cidr(b)) => a == b,
-            (Self::Url(a), Self::Url(b)) => a == b,
-            (Self::Semver(a), Self::Semver(b)) => a.compare(b) == Ordering::Equal,
+            (Self::Url(a), Self::Url(b)) => {
+                tracker.read(self.bytes())?;
+                a == b
+            }
+            (Self::Semver(a), Self::Semver(b)) => {
+                tracker.read(self.bytes())?;
+                a.compare(b) == Ordering::Equal
+            }
             (Self::Format(a), Self::Format(b)) => a == b,
-            (Self::Authz(a), Self::Authz(b)) => a == b,
+            (Self::Authz(a), Self::Authz(b)) => {
+                tracker.read(self.bytes())?;
+                a == b
+            }
             _ => self.compare_numbers(other) == Some(Ordering::Equal),
         })
     }
@@ -511,6 +566,30 @@ impl Value {
             (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
             (Self::Duration(a), Self::Duration(b)) => Some(a.cmp(b)),
             _ => self.compare_numbers(other),
+        }
+    }
+
+    /// [`Value::compare`] as an order that holds for any three values: an integer that
+    /// only rounds to a double is not equal to it, and NaN comes last.
+    pub(crate) fn sort_order(&self, other: &Self) -> Ordering {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a double an integer of 64 bits rounds to is whole and in range"
+        )]
+        let whole = |value: &Self| match value {
+            Self::Int(i) => i128::from(*i),
+            Self::Uint(u) => i128::from(*u),
+            Self::Double(d) => *d as i128,
+            _ => 0,
+        };
+        let nan = |value: &Self| matches!(value, Self::Double(d) if d.is_nan());
+        match (self, other, self.compare(other)) {
+            (Self::Double(_), Self::Int(_) | Self::Uint(_), Some(Ordering::Equal))
+            | (Self::Int(_) | Self::Uint(_), Self::Double(_), Some(Ordering::Equal)) => {
+                whole(self).cmp(&whole(other))
+            }
+            (_, _, Some(order)) => order,
+            _ => nan(self).cmp(&nan(other)),
         }
     }
 

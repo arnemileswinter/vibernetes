@@ -2,16 +2,17 @@
 
 use ::std::cmp::Ordering;
 
-use super::std::{all_comparable, sort_order};
-use super::{Cx, Function, int, list, new_list};
+use super::std::all_comparable;
+use super::{Cx, Function, has, int, list, new_list};
 use crate::error::{EvalError, Result};
 use crate::value::Value;
 
 /// Elements `lists.range` may produce.
 const MAX_RANGE: i64 = 1 << 20;
 
-fn is_sorted(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn is_sorted(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let items = list(&args[0])?;
+    cx.tracker.walk(items, 1)?;
     if !all_comparable(items) {
         return Err(EvalError::NoOverload);
     }
@@ -29,6 +30,7 @@ fn sum(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         }
         Some(_) => return Err(EvalError::NoOverload),
     };
+    cx.tracker.step(items.len() as u64)?;
     for item in &items[1..] {
         total = super::call(
             "_+_",
@@ -41,8 +43,9 @@ fn sum(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     Ok(total)
 }
 
-fn extreme(args: &[Value], name: &str, replace_on: Ordering) -> Result {
+fn extreme(cx: &mut Cx<'_, '_>, args: &[Value], name: &str, replace_on: Ordering) -> Result {
     let items = list(&args[0])?;
+    cx.tracker.walk(items, 1)?;
     if !all_comparable(items) {
         return Err(EvalError::NoOverload);
     }
@@ -58,39 +61,41 @@ fn extreme(args: &[Value], name: &str, replace_on: Ordering) -> Result {
         .ok_or_else(|| EvalError::new(format!("{name} called on empty list")))
 }
 
-fn min(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    extreme(args, "min", Ordering::Greater)
+fn min(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    extreme(cx, args, "min", Ordering::Greater)
 }
 
-fn max(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    extreme(args, "max", Ordering::Less)
+fn max(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    extreme(cx, args, "max", Ordering::Less)
 }
 
-fn position(found: Option<usize>) -> Value {
-    Value::Int(found.map_or(-1, |index| i64::try_from(index).unwrap_or(i64::MAX)))
+fn position<'v>(
+    cx: &mut Cx<'_, '_>,
+    items: impl Iterator<Item = (usize, &'v Value)>,
+    wanted: &Value,
+) -> Result {
+    for (index, item) in items {
+        if item.same(wanted, cx.tracker)? {
+            return Ok(Value::Int(i64::try_from(index).unwrap_or(i64::MAX)));
+        }
+    }
+    Ok(Value::Int(-1))
 }
 
-fn index_of(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(position(
-        list(&args[0])?
-            .iter()
-            .position(|item| item.equals(&args[1])),
-    ))
+fn index_of(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    position(cx, list(&args[0])?.iter().enumerate(), &args[1])
 }
 
-fn last_index_of(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(position(
-        list(&args[0])?
-            .iter()
-            .rposition(|item| item.equals(&args[1])),
-    ))
+fn last_index_of(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    position(cx, list(&args[0])?.iter().enumerate().rev(), &args[1])
 }
 
-fn includes(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(Value::Bool(match &args[0] {
-        Value::List(items) => items.iter().any(|item| item.equals(&args[1])),
-        other => other.equals(&args[1]),
-    }))
+fn includes(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    match &args[0] {
+        Value::List(items) => has(cx, items, &args[1]),
+        other => other.same(&args[1], cx.tracker),
+    }
+    .map(Value::Bool)
 }
 
 fn slice(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
@@ -116,13 +121,23 @@ fn slice(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     new_list(cx, items[range].to_vec())
 }
 
-fn flatten_into(items: &[Value], depth: i64, out: &mut Vec<Value>) {
+fn flatten_into(
+    cx: &mut Cx<'_, '_>,
+    items: &[Value],
+    depth: i64,
+    out: &mut Vec<Value>,
+) -> Result<()> {
+    cx.tracker.step(1 + items.len() as u64)?;
     for item in items {
         match item {
-            Value::List(inner) if depth > 0 => flatten_into(inner, depth - 1, out),
-            other => out.push(other.clone()),
+            Value::List(inner) if depth > 0 => flatten_into(cx, inner, depth - 1, out)?,
+            other => {
+                cx.tracker.hold_bytes(16)?;
+                out.push(other.clone());
+            }
         }
     }
+    Ok(())
 }
 
 fn flatten(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
@@ -135,14 +150,14 @@ fn flatten(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         return Err(EvalError::new("level must be non-negative"));
     }
     let mut out = Vec::new();
-    flatten_into(items, depth, &mut out);
-    new_list(cx, out)
+    flatten_into(cx, items, depth, &mut out)?;
+    Ok(Value::list(out))
 }
 
 fn distinct(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let mut out: Vec<Value> = Vec::new();
     for item in list(&args[0])? {
-        if !out.iter().any(|seen| seen.equals(item)) {
+        if !has(cx, &out, item)? {
             out.push(item.clone());
         }
     }
@@ -163,13 +178,21 @@ fn reverse(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     new_list(cx, list(&args[0])?.iter().rev().cloned().collect())
 }
 
-fn sort(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    let mut items = list(&args[0])?.to_vec();
-    if !all_comparable(&items) {
+/// The items in the order of their keys.
+fn sorted(cx: &mut Cx<'_, '_>, items: &[Value], keys: &[Value]) -> Result {
+    let comparisons = 1 + u64::from(keys.len().checked_ilog2().unwrap_or(0));
+    cx.tracker.walk(keys, comparisons)?;
+    if !all_comparable(keys) {
         return Err(EvalError::new("list elements must have the same type"));
     }
-    items.sort_by(sort_order);
-    new_list(cx, items)
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| keys[*a].sort_order(&keys[*b]));
+    new_list(cx, order.into_iter().map(|i| items[i].clone()).collect())
+}
+
+fn sort(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    let items = list(&args[0])?;
+    sorted(cx, items, items)
 }
 
 /// `list.sortBy(e, key)`, once the macro has computed the keys.
@@ -182,12 +205,7 @@ fn sort_by_associated_keys(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
             keys.len()
         )));
     }
-    if !all_comparable(keys) {
-        return Err(EvalError::new("list elements must have the same type"));
-    }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|a, b| sort_order(&keys[*a], &keys[*b]));
-    new_list(cx, order.into_iter().map(|i| items[i].clone()).collect())
+    sorted(cx, items, keys)
 }
 
 fn first(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {

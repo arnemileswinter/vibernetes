@@ -20,7 +20,12 @@ pub struct Semver {
     minor: u64,
     patch: u64,
     prerelease: Vec<Identifier>,
+    /// Of the text it was made from.
+    len: usize,
 }
+
+/// What a part of a version takes beyond its text.
+const PART: usize = 48;
 
 fn numeric(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_digit())
@@ -110,6 +115,7 @@ impl Semver {
             minor,
             patch,
             prerelease: identifiers,
+            len: text.len(),
         })
     }
 
@@ -135,6 +141,10 @@ impl Semver {
             parts.resize(3, "0".to_owned());
         }
         Self::parse(&parts.join("."))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
     pub(crate) fn compare(&self, other: &Self) -> Ordering {
@@ -164,8 +174,10 @@ impl Semver {
     }
 }
 
-fn parse(args: &[Value]) -> Result<::std::result::Result<Semver, String>> {
+fn parse(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result<::std::result::Result<Semver, String>> {
     let text = string(&args[0])?;
+    let parts = text.split('.').count();
+    cx.tracker.hold_bytes((text.len() + PART * parts) as u64)?;
     let normalize = match args.get(1) {
         None => false,
         Some(Value::Bool(normalize)) => *normalize,
@@ -178,14 +190,14 @@ fn parse(args: &[Value]) -> Result<::std::result::Result<Semver, String>> {
     })
 }
 
-fn to_semver(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    parse(args)?
+fn to_semver(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    parse(cx, args)?
         .map(|version| Value::Semver(Arc::new(version)))
         .map_err(EvalError::new)
 }
 
-fn is_semver(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(Value::Bool(parse(args)?.is_ok()))
+fn is_semver(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    Ok(Value::Bool(parse(cx, args)?.is_ok()))
 }
 
 fn semver(value: &Value) -> Result<&Semver> {

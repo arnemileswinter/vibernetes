@@ -6,6 +6,9 @@ use super::{Cx, Function, new_string, quote, string};
 use crate::error::{EvalError, Result};
 use crate::value::{Key, MapValue, Value};
 
+/// What a pair of the query takes beyond its text.
+const PAIR: usize = 96;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Url {
     scheme: String,
@@ -128,6 +131,10 @@ fn split_scheme(raw: &str) -> ::std::result::Result<(&str, &str), String> {
 }
 
 impl Url {
+    pub(crate) fn len(&self) -> usize {
+        self.scheme.len() + self.host.len() + self.escaped_path.len() + self.raw_query.len()
+    }
+
     fn parse_inner(raw: &str, via_request: bool) -> ::std::result::Result<Self, String> {
         if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err("net/url: invalid control character in URL".to_owned());
@@ -291,7 +298,9 @@ fn get_escaped_path(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
 
 fn get_query(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let url = url(&args[0])?;
-    cx.tracker.hold_bytes(2 * url.raw_query.len() as u64)?;
+    let entries = url.raw_query.split('&').count();
+    cx.tracker
+        .hold_bytes((2 * url.raw_query.len() + PAIR * entries) as u64)?;
     let entries: MapValue = url
         .query()
         .into_iter()

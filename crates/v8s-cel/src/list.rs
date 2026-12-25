@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::cost::Tracker;
 use crate::error::{EvalError, Result};
 use crate::value::Value;
 
@@ -26,33 +27,63 @@ pub struct List {
 }
 
 /// The identity of an item: equal for equal scalars of the same type.
-type Identity = String;
-
-fn scalar(value: &Value) -> Option<Identity> {
-    Some(match value {
-        Value::List(_) | Value::Map(_) | Value::Object(_) | Value::Optional(_) => return None,
-        Value::Null => String::new(),
-        Value::String(text) => format!("string {text}"),
-        // Both zeros are one number.
-        Value::Double(number) => format!("double {:?}", number + 0.0),
-        other => format!("{other:?}"),
-    })
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Identity<'v> {
+    /// Null, or no value.
+    Nothing,
+    String(&'v str),
+    Bytes(&'v [u8]),
+    Other(String),
 }
 
-fn set_item(value: &Value) -> Result<Identity> {
-    scalar(value).ok_or_else(|| {
+/// How often an identity is compared when it is looked up among `count`.
+fn comparisons(count: usize) -> u64 {
+    1 + u64::from(count.checked_ilog2().unwrap_or(0))
+}
+
+fn scalar<'v>(
+    value: &'v Value,
+    times: u64,
+    tracker: &mut Tracker<'_>,
+) -> Result<Option<Identity<'v>>> {
+    tracker.step(times)?;
+    tracker.read(value.bytes().saturating_mul(times))?;
+    Ok(Some(match value {
+        Value::List(_) | Value::Map(_) | Value::Object(_) | Value::Optional(_) => return Ok(None),
+        Value::Null => Identity::Nothing,
+        Value::String(text) => Identity::String(text),
+        Value::Bytes(bytes) => Identity::Bytes(bytes),
+        // Both zeros are one number.
+        Value::Double(number) => Identity::Other(format!("double {:?}", number + 0.0)),
+        other => {
+            tracker.hold_bytes(other.bytes())?;
+            Identity::Other(format!("{other:?}"))
+        }
+    }))
+}
+
+fn set_item<'v>(value: &'v Value, times: u64, tracker: &mut Tracker<'_>) -> Result<Identity<'v>> {
+    scalar(value, times, tracker)?.ok_or_else(|| {
         EvalError::new("listSet operations are only supported on lists of scalar values")
     })
 }
 
-fn map_item(value: &Value, keys: &[String]) -> Vec<Identity> {
-    let held = |key: &String| match value {
-        Value::Map(entries) => entries.field(key).and_then(scalar),
-        _ => None,
-    };
-    keys.iter()
-        .map(|key| held(key).unwrap_or_default())
-        .collect()
+fn map_item<'v>(
+    value: &'v Value,
+    keys: &[String],
+    times: u64,
+    tracker: &mut Tracker<'_>,
+) -> Result<Vec<Identity<'v>>> {
+    let mut identity = Vec::with_capacity(keys.len());
+    for key in keys {
+        let held = match value {
+            Value::Map(entries) => entries.field(key),
+            _ => None,
+        };
+        let held = scalar(held.unwrap_or(&Value::Null), times, tracker)?;
+        identity.push(held.unwrap_or(Identity::Nothing));
+    }
+    Ok(identity)
 }
 
 impl List {
@@ -66,24 +97,28 @@ impl List {
     }
 
     /// Whether the lists are equal by the kind of this one.
-    pub(crate) fn same(&self, other: &Self) -> Result<bool> {
+    pub(crate) fn same(&self, other: &Self, tracker: &mut Tracker<'_>) -> Result<bool> {
         if self.len() != other.len() {
             return Ok(false);
         }
+        let times = comparisons(self.len());
         match &self.kind {
             ListKind::Atomic => {
                 for (item, other) in self.iter().zip(other.iter()) {
-                    if !item.same(other)? {
+                    if !item.same(other, tracker)? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
             ListKind::Set => {
-                let own: BTreeSet<Identity> = self.iter().map(set_item).collect::<Result<_>>()?;
+                let own: BTreeSet<Identity<'_>> = self
+                    .iter()
+                    .map(|item| set_item(item, times, tracker))
+                    .collect::<Result<_>>()?;
                 let mut seen = BTreeSet::new();
                 for item in other.iter() {
-                    let identity = set_item(item)?;
+                    let identity = set_item(item, times, tracker)?;
                     if !own.contains(&identity) {
                         return Ok(false);
                     }
@@ -92,17 +127,17 @@ impl List {
                 Ok(seen.len() == own.len())
             }
             ListKind::Map(keys) => {
-                let own: BTreeMap<Vec<Identity>, &Value> = self
+                let own: BTreeMap<Vec<Identity<'_>>, &Value> = self
                     .iter()
-                    .map(|item| (map_item(item, keys), item))
-                    .collect();
+                    .map(|item| Ok((map_item(item, keys, times, tracker)?, item)))
+                    .collect::<Result<_>>()?;
                 let mut seen = BTreeSet::new();
                 for item in other.iter() {
-                    let identity = map_item(item, keys);
+                    let identity = map_item(item, keys, times, tracker)?;
                     let Some(own) = own.get(&identity) else {
                         return Ok(false);
                     };
-                    if !own.same(item)? {
+                    if !own.same(item, tracker)? {
                         return Ok(false);
                     }
                     seen.insert(identity);
@@ -113,28 +148,31 @@ impl List {
     }
 
     /// This list and what `other` adds to it, of the kind of this one.
-    pub(crate) fn plus(&self, other: &Self) -> Result<Self> {
+    pub(crate) fn plus(&self, other: &Self, tracker: &mut Tracker<'_>) -> Result<Self> {
+        let times = comparisons(self.len() + other.len());
         let mut items = Vec::with_capacity(self.len() + other.len());
         items.extend(self.iter().cloned());
         match &self.kind {
             ListKind::Atomic => items.extend(other.iter().cloned()),
             ListKind::Set => {
-                let mut held: BTreeSet<Identity> =
-                    self.iter().map(set_item).collect::<Result<_>>()?;
+                let mut held: BTreeSet<Identity<'_>> = self
+                    .iter()
+                    .map(|item| set_item(item, times, tracker))
+                    .collect::<Result<_>>()?;
                 for item in other.iter() {
-                    if held.insert(set_item(item)?) {
+                    if held.insert(set_item(item, times, tracker)?) {
                         items.push(item.clone());
                     }
                 }
             }
             ListKind::Map(keys) => {
-                let positions: BTreeMap<Vec<Identity>, usize> = self
+                let positions: BTreeMap<Vec<Identity<'_>>, usize> = self
                     .iter()
                     .enumerate()
-                    .map(|(index, item)| (map_item(item, keys), index))
-                    .collect();
+                    .map(|(index, item)| Ok((map_item(item, keys, times, tracker)?, index)))
+                    .collect::<Result<_>>()?;
                 for item in other.iter() {
-                    match positions.get(&map_item(item, keys)) {
+                    match positions.get(&map_item(item, keys, times, tracker)?) {
                         Some(position) => items[*position] = item.clone(),
                         None => items.push(item.clone()),
                     }

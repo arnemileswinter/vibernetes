@@ -219,6 +219,19 @@ fn list(value: &Value) -> Result<&[Value]> {
     }
 }
 
+/// Whether one of the items equals the value, even if another cannot be compared.
+fn has(cx: &mut Cx<'_, '_>, items: &[Value], value: &Value) -> Result<bool> {
+    let mut failure = None;
+    for item in items {
+        match item.same(value, cx.tracker) {
+            Ok(false) => {}
+            Err(error) if !error.is_fatal() => failure = failure.or(Some(error)),
+            result => return result,
+        }
+    }
+    failure.map_or(Ok(false), Err)
+}
+
 /// A new string, accounted against the memory guard.
 fn new_string(cx: &mut Cx<'_, '_>, text: impl AsRef<str>) -> Result {
     let value = Value::string(text);

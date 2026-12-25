@@ -66,6 +66,34 @@ pub enum Authz {
 }
 
 impl Authz {
+    /// Bytes of text it holds.
+    pub(crate) fn len(&self) -> usize {
+        let account = |account: &ServiceAccount| {
+            account
+                .as_ref()
+                .map_or(0, |(namespace, name)| namespace.len() + name.len())
+        };
+        match self {
+            Self::Authorizer(who) => account(who),
+            Self::Path(who, text) | Self::Group(who, text) => account(who) + text.len(),
+            Self::Resource(who, target) => {
+                let texts = [
+                    &target.group,
+                    &target.resource,
+                    &target.subresource,
+                    &target.namespace,
+                    &target.name,
+                    &target.field_selector,
+                    &target.label_selector,
+                ];
+                account(who) + texts.iter().map(|text| text.len()).sum::<usize>()
+            }
+            Self::Decision(decision) => {
+                decision.reason.len() + decision.error.as_ref().map_or(0, String::len)
+            }
+        }
+    }
+
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
             Self::Authorizer(_) => "kubernetes.authorization.Authorizer",
@@ -89,11 +117,13 @@ fn authz(value: &Value) -> Result<&Authz> {
     }
 }
 
-fn wrap(authz: Authz) -> Result {
-    Ok(Value::Authz(Arc::new(authz)))
+fn wrap(cx: &mut Cx<'_, '_>, authz: Authz) -> Result {
+    let value = Value::Authz(Arc::new(authz));
+    cx.tracker.hold(&value)?;
+    Ok(value)
 }
 
-fn path(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn path(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let Authz::Authorizer(account) = authz(&args[0])? else {
         return Err(EvalError::NoOverload);
     };
@@ -101,17 +131,20 @@ fn path(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     if path.trim().is_empty() {
         return Err(EvalError::new("path must not be empty"));
     }
-    wrap(Authz::Path(account.clone(), path.to_owned()))
+    wrap(cx, Authz::Path(account.clone(), path.to_owned()))
 }
 
-fn group(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn group(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let Authz::Authorizer(account) = authz(&args[0])? else {
         return Err(EvalError::NoOverload);
     };
-    wrap(Authz::Group(account.clone(), string(&args[1])?.to_owned()))
+    wrap(
+        cx,
+        Authz::Group(account.clone(), string(&args[1])?.to_owned()),
+    )
 }
 
-fn service_account(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn service_account(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let Authz::Authorizer(_) = authz(&args[0])? else {
         return Err(EvalError::NoOverload);
     };
@@ -122,13 +155,13 @@ fn service_account(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     if !is_dns1123_label(namespace).is_empty() {
         return Err(EvalError::new("Invalid service account namespace"));
     }
-    wrap(Authz::Authorizer(Some((
-        namespace.to_owned(),
-        name.to_owned(),
-    ))))
+    wrap(
+        cx,
+        Authz::Authorizer(Some((namespace.to_owned(), name.to_owned()))),
+    )
 }
 
-fn resource(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn resource(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let Authz::Group(account, group) = authz(&args[0])? else {
         return Err(EvalError::NoOverload);
     };
@@ -136,43 +169,46 @@ fn resource(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     if resource.trim().is_empty() {
         return Err(EvalError::new("resource must not be empty"));
     }
-    wrap(Authz::Resource(
-        account.clone(),
-        ResourceTarget {
-            group: group.clone(),
-            resource: resource.to_owned(),
-            ..ResourceTarget::default()
-        },
-    ))
+    wrap(
+        cx,
+        Authz::Resource(
+            account.clone(),
+            ResourceTarget {
+                group: group.clone(),
+                resource: resource.to_owned(),
+                ..ResourceTarget::default()
+            },
+        ),
+    )
 }
 
-fn refine(args: &[Value], set: fn(&mut ResourceTarget, String)) -> Result {
+fn refine(cx: &mut Cx<'_, '_>, args: &[Value], set: fn(&mut ResourceTarget, String)) -> Result {
     let Authz::Resource(account, target) = authz(&args[0])? else {
         return Err(EvalError::NoOverload);
     };
     let mut target = target.clone();
     set(&mut target, string(&args[1])?.to_owned());
-    wrap(Authz::Resource(account.clone(), target))
+    wrap(cx, Authz::Resource(account.clone(), target))
 }
 
-fn subresource(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    refine(args, |target, value| target.subresource = value)
+fn subresource(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    refine(cx, args, |target, value| target.subresource = value)
 }
 
-fn namespace(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    refine(args, |target, value| target.namespace = value)
+fn namespace(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    refine(cx, args, |target, value| target.namespace = value)
 }
 
-fn name(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    refine(args, |target, value| target.name = value)
+fn name(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    refine(cx, args, |target, value| target.name = value)
 }
 
-fn field_selector(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    refine(args, |target, value| target.field_selector = value)
+fn field_selector(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    refine(cx, args, |target, value| target.field_selector = value)
 }
 
-fn label_selector(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    refine(args, |target, value| target.label_selector = value)
+fn label_selector(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    refine(cx, args, |target, value| target.label_selector = value)
 }
 
 fn check(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
@@ -190,7 +226,7 @@ fn check(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         verb,
         target,
     });
-    wrap(Authz::Decision(decision))
+    wrap(cx, Authz::Decision(decision))
 }
 
 fn decision(value: &Value) -> Result<&Decision> {

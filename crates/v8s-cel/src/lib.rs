@@ -25,6 +25,8 @@ mod types;
 mod unify;
 mod value;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use v8s_api::schema::Schema;
 
 pub use crate::cost::{Budget, MATCH_CONDITIONS_BUDGET, PER_CALL_LIMIT, RUNTIME_BUDGET};
@@ -48,6 +50,10 @@ pub const MAX_EXPRESSION_LENGTH: usize = 16 * 1024;
 /// Nesting an expanded expression may have; what the evaluator's recursion is sized
 /// for.
 const MAX_DEPTH: usize = 200;
+
+/// Levels the values an expression builds may nest: lists in lists and the like. What
+/// walks, drops or converts a value recurses once per level.
+const NESTING_LIMIT: usize = 500;
 
 /// Stack of the thread an expression is compiled on; what [`engine`]'s nesting limit
 /// needs in an unoptimized build, twice over. Only the touched part is ever resident.
@@ -250,6 +256,14 @@ impl<'s> Env<'s> {
         if !checker.problems.is_empty() {
             return Err(refusal(&parsed, source, &checker.problems));
         }
+        let nesting = inspect::nesting(&parsed.root);
+        if nesting > NESTING_LIMIT {
+            return Err(CompileError {
+                message: format!(
+                    "ERROR: <input>:1:1: values can nest deeper than {NESTING_LIMIT} levels"
+                ),
+            });
+        }
         let max_cost = estimate::Estimator::new(&self.variables).max_cost(&parsed.root);
         let typed = self
             .variables
@@ -263,6 +277,7 @@ impl<'s> Env<'s> {
             libraries: self.libraries,
             max_cost,
             result,
+            nesting,
         })
     }
 }
@@ -312,6 +327,7 @@ pub struct Program {
     libraries: Libraries,
     max_cost: u64,
     result: ResultType,
+    nesting: usize,
 }
 
 /// How often a value of the schema fits into one request: what the cost of a rule on
@@ -353,7 +369,7 @@ impl Program {
     ///
     /// # Errors
     /// The expression's own error (`no such key: x`), or the cost, memory or time
-    /// limit it ran into.
+    /// limit it ran into. A panic of the evaluator is an error as well.
     pub fn eval(
         &self,
         activation: &Activation<'_>,
@@ -361,7 +377,8 @@ impl Program {
     ) -> Result<Value, EvalError> {
         let tracker = cost::Tracker::new(budget);
         let mut interp = interp::Interp::new(activation, tracker, self.libraries, self.typed);
-        let result = interp.eval(&self.root);
+        let result = catch_unwind(AssertUnwindSafe(|| interp.eval(&self.root)))
+            .unwrap_or(Err(EvalError::Panicked));
         interp.finish();
         match result {
             Err(EvalError::NoOverload) => Err(EvalError::Failed("no such overload".to_owned())),

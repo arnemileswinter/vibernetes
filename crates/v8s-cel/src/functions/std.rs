@@ -3,7 +3,7 @@
 use ::std::cmp::Ordering;
 use ::std::sync::Arc;
 
-use super::{Cx, Function, new_string, string};
+use super::{Cx, Function, has, new_string, string};
 use crate::error::{EvalError, Result};
 use crate::time::{Duration, Timestamp, zone_offset};
 use crate::value::{Key, MapValue, Value};
@@ -33,7 +33,7 @@ fn add(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
             Bytes([a.as_ref(), b.as_ref()].concat().into())
         }
         (List(a), List(b)) => {
-            let sum = List(Arc::new(a.plus(b)?));
+            let sum = List(Arc::new(a.plus(b, cx.tracker)?));
             cx.tracker.hold(&sum)?;
             sum
         }
@@ -114,12 +114,13 @@ fn not(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     }
 }
 
-fn equals(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(Value::Bool(args[0].same(&args[1])?))
+fn equals(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    args[0].same(&args[1], cx.tracker).map(Value::Bool)
 }
 
-fn not_equals(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    Ok(Value::Bool(!args[0].same(&args[1])?))
+fn not_equals(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    let same = args[0].same(&args[1], cx.tracker)?;
+    Ok(Value::Bool(!same))
 }
 
 fn ordered(args: &[Value], accept: fn(Ordering) -> bool) -> Result {
@@ -145,19 +146,9 @@ fn greater_equals(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     ordered(args, Ordering::is_ge)
 }
 
-fn contained(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn contained(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     match &args[1] {
-        Value::List(items) => {
-            let mut failure = None;
-            for item in items.iter() {
-                match item.same(&args[0]) {
-                    Ok(true) => return Ok(Value::Bool(true)),
-                    Ok(false) => {}
-                    Err(error) => failure = failure.or(Some(error)),
-                }
-            }
-            failure.map_or(Ok(Value::Bool(false)), Err)
-        }
+        Value::List(items) => has(cx, items, &args[0]).map(Value::Bool),
         Value::Map(entries) => Ok(Value::Bool(
             Key::from_value(&args[0]).is_some_and(|key| entries.get(&key).is_some()),
         )),
@@ -272,9 +263,9 @@ fn ends_with(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     Ok(Value::Bool(string(&args[0])?.ends_with(string(&args[1])?)))
 }
 
-fn matches(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn matches(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let (text, pattern) = (string(&args[0])?, string(&args[1])?);
-    Ok(Value::Bool(super::regex::compile(pattern)?.is_match(text)))
+    super::regex::is_match(cx, text, pattern).map(Value::Bool)
 }
 
 /// A double as Go's `strconv.FormatFloat(f, 'g', -1, 64)` writes it.
@@ -517,11 +508,6 @@ fn get_milliseconds(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         }
         _ => Err(EvalError::NoOverload),
     }
-}
-
-/// The sort order of values of one comparable kind.
-pub(crate) fn sort_order(a: &Value, b: &Value) -> Ordering {
-    a.compare(b).unwrap_or(Ordering::Equal)
 }
 
 pub(crate) fn all_comparable(items: &[Value]) -> bool {

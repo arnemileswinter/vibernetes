@@ -1,15 +1,16 @@
 //! The evaluator: a walk over the expanded tree with cel-go's semantics for errors,
 //! short-circuiting, comprehensions and optionals.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::Program;
 use crate::ast::{Comprehension, Entry, Expr, Node};
 use crate::cost::{self, Tracker};
 use crate::error::{EvalError, Result};
 use crate::functions::{self, Authorizer, Cx, Libraries};
 use crate::reserved;
 use crate::value::{Key, MapValue, ObjectValue, Value};
+use crate::{NESTING_LIMIT, Program};
 
 /// The values an expression sees.
 #[derive(Default)]
@@ -27,6 +28,9 @@ enum Binding<'a> {
 /// of an expression surfaces wherever the variable is used.
 pub struct LazyVariables<'a> {
     entries: Vec<(&'a str, &'a Program, Mutex<Slot>)>,
+    /// How deep the values of the expressions evaluated so far can nest, one within the
+    /// other.
+    nesting: AtomicUsize,
 }
 
 enum Slot {
@@ -43,6 +47,7 @@ impl<'a> LazyVariables<'a> {
                 .into_iter()
                 .map(|(name, program)| (name, program, Mutex::new(Slot::Empty)))
                 .collect(),
+            nesting: AtomicUsize::new(0),
         }
     }
 }
@@ -149,6 +154,7 @@ impl<'p, 't> Interp<'p, 't> {
         if self.stack_base.get_or_insert(here).abs_diff(here) > STACK_LIMIT {
             return Err(EvalError::NestingLimitExceeded);
         }
+        self.tracker.step(1)?;
         match &node.expr {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Ident(name) => {
@@ -302,7 +308,15 @@ impl<'p, 't> Interp<'p, 't> {
                         "variable '{field}' depends on itself"
                     )));
                 }
-                Slot::Empty => *state = Slot::Evaluating,
+                Slot::Empty => {
+                    let within = variables
+                        .nesting
+                        .fetch_add(program.nesting, Ordering::Relaxed);
+                    if within + program.nesting > NESTING_LIMIT {
+                        return Err(EvalError::NestingLimitExceeded);
+                    }
+                    *state = Slot::Evaluating;
+                }
             }
         }
         let outer = std::mem::take(&mut self.scope);
@@ -377,7 +391,9 @@ impl<'p, 't> Interp<'p, 't> {
                 for arg in args {
                     values.push(self.eval(arg)?);
                 }
-                self.tracker.charge(cost::call(function, &values))?;
+                let cost = cost::call(function, &values, &mut self.tracker)?;
+                self.tracker.charge(cost)?;
+                self.tracker.read(values.iter().map(Value::bytes).sum())?;
                 let mut cx = Cx {
                     tracker: &mut self.tracker,
                     authorizer: self.activation.authorizer,

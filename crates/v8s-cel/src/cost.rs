@@ -1,7 +1,8 @@
 //! Cost accounting: every evaluation charges what cel-go's cost tracker with the
 //! Kubernetes estimator would charge, against a per-expression limit and a budget shared
-//! by the expressions of one request. A memory guard and a deadline bound what cost
-//! does not.
+//! by the expressions of one request. What a call does beyond what it costs there, such
+//! as walking a list that holds itself many times over, is counted in steps, which have
+//! limits of their own. A memory guard and a deadline bound the rest.
 
 use std::time::Instant;
 
@@ -17,9 +18,17 @@ pub const MATCH_CONDITIONS_BUDGET: u64 = 2_500_000;
 
 /// Bytes one evaluation may hold in the strings and aggregates it builds: eight times
 /// the largest request body.
-const MEMORY_LIMIT: u64 = 8 * 3 * 1024 * 1024;
-/// Charges between two looks at the clock.
-const DEADLINE_CHECK_INTERVAL: u32 = 256;
+pub(crate) const MEMORY_LIMIT: u64 = 8 * 3 * 1024 * 1024;
+
+/// Steps for each unit of cost an expression or a request may spend: so many that the
+/// cost limit is what ordinary expressions meet first.
+const STEPS_PER_COST: u64 = 10;
+/// Bytes of text that are gone through in one step.
+const BYTES_PER_STEP: u64 = 64;
+/// Steps between two looks at the clock.
+const CLOCK_INTERVAL: u64 = 4096;
+/// The steps a charge counts for there.
+const STEPS_OF_CHARGE: u64 = 16;
 
 const LIST_CREATE: u64 = 10;
 const MAP_CREATE: u64 = 30;
@@ -30,6 +39,7 @@ const STRUCT_CREATE: u64 = 40;
 pub struct Budget {
     remaining: u64,
     per_call: u64,
+    steps: u64,
     deadline: Option<Instant>,
 }
 
@@ -39,6 +49,7 @@ impl Budget {
         Self {
             remaining: total,
             per_call: PER_CALL_LIMIT,
+            steps: total.saturating_mul(STEPS_PER_COST),
             deadline: None,
         }
     }
@@ -66,19 +77,27 @@ pub(crate) struct Tracker<'a> {
     budget: &'a mut Budget,
     limit: u64,
     spent: u64,
+    step_limit: u64,
+    steps: u64,
     held: u64,
-    until_clock: u32,
+    until_clock: u64,
 }
 
 impl<'a> Tracker<'a> {
     pub fn new(budget: &'a mut Budget) -> Self {
         let limit = budget.per_call.min(budget.remaining);
+        let step_limit = budget
+            .per_call
+            .saturating_mul(STEPS_PER_COST)
+            .min(budget.steps);
         Self {
             budget,
             limit,
             spent: 0,
+            step_limit,
+            steps: 0,
             held: 0,
-            until_clock: DEADLINE_CHECK_INTERVAL,
+            until_clock: CLOCK_INTERVAL,
         }
     }
 
@@ -91,17 +110,49 @@ impl<'a> Tracker<'a> {
                 EvalError::CostLimitExceeded
             });
         }
-        self.until_clock -= 1;
-        if self.until_clock == 0 {
-            self.until_clock = DEADLINE_CHECK_INTERVAL;
-            if self.budget.deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(EvalError::DeadlineExceeded);
-            }
+        self.watch_clock(STEPS_OF_CHARGE)
+    }
+
+    /// Counts work about to be done: a step for each value looked at.
+    pub fn step(&mut self, steps: u64) -> Result<(), EvalError> {
+        self.steps = self.steps.saturating_add(steps);
+        if self.steps > self.step_limit {
+            let own = self.budget.per_call.saturating_mul(STEPS_PER_COST);
+            return Err(if self.step_limit < own {
+                EvalError::BudgetExhausted
+            } else {
+                EvalError::CostLimitExceeded
+            });
+        }
+        self.watch_clock(steps)
+    }
+
+    /// Counts going through text.
+    pub fn read(&mut self, bytes: u64) -> Result<(), EvalError> {
+        self.step(bytes / BYTES_PER_STEP)
+    }
+
+    /// Counts looking at each of the items, text included, that many times.
+    pub fn walk(&mut self, items: &[Value], times: u64) -> Result<(), EvalError> {
+        for item in items {
+            self.step(times.saturating_mul(1 + item.bytes() / BYTES_PER_STEP))?;
         }
         Ok(())
     }
 
-    /// Accounts for memory a new value holds.
+    fn watch_clock(&mut self, steps: u64) -> Result<(), EvalError> {
+        if steps < self.until_clock {
+            self.until_clock -= steps;
+            return Ok(());
+        }
+        self.until_clock = CLOCK_INTERVAL;
+        if self.budget.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(EvalError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// Accounts for memory a new value holds, and for the work of filling it.
     pub fn hold(&mut self, value: &Value) -> Result<(), EvalError> {
         self.hold_bytes(value.weight())
     }
@@ -111,12 +162,13 @@ impl<'a> Tracker<'a> {
         if self.held > MEMORY_LIMIT {
             return Err(EvalError::MemoryLimitExceeded);
         }
-        Ok(())
+        self.read(bytes)
     }
 
     /// Settles the evaluation against the request's budget.
     pub fn finish(self) {
         self.budget.remaining = self.budget.remaining.saturating_sub(self.spent);
+        self.budget.steps = self.budget.steps.saturating_sub(self.steps);
     }
 }
 
@@ -162,26 +214,38 @@ fn regex(size: u64) -> u64 {
 
 /// Upstream's `traversalCost`: a tenth of the bytes of strings, rounded down, summed
 /// over lists and maps; 1 for everything else.
-fn deep_traversal(value: &Value) -> u64 {
+fn deep_traversal(value: &Value, tracker: &mut Tracker<'_>) -> Result<u64, EvalError> {
+    tracker.step(1)?;
+    let mut cost = 0u64;
     match value {
-        Value::String(_) | Value::Bytes(_) => size(value) / 10,
-        Value::List(items) => items
-            .iter()
-            .map(deep_traversal)
-            .fold(0, u64::saturating_add),
-        Value::Map(entries) => entries
-            .iter()
-            .map(|(key, value)| {
-                deep_traversal(&key.to_value()).saturating_add(deep_traversal(value))
-            })
-            .fold(0, u64::saturating_add),
-        _ => 1,
+        Value::String(_) | Value::Bytes(_) => cost = size(value) / 10,
+        Value::List(items) => {
+            for item in items.iter() {
+                cost = cost.saturating_add(deep_traversal(item, tracker)?);
+            }
+        }
+        Value::Map(entries) => {
+            for (key, value) in entries.iter() {
+                cost = cost
+                    .saturating_add(deep_traversal(&key.to_value(), tracker)?)
+                    .saturating_add(deep_traversal(value, tracker)?);
+            }
+        }
+        _ => cost = 1,
     }
+    Ok(cost)
 }
 
 /// What a call costs once its arguments are known. `args` includes the receiver.
 /// The cost of `join` depends on its result and is charged by the function itself.
-pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
+///
+/// # Errors
+/// When finding the cost takes more steps than are left.
+pub(crate) fn call(
+    function: &str,
+    args: &[Value],
+    tracker: &mut Tracker<'_>,
+) -> Result<u64, EvalError> {
     let arg = |index: usize| args.get(index).map_or(1, size);
     let kubernetes = |value: Option<&Value>| {
         matches!(
@@ -197,7 +261,7 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
             )
         )
     };
-    match function {
+    Ok(match function {
         "check" => 350_000,
         "sets.contains" | "sets.intersects" => arg(0).saturating_mul(arg(1)).saturating_add(1),
         "sets.equivalent" => arg(0)
@@ -215,7 +279,7 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
         "isSorted" | "sum" | "max" | "min" | "indexOf" | "lastIndexOf" | "includes"
             if !args.is_empty() =>
         {
-            deep_traversal(&args[0])
+            deep_traversal(&args[0], tracker)?
         }
         "url"
         | "lowerAscii"
@@ -286,7 +350,7 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
             traversal(arg(0).saturating_add(arg(1)))
         }
         _ => 1,
-    }
+    })
 }
 
 /// The cost of `join`, from its result.

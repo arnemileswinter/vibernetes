@@ -84,6 +84,19 @@ fn a_selector_must_be_boolean_and_cheap() {
 }
 
 #[test]
+fn a_selector_that_asks_for_too_much_fails_by_itself() {
+    let mut shared = "'%s'.format([v29]) == ''".to_owned();
+    for level in (1..30).rev() {
+        let within = level - 1;
+        shared = format!("cel.bind(v{level}, [v{within}, v{within}], {shared})");
+    }
+    assert!(eval(&format!("cel.bind(v0, ['x', 'x'], {shared})")).is_err());
+    assert_eq!(eval("'%.70000f'.format([1.0]) == ''"), Ok(false));
+    let error = eval("device.driver.matches('(a{1000}){15}')").expect_err("refused");
+    assert!(error.contains("invalid repeat count"), "{error}");
+}
+
+#[test]
 fn versions_are_semantic_versions() {
     assert!(is_version("1.2.3-rc.1+build5"));
     assert!(!is_version("1.2"));

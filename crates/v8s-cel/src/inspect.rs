@@ -93,6 +93,45 @@ pub(crate) fn reads(node: &Node, variable: &str, field: &str) -> bool {
     }
 }
 
+/// Calls whose result holds an argument one level deeper.
+const WRAPPERS: [&str; 7] = [
+    "optional.of",
+    "optional.ofNonZeroValue",
+    "_?._",
+    "_[?_]",
+    "first",
+    "last",
+    "cel.@mapInsert",
+];
+
+/// How many levels an expression can add to what its variables hold, at most: lists in
+/// lists, maps and optionals included.
+pub(crate) fn nesting(node: &Node) -> usize {
+    fn deepest<'n>(nodes: impl IntoIterator<Item = &'n Node>) -> usize {
+        nodes.into_iter().map(nesting).max().unwrap_or(0)
+    }
+    match &node.expr {
+        Expr::Literal(_) | Expr::Ident(_) => 0,
+        Expr::Select { operand, .. } => nesting(operand),
+        Expr::Call {
+            function,
+            target,
+            args,
+        } => {
+            deepest(target.as_deref().into_iter().chain(args))
+                + usize::from(WRAPPERS.contains(&function.as_str()))
+        }
+        Expr::List { elements, .. } => 1 + deepest(elements),
+        Expr::Map(entries) => 1 + deepest(entries.iter().flat_map(|e| [&e.key, &e.value])),
+        Expr::Struct { fields, .. } => 1 + deepest(fields.iter().map(|e| &e.value)),
+        // The step can put what it goes through into the result, and what follows a
+        // binding can put the bound value anywhere.
+        Expr::Comprehension(c) => {
+            nesting(&c.range) + deepest([&c.accu_init, &c.condition, &c.step]) + nesting(&c.result)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Env, Program, Type};

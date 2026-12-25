@@ -75,16 +75,22 @@ fn operand(value: &Value) -> Result<Quantity> {
     }
 }
 
-fn add(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    let mut sum = Quantity::clone(quantity(&args[0])?);
-    sum.add(&operand(&args[1])?);
-    Ok(Value::Quantity(Arc::new(sum)))
+fn computed(cx: &mut Cx<'_, '_>, quantity: Quantity) -> Result {
+    let value = Value::Quantity(Arc::new(quantity));
+    cx.tracker.hold(&value)?;
+    Ok(value)
 }
 
-fn sub(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn add(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    let mut sum = Quantity::clone(quantity(&args[0])?);
+    sum.add(&operand(&args[1])?);
+    computed(cx, sum)
+}
+
+fn sub(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let mut difference = Quantity::clone(quantity(&args[0])?);
     difference.sub(&operand(&args[1])?);
-    Ok(Value::Quantity(Arc::new(difference)))
+    computed(cx, difference)
 }
 
 pub(crate) const FUNCTIONS: &[Function] = &[

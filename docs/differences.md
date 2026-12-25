@@ -134,6 +134,11 @@ exception for objects already stored.
   gives a value no type (int-or-string, preserved unknown fields, results of
   functions without a declared result type): such a rule can be accepted here
   where upstream refuses it, and the runtime cost budget is what bounds it.
+- A CEL evaluation also ends, with the error of the cost limit, when it does far
+  more work than its cost says: writing out, comparing or sorting lists that
+  share their parts, or long texts against large regular expressions. Upstream
+  counts no such work and goes on. What an expression builds is bounded in memory
+  and nests at most 500 levels.
 - Feature gates: none can be set. What upstream keeps behind a gate that is off
   by default is absent, among it the CPU manager options `align-by-socket` and
   `distribute-cpus-across-cores`, the topology manager options

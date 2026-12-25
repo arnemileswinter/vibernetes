@@ -1,25 +1,35 @@
 //! The cel-go `sets` extension.
 
-use super::{Cx, Function, list};
+use super::{Cx, Function, has, list};
 use crate::error::Result;
 use crate::value::Value;
 
-fn contains(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    let (set, wanted) = (list(&args[0])?, list(&args[1])?);
-    Ok(Value::Bool(
-        wanted.iter().all(|w| set.iter().any(|s| s.equals(w))),
-    ))
+fn has_all(cx: &mut Cx<'_, '_>, set: &[Value], wanted: &[Value]) -> Result<bool> {
+    for value in wanted {
+        if !has(cx, set, value)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-fn equivalent(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
-    let (a, b) = (list(&args[0])?, list(&args[1])?);
-    let within = |x: &[Value], y: &[Value]| x.iter().all(|i| y.iter().any(|j| i.equals(j)));
-    Ok(Value::Bool(within(a, b) && within(b, a)))
+fn contains(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    has_all(cx, list(&args[0])?, list(&args[1])?).map(Value::Bool)
 }
 
-fn intersects(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+fn equivalent(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let (a, b) = (list(&args[0])?, list(&args[1])?);
-    Ok(Value::Bool(a.iter().any(|i| b.iter().any(|j| i.equals(j)))))
+    Ok(Value::Bool(has_all(cx, b, a)? && has_all(cx, a, b)?))
+}
+
+fn intersects(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
+    let (a, b) = (list(&args[0])?, list(&args[1])?);
+    for value in a {
+        if has(cx, b, value)? {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 pub(crate) const FUNCTIONS: &[Function] = &[

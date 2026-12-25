@@ -1,10 +1,15 @@
 //! The cel-go `strings` extension at the version Kubernetes enables.
 
 use super::std::format_double;
-use super::{Cx, Function, int, list, new_list, new_string, string};
+use super::{Cx, Function, int, list, new_string, string};
 use crate::cost;
 use crate::error::{EvalError, Result};
 use crate::value::Value;
+
+/// What a string in a list takes beyond its text.
+pub(super) const PART: u64 = 32;
+/// Digits after the point that say all there is of any double; the rest are zeros.
+const MAX_FRACTION: usize = 1100;
 
 fn out_of_range(index: i64) -> EvalError {
     EvalError::new(format!("index out of range: {index}"))
@@ -112,31 +117,28 @@ fn split(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         None => -1,
         Some(limit) => int(limit)?,
     };
-    let parts: Vec<&str> = match usize::try_from(limit) {
-        Ok(0) => Vec::new(),
-        Ok(limit) if separator.is_empty() => {
-            let mut parts: Vec<&str> = Vec::new();
-            let mut rest = text;
-            while parts.len() + 1 < limit {
-                let Some(c) = rest.chars().next() else { break };
-                let (head, tail) = rest.split_at(c.len_utf8());
-                parts.push(head);
-                rest = tail;
-            }
-            if !rest.is_empty() {
-                parts.push(rest);
-            }
-            parts
-        }
-        Ok(limit) => text.splitn(limit, separator).collect(),
-        Err(_) if separator.is_empty() => text
-            .char_indices()
-            .map(|(at, c)| &text[at..at + c.len_utf8()])
-            .collect(),
-        Err(_) => text.split(separator).collect(),
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut parts = Vec::new();
+    let mut push = |part: &str| -> Result<()> {
+        cx.tracker.hold_bytes(PART + part.len() as u64)?;
+        parts.push(Value::string(part));
+        Ok(())
     };
-    cx.tracker.hold_bytes(text.len() as u64)?;
-    new_list(cx, parts.into_iter().map(Value::string).collect())
+    if separator.is_empty() {
+        let mut rest = text;
+        for _ in 1..limit {
+            let Some(c) = rest.chars().next() else { break };
+            let (head, tail) = rest.split_at(c.len_utf8());
+            push(head)?;
+            rest = tail;
+        }
+        if limit > 0 && !rest.is_empty() {
+            push(rest)?;
+        }
+    } else {
+        text.splitn(limit, separator).try_for_each(push)?;
+    }
+    Ok(Value::list(parts))
 }
 
 fn substring(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
@@ -168,10 +170,9 @@ fn join(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         None => "",
         Some(separator) => string(separator)?,
     };
-    let parts = list(&args[0])?
-        .iter()
-        .map(string)
-        .collect::<Result<Vec<&str>>>()?;
+    let parts = list(&args[0])?;
+    cx.tracker.step(parts.len() as u64)?;
+    let parts = parts.iter().map(string).collect::<Result<Vec<&str>>>()?;
     let length = parts.iter().map(|p| p.len()).sum::<usize>()
         + separator.len() * parts.len().saturating_sub(1);
     cx.tracker.charge(cost::join(length))?;
@@ -201,80 +202,127 @@ fn quote(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     new_string(cx, out)
 }
 
+/// The text a template makes, accounted for before it grows.
+struct Output<'o, 'a, 't> {
+    cx: &'o mut Cx<'a, 't>,
+    text: String,
+}
+
+impl Output<'_, '_, '_> {
+    fn push(&mut self, part: &str) -> Result<()> {
+        self.cx.tracker.hold_bytes(part.len() as u64)?;
+        self.text.push_str(part);
+        Ok(())
+    }
+
+    fn zeros(&mut self, count: usize) -> Result<()> {
+        self.cx.tracker.hold_bytes(count as u64)?;
+        self.text.push_str(&"0".repeat(count));
+        Ok(())
+    }
+}
+
 /// A value as the `%s` clause prints it.
-fn display(value: &Value, out: &mut String) -> Result<()> {
+fn display(value: &Value, out: &mut Output<'_, '_, '_>) -> Result<()> {
+    out.cx.tracker.step(1)?;
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(&b.to_string()),
-        Value::Int(i) => out.push_str(&i.to_string()),
-        Value::Uint(u) => out.push_str(&u.to_string()),
-        Value::Double(d) => out.push_str(&format_double(*d)),
-        Value::String(s) => out.push_str(s),
-        Value::Bytes(b) => out.push_str(&String::from_utf8_lossy(b)),
-        Value::Timestamp(t) => out.push_str(&t.to_string()),
-        Value::Duration(d) => out.push_str(&d.to_string()),
-        Value::Type(name) => out.push_str(name),
+        Value::Null => out.push("null"),
+        Value::Bool(b) => out.push(&b.to_string()),
+        Value::Int(i) => out.push(&i.to_string()),
+        Value::Uint(u) => out.push(&u.to_string()),
+        Value::Double(d) => out.push(&format_double(*d)),
+        Value::String(s) => out.push(s),
+        Value::Bytes(b) => {
+            for chunk in b.utf8_chunks() {
+                out.push(chunk.valid())?;
+                if !chunk.invalid().is_empty() {
+                    out.push("\u{fffd}")?;
+                }
+            }
+            Ok(())
+        }
+        Value::Timestamp(t) => out.push(&t.to_string()),
+        Value::Duration(d) => out.push(&d.to_string()),
+        Value::Type(name) => out.push(name),
         Value::List(items) => {
-            out.push('[');
+            out.push("[")?;
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push_str(", ");
+                    out.push(", ")?;
                 }
                 display(item, out)?;
             }
-            out.push(']');
+            out.push("]")
         }
         Value::Map(entries) => {
-            out.push('{');
+            out.push("{")?;
             for (index, (key, value)) in entries.iter().enumerate() {
                 if index > 0 {
-                    out.push_str(", ");
+                    out.push(", ")?;
                 }
                 display(&key.to_value(), out)?;
-                out.push_str(": ");
+                out.push(": ")?;
                 display(value, out)?;
             }
-            out.push('}');
+            out.push("}")
         }
-        other => {
-            return Err(EvalError::new(format!(
-                "string clause can only be used on strings, bools, bytes, ints, doubles, maps, lists, types, durations, and timestamps, was given {}",
-                other.type_name()
-            )));
-        }
+        other => Err(EvalError::new(format!(
+            "string clause can only be used on strings, bools, bytes, ints, doubles, maps, lists, types, durations, and timestamps, was given {}",
+            other.type_name()
+        ))),
     }
-    Ok(())
+}
+
+/// A number as the `%f` and `%e` clauses print it.
+fn floating(
+    number: f64,
+    scientific: bool,
+    precision: usize,
+    out: &mut Output<'_, '_, '_>,
+) -> Result<()> {
+    // The standard library panics on a precision beyond 16 bits.
+    let digits = precision.min(MAX_FRACTION);
+    let zeros = if number.is_finite() {
+        precision - digits
+    } else {
+        0
+    };
+    if !scientific {
+        out.push(&format!("{number:.digits$}"))?;
+        return out.zeros(zeros);
+    }
+    let text = format!("{number:.digits$e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    out.push(mantissa)?;
+    out.zeros(zeros)?;
+    out.push(&format!("e{sign}{:02}", exponent.abs()))
+}
+
+fn hex(bytes: &[u8], digits: &[u8; 16]) -> String {
+    bytes
+        .iter()
+        .flat_map(|b| [digits[usize::from(b >> 4)], digits[usize::from(b & 15)]])
+        .map(char::from)
+        .collect()
 }
 
 fn radix(value: &Value, verb: char) -> Result<String> {
+    let text = match value {
+        Value::String(s) => Some(s.as_bytes()),
+        Value::Bytes(bytes) => Some(bytes.as_ref()),
+        _ => None,
+    };
+    match (text, verb) {
+        (Some(text), 'x') => return Ok(hex(text, b"0123456789abcdef")),
+        (Some(text), 'X') => return Ok(hex(text, b"0123456789ABCDEF")),
+        _ => {}
+    }
     let (negative, magnitude) = match value {
         Value::Int(i) => (*i < 0, i.unsigned_abs()),
         Value::Uint(u) => (false, *u),
         Value::Bool(b) if verb == 'b' => return Ok(b.to_string()),
-        Value::String(s) if matches!(verb, 'x' | 'X') => {
-            return Ok(s
-                .bytes()
-                .map(|b| {
-                    if verb == 'x' {
-                        format!("{b:02x}")
-                    } else {
-                        format!("{b:02X}")
-                    }
-                })
-                .collect());
-        }
-        Value::Bytes(bytes) if matches!(verb, 'x' | 'X') => {
-            return Ok(bytes
-                .iter()
-                .map(|b| {
-                    if verb == 'x' {
-                        format!("{b:02x}")
-                    } else {
-                        format!("{b:02X}")
-                    }
-                })
-                .collect());
-        }
         other => {
             return Err(EvalError::new(format!(
                 "only integers{} are allowed for this clause, was given {}",
@@ -302,19 +350,21 @@ fn radix(value: &Value, verb: char) -> Result<String> {
 
 fn format(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
     let (template, values) = (string(&args[0])?, list(&args[1])?);
-    let mut out = String::with_capacity(template.len());
+    let mut out = Output {
+        cx,
+        text: String::new(),
+    };
     let mut next = 0;
-    let mut chars = template.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
+    let mut rest = template;
+    while let Some((before, clause)) = rest.split_once('%') {
+        out.push(before)?;
+        let mut chars = clause.chars();
         let mut verb = chars
             .next()
             .ok_or_else(|| EvalError::new("unexpected end of string"))?;
         if verb == '%' {
-            out.push('%');
+            out.push("%")?;
+            rest = chars.as_str();
             continue;
         }
         let mut precision = None;
@@ -342,8 +392,8 @@ fn format(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         match verb {
             's' => display(value, &mut out)?,
             'd' => match value {
-                Value::Int(i) => out.push_str(&i.to_string()),
-                Value::Uint(u) => out.push_str(&u.to_string()),
+                Value::Int(i) => out.push(&i.to_string())?,
+                Value::Uint(u) => out.push(&u.to_string())?,
                 other => {
                     return Err(EvalError::new(format!(
                         "decimal clause can only be used on integers, was given {}",
@@ -372,30 +422,19 @@ fn format(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
                         )));
                     }
                 };
-                let precision = precision.unwrap_or(6);
-                if verb == 'f' {
-                    out.push_str(&format!("{number:.precision$}"));
-                } else {
-                    let text = format!("{number:.precision$e}");
-                    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-                    let exponent: i32 = exponent.parse().unwrap_or(0);
-                    let sign = if exponent < 0 { '-' } else { '+' };
-                    out.push_str(&format!("{mantissa}e{sign}{:02}", exponent.abs()));
-                }
+                floating(number, verb == 'e', precision.unwrap_or(6), &mut out)?;
             }
-            'b' | 'o' | 'x' | 'X' => out.push_str(&radix(value, verb)?),
+            'b' | 'o' | 'x' | 'X' => out.push(&radix(value, verb)?)?,
             other => {
                 return Err(EvalError::new(format!(
                     "could not parse formatting clause: unrecognized formatting clause \"{other}\""
                 )));
             }
         }
-        cx.tracker.hold_bytes(0)?;
-        if out.len() > 4 * 1024 * 1024 {
-            return Err(EvalError::MemoryLimitExceeded);
-        }
+        rest = chars.as_str();
     }
-    new_string(cx, out)
+    out.push(rest)?;
+    Ok(Value::string(out.text))
 }
 
 pub(crate) const FUNCTIONS: &[Function] = &[

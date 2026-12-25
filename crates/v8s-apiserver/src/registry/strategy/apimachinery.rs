@@ -266,7 +266,6 @@ fn parse_ip(path: &Path, value: &str, strict: bool) -> Result<IpAddr, ErrorList>
 }
 
 /// An IP address in canonical form.
-#[cfg_attr(not(test), expect(dead_code, reason = "for Service and its addresses"))]
 pub(super) fn ip(path: &Path, value: &str) -> ErrorList {
     match parse_ip(path, value, true) {
         Err(errors) => errors,
@@ -377,7 +376,6 @@ fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList>
 }
 
 /// A CIDR in canonical form.
-#[cfg_attr(not(test), expect(dead_code, reason = "for Service and its addresses"))]
 pub(super) fn cidr(path: &Path, value: &str) -> ErrorList {
     match parse_cidr(path, value, true) {
         Err(errors) => errors,

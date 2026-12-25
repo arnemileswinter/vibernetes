@@ -180,7 +180,6 @@ fn validate_pod_level_name(name: &str, path: &Path, options: RequirementOptions)
     errors
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "for ResourceQuota"))]
 pub(super) fn validate_quota_name(name: &str, path: &Path) -> ErrorList {
     let mut errors = validate_name(name, path);
     if !name.contains('/') && !is_standard_quota(name) {

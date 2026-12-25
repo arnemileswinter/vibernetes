@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tokio_rustls::rustls::ClientConfig;
 use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
-    WatchOptions, WatchStream, WriteOptions,
+    WatchOptions, WatchStream, WriteOptions, answer_limit,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::meta::split_list;
@@ -157,7 +157,6 @@ struct Connection {
 struct Inner {
     server: Server,
     servers: Servers,
-    response_deadline: Option<Duration>,
     /// Answers of 503 in a row on the current connection.
     unavailable: AtomicU32,
     trust: TrustBundle,
@@ -604,7 +603,8 @@ impl Inner {
             sender.ready().await?;
             sender.send_request(request).await
         };
-        let response = match self.response_deadline {
+        // Only for callers that asked: a request may rightly wait in a server's queue.
+        let response = match answer_limit() {
             Some(deadline) => match tokio::time::timeout(deadline, answered).await {
                 Ok(answered) => answered,
                 Err(_) => return Err(Err((Broken::Silent(deadline), id))),
@@ -803,7 +803,6 @@ impl HttpClient {
         Ok(Self {
             inner: Arc::new(Inner {
                 servers: config.servers.unwrap_or_default(),
-                response_deadline: config.response_deadline,
                 unavailable: AtomicU32::new(0),
                 server: config.server,
                 trust: config.trust,

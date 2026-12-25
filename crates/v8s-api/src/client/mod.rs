@@ -20,6 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -255,6 +256,27 @@ pub struct DeleteOptions {
     pub preconditions: Preconditions,
     pub propagation_policy: Option<PropagationPolicy>,
     pub dry_run: bool,
+}
+
+tokio::task_local! {
+    static ANSWER_LIMIT: Duration;
+}
+
+/// Runs `calls` with a limit on how long a server may take to begin its answer to each
+/// request made in them. A client that reaches the API over a network gives up the
+/// server that exceeds it and turns to another one if it knows of any; a read is then
+/// repeated, a write fails. Other clients take no notice.
+///
+/// For the few calls that must not wait for a server that is gone, such as a heartbeat.
+/// The limit does not reach into tasks spawned by `calls`.
+pub async fn answered_within<F: Future>(limit: Duration, calls: F) -> F::Output {
+    ANSWER_LIMIT.scope(limit, calls).await
+}
+
+/// The limit [`answered_within`] has set around the caller.
+#[must_use]
+pub fn answer_limit() -> Option<Duration> {
+    ANSWER_LIMIT.try_with(|limit| *limit).ok()
 }
 
 /// The API as its consumers see it.

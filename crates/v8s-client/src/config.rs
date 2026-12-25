@@ -189,9 +189,6 @@ pub struct Config {
     pub server: Server,
     /// Every server of the cluster the client may turn to. Without it, `server` alone.
     pub servers: Option<Servers>,
-    /// Time a server has to begin its answer to a request before the client takes it for
-    /// gone and turns to the next. Unset, only `request_timeout` ends the wait.
-    pub response_deadline: Option<Duration>,
     pub trust: TrustBundle,
     pub credentials: Credentials,
     /// Time allowed for one request and its response; for a watch, until the response starts.
@@ -207,7 +204,6 @@ impl Config {
         Self {
             server,
             servers: None,
-            response_deadline: None,
             trust,
             credentials,
             request_timeout: Duration::from_secs(32),

@@ -10,6 +10,7 @@ use common::{Fault, TestServer};
 use serde_json::json;
 use v8s_api::client::{
     Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions,
+    answered_within,
 };
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{Credentials, HttpClient, Server, Servers};
@@ -129,13 +130,16 @@ async fn requests_and_watches_go_on_with_the_next_server() {
     assert_eq!(listed(&client).await, 4);
 }
 
-/// A client of `servers` in this order that gives each a second to begin an answer.
+/// A client of `servers` in this order.
 fn impatient(first: &TestServer, servers: Vec<Server>) -> HttpClient {
     let mut config = first.config(Credentials::Anonymous);
     config.servers = Some(Servers::new(servers));
-    config.response_deadline = Some(Duration::from_secs(1));
+    config.request_timeout = Duration::from_secs(4);
     HttpClient::new(config).unwrap()
 }
+
+/// What a heartbeat allows a server before it turns to the next.
+const LIMIT: Duration = Duration::from_secs(1);
 
 /// A machine that takes connections and says nothing on them, not even a handshake.
 async fn mute() -> Server {
@@ -162,7 +166,7 @@ async fn a_server_that_stops_answering_without_closing_costs_one_deadline() {
     assert_eq!(first.api.seen().len(), 1);
     first.api.fault(Fault::Hang);
     let begun = Instant::now();
-    assert_eq!(listed(&client).await, 1);
+    assert_eq!(answered_within(LIMIT, listed(&client)).await, 1);
     let took = begun.elapsed();
     assert!(took >= Duration::from_secs(1), "{took:?}");
     assert!(took < Duration::from_millis(2500), "{took:?}");
@@ -174,19 +178,35 @@ async fn a_server_that_stops_answering_without_closing_costs_one_deadline() {
     first.api.fault(Fault::Hang);
     let begun = Instant::now();
     let body = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}});
-    let lost = client
-        .create(
-            &config_maps(),
-            Bytes::from(body.to_string()),
-            &WriteOptions::default(),
-        )
-        .await;
-    assert!(lost.is_err());
+    let options = WriteOptions::default();
+    let write = client.create(&config_maps(), Bytes::from(body.to_string()), &options);
+    assert!(answered_within(LIMIT, write).await.is_err());
     let before = second.api.seen().len();
-    create(&client, "c").await;
+    answered_within(LIMIT, create(&client, "c")).await;
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(2500), "{took:?}");
     assert_eq!(second.api.seen().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_request_nobody_set_a_limit_for_waits_and_keeps_its_connection() {
+    let first = TestServer::start().await;
+    let second = first.replica().await;
+    let client = impatient(&first, vec![address(&first), address(&second)]);
+    create(&client, "a").await;
+
+    // As a request held in a server's queue would: it waits out the time of a request,
+    // and neither the connection nor the server is given up for it.
+    first.api.fault(Fault::Hang);
+    let begun = Instant::now();
+    let status = client
+        .list(&config_maps(), &ListOptions::default())
+        .await
+        .unwrap_err();
+    assert!(begun.elapsed() >= Duration::from_secs(4), "{status:?}");
+    assert_eq!(listed(&client).await, 1);
+    assert_eq!(common::connections(&first), 1);
+    assert!(second.api.seen().is_empty());
 }
 
 #[tokio::test]

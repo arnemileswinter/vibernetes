@@ -331,13 +331,15 @@ token that server issued before.
   file. Every connection is verified against the cluster's authority, whichever
   server it reaches.
 - How fast it turns: a server that refuses or closes connections is left at
-  once. A server that has vanished without closing is left when a request gets
-  no answer for 10 s; the other servers are then dialled together, each with
-  3 s to answer. The node's lease is renewed every 10 s and lasts 40 s, so
-  after the loss of a server the next renewal arrives at most 24 s after the
-  last one (10 s to the next renewal, 10 s without an answer, 3 s to connect,
-  under a second to repeat it), and the Node stays `Ready`. An idle connection
-  to a vanished server is noticed after 45 s by keepalive.
+  once. A server that has vanished without closing is left when the node's
+  status update or lease renewal gets no answer for 10 s; the other servers are
+  then dialled together, each with 3 s to answer. The lease is renewed every
+  10 s and lasts 40 s, so after the loss of a server the next renewal arrives
+  at most 24 s after the last one (10 s to the next renewal, 10 s without an
+  answer, 3 s to connect, under a second to repeat it), and the Node stays
+  `Ready`. Only those two requests carry the 10 s limit: any other request may
+  wait in a server's queue for as long as a request may take, and a vanished
+  server is noticed by them through keepalive, after 45 s at most.
 - A server that accepts connections but answers `503` three times in a row is
   left for the next one and tried last for 30 s.
 - A write that was on its way when the server was lost is not repeated, as it

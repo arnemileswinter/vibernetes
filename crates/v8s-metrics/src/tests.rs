@@ -253,3 +253,55 @@ fn a_thousand_series_cost_well_under_a_megabyte() {
     println!("registry memory per 1000 series: {per_thousand} bytes");
     assert!(per_thousand < 1_200_000, "{per_thousand}");
 }
+
+// The shape of the API server's request durations: eight labels, 23 bounds. A scrape
+// holds its document once.
+#[test]
+fn a_thousand_histograms_cost_under_two_megabytes_and_a_scrape_one_document() {
+    const SERIES: usize = 20_000;
+    static WIDE: HistogramVec<8> = HistogramVec::new(
+        "wide_seconds",
+        "Wide.",
+        [
+            "verb",
+            "dry_run",
+            "group",
+            "version",
+            "resource",
+            "subresource",
+            "scope",
+            "component",
+        ],
+        SERIES,
+        &[
+            0.005, 0.025, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0,
+            8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0,
+        ],
+    );
+    let before = resident_bytes();
+    for index in 0..SERIES {
+        WIDE.with(&[
+            "GET",
+            "",
+            "apps",
+            "v1",
+            &format!("deployments{index}"),
+            "status",
+            "namespace",
+            "apiserver",
+        ])
+        .observe(0.3);
+    }
+    let per_thousand = (resident_bytes() - before) / (SERIES / 1000);
+    println!("histogram memory per 1000 series: {per_thousand} bytes");
+    assert!(per_thousand < 2_000_000, "{per_thousand}");
+
+    let before = resident_bytes();
+    let text = render(Format::Text, &[&WIDE]);
+    let grown = resident_bytes().saturating_sub(before);
+    println!(
+        "render of {} bytes grew the process by {grown} bytes",
+        text.len()
+    );
+    assert!(grown < 2 * text.len(), "{grown} for {}", text.len());
+}

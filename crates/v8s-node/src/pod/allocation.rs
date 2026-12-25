@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use k8s_openapi::api::core::v1::{Container, Pod, ResourceRequirements};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
 use serde::{Deserialize, Serialize};
 
 use super::resources::PodCgroup;
@@ -25,6 +26,23 @@ pub(crate) struct Granted {
     pub pod: Option<ResourceRequirements>,
     #[serde(default)]
     pub containers: BTreeMap<String, ResourceRequirements>,
+    /// The size limit of each memory-backed emptyDir, `None` for one without.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, Option<String>>,
+}
+
+fn memory_volume_limits(pod: &Pod) -> BTreeMap<String, Option<String>> {
+    pod.spec
+        .iter()
+        .flat_map(|spec| spec.volumes.iter().flatten())
+        .filter_map(|volume| {
+            let empty_dir = volume.empty_dir.as_ref()?;
+            (empty_dir.medium.as_deref() == Some("Memory")).then(|| {
+                let limit = empty_dir.size_limit.as_ref().map(|limit| limit.0.clone());
+                (volume.name.clone(), limit)
+            })
+        })
+        .collect()
 }
 
 fn containers(pod: &Pod) -> impl Iterator<Item = &Container> {
@@ -40,6 +58,7 @@ impl Granted {
             containers: containers(pod)
                 .map(|c| (c.name.clone(), c.resources.clone().unwrap_or_default()))
                 .collect(),
+            volumes: memory_volume_limits(pod),
         }
     }
 }
@@ -170,6 +189,12 @@ impl Allocations {
                 if let Some(granted) = entry.allocated.containers.get(&container.name) {
                     container.resources =
                         Some(granted.clone()).filter(|r| *r != ResourceRequirements::default());
+                }
+            }
+            for volume in spec.volumes.iter_mut().flatten() {
+                let granted = entry.allocated.volumes.get(&volume.name);
+                if let (Some(granted), Some(empty_dir)) = (granted, volume.empty_dir.as_mut()) {
+                    empty_dir.size_limit = granted.clone().map(QuantityText);
                 }
             }
         }

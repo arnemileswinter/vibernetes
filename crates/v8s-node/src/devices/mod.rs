@@ -25,6 +25,7 @@ use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 use v8s_api::client::BoxFuture;
 use v8s_api::quantity::Quantity;
+use v8s_metrics::{CounterVec, Encoder, GaugeVec, HistogramVec};
 
 use self::checkpoint::{Allocation, Checkpointer, Content, DeviceNode, Grant, Mount};
 use self::plugin::Plugin;
@@ -52,6 +53,42 @@ pub(crate) mod proto {
     pub(crate) mod v1beta1 {
         tonic::include_proto!("deviceplugin/v1beta1");
     }
+}
+
+/// Series kept for each family; plugins of further resources are served and not
+/// counted.
+const COUNTED_RESOURCES: usize = 64;
+
+static REGISTRATIONS: CounterVec<1> = CounterVec::new(
+    "kubelet_device_plugin_registration_total",
+    "Cumulative number of device plugin registrations. Broken down by resource name.",
+    ["resource_name"],
+    COUNTED_RESOURCES,
+    (),
+);
+static ALLOCATION_DURATION: HistogramVec<1> = HistogramVec::new(
+    "kubelet_device_plugin_alloc_duration_seconds",
+    "Duration in seconds to serve a device plugin Allocation request. Broken down by resource name.",
+    ["resource_name"],
+    COUNTED_RESOURCES,
+    &[
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+    ],
+);
+static DEVICES: GaugeVec<2> = GaugeVec::new(
+    "kubelet_device_plugin_devices",
+    "Number of devices currently known to the device manager. Broken down by resource name and health state.",
+    ["resource_name", "health_state"],
+    2 * COUNTED_RESOURCES,
+    (),
+);
+
+/// Writes the device manager's families, as of the last time the node's capacity
+/// was read.
+pub(crate) fn collect_metrics(out: &mut Encoder) {
+    out.collect(&REGISTRATIONS);
+    out.collect(&ALLOCATION_DURATION);
+    out.collect(&DEVICES);
 }
 
 /// The directory of the agent's socket and the plugins' sockets, below the agent's root.
@@ -329,6 +366,7 @@ impl DeviceManager {
         if let Err(error) = self.checkpoint(&state) {
             tracing::warn!(%error, "device checkpoint not written");
         }
+        REGISTRATIONS.with(&[resource]).inc();
         tracing::info!(resource, endpoint = %endpoint.display(), "registered device plugin");
         Ok(())
     }
@@ -453,6 +491,9 @@ impl DeviceManager {
                     known.devices.clear();
                 }
                 let healthy = known.devices.values().filter(|d| d.healthy).count();
+                let unhealthy = known.devices.len() - healthy;
+                DEVICES.with(&[name, "healthy"]).set(healthy as f64);
+                DEVICES.with(&[name, "unhealthy"]).set(unhealthy as f64);
                 let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
                 Capacity {
                     resource: name.clone(),
@@ -585,7 +626,12 @@ impl DeviceManager {
         if picked.len() < wanted {
             picked.extend(free.into_iter().take(wanted - picked.len()));
         }
-        let response = plugin.allocate(picked.clone()).await.map_err(|error| {
+        let asked = std::time::Instant::now();
+        let response = plugin.allocate(picked.clone()).await;
+        ALLOCATION_DURATION
+            .with(&[resource])
+            .observe(asked.elapsed().as_secs_f64());
+        let response = response.map_err(|error| {
             format!("device plugin for {resource} refused to allocate: {error}")
         })?;
         let grant = Grant {

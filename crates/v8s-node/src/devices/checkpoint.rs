@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::dra::write_atomically;
 
-/// Upstream's name for the file, in the device plugin directory.
-pub(super) const FILE: &str = "kubelet_internal_checkpoint";
+/// The agent's own file, in the device plugin directory. The kubelet's
+/// `kubelet_internal_checkpoint` is another format and is neither read nor written.
+pub(super) const FILE: &str = "device-allocations.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

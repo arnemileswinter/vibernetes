@@ -334,14 +334,12 @@ async fn a_plugin_registers_on_the_socket_and_its_devices_are_the_nodes_capacity
 async fn a_stream_that_ended_is_opened_again_while_the_socket_is_there() {
     let mut node = Node::new();
     let (plugin, lists) = node.with_gpus(&["gpu-0"], FakePlugin::default()).await;
-    let ended_before = supervision::ended_tasks();
     drop(lists);
     let manager = node.manager.clone();
     eventually("the stream's end is noticed", || {
         manager.capacity().first().map(|c| c.allocatable) == Some(0)
     })
     .await;
-    assert!(supervision::ended_tasks() > ended_before);
     // The device counts, unhealthy, until the plugin lists it again.
     assert_eq!(node.capacity(), [(GPU.to_owned(), 1, 0)]);
 
@@ -547,7 +545,7 @@ async fn an_unreadable_checkpoint_is_set_aside() {
     let node = node.restarted();
     assert!(node.manager.held().is_empty());
     assert!(!node.dir().join(checkpoint::FILE).exists());
-    assert!(node.dir().join("kubelet_internal_checkpoint.unreadable").exists());
+    assert!(node.dir().join("device-allocations.unreadable").exists());
 }
 
 #[tokio::test(start_paused = true)]

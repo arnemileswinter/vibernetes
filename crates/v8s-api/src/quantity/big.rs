@@ -261,6 +261,31 @@ impl Big {
         big
     }
 
+    pub(super) fn mul(&self, other: &Self) -> Self {
+        let mut mag = vec![0u32; self.mag.len() + other.mag.len()];
+        for (i, a) in self.mag.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, b) in other.mag.iter().enumerate() {
+                let v = u64::from(*a) * u64::from(*b) + u64::from(mag[i + j]) + carry;
+                #[expect(clippy::cast_possible_truncation, reason = "low limb of the product")]
+                {
+                    mag[i + j] = v as u32;
+                }
+                carry = v >> 32;
+            }
+            #[expect(clippy::cast_possible_truncation, reason = "carry is below 2^32")]
+            {
+                mag[i + other.mag.len()] = carry as u32;
+            }
+        }
+        let mut out = Self {
+            neg: self.neg != other.neg,
+            mag,
+        };
+        out.normalize();
+        out
+    }
+
     pub(super) fn sub(&self, other: &Self) -> Self {
         let mut negated = other.clone();
         negated.negate();
@@ -368,6 +393,12 @@ mod tests {
             "-340282366920938463481821351505477763072"
         );
         assert_eq!(a.sub(&a).sign(), 0);
+        assert_eq!(
+            a.mul(&b).to_string(),
+            "-6277101735386680763835789423207666416102355444464034512896"
+        );
+        assert_eq!(big("4294967295").mul(&big("4294967295")).to_string(), "18446744065119617025");
+        assert_eq!(a.mul(&big("0")).sign(), 0);
         assert_eq!(big("4294967295").add(&big("1")).to_string(), "4294967296");
         assert_eq!(big("4294967296").sub(&big("1")).to_string(), "4294967295");
         assert!(b < a && b < big("0") && big("-2") < big("-1") && big("2") > big("1"));

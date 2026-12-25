@@ -257,3 +257,23 @@ fn json() {
         "unable to parse quantity's suffix at line 1 column 10"
     );
 }
+
+#[test]
+fn multiplication_is_exact() {
+    for (x, y, product) in [
+        ("2", "3", "6"),
+        ("500Mi", "1.5", "750Mi"),
+        ("4", "250m", "1"),
+        ("3", "100m", "300m"),
+        ("-2", "1500m", "-3"),
+        ("9223372036854775807", "9223372036854775807", "85070591730234615847396907784232501249"),
+        ("7", "0", "0"),
+    ] {
+        let mut q = parse(x);
+        q.mul(&parse(y));
+        assert_eq!(q, parse(product), "{x} * {y}");
+    }
+    let mut q = parse("3");
+    q.mul(&parse("100m"));
+    assert_eq!(q.milli_value(), 300);
+}

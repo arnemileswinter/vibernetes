@@ -194,6 +194,16 @@ impl Quantity {
         self.amount = Amount::Dec(Box::new(add_dec(&self.dec(), &y.dec(), true)));
     }
 
+    /// Multiplies by `y`, exactly. The format stays.
+    pub fn mul(&mut self, y: &Self) {
+        self.text = None;
+        let (a, b) = (self.dec(), y.dec());
+        self.amount = Amount::Dec(Box::new(Dec {
+            unscaled: a.unscaled.mul(&b.unscaled),
+            exp: a.exp + b.exp,
+        }));
+    }
+
     pub fn neg(&mut self) {
         self.text = None;
         match &mut self.amount {

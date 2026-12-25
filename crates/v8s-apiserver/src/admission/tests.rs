@@ -992,9 +992,7 @@ async fn client_certificates_for_the_privileged_group_are_refused() {
     broken["spec"]["request"] = "AAAA".into();
     let refused = f.create(&CSRS, None, broken).await.unwrap_err();
     assert!(
-        refused
-            .message
-            .contains("PEM block type must be CERTIFICATE REQUEST"),
+        refused.message.contains("failed to parse CSR"),
         "{}",
         refused.message
     );
@@ -1415,11 +1413,25 @@ async fn node_restriction_confines_pods() {
     delete("own").await.unwrap();
 }
 
+struct NoNetwork;
+
+impl Dialer for NoNetwork {
+    fn dial<'a>(
+        &'a self,
+        _target: &'a Target,
+    ) -> BoxFuture<'a, std::io::Result<Box<dyn Connection>>> {
+        Box::pin(std::future::ready(Err(
+            std::io::ErrorKind::Unsupported.into()
+        )))
+    }
+}
+
 #[test]
 fn the_standard_chain_runs_in_upstream_order() {
     let chain = Chain::standard(Dependencies {
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
+        dialer: Arc::new(NoNetwork),
         pod_security: PodSecurityConfiguration::default(),
     });
     assert_eq!(
@@ -1444,6 +1456,10 @@ fn the_standard_chain_runs_in_upstream_order() {
             "CertificateSubjectRestriction",
             "DefaultIngressClass",
             "PodTopologyLabels",
+            "MutatingAdmissionPolicy",
+            "MutatingAdmissionWebhook",
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionWebhook",
             "ResourceQuota",
         ]
     );

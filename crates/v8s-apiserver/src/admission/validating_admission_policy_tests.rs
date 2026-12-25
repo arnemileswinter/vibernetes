@@ -1,0 +1,392 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+
+use super::tests::{CONFIGMAPS, Fixture};
+use super::*;
+use crate::authz::{Attributes, Authorization, Authorizer};
+use crate::registry::WriteOptions;
+
+static POLICIES: GroupVersionResource = GroupVersionResource::from_static(
+    "admissionregistration.k8s.io",
+    "v1",
+    "validatingadmissionpolicies",
+);
+static BINDINGS: GroupVersionResource = GroupVersionResource::from_static(
+    "admissionregistration.k8s.io",
+    "v1",
+    "validatingadmissionpolicybindings",
+);
+
+/// Allows reading secrets and nothing else.
+struct SecretsReader;
+
+impl Authorizer for SecretsReader {
+    fn authorize(&self, attributes: &Attributes<'_>) -> Authorization {
+        if attributes.resource == "secrets" && attributes.verb == "get" {
+            Authorization::allow("")
+        } else {
+            Authorization::no_opinion("")
+        }
+    }
+}
+
+async fn fixture() -> Fixture {
+    Fixture::new(vec![Step::sync(ValidatingAdmissionPolicy::new(Arc::new(
+        SecretsReader,
+    )))])
+    .await
+}
+
+fn policy(spec: Value) -> Value {
+    let mut spec = spec;
+    if spec.get("matchConstraints").is_none() {
+        spec["matchConstraints"] = json!({"resourceRules": [{
+            "operations": ["CREATE", "UPDATE"],
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "resources": ["configmaps"],
+        }]});
+    }
+    json!({"metadata": {"name": "p"}, "spec": spec})
+}
+
+fn binding(spec: Value) -> Value {
+    let mut spec = spec;
+    spec["policyName"] = "p".into();
+    if spec.get("validationActions").is_none() {
+        spec["validationActions"] = json!(["Deny"]);
+    }
+    json!({"metadata": {"name": "b"}, "spec": spec})
+}
+
+fn map(name: &str, data: Value) -> Value {
+    let mut map = json!({"metadata": {"name": name}});
+    map["data"] = data;
+    map
+}
+
+async fn bound(policy_spec: Value, binding_spec: Value) -> Fixture {
+    let f = fixture().await;
+    f.create(&POLICIES, None, policy(policy_spec))
+        .await
+        .unwrap();
+    f.create(&BINDINGS, None, binding(binding_spec))
+        .await
+        .unwrap();
+    f
+}
+
+const DENIED: &str = "configmaps \"a\" is forbidden: ValidatingAdmissionPolicy 'p' with binding 'b' denied request: ";
+
+#[tokio::test]
+async fn validations_decide_with_message_reason_and_code() {
+    let cases = [
+        (
+            json!({"expression": "object.data.size == '1'"}),
+            "failed expression: object.data.size == '1'",
+            422,
+        ),
+        (
+            json!({"expression": "object.data.size == '1'", "message": " too big "}),
+            "too big",
+            422,
+        ),
+        (
+            json!({
+                "expression": "object.data.size == '1'",
+                "message": "static",
+                "messageExpression": "'size is ' + object.data.size",
+                "reason": "Forbidden",
+            }),
+            "size is 2",
+            403,
+        ),
+        (
+            json!({"expression": "object.data.size == '1'", "reason": "Unauthorized"}),
+            "failed expression: object.data.size == '1'",
+            401,
+        ),
+        (
+            json!({"expression": "object.data.absent == '1'"}),
+            "expression 'object.data.absent == '1'' resulted in error: no such key: absent",
+            422,
+        ),
+        (
+            json!({"expression": "object.data.size =="}),
+            "compilation error: ",
+            422,
+        ),
+    ];
+    for (validation, message, code) in cases {
+        let f = bound(json!({"validations": [validation]}), json!({})).await;
+        f.create(
+            &CONFIGMAPS,
+            Some("default"),
+            map("ok", json!({"size": "1"})),
+        )
+        .await
+        .ok();
+        let refused = f
+            .create(&CONFIGMAPS, Some("default"), map("a", json!({"size": "2"})))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, code, "{}", refused.message);
+        let expected = format!("{DENIED}{message}");
+        assert!(
+            refused.message.starts_with(&expected),
+            "{}",
+            refused.message
+        );
+        // Other resources and namespaces without a binding are not affected.
+        f.create(
+            &super::tests::NAMESPACES,
+            None,
+            json!({"metadata": {"name": "free"}}),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_failure_policy_ignores_errors_but_not_failed_validations() {
+    let f = bound(
+        json!({
+            "failurePolicy": "Ignore",
+            "validations": [
+                {"expression": "object.data.absent == '1'"},
+                {"expression": "object.data.size == '1'"},
+            ],
+        }),
+        json!({}),
+    )
+    .await;
+    f.create(
+        &CONFIGMAPS,
+        Some("default"),
+        map("ok", json!({"size": "1"})),
+    )
+    .await
+    .unwrap();
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), map("a", json!({"size": "2"})))
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .message
+            .ends_with("failed expression: object.data.size == '1'")
+    );
+}
+
+#[tokio::test]
+async fn warn_and_audit_actions_do_not_refuse() {
+    let f = bound(
+        json!({
+            "validations": [{"expression": "false", "message": "never"}],
+            "auditAnnotations": [
+                {"key": "who", "valueExpression": "'by ' + request.userInfo.username"},
+                {"key": "none", "valueExpression": "null"},
+            ],
+        }),
+        json!({"validationActions": ["Warn", "Audit"]}),
+    )
+    .await;
+    let scope = ResourceScope {
+        gvr: CONFIGMAPS.clone(),
+        namespace: Some("default".into()),
+    };
+    let written = f
+        .registry
+        .create(
+            &f.user,
+            &scope,
+            map("a", json!({})).to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        written.warnings,
+        ["Validation failed for ValidatingAdmissionPolicy 'p' with binding 'b': never"]
+    );
+    let annotation = |key: &str| {
+        written
+            .audit_annotations
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(annotation("p/who"), Some(format!("by {}", f.user.name)));
+    assert_eq!(annotation("p/none"), None);
+    let failures: Value = serde_json::from_str(
+        &annotation("validation.policy.admission.k8s.io/validation_failure").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        failures,
+        json!([{
+            "message": "never",
+            "policy": "p",
+            "binding": "b",
+            "expressionIndex": 0,
+            "validationActions": ["Warn", "Audit"],
+        }])
+    );
+}
+
+#[tokio::test]
+async fn variables_match_conditions_namespace_and_authorizer_are_available() {
+    let f = bound(
+        json!({
+            "matchConditions": [{"name": "labelled", "expression": "has(object.metadata.labels)"}],
+            "variables": [
+                {"name": "size", "expression": "int(object.data.size)"},
+                {"name": "double", "expression": "variables.size * 2"},
+            ],
+            "validations": [
+                {"expression": "variables.double <= 4", "messageExpression": "'double is ' + string(variables.double)"},
+                {"expression": "namespaceObject.metadata.name == 'default'"},
+                {"expression": "authorizer.group('').resource('secrets').check('get').allowed()"},
+                {"expression": "!authorizer.group('').resource('secrets').check('delete').allowed()"},
+                {"expression": "request.operation == 'CREATE' && oldObject == null"},
+            ],
+        }),
+        json!({}),
+    )
+    .await;
+    let labelled = |name: &str, size: &str| {
+        let mut body = map(name, json!({"size": size}));
+        body["metadata"]["labels"] = json!({"x": "y"});
+        body
+    };
+    f.create(&CONFIGMAPS, Some("default"), labelled("ok", "2"))
+        .await
+        .unwrap();
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), labelled("a", "3"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, format!("{DENIED}double is 6"));
+    // Without labels the match condition keeps the policy away.
+    f.create(&CONFIGMAPS, Some("default"), map("b", json!({"size": "3"})))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn parameters_come_from_the_bound_objects() {
+    let policy_spec = json!({
+        "paramKind": {"apiVersion": "v1", "kind": "ConfigMap"},
+        "matchConstraints": {
+            "resourceRules": [{
+                "operations": ["CREATE"],
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["configmaps"],
+            }],
+            "objectSelector": {"matchLabels": {"checked": "yes"}},
+        },
+        "validations": [{
+            "expression": "int(object.data.size) <= int(params.data.max)",
+            "messageExpression": "'max is ' + params.data.max",
+        }],
+    });
+    let checked = |name: &str, size: &str| {
+        let mut body = map(name, json!({"size": size}));
+        body["metadata"]["labels"] = json!({"checked": "yes"});
+        body
+    };
+
+    let f = bound(
+        policy_spec.clone(),
+        json!({"paramRef": {"name": "limits", "namespace": "kube-system", "parameterNotFoundAction": "Deny"}}),
+    )
+    .await;
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), checked("a", "1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.message,
+        format!(
+            "{DENIED}failed to configure binding: no params found for policy binding with `Deny` \
+             parameterNotFoundAction"
+        )
+    );
+    f.create(
+        &CONFIGMAPS,
+        Some("kube-system"),
+        map("limits", json!({"max": "5"})),
+    )
+    .await
+    .unwrap();
+    f.create(&CONFIGMAPS, Some("default"), checked("ok", "5"))
+        .await
+        .unwrap();
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), checked("a", "6"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, format!("{DENIED}max is 5"));
+
+    // By selector every selected object is a parameter; none found and allowed means
+    // nothing is evaluated.
+    let f = bound(
+        policy_spec,
+        json!({"paramRef": {"selector": {"matchLabels": {"limit": "yes"}}, "parameterNotFoundAction": "Allow"}}),
+    )
+    .await;
+    f.create(&CONFIGMAPS, Some("default"), checked("free", "100"))
+        .await
+        .unwrap();
+    for (name, max) in [("l1", "9"), ("l2", "3")] {
+        let mut limit = map(name, json!({"max": max}));
+        limit["metadata"]["labels"] = json!({"limit": "yes"});
+        f.create(&CONFIGMAPS, Some("default"), limit).await.unwrap();
+    }
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), checked("a", "4"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, format!("{DENIED}max is 3"));
+}
+
+#[tokio::test]
+async fn bindings_narrow_and_unbound_policies_do_nothing() {
+    let f = fixture().await;
+    f.create(
+        &POLICIES,
+        None,
+        policy(json!({"validations": [{"expression": "false"}]})),
+    )
+    .await
+    .unwrap();
+    f.create(&CONFIGMAPS, Some("default"), map("unbound", json!({})))
+        .await
+        .unwrap();
+    f.create(
+        &BINDINGS,
+        None,
+        binding(json!({"matchResources": {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+        }})),
+    )
+    .await
+    .unwrap();
+    f.create(&CONFIGMAPS, Some("default"), map("elsewhere", json!({})))
+        .await
+        .unwrap();
+    assert!(
+        f.create(&CONFIGMAPS, Some("kube-system"), map("a", json!({})))
+            .await
+            .is_err()
+    );
+    // The policy objects themselves stay writable.
+    f.delete(&BINDINGS, None, "b").await.unwrap();
+    f.create(&CONFIGMAPS, Some("kube-system"), map("a", json!({})))
+        .await
+        .unwrap();
+}

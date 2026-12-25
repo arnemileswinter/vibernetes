@@ -1,15 +1,19 @@
 //! What the admission chain needs from outside the API server: the quota rules it
-//! shares with the usage controller.
+//! shares with the usage controller, and connections to admission webhooks.
 
+use std::io;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::net::TcpStream;
 use v8s_api::ident::GroupResource;
 use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
-    Chain, Charge, Dependencies, Operation, PodSecurityConfiguration, QuotaEvaluator, ResourceList,
+    BoxFuture, Chain, Charge, Connection, Dependencies, Dialer, Operation,
+    PodSecurityConfiguration, QuotaEvaluator, ResourceList, Target,
 };
+use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::Registry;
 use v8s_controllers::resourcequota::evaluator::{Evaluator, Quota};
 
@@ -18,6 +22,7 @@ pub fn chain(registry: &Registry) -> Chain {
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas),
+        dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
         pod_security: PodSecurityConfiguration::default(),
     })
 }
@@ -78,5 +83,31 @@ impl QuotaEvaluator for Quotas {
         Evaluator::for_resource(resource)
             .constraints(required, &to_canonical_bytes(object))
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Reaches a webhook's Service at one of its ready endpoints, so that calls work
+/// without a service proxy on the server's host.
+struct Endpoints(EndpointResolver);
+
+impl Dialer for Endpoints {
+    fn dial<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, io::Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            let stream = match target {
+                Target::Service {
+                    namespace,
+                    name,
+                    port,
+                } => {
+                    let address = self
+                        .0
+                        .resolve(namespace, name, *port)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    TcpStream::connect(address).await?
+                }
+                Target::Host { host, port } => TcpStream::connect((host.as_str(), *port)).await?,
+            };
+            Ok(Box::new(stream) as Box<dyn Connection>)
+        })
     }
 }

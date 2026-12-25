@@ -9,16 +9,23 @@ mod certificate_approval;
 mod certificate_signing;
 mod certificate_subject_restriction;
 mod cluster_trust_bundle_attest;
+mod configuration;
 mod default_ingress_class;
 mod default_storage_class;
 mod default_toleration_seconds;
 mod limit_ranger;
+mod matching;
+mod mutating_admission_policy;
+#[cfg(test)]
+mod mutating_admission_policy_tests;
+mod mutating_admission_webhook;
 mod namespace_lifecycle;
 mod node_restriction;
 mod owner_references_permission_enforcement;
 mod persistent_volume_claim_resize;
 mod pod_security;
 mod pod_topology_labels;
+mod policy;
 mod priority;
 mod resource_quota;
 mod runtime_class;
@@ -27,6 +34,14 @@ mod storage_object_in_use_protection;
 mod taint_nodes_by_condition;
 #[cfg(test)]
 mod tests;
+mod validating_admission_policy;
+#[cfg(test)]
+mod validating_admission_policy_tests;
+mod validating_admission_webhook;
+mod webhook;
+mod webhook_client;
+#[cfg(test)]
+mod webhook_tests;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -47,6 +62,8 @@ pub use self::default_ingress_class::DefaultIngressClass;
 pub use self::default_storage_class::DefaultStorageClass;
 pub use self::default_toleration_seconds::DefaultTolerationSeconds;
 pub use self::limit_ranger::LimitRanger;
+pub use self::mutating_admission_policy::MutatingAdmissionPolicy;
+pub use self::mutating_admission_webhook::MutatingAdmissionWebhook;
 pub use self::namespace_lifecycle::NamespaceLifecycle;
 pub use self::node_restriction::NodeRestriction;
 pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
@@ -61,6 +78,9 @@ pub use self::runtime_class::RuntimeClass;
 pub use self::service_account::ServiceAccount;
 pub use self::storage_object_in_use_protection::StorageObjectInUseProtection;
 pub use self::taint_nodes_by_condition::TaintNodesByCondition;
+pub use self::validating_admission_policy::ValidatingAdmissionPolicy;
+pub use self::validating_admission_webhook::ValidatingAdmissionWebhook;
+pub use self::webhook_client::{Connection, Dialer, Target};
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
 
@@ -289,10 +309,13 @@ pub struct Outcome {
     /// One entry per `Warning` header.
     pub warnings: Vec<String>,
     pub audit_annotations: Vec<(String, String)>,
+    /// A webhook or policy changed the object: it must be defaulted again, and the
     /// built-in plugins see it once more.
     pub mutated_externally: bool,
     /// Set while the mutating plugins run a second time.
     pub reinvocation: bool,
+    pub(super) webhooks: mutating_admission_webhook::Reinvocation,
+    pub(super) policies: mutating_admission_policy::Reinvocation,
 }
 
 /// A plugin that decides from the request and the registry's state alone.
@@ -376,6 +399,8 @@ impl Step {
 pub struct Dependencies {
     pub authorizer: Arc<dyn Authorizer>,
     pub quota: Arc<dyn QuotaEvaluator>,
+    /// Connects to admission webhooks.
+    pub dialer: Arc<dyn Dialer>,
     pub pod_security: PodSecurityConfiguration,
 }
 
@@ -396,8 +421,10 @@ impl Chain {
         let Dependencies {
             authorizer,
             quota,
+            dialer,
             pod_security,
         } = dependencies;
+        let webhooks = Arc::new(webhook_client::Client::new(dialer));
         Self::new(vec![
             Step::sync(NamespaceLifecycle),
             Step::sync(LimitRanger),
@@ -420,6 +447,13 @@ impl Chain {
             Step::sync(CertificateSubjectRestriction),
             Step::sync(DefaultIngressClass),
             Step::sync(PodTopologyLabels),
+            Step::sync(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
+            Step::asynchronous(MutatingAdmissionWebhook::new(
+                Arc::clone(&webhooks),
+                Arc::clone(&authorizer),
+            )),
+            Step::sync(ValidatingAdmissionPolicy::new(Arc::clone(&authorizer))),
+            Step::asynchronous(ValidatingAdmissionWebhook::new(webhooks, authorizer)),
             Step::asynchronous(ResourceQuota::new(quota)),
         ])
     }
@@ -444,6 +478,7 @@ impl Chain {
         Ok(())
     }
 
+    /// Runs the mutating phase. When a webhook or policy changed the object, every
     /// plugin runs once more so that none decides on an object it has not seen.
     ///
     /// # Errors

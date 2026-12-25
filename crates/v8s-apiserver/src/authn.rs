@@ -1,0 +1,351 @@
+//! Authentication: who a request comes from.
+//!
+//! An [`Authenticator`] looks at the credentials of one kind and answers
+//! with a user, with "not mine" (`Ok(None)`), or with an error when the
+//! credential is of its kind but invalid. A [`Chain`] asks them in order;
+//! a request with no credentials at all is anonymous, a request with an
+//! invalid credential is rejected.
+
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+use http::HeaderMap;
+use http::header::AUTHORIZATION;
+use thiserror::Error;
+
+use crate::tls::PeerCertificate;
+
+mod bootstrap_token;
+mod jwt;
+mod request_header;
+mod service_account;
+mod x509;
+
+pub use bootstrap_token::{BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens};
+pub use request_header::{RequestHeader, RequestHeaderConfig};
+pub use service_account::{
+    Binding, BoundKind, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,
+    OPENID_CONFIGURATION_PATH, OPENID_MAX_AGE_SECONDS, ObjectRef, OpenIdMetadata,
+    OpenIdMetadataError, ServiceAccountLookup, TokenError, TokenIssuer, TokenSpec, TokenVerifier,
+    Verified,
+};
+pub use x509::X509;
+
+pub const ANONYMOUS_USER: &str = "system:anonymous";
+pub const UNAUTHENTICATED_GROUP: &str = "system:unauthenticated";
+pub const AUTHENTICATED_GROUP: &str = "system:authenticated";
+/// Extra key naming the credential a request was authenticated with.
+pub const CREDENTIAL_ID_KEY: &str = "authentication.kubernetes.io/credential-id";
+
+/// An authenticated identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserInfo {
+    pub name: String,
+    pub uid: String,
+    pub groups: Vec<String>,
+    pub extra: BTreeMap<String, Vec<String>>,
+}
+
+/// What a request presents to prove its identity.
+#[derive(Debug, Clone, Copy)]
+pub struct Credentials<'a> {
+    /// The client certificate verified by the TLS handshake, if any.
+    pub peer_certificate: Option<&'a PeerCertificate>,
+    pub headers: &'a HeaderMap,
+    pub now: SystemTime,
+}
+
+/// A failed lookup in the state a credential is checked against.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct LookupError(pub String);
+
+/// Why a presented credential was rejected. Never carries the credential.
+#[derive(Debug, Error)]
+pub enum AuthnError {
+    #[error("invalid bearer token")]
+    InvalidBearerToken,
+    #[error("client certificate is not issued by the cluster authority")]
+    UntrustedCertificate,
+    #[error("client certificate has expired")]
+    CertificateExpired,
+    #[error("expected 1 UID, but found multiple: {0:?}")]
+    MultipleCertificateUids(Vec<String>),
+    #[error("UID cannot be an empty string")]
+    EmptyCertificateUid,
+    #[error("x509: subject with cn={0} is not in the allowed list")]
+    ProxyNotAllowed(String),
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    #[error(transparent)]
+    Lookup(#[from] LookupError),
+}
+
+pub trait Authenticator: Send + Sync {
+    /// `Ok(None)` when the request carries no credential of this kind.
+    fn authenticate(&self, credentials: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError>;
+}
+
+/// Checks one kind of bearer token.
+pub trait TokenAuthenticator: Send + Sync {
+    /// `Ok(None)` when the token is not of this kind.
+    fn authenticate_token(
+        &self,
+        token: &str,
+        now: SystemTime,
+    ) -> Result<Option<UserInfo>, AuthnError>;
+}
+
+/// Authenticators in order, then the anonymous user.
+pub struct Chain {
+    authenticators: Vec<Box<dyn Authenticator>>,
+}
+
+impl Chain {
+    pub fn new(authenticators: Vec<Box<dyn Authenticator>>) -> Self {
+        Self { authenticators }
+    }
+
+    /// The first identity an authenticator establishes, marked as
+    /// authenticated. When none does: the first rejection if a credential
+    /// was presented, the anonymous user otherwise.
+    pub fn authenticate(&self, credentials: &Credentials<'_>) -> Result<UserInfo, AuthnError> {
+        let mut rejection = None;
+        for authenticator in &self.authenticators {
+            match authenticator.authenticate(credentials) {
+                Ok(Some(user)) => return Ok(mark_authenticated(user)),
+                Ok(None) => {}
+                Err(error) => {
+                    rejection.get_or_insert(error);
+                }
+            }
+        }
+        match rejection {
+            Some(error) => Err(error),
+            None => Ok(UserInfo {
+                name: ANONYMOUS_USER.to_owned(),
+                groups: vec![UNAUTHENTICATED_GROUP.to_owned()],
+                ..UserInfo::default()
+            }),
+        }
+    }
+}
+
+/// Adds `system:authenticated` unless the identity already says what it is.
+fn mark_authenticated(mut user: UserInfo) -> UserInfo {
+    let marked = user.name == ANONYMOUS_USER
+        || user
+            .groups
+            .iter()
+            .any(|g| g == AUTHENTICATED_GROUP || g == UNAUTHENTICATED_GROUP);
+    if !marked {
+        user.groups.push(AUTHENTICATED_GROUP.to_owned());
+    }
+    user
+}
+
+/// The `Authorization: Bearer` header, checked against token authenticators in order.
+pub struct BearerToken {
+    authenticators: Vec<Box<dyn TokenAuthenticator>>,
+}
+
+impl BearerToken {
+    pub fn new(authenticators: Vec<Box<dyn TokenAuthenticator>>) -> Self {
+        Self { authenticators }
+    }
+}
+
+impl Authenticator for BearerToken {
+    fn authenticate(&self, credentials: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError> {
+        let Some(token) = bearer_token(credentials.headers) else {
+            return Ok(None);
+        };
+        let mut rejection = None;
+        for authenticator in &self.authenticators {
+            match authenticator.authenticate_token(token, credentials.now) {
+                Ok(Some(user)) => return Ok(Some(user)),
+                Ok(None) => {}
+                Err(error) => {
+                    rejection.get_or_insert(error);
+                }
+            }
+        }
+        Err(rejection.unwrap_or(AuthnError::InvalidBearerToken))
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let mut parts = value.splitn(3, ' ');
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// Removes every header that carries a credential or an asserted identity,
+/// so that nothing behind authentication can read or forward them.
+pub fn clear_credentials(headers: &mut HeaderMap, request_header: &RequestHeaderConfig) {
+    headers.remove(AUTHORIZATION);
+    request_header.clear(headers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(Result<Option<&'static str>, ()>);
+
+    impl Authenticator for Fixed {
+        fn authenticate(&self, _: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError> {
+            match self.0 {
+                Ok(name) => Ok(name.map(|name| UserInfo {
+                    name: name.to_owned(),
+                    ..UserInfo::default()
+                })),
+                Err(()) => Err(AuthnError::InvalidBearerToken),
+            }
+        }
+    }
+
+    impl TokenAuthenticator for Fixed {
+        fn authenticate_token(
+            &self,
+            token: &str,
+            _: SystemTime,
+        ) -> Result<Option<UserInfo>, AuthnError> {
+            match self.0 {
+                Ok(Some(expected)) if expected == token => Ok(Some(UserInfo {
+                    name: "token-user".to_owned(),
+                    ..UserInfo::default()
+                })),
+                Ok(_) => Ok(None),
+                Err(()) => Err(AuthnError::CertificateExpired),
+            }
+        }
+    }
+
+    fn run(chain: &Chain, headers: &HeaderMap) -> Result<UserInfo, AuthnError> {
+        chain.authenticate(&Credentials {
+            peer_certificate: None,
+            headers,
+            now: SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    fn chain(results: Vec<Result<Option<&'static str>, ()>>) -> Chain {
+        Chain::new(
+            results
+                .into_iter()
+                .map(|r| Box::new(Fixed(r)) as Box<dyn Authenticator>)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn no_credentials_is_anonymous() {
+        let user = run(&chain(vec![Ok(None), Ok(None)]), &HeaderMap::new()).unwrap();
+        assert_eq!(user.name, "system:anonymous");
+        assert_eq!(user.groups, ["system:unauthenticated"]);
+        assert_eq!(
+            run(&chain(vec![]), &HeaderMap::new()).unwrap().name,
+            "system:anonymous"
+        );
+    }
+
+    #[test]
+    fn first_identity_wins_and_is_marked_authenticated() {
+        let user = run(
+            &chain(vec![Ok(None), Err(()), Ok(Some("jane")), Ok(Some("joe"))]),
+            &HeaderMap::new(),
+        );
+        let user = user.unwrap();
+        assert_eq!(user.name, "jane");
+        assert_eq!(user.groups, ["system:authenticated"]);
+    }
+
+    #[test]
+    fn rejected_credential_is_never_anonymous() {
+        let result = run(&chain(vec![Ok(None), Err(()), Ok(None)]), &HeaderMap::new());
+        assert!(matches!(result, Err(AuthnError::InvalidBearerToken)));
+    }
+
+    #[test]
+    fn authenticated_group_is_added_once() {
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            ("jane", &[], &["system:authenticated"]),
+            ("jane", &["devs"], &["devs", "system:authenticated"]),
+            (
+                "jane",
+                &["system:authenticated", "devs"],
+                &["system:authenticated", "devs"],
+            ),
+            (
+                "jane",
+                &["system:unauthenticated"],
+                &["system:unauthenticated"],
+            ),
+            ("system:anonymous", &["devs"], &["devs"]),
+        ];
+        for (name, groups, expected) in cases {
+            let user = mark_authenticated(UserInfo {
+                name: name.to_owned(),
+                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+                ..UserInfo::default()
+            });
+            assert_eq!(user.groups, expected);
+        }
+    }
+
+    #[test]
+    fn bearer_header_forms() {
+        let token = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, value.parse().unwrap());
+            bearer_token(&headers).map(str::to_owned)
+        };
+        assert_eq!(token("Bearer 123").as_deref(), Some("123"));
+        assert_eq!(token("bearer 123").as_deref(), Some("123"));
+        assert_eq!(token("BEARER 123").as_deref(), Some("123"));
+        assert_eq!(token("  Bearer 123  ").as_deref(), Some("123"));
+        assert_eq!(token("Bearer 123 456").as_deref(), Some("123"));
+        assert_eq!(token("Bearer"), None);
+        assert_eq!(token("Bearer  123"), None);
+        assert_eq!(token("Basic 123"), None);
+        assert_eq!(token("Bearer123"), None);
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn bearer_tokens_are_tried_in_order_and_unknown_ones_rejected() {
+        let authenticator = BearerToken::new(vec![
+            Box::new(Fixed(Ok(Some("a")))),
+            Box::new(Fixed(Ok(Some("b")))),
+        ]);
+        let with = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, value.parse().unwrap());
+            authenticator.authenticate(&Credentials {
+                peer_certificate: None,
+                headers: &headers,
+                now: SystemTime::UNIX_EPOCH,
+            })
+        };
+        assert_eq!(with("Bearer b").unwrap().unwrap().name, "token-user");
+        assert!(matches!(
+            with("Bearer c"),
+            Err(AuthnError::InvalidBearerToken)
+        ));
+        assert!(matches!(with("Basic b"), Ok(None)));
+
+        // The rejection of the authenticator that knew the token is kept.
+        let failing = BearerToken::new(vec![Box::new(Fixed(Ok(None))), Box::new(Fixed(Err(())))]);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer x".parse().unwrap());
+        let result = failing.authenticate(&Credentials {
+            peer_certificate: None,
+            headers: &headers,
+            now: SystemTime::UNIX_EPOCH,
+        });
+        assert!(matches!(result, Err(AuthnError::CertificateExpired)));
+    }
+}

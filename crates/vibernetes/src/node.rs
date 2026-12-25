@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use v8s_api::client::Client;
 use v8s_crypto::cert::TrustBundle;
@@ -96,8 +97,9 @@ where
     Ok(())
 }
 
-/// Runs the node until the returned future is dropped. Pods and the rules in the kernel
-/// stay and are taken up again by the next start.
+/// Runs the node until the process is asked to stop or the returned future is dropped.
+/// Pods and the rules in the kernel stay and are taken up again by the next start, unless
+/// the machine itself is going down: then the pods are stopped first.
 ///
 /// # Errors
 /// When the node cannot be set up: no address, no runtime socket, unreadable machine.
@@ -156,9 +158,58 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     metrics.add_shared(proxy.status.clone());
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);
+    let node_shutdown = agent.shutdown();
+    let running = async {
+        tokio::select! {
+            () = agent.run() => Ok(()),
+            proxy = v8s_proxy::run(client, proxy, shutdown) => Ok(proxy?),
+            served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => served,
+        }
+    };
+    let mut running = std::pin::pin!(running);
     tokio::select! {
-        () = agent.run() => Ok(()),
-        proxy = v8s_proxy::run(client, proxy, shutdown) => Ok(proxy?),
-        served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => served,
+        ended = &mut running => return ended,
+        () = terminated() => {}
+    }
+    if machine_is_stopping().await {
+        info!("the machine is going down: stopping the pods");
+        tokio::select! {
+            ended = &mut running => return ended,
+            () = node_shutdown.terminate_pods() => {}
+        }
+    }
+    Ok(())
+}
+
+/// Resolves when the process is asked to stop.
+pub async fn terminated() {
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+/// Whether the service manager is taking the whole machine down, as opposed to stopping or
+/// restarting this service alone, which leaves the pods running for the next start.
+async fn machine_is_stopping() -> bool {
+    let asked = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("systemctl")
+            .arg("is-system-running")
+            .output()
+    })
+    .await;
+    match asked {
+        Ok(Ok(output)) => output.stdout.trim_ascii() == b"stopping",
+        Ok(Err(error)) => {
+            warn!(%error, "cannot ask systemd whether the machine is going down");
+            false
+        }
+        Err(_) => false,
     }
 }

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio::net::TcpListener;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_apiserver::aggregator::Aggregator;
@@ -272,19 +271,6 @@ async fn own_node(
     })
 }
 
-async fn terminated() {
-    let (Ok(mut interrupt), Ok(mut terminate)) = (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-}
-
 async fn run(options: Options) -> Result<(), Error> {
     let now = SystemTime::now();
     let dir = &options.data_dir;
@@ -529,9 +515,14 @@ async fn run(options: Options) -> Result<(), Error> {
         api_server_names,
     };
     let mut loops = tokio::spawn(controllers::run(settings, leading));
+    let mut this_node = std::pin::pin!(this_node);
+    let mut node_ended = false;
     tokio::select! {
-        served = serve(listener, tls, Limits::default(), api, terminated()) => served?,
-        ended = this_node => ended?,
+        served = serve(listener, tls, Limits::default(), api, node::terminated()) => served?,
+        ended = &mut this_node => {
+            node_ended = true;
+            ended?;
+        }
         // Every server routes to extension API servers, so every server follows them.
         () = aggregator.run() => {}
         ended = &mut loops => {
@@ -540,6 +531,10 @@ async fn run(options: Options) -> Result<(), Error> {
         }
     }
     info!("shutting down");
+    // The node stops its pods first when the machine is going down; they need the API.
+    if !node_ended && !options.disable_agent {
+        this_node.await?;
+    }
     scraping.abort();
     drop(leadership);
     if let Some(member) = &member {

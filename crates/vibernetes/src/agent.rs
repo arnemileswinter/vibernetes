@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Rotation, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
@@ -134,19 +133,6 @@ async fn join(
     }
 }
 
-async fn terminated() {
-    let (Ok(mut interrupt), Ok(mut terminate)) = (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-}
-
 async fn run(options: Options) -> Result<(), Error> {
     let node_name = match &options.node_name {
         Some(name) => name.clone(),
@@ -214,12 +200,11 @@ async fn run(options: Options) -> Result<(), Error> {
         }
     };
     tokio::select! {
-        ended = node => ended,
-        () = rotate => Ok(()),
-        () = terminated() => {
+        ended = node => {
             info!("shutting down");
-            Ok(())
+            ended
         }
+        () = rotate => Ok(()),
     }
 }
 

@@ -200,6 +200,8 @@ in
         # Pods live in their own cgroups and outlive a restart of the agent.
         Delegate = true;
         KillMode = "process";
+        # Above the time a node takes to stop its pods when the machine goes down.
+        TimeoutStopSec = 60;
         TasksMax = "infinity";
         LimitNOFILE = 1048576;
         OOMScoreAdjust = -999;

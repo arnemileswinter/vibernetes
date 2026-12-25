@@ -89,6 +89,8 @@ pub(super) mod tests {
         let mut out = vec![tag];
         if content.len() < 0x80 {
             out.push(content.len() as u8);
+        } else if content.len() < 0x100 {
+            out.extend([0x81, content.len() as u8]);
         } else {
             out.extend([0x82, (content.len() >> 8) as u8, content.len() as u8]);
         }

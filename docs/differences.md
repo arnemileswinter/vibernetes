@@ -106,7 +106,7 @@ exception for objects already stored.
 | Evictions that call themselves `policy/v1beta1` | refused |
 | Deletes with `orphanDependents: true` | refused; `false` is accepted |
 | Node labels `beta.kubernetes.io/{os,arch,instance-type}`, `failure-domain.beta.kubernetes.io/{zone,region}`, `node-role.kubernetes.io/master` | not set; a pod or template that selects by one gets a warning |
-| Annotations `deprecated.deployment.rollback.to`, `deprecated.daemonset.template.generation`, `scheduler.alpha.kubernetes.io/*`, `pod.{alpha,beta}.kubernetes.io/init-container*`, `flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares` | no effect |
+| Annotations `deprecated.deployment.rollback.to`, `deprecated.daemonset.template.generation`, `scheduler.alpha.kubernetes.io/{critical-pod,preferAvoidPods,taints,tolerations}`, `pod.{alpha,beta}.kubernetes.io/init-container*`, `flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares` | no effect |
 | Labels `kubernetes.io/legacy-token-last-used` and `legacy-token-invalid-since` on token Secrets | not written, no effect: deleting the Secret revokes its token |
 | Admission plugins `AlwaysAdmit`, `AlwaysDeny` | unknown |
 | Roles for the cloud provider, the cleaner of token Secrets, Heapster and the approver of `kubernetes.io/legacy-unknown`, rules for the group `extensions` | absent |

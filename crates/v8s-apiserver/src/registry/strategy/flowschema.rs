@@ -6,6 +6,7 @@ use v8s_api::value::Value;
 use super::access::{child_mut, field, int, is_true, list, remove, string, strings};
 use super::flowcontrol::{CATCH_ALL, EXEMPT, bootstrap_object, semantic, validate_status};
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
+use crate::pki::ADMIN_GROUP;
 
 const DEFAULT_MATCHING_PRECEDENCE: i64 = 1000;
 const MAX_MATCHING_PRECEDENCE: i64 = 10000;
@@ -491,6 +492,12 @@ fn suggested() -> Vec<(&'static str, Value)> {
                 everything(groups(&EVERYONE)),
             ),
         ),
+        // The administrator's credential is not in `system:masters`; without this it
+        // would queue with everyone else.
+        (
+            "vibernetes-cluster-admins",
+            schema_spec(EXEMPT, 2, "", everything(groups(&[ADMIN_GROUP]))),
+        ),
     ]
 }
 
@@ -927,7 +934,7 @@ mod tests {
     #[test]
     fn bootstrap_objects_are_valid() {
         let objects = bootstrap_objects();
-        assert_eq!(objects.len(), 11);
+        assert_eq!(objects.len(), 12);
         for object in &objects {
             assert_eq!(texts(object), [""; 0], "{}", object["metadata"]["name"]);
         }

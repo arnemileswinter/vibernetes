@@ -411,6 +411,7 @@ fn parse_kernel_version(release: &str) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
+const OS_LABEL: &str = "kubernetes.io/os";
 pub(crate) const STRICT_GROUPS_UNSUPPORTED: &str =
     "SupplementalGroupsPolicy=Strict is not supported in this node";
 
@@ -430,6 +431,15 @@ pub(crate) struct NodeFacts<'a> {
 pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result<(), Rejection> {
     let default_spec = PodSpec::default();
     let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+    let os = pod.metadata.labels.as_ref().and_then(|l| l.get(OS_LABEL));
+    if os.is_some_and(|os| os != "linux") {
+        return Err(Rejection {
+            reason: "PodOSSelectorNodeLabelDoesNotMatch".to_owned(),
+            message: format!(
+                "Failed to admit pod as the `{OS_LABEL}` label doesn't match node label"
+            ),
+        });
+    }
     if spec.os.as_ref().is_some_and(|os| os.name != "linux") {
         return Err(Rejection {
             reason: "PodOSNotSupported".to_owned(),
@@ -537,6 +547,26 @@ mod tests {
         pod(
             json!({"containers": [{"name": "a", "resources": {"requests": {"cpu": cpu, "memory": memory}}}]}),
         )
+    }
+
+    #[test]
+    fn a_pod_labelled_for_another_system_is_turned_away() {
+        let labelled = |os: Option<&str>| {
+            let mut pod = pod(json!({"containers": [{"name": "a"}]}));
+            let label = os.map(|os| (OS_LABEL.to_owned(), os.to_owned()));
+            pod.metadata.labels = Some(label.into_iter().collect());
+            pod
+        };
+        for node in [
+            node(json!({(OS_LABEL): "linux"}), json!([])),
+            node(json!({(OS_LABEL): "dummyOS"}), json!([])),
+            node(json!({}), json!([])),
+        ] {
+            assert_eq!(check(&labelled(None), &[], &node), Ok(()));
+            assert_eq!(check(&labelled(Some("linux")), &[], &node), Ok(()));
+            let refused = check(&labelled(Some("dummyOS")), &[], &node).unwrap_err();
+            assert_eq!(refused.reason, "PodOSSelectorNodeLabelDoesNotMatch");
+        }
     }
 
     #[test]

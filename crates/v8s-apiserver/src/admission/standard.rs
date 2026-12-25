@@ -10,7 +10,7 @@ use super::policy::manifest_directory;
 use super::webhook::{Configurations, WebhookConfiguration};
 use super::webhook_client::{Client, Endpoint, Kubeconfigs, WebhookUsers};
 use super::{
-    AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
+    AdmissionConfiguration, AlwaysPullImages, CertificateApproval, CertificateSigning,
     CertificateSubjectRestriction, Chain, ClusterTrustBundleAttest, ConfigurationError,
     DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, Dialer, EventRateLimit,
     EventRateLimitConfiguration, ExtendedResourceToleration, ImagePolicyWebhook,
@@ -166,9 +166,9 @@ const fn plugin(name: &'static str, unnamed: Unnamed, make: Make) -> Builtin {
     }
 }
 
-/// A name upstream knows whose plugin has nothing to decide: `AlwaysAdmit` by design,
-/// `DenyServiceExternalIPs` because validation refuses the field, the others behind
-/// feature gates that are off by default.
+/// A name upstream knows whose plugin has nothing to decide: `DenyServiceExternalIPs`
+/// because validation refuses the field, the others behind feature gates that are off by
+/// default.
 const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     Builtin {
         name,
@@ -177,8 +177,7 @@ const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     }
 }
 
-static BUILTINS: [Builtin; 40] = [
-    idle("AlwaysAdmit", Rests),
+static BUILTINS: [Builtin; 38] = [
     plugin("NamespaceAutoProvision", Rests, |_| {
         Ok(Step::asynchronous(NamespaceAutoProvision))
     }),
@@ -350,7 +349,6 @@ static BUILTINS: [Builtin; 40] = [
             configuration,
         )))
     }),
-    plugin("AlwaysDeny", Rests, |_| Ok(Step::sync(AlwaysDeny))),
 ];
 
 impl Chain {

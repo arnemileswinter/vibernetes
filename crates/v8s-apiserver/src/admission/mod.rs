@@ -5,7 +5,6 @@
 //! calls both for every create, update and delete; handlers call them for connect
 //! requests. One plugin lives in one file named after it.
 
-mod always_deny;
 mod always_pull_images;
 mod certificate_approval;
 mod certificate_signing;
@@ -75,7 +74,6 @@ use v8s_api::schema::{prune, prune_metadata};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-pub use self::always_deny::AlwaysDeny;
 pub use self::always_pull_images::AlwaysPullImages;
 pub use self::certificate_approval::CertificateApproval;
 pub use self::certificate_signing::CertificateSigning;

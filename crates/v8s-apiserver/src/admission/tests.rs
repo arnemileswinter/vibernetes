@@ -1506,12 +1506,13 @@ fn plugins_are_enabled_and_disabled_by_name() {
     let default = names(PluginSelection::default());
 
     let chosen = names(selection(
-        &["AlwaysDeny", "AlwaysAdmit", "PodSecurity"],
+        &["AlwaysPullImages", "PodSecurity"],
         &["Priority", "DenyServiceExternalIPs"],
     ));
     let mut expected = default.clone();
     expected.retain(|name| *name != "Priority");
-    expected.push("AlwaysDeny");
+    let after = expected.iter().position(|name| *name == "PodSecurity");
+    expected.insert(after.unwrap(), "AlwaysPullImages");
     assert_eq!(chosen, expected);
 
     let refused = |selection| standard(selection).err().unwrap().to_string();
@@ -1519,10 +1520,12 @@ fn plugins_are_enabled_and_disabled_by_name() {
         refused(selection(&["EventRateLimit"], &[])),
         "admission plugin EventRateLimit needs a configuration in --admission-control-config-file"
     );
-    assert_eq!(
-        refused(selection(&["Foo"], &[])),
-        "enable-admission-plugins plugin \"Foo\" is unknown"
-    );
+    for name in ["Foo", "AlwaysAdmit", "AlwaysDeny"] {
+        assert_eq!(
+            refused(selection(&[name], &[])),
+            format!("enable-admission-plugins plugin \"{name}\" is unknown")
+        );
+    }
     assert_eq!(
         refused(selection(&[], &["podsecurity"])),
         "disable-admission-plugins plugin \"podsecurity\" is unknown"
@@ -1530,21 +1533,6 @@ fn plugins_are_enabled_and_disabled_by_name() {
     assert_eq!(
         refused(selection(&["Priority"], &["Priority"])),
         "[Priority] in enable-admission-plugins and disable-admission-plugins overlapped"
-    );
-}
-
-#[tokio::test]
-async fn always_deny_refuses_every_write() {
-    let f = Fixture::new(vec![Step::sync(AlwaysDeny)]).await;
-    let refused = f
-        .create(&PODS, Some("default"), pod("p"))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, 403);
-    assert!(
-        refused
-            .message
-            .ends_with("admission control is denying all modifications")
     );
 }
 

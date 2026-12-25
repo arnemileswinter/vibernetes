@@ -462,8 +462,8 @@ run by default. `--enable-admission-plugins` adds upstream's optional ones,
 both lists, stops the server. The optional ones are `AlwaysPullImages`,
 `EventRateLimit`, `ExtendedResourceToleration`, `ImagePolicyWebhook`,
 `LimitPodHardAntiAffinityTopology`,
-`NamespaceAutoProvision`, `NamespaceExists`, `PodNodeSelector`,
-`PodTolerationRestriction`, `AlwaysAdmit` and `AlwaysDeny`.
+`NamespaceAutoProvision`, `NamespaceExists`, `PodNodeSelector` and
+`PodTolerationRestriction`.
 
 `--admission-control-config-file` names an `AdmissionConfiguration`, as for
 kube-apiserver. A plugin's configuration stands in it, or in a file named by

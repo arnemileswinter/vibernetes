@@ -138,7 +138,13 @@ cat >$work/probe <<'PROBE'
 from=\$1 protocol=\$2 port=\$3
 shift 3
 enter() { if [ "\$from" = host ]; then "\$@"; else nsenter --net="\$(cat $work/\$from.netns)" "\$@"; fi; }
-[ "\$protocol" = UDP ] && options= || options=,connect-timeout=1
+# SCTP has no half-close: shutting down after the question would end the association
+# before the answer is written.
+case \$protocol in
+  UDP) options= ;;
+  SCTP) options=,connect-timeout=1,shut-none ;;
+  *) options=,connect-timeout=1 ;;
+esac
 for address; do
   if echo x | enter timeout 4 $socat -t1 - "\$protocol:\$address:\$port\$options" 2>/dev/null | grep -q ok
   then printf 1; else printf 0; fi

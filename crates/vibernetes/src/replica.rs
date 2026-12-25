@@ -391,9 +391,11 @@ pub async fn begin(store: &Store, volatile: &[Bytes]) -> Result<Index, TxnError>
     let mut dump = store.dump().await?;
     dump.entries
         .retain(|entry| !volatile.iter().any(|prefix| entry.key.starts_with(prefix)));
+    // Without a log a store starts one above what its file says, and the file says so only
+    // after the first write.
     dump.revision = dump
         .revision
-        .checked_add(1)
+        .checked_add(2)
         .ok_or(TxnError::RevisionsExhausted)?;
     let index = store.durable_position().max(1);
     store.install(dump, index).await?;

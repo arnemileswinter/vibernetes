@@ -2,11 +2,11 @@
 //! write path of updates.
 
 use v8s_api::ident::ResourceRef;
-use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher};
+use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher, yaml};
 use v8s_api::status::Status;
 
 use super::write::{Ownership, Transformed};
-use super::{Registry, UserInfo, WriteOptions, Written, now};
+use super::{FieldValidation, Registry, UserInfo, WriteOptions, Written, now};
 
 /// Bytes the `copy` operations of one JSON patch may duplicate.
 const MAX_COPY_BYTES: usize = 8 * 1024 * 1024;
@@ -36,6 +36,13 @@ impl Registry {
         let resource = info.group_resource();
         let (field_manager, now) = (options.field_manager.as_deref(), now());
         let alias = self.aliased(&target.gvr);
+        let duplicates = if content_type == APPLY_PATCH_YAML
+            && options.field_validation != FieldValidation::Ignore
+        {
+            yaml::duplicate_keys(body)
+        } else {
+            Vec::new()
+        };
         let apply = |current: Option<&_>| {
             let viewed = match (alias, current) {
                 (Some(alias), Some(stored)) => Some(alias.as_alias(Clone::clone(stored))),
@@ -52,6 +59,13 @@ impl Registry {
                 max_copy_bytes: MAX_COPY_BYTES,
             };
             let outcome = patch(current, body, schema, &patch_options)?;
+            if options.field_validation == FieldValidation::Strict && !duplicates.is_empty() {
+                return Err(Status::bad_request(format!(
+                    "error strict decoding patch: error converting YAML to JSON: yaml: \
+                     unmarshal errors:\n  {}",
+                    duplicates.join("\n  ")
+                )));
+            }
             Ok(Transformed {
                 object: match alias {
                     Some(alias) => alias.as_stored(outcome.object),
@@ -66,6 +80,7 @@ impl Registry {
         if let Some(alias) = alias {
             written = alias.written(written);
         }
+        written.warnings.extend(duplicates);
         written.created &= content_type == APPLY_PATCH_YAML;
         Ok(written)
     }

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, Tag};
 use serde_json::{Map, Number, Value};
 
-use crate::gofmt::{FloatStyle, float};
+use crate::gofmt::{FloatStyle, float, quote};
 
 /// Nesting beyond this is refused, as it is in JSON bodies.
 const MAX_DEPTH: usize = 128;
@@ -45,21 +45,38 @@ type Result<T> = std::result::Result<T, YamlError>;
 /// document plausibly needs, or holds what JSON cannot: a map key that is
 /// not a string, integer or boolean, or a number that is not finite.
 pub fn to_value(text: &[u8]) -> Result<Value> {
+    read(text).map(|(value, _)| value)
+}
+
+/// The map keys of the first document that occur again in their map, each
+/// as `line N: key "k" already set in map` with the line of the later
+/// value: what strict decoding reports. Empty for text [`to_value`] refuses.
+#[must_use]
+pub fn duplicate_keys(text: &[u8]) -> Vec<String> {
+    read(text)
+        .map(|(_, duplicates)| duplicates)
+        .unwrap_or_default()
+}
+
+fn read(text: &[u8]) -> Result<(Value, Vec<String>)> {
     let text = std::str::from_utf8(text).map_err(|_| YamlError::NotUtf8)?;
     let mut reader = Reader {
         events: Parser::new_from_str(text),
         anchors: BTreeMap::new(),
         decoded: 0,
         aliased: 0,
+        line: 0,
+        duplicates: Vec::new(),
     };
     loop {
         match reader.next()? {
             Event::StreamStart | Event::Nothing => {}
             Event::DocumentStart(_) => {
                 let first = reader.next()?;
-                return Ok(reader.node(first, 0)?.0);
+                let value = reader.node(first, 0)?.0;
+                return Ok((value, reader.duplicates));
             }
-            _ => return Ok(Value::Null),
+            _ => return Ok((Value::Null, Vec::new())),
         }
     }
 }
@@ -70,6 +87,9 @@ struct Reader<I> {
     anchors: BTreeMap<usize, (Value, usize)>,
     decoded: usize,
     aliased: usize,
+    /// Where the event read last starts.
+    line: usize,
+    duplicates: Vec<String>,
 }
 
 /// The share of nodes that may come from aliases: nearly all of a small
@@ -94,7 +114,10 @@ fn excessive(aliased: usize, decoded: usize) -> bool {
 impl<'t, I: Iterator<Item = std::result::Result<(Event<'t>, Span), ScanError>>> Reader<I> {
     fn next(&mut self) -> Result<Event<'t>> {
         match self.events.next() {
-            Some(Ok((event, _))) => Ok(event),
+            Some(Ok((event, span))) => {
+                self.line = span.start.line();
+                Ok(event)
+            }
             Some(Err(e)) => Err(YamlError::Syntax(e.to_string())),
             None => Err(YamlError::Syntax("unexpected end of stream".to_owned())),
         }
@@ -158,12 +181,20 @@ impl<'t, I: Iterator<Item = std::result::Result<(Event<'t>, Span), ScanError>>> 
                     );
                     let (key, key_nodes) = self.node(event, depth + 1)?;
                     let next = self.next()?;
+                    let line = self.line;
                     let (value, value_nodes) = self.node(next, depth + 1)?;
                     nodes += key_nodes + value_nodes;
                     if merges {
                         merge(&mut members, value)?;
                     } else {
-                        members.insert(key_text(key)?, value);
+                        let shown = match &key {
+                            Value::String(text) => quote(text),
+                            other => other.to_string(),
+                        };
+                        if members.insert(key_text(key)?, value).is_some() {
+                            self.duplicates
+                                .push(format!("line {line}: key {shown} already set in map"));
+                        }
                     }
                 }
                 Ok(self.anchored(anchor, Value::Object(members), nodes))
@@ -398,8 +429,22 @@ z: -9223372036854775809
     }
 
     #[test]
-    fn later_duplicate_keys_win() {
-        assert_eq!(read("a: 1\na: 2\n"), json!({"a": 2}));
+    fn later_duplicate_keys_win_and_are_reported() {
+        let text = "\na: 1\nspec:\n  foo: one\n  foo: two\n  1: z\n  bar:\n    - 1\n  1: w\na: 2\n";
+        assert_eq!(
+            read(text),
+            json!({"a": 2, "spec": {"foo": "two", "1": "w", "bar": [1]}})
+        );
+        assert_eq!(
+            duplicate_keys(text.as_bytes()),
+            [
+                "line 5: key \"foo\" already set in map",
+                "line 9: key 1 already set in map",
+                "line 10: key \"a\" already set in map",
+            ]
+        );
+        assert!(duplicate_keys(b"a: 1\nb: {a: 1}\n").is_empty());
+        assert!(duplicate_keys(b"a: [").is_empty());
     }
 
     #[test]

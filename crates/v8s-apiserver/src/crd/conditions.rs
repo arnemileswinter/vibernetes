@@ -18,9 +18,7 @@ pub fn condition(kind: &str, status: &str, reason: &str, message: &str) -> Condi
     }
 }
 
-/// Sets a condition in the status of a definition, keeping the transition time unless
-/// the status changes. Returns whether anything but the time would differ.
-/// Whether [`set`] would change the definition.
+/// Whether [`set`] would change anything but the time of a condition.
 pub fn differs<S>(crd: &Definition<S>, new: &Condition) -> bool {
     crd.condition(&new.kind).is_none_or(|existing| {
         existing.status != new.status
@@ -29,19 +27,21 @@ pub fn differs<S>(crd: &Definition<S>, new: &Condition) -> bool {
     })
 }
 
-pub fn set(object: &mut Value, new: &Condition, now: &str) -> bool {
+/// Sets a condition in the status of a definition, keeping the transition time unless
+/// the status changes, and what others wrote into it.
+pub fn set(object: &mut Value, new: &Condition, now: &str) {
     let Some(top) = object.as_object_mut() else {
-        return false;
+        return;
     };
     let status = top.entry("status").or_insert_with(|| json!({}));
     let Some(status) = status.as_object_mut() else {
-        return false;
+        return;
     };
     let conditions = status
         .entry("conditions")
         .or_insert_with(|| Value::Array(Vec::new()));
     let Some(conditions) = conditions.as_array_mut() else {
-        return false;
+        return;
     };
     let text = |c: &Value, key: &str| {
         c.get(key)
@@ -49,31 +49,20 @@ pub fn set(object: &mut Value, new: &Condition, now: &str) -> bool {
             .unwrap_or_default()
             .to_owned()
     };
-    let mut rendered = json!({
-        "type": new.kind,
-        "status": new.status,
-        "lastTransitionTime": now,
-        "reason": new.reason,
-        "message": new.message,
-    });
-    match conditions.iter_mut().find(|c| text(c, "type") == new.kind) {
-        Some(existing) => {
-            let same_status = text(existing, "status") == new.status;
-            let unchanged = same_status
-                && text(existing, "reason") == new.reason
-                && text(existing, "message") == new.message;
-            let time = text(existing, "lastTransitionTime");
-            if same_status && !time.is_empty() {
-                rendered["lastTransitionTime"] = time.into();
-            }
-            *existing = rendered;
-            !unchanged
-        }
-        None => {
-            conditions.push(rendered);
-            true
-        }
+    let index = conditions
+        .iter()
+        .position(|c| text(c, "type") == new.kind)
+        .unwrap_or_else(|| {
+            conditions.push(json!({"type": new.kind}));
+            conditions.len() - 1
+        });
+    let condition = &mut conditions[index];
+    if text(condition, "status") != new.status || text(condition, "lastTransitionTime").is_empty() {
+        condition["lastTransitionTime"] = now.into();
     }
+    condition["status"] = new.status.as_str().into();
+    condition["reason"] = new.reason.as_str().into();
+    condition["message"] = new.message.as_str().into();
 }
 
 /// The names in use by the definitions of one group, by what they must be unique among.
@@ -195,4 +184,46 @@ pub fn api_approval<S>(crd: &Definition<S>) -> Option<Condition> {
         Approval::Approved => condition(KIND, "True", "ApprovedAnnotation", &message),
         Approval::Bypassed => condition(KIND, "False", "UnapprovedAnnotation", &message),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_condition_keeps_its_time_and_what_others_wrote() {
+        let mut crd = json!({"status": {"conditions": [{
+            "type": "Established", "status": "False", "lastTransitionTime": "then",
+            "reason": "Installing", "message": "", "observedGeneration": 2}]}});
+        let kept = |crd: &Value| {
+            let condition = &crd["status"]["conditions"][0];
+            assert_eq!(condition["observedGeneration"], 2);
+            (
+                condition["reason"].clone(),
+                condition["lastTransitionTime"].clone(),
+            )
+        };
+        set(
+            &mut crd,
+            &condition("Established", "False", "Other", ""),
+            "now",
+        );
+        assert_eq!(kept(&crd), (json!("Other"), json!("then")));
+        set(
+            &mut crd,
+            &condition("Established", "True", "Done", ""),
+            "now",
+        );
+        assert_eq!(kept(&crd), (json!("Done"), json!("now")));
+        set(
+            &mut crd,
+            &condition("NamesAccepted", "True", "", ""),
+            "later",
+        );
+        assert_eq!(
+            crd["status"]["conditions"][1],
+            json!({"type": "NamesAccepted", "status": "True", "lastTransitionTime": "later",
+                "reason": "", "message": ""})
+        );
+    }
 }

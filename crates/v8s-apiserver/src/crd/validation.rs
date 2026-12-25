@@ -17,6 +17,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
 use super::cel_schema::Place;
+use super::field_path::{self, Brackets};
 use super::rules::Rules;
 use super::structural;
 use super::types::{
@@ -782,37 +783,6 @@ fn validate_subresources(subresources: Option<&Subresources>, path: &Path) -> Er
     errors
 }
 
-/// The schema a selectable field or a rule's field path names: dotted property names
-/// from the root, no array notation.
-pub fn field_at<'a>(schema: &'a Props, json_path: &str) -> Result<(String, &'a Props), String> {
-    let mut current = schema;
-    let mut canonical = String::new();
-    let mut rest = json_path;
-    while !rest.is_empty() {
-        if rest.starts_with('[') {
-            return Err("array notation is not allowed".to_owned());
-        }
-        let Some(after_dot) = rest.strip_prefix('.') else {
-            return Err(format!("expected [ or . but got: {rest}"));
-        };
-        let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
-        let name = &after_dot[..end];
-        if name.is_empty() {
-            return Err("unexpected end of JSON path".to_owned());
-        }
-        current = current
-            .properties
-            .get(name)
-            .ok_or_else(|| "does not refer to a valid field".to_owned())?;
-        if !canonical.is_empty() {
-            canonical.push('.');
-        }
-        canonical.push_str(name);
-        rest = &after_dot[end..];
-    }
-    Ok((canonical, current))
-}
-
 fn validate_selectable_fields(
     fields: &[SelectableField],
     schema: &Props,
@@ -831,7 +801,7 @@ fn validate_selectable_fields(
             errors.push(Error::required(&path, ""));
             continue;
         }
-        let (canonical, found) = match field_at(schema, json_path) {
+        let (canonical, found) = match field_path::resolve(schema, json_path, Brackets::Refused) {
             Ok(found) => found,
             Err(problem) => {
                 errors.push(Error::invalid(
@@ -842,6 +812,7 @@ fn validate_selectable_fields(
                 continue;
             }
         };
+        let canonical = canonical.as_str().to_owned();
         if canonical == "metadata" || canonical.starts_with("metadata.") {
             errors.push(Error::invalid(
                 &path,
@@ -849,7 +820,8 @@ fn validate_selectable_fields(
                 "must not point to fields in metadata",
             ));
         }
-        if !matches!(found.kind.as_str(), "string" | "boolean" | "integer") {
+        let selectable = ["string", "boolean", "integer"];
+        if !found.is_some_and(|found| selectable.contains(&found.kind.as_str())) {
             errors.push(Error::invalid(
                 &path,
                 json_path,
@@ -1999,7 +1971,7 @@ impl Walk<'_> {
             }
             if !field_path.is_empty()
                 && structural::unsupported(s).is_none()
-                && field_at(s, field_path).is_err()
+                && field_path::resolve(s, field_path, Brackets::Allowed).is_err()
             {
                 errors.push(Error::invalid(
                     &path.child("fieldPath"),

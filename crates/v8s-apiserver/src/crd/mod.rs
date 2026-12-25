@@ -5,6 +5,7 @@
 mod cel_schema;
 mod conditions;
 mod definition;
+mod field_path;
 mod jsonpath;
 mod publish;
 mod resource;

@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::Value;
 use v8s_api::schema::{Correlated, Kind, OwnedSchema, Schema};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_cel::{Activation, Budget, CompileError, Env, EvalError, Program, RUNTIME_BUDGET, Type};
 
 use super::cel_schema::{self, Place, escape, visible};
+use super::field_path::{self, Brackets};
+use super::types::Props;
 use super::validation::{RuleChecker, RuleInfo};
 use crate::limits;
 
@@ -90,7 +93,8 @@ struct Rule {
     /// The program and its source.
     message_expression: Option<(Program, String)>,
     reason: String,
-    field_path: String,
+    /// The field a failure is reported for, below the value.
+    field: Option<Path>,
     uses_old_self: bool,
     optional_old_self: bool,
 }
@@ -127,7 +131,7 @@ fn text(rule: &Value, key: &str) -> String {
         .to_owned()
 }
 
-fn compile_rule(rule: &Value, schema: Option<Schema<'_>>) -> Option<Rule> {
+fn compile_rule(rule: &Value, holder: &Value, schema: Option<Schema<'_>>) -> Option<Rule> {
     let source = text(rule, "rule");
     if source.trim().is_empty() {
         return None;
@@ -148,13 +152,20 @@ fn compile_rule(rule: &Value, schema: Option<Schema<'_>>) -> Option<Rule> {
     let message_expression = Some(text(rule, "messageExpression"))
         .filter(|source| !source.is_empty())
         .and_then(|source| Some((env(schema?, old_self).compile(&source).ok()?, source)));
+    let field = Some(text(rule, "fieldPath"))
+        .filter(|path| !path.is_empty())
+        .and_then(|path| {
+            let holder = Props::deserialize(holder).ok()?;
+            let (field, _) = field_path::resolve(&holder, &path, Brackets::Allowed).ok()?;
+            Some(field)
+        });
     Some(Rule {
         program,
         text: source,
         message: text(rule, "message"),
         message_expression,
         reason: text(rule, "reason"),
-        field_path: text(rule, "fieldPath"),
+        field,
         uses_old_self,
         optional_old_self,
     })
@@ -180,7 +191,7 @@ fn compile(raw: &Value, schema: Option<Schema<'_>>, place: Place) -> Node {
     {
         node.rules = rules
             .iter()
-            .filter_map(|rule| compile_rule(rule, schema))
+            .filter_map(|rule| compile_rule(rule, raw, schema))
             .collect();
     }
     if let Some(properties) = raw.get("properties").and_then(Value::as_object) {
@@ -264,24 +275,6 @@ fn type_name(schema: Schema<'_>) -> &'static str {
         Kind::Int32 | Kind::Int64 => "integer",
         _ => "",
     }
-}
-
-fn field_path(base: &Path, declared: &str) -> Path {
-    let mut path = base.clone();
-    for part in declared.split('.').filter(|part| !part.is_empty()) {
-        path = match part.split_once('[') {
-            Some((name, key)) => {
-                let key = key.trim_end_matches(']').trim_matches(['\'', '"']);
-                if name.is_empty() {
-                    path.key(key)
-                } else {
-                    path.child(name).key(key)
-                }
-            }
-            None => path.child(part),
-        };
-    }
-    path
 }
 
 impl Rule {
@@ -392,7 +385,10 @@ impl Rule {
         {
             return;
         }
-        let path = field_path(path, &self.field_path);
+        let path = match &self.field {
+            Some(field) => path.child(field.as_str()),
+            None => path.clone(),
+        };
         // The message sees a plain `oldSelf` even where the rule sees an optional one.
         let message = self
             .message_expression

@@ -2189,3 +2189,46 @@ async fn shutdown_stops_critical_pods_last_and_turns_new_ones_away() {
         Some("NodeShutdown")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_without_the_user_namespace_of_its_pod_is_replaced() {
+    let mut cluster = Cluster::start();
+    cluster.runtime.set_runtime_handlers(vec![v1::RuntimeHandler {
+        name: String::new(),
+        features: Some(v1::RuntimeHandlerFeatures {
+            user_namespaces: true,
+            ..Default::default()
+        }),
+    }]);
+    let pod = cluster
+        .create_pod(
+            "mapped",
+            json!({"hostUsers": false, "containers": [{"name": "a"}]}),
+        )
+        .await;
+    cluster.wait_for("mapped", "ready", is_ready).await;
+    let in_namespace = |config: &v1::PodSandboxConfig| {
+        config
+            .linux
+            .as_ref()
+            .and_then(|linux| linux.security_context.as_ref())
+            .and_then(|context| context.namespace_options.as_ref())
+            .is_some_and(|options| options.userns_options.is_some())
+    };
+    assert!(cluster.runtime.sandbox_configs().iter().all(in_namespace));
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+
+    // As an agent that knew no user namespaces left it: a sandbox and no record.
+    cluster.stop_agent().await;
+    let uid = pod.metadata.uid.as_deref().unwrap();
+    std::fs::remove_file(cluster.config.root_dir.join("pods").join(uid).join("userns")).unwrap();
+    cluster.start_agent();
+    cluster
+        .wait_until("the sandbox is replaced", || {
+            cluster.calls_of("RunPodSandbox").len() == 2
+        })
+        .await;
+    cluster.wait_for("mapped", "ready again", is_ready).await;
+    assert!(!cluster.calls_of("StopPodSandbox").is_empty());
+    assert!(cluster.runtime.sandbox_configs().iter().all(in_namespace));
+}

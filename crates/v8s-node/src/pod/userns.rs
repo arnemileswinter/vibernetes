@@ -241,6 +241,14 @@ impl UserNamespaces {
         })
     }
 
+    /// Whether the pod has a user namespace on record. A sandbox of a pod without one
+    /// was not created in a user namespace.
+    pub(crate) fn recorded(&self, pod_uid: &str) -> Result<bool, UsernsError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.load(&mut state)?;
+        Ok(state.blocks.contains_key(pod_uid))
+    }
+
     /// Frees the host ids of a pod whose sandboxes are gone.
     pub(crate) fn release(&self, pod_uid: &str) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,9 +283,11 @@ mod tests {
     fn pods_get_ranges_of_their_own_that_survive_a_restart() {
         let root = temp("ranges");
         let namespaces = UserNamespaces::new(&root, 2);
+        assert!(!namespaces.recorded("a").unwrap());
         let a = first_host_id(&namespaces.mapping("a").unwrap());
         let b = first_host_id(&namespaces.mapping("b").unwrap());
         assert_eq!((a, b), (65536, 131_072));
+        assert!(namespaces.recorded("a").unwrap());
         assert_eq!(first_host_id(&namespaces.mapping("a").unwrap()), a);
         assert!(matches!(
             namespaces.mapping("c"),

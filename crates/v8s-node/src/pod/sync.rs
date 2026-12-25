@@ -45,6 +45,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10);
 /// A sync that changed resources is followed by one that finds them in force.
 const RECHECK_AFTER_RESIZE: Duration = Duration::from_secs(1);
+/// How soon a pod is synced again after its sandbox was stopped to be made anew.
+const USERNS_RECREATE_DELAY: Duration = Duration::from_secs(1);
 /// No container is given less time than this to stop.
 const MINIMUM_GRACE_SECONDS: i64 = 2;
 /// Grace given to the containers of a pod that no longer exists.
@@ -1161,6 +1163,26 @@ impl<R: Runtime> Syncer<R> {
         failures: &mut HashMap<String, StartFailure>,
         restart_all: bool,
     ) -> Result<Option<Duration>, SyncError> {
+        // A running sandbox that was made without the user namespace the pod asks for
+        // (by an agent that knew none) is not added to and not kept: the next sync
+        // finds it stopped and makes one in a namespace.
+        if userns::wanted(pod)
+            && status.has_ready_sandbox()
+            && !self
+                .user_namespaces
+                .recorded(uid(pod))
+                .map_err(|error| SyncError(error.to_string()))?
+        {
+            self.events.record(
+                &pod_reference(pod, None),
+                NORMAL,
+                "SandboxChanged",
+                "Pod sandbox runs without the user namespace of `hostUsers: false`, it will \
+                 be killed and re-created.",
+            );
+            self.kill_pod(Some(pod), status, None).await?;
+            return Ok(Some(USERNS_RECREATE_DELAY));
+        }
         let mut plan = if restart_all {
             actions::reset(pod, status)
         } else {

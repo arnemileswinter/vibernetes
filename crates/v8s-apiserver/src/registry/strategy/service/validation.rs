@@ -550,17 +550,13 @@ fn service(service: &Value, old: Option<&Value>) -> ErrorList {
 
     errors.append(cluster_ips_related_fields(service, old));
 
-    let existing: Vec<&str> = old
-        .map(|old| access::strings(super::spec(old), "externalIPs").collect())
-        .unwrap_or_default();
-    for (i, ip) in access::strings(spec, "externalIPs").enumerate() {
-        let path = spec_path.child("externalIPs").index(i);
-        let found = legacy_ip(&path, ip, true, &existing);
-        if found.is_empty() {
-            errors.append(endpoint_ip(ip, &path));
-        } else {
-            errors.append(found);
-        }
+    // Whoever may write a Service would decide where the nodes send traffic for an
+    // address of their choosing.
+    if !access::list(spec, "externalIPs").is_empty() {
+        errors.push(Error::forbidden(
+            &spec_path.child("externalIPs"),
+            "external IPs are not supported; use type LoadBalancer or the Gateway API",
+        ));
     }
 
     const TYPES: [&str; 4] = [CLUSTER_IP, EXTERNAL_NAME, LOAD_BALANCER, NODE_PORT];

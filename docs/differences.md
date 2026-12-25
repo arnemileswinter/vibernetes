@@ -139,16 +139,15 @@ DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection,
 OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize,
 RuntimeClass, CertificateApproval, CertificateSigning,
 ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass,
-DenyServiceExternalIPs,
 PodTopologyLabels, NodeDeclaredFeatureValidator, PodResizeValidator,
 MutatingAdmissionPolicy, MutatingAdmissionWebhook, ValidatingAdmissionPolicy,
 ValidatingAdmissionWebhook, ResourceQuota.
 
 `--enable-admission-plugins` and `--disable-admission-plugins` change it as for
-kube-apiserver. NodeRestriction, OwnerReferencesPermissionEnforcement and
-DenyServiceExternalIPs run here by default, upstream only when enabled.
-Disabling a plugin that protects the cluster is a warning in the log at every
-start. `--allow-service-external-ips` disables DenyServiceExternalIPs.
+kube-apiserver. NodeRestriction and OwnerReferencesPermissionEnforcement run
+here by default, upstream only when enabled. DenyServiceExternalIPs can be named
+and changes nothing: the field is always refused. Disabling a plugin that
+protects the cluster is a warning in the log at every start.
 
 An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
 or repeated field stops the server.
@@ -169,9 +168,7 @@ or repeated field stops the server.
 - Only a Service in `kube-system` gets the cluster DNS address, and only when it
   asks for it. Any other is told that the address is allocated, also when no
   Service has it; upstream gives it to the first that asks.
-- `spec.externalIPs` is refused on create, and on an update that adds one,
-  unless the server runs with `--allow-service-external-ips`. Upstream allows
-  it by default.
+- `spec.externalIPs` is always refused; upstream allows it by default.
 - The service proxy never answers for an external IP or a load-balancer
   ingress address that lies in a Service range or a pod range, or is the
   cluster IP of a Service, an address of a node or an address of the API

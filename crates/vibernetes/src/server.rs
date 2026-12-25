@@ -207,7 +207,6 @@ usage: vibernetes server [flags]
                                     admission plugins to run besides the default ones
   --disable-admission-plugins=<name>[,<name>...]
                                     default admission plugins not to run
-  --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --default-not-ready-toleration-seconds=<n>
                                     how long a pod that does not say so itself stays
                                     bound to a node that is not ready (default 300)
@@ -295,7 +294,6 @@ struct Options {
     access: Access,
     admission_control_config_file: Option<PathBuf>,
     admission_plugins: PluginSelection,
-    allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
     wireguard_port: Option<u16>,
@@ -364,7 +362,6 @@ impl Options {
             access: Access::default(),
             admission_control_config_file: None,
             admission_plugins: PluginSelection::default(),
-            allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
             wireguard_port: None,
@@ -460,9 +457,6 @@ impl Options {
                 "disable-admission-plugins" => {
                     names(&flag.value()?, &mut options.admission_plugins.disable);
                 }
-                "allow-service-external-ips" => {
-                    options.allow_service_external_ips = flag.switch()?;
-                }
                 "default-not-ready-toleration-seconds" => {
                     options.default_tolerations.not_ready = flag.parse()?;
                 }
@@ -502,14 +496,6 @@ impl Options {
             }
             Ok(())
         })
-    }
-
-    fn admission_plugins(&self) -> PluginSelection {
-        let mut selection = self.admission_plugins.clone();
-        if self.allow_service_external_ips {
-            selection.disable.push("DenyServiceExternalIPs".to_owned());
-        }
-        selection
     }
 
     /// The address clients are told to reach the server at.
@@ -1186,7 +1172,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let chain = admission::chain(
         &registry,
         options.admission_control_config_file.as_deref(),
-        options.admission_plugins(),
+        options.admission_plugins.clone(),
         options.default_tolerations,
     )
     .map_err(exit::unusable)?;
@@ -1704,20 +1690,19 @@ mod tests {
             configured.unwrap().admission_control_config_file,
             Some("/etc/v8s/admission.yaml".into())
         );
-        assert_eq!(defaults.admission_plugins(), PluginSelection::default());
+        assert_eq!(defaults.admission_plugins, PluginSelection::default());
         let chosen = parse(&[
             "--enable-admission-plugins=AlwaysPullImages,EventRateLimit",
             "--enable-admission-plugins=PodNodeSelector",
             "--disable-admission-plugins=Priority",
-            "--allow-service-external-ips",
         ])
         .unwrap()
-        .admission_plugins();
+        .admission_plugins;
         assert_eq!(
             chosen.enable,
             ["AlwaysPullImages", "EventRateLimit", "PodNodeSelector"]
         );
-        assert_eq!(chosen.disable, ["Priority", "DenyServiceExternalIPs"]);
+        assert_eq!(chosen.disable, ["Priority"]);
         assert!(!defaults.anonymous_health_checks);
         let open = parse(&["--anonymous-health-checks"]).unwrap();
         assert!(open.anonymous_health_checks);

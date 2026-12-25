@@ -188,44 +188,9 @@ fn create_validation_as_upstream() {
             0,
         ),
         (
-            "invalid externalIPs localhost",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["127.0.0.1"]);
-            },
+            "externalIPs",
+            |s| s["spec"]["externalIPs"] = json!(["1.2.3.4"]),
             1,
-        ),
-        (
-            "invalid externalIPs unspecified",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["0.0.0.0"]);
-            },
-            1,
-        ),
-        (
-            "invalid externalIPs host",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["myhost.mydomain"]);
-            },
-            1,
-        ),
-        (
-            "invalid legacy externalIPs",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["001.002.003.004"]);
-            },
-            1,
-        ),
-        (
-            "valid externalIPs",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["1.2.3.4"]);
-            },
-            0,
         ),
         (
             "dup port name",
@@ -987,16 +952,10 @@ fn update_validation_as_upstream() {
             0,
         ),
         (
-            "legacy externalIPs stay valid",
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["001.002.003.004"]);
-            },
-            |s| {
-                s["spec"]["externalTrafficPolicy"] = "Cluster".into();
-                s["spec"]["externalIPs"] = json!(["001.002.003.004", "1.2.3.5"]);
-            },
-            0,
+            "stored externalIPs are refused",
+            |s| s["spec"]["externalIPs"] = json!(["1.2.3.4"]),
+            |s| s["spec"]["externalIPs"] = json!(["1.2.3.4"]),
+            1,
         ),
         (
             "Service with ClusterIP type cannot change its set ClusterIP",

@@ -12,11 +12,11 @@ use super::webhook_client::{Client, Endpoint, Kubeconfigs, WebhookUsers};
 use super::{
     AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
     CertificateSubjectRestriction, Chain, ClusterTrustBundleAttest, ConfigurationError,
-    DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, DenyServiceExternalIPs,
-    Dialer, EventRateLimit, EventRateLimitConfiguration, ExtendedResourceToleration,
-    ImagePolicyWebhook, ImagePolicyWebhookConfiguration, LimitPodHardAntiAffinityTopology,
-    LimitRanger, MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceAutoProvision,
-    NamespaceExists, NamespaceLifecycle, NodeDeclaredFeatureValidator, NodeRestriction,
+    DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, Dialer, EventRateLimit,
+    EventRateLimitConfiguration, ExtendedResourceToleration, ImagePolicyWebhook,
+    ImagePolicyWebhookConfiguration, LimitPodHardAntiAffinityTopology, LimitRanger,
+    MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceAutoProvision, NamespaceExists,
+    NamespaceLifecycle, NodeDeclaredFeatureValidator, NodeRestriction,
     OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize, PodNodeSelector,
     PodNodeSelectorConfiguration, PodResizeValidator, PodSecurity, PodSecurityConfiguration,
     PodTolerationRestriction, PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority,
@@ -166,8 +166,9 @@ const fn plugin(name: &'static str, unnamed: Unnamed, make: Make) -> Builtin {
     }
 }
 
-/// A name upstream knows whose plugin, there too, decides nothing: `AlwaysAdmit` by
-/// design, the others behind feature gates that are off by default.
+/// A name upstream knows whose plugin has nothing to decide: `AlwaysAdmit` by design,
+/// `DenyServiceExternalIPs` because validation refuses the field, the others behind
+/// feature gates that are off by default.
 const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     Builtin {
         name,
@@ -292,9 +293,7 @@ static BUILTINS: [Builtin; 40] = [
     plugin("DefaultIngressClass", Runs, |_| {
         Ok(Step::sync(DefaultIngressClass))
     }),
-    plugin("DenyServiceExternalIPs", Guards, |_| {
-        Ok(Step::sync(DenyServiceExternalIPs))
-    }),
+    idle("DenyServiceExternalIPs", Runs),
     plugin("PodTopologyLabels", Runs, |_| {
         Ok(Step::sync(PodTopologyLabels))
     }),

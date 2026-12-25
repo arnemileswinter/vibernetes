@@ -390,7 +390,6 @@ turns its options into flags, which therefore count instead of a file named in
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--admission-control-config-file` | none | configuration of admission plugins, see [Admission plugins](#admission-plugins) |
 | `--enable-admission-plugins`, `--disable-admission-plugins` | none | plugins to add to or take from the default chain, by name and separated by commas; repeatable |
-| `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
 | `--manifests-dir` | `<data-dir>/server/manifests` | directory of manifests the server applies, repeatable; see [Manifests](#manifests) |
 | `--disable-manifests` | off | apply no manifests |
 | `--default-not-ready-toleration-seconds` | 300 | how long a pod that sets no toleration of its own stays bound to a node that is not ready |

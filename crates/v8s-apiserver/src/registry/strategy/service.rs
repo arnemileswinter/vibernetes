@@ -45,11 +45,7 @@ fn is_headless(object: &Value) -> bool {
 }
 
 fn externally_accessible(object: &Value) -> bool {
-    match kind(object) {
-        LOAD_BALANCER | NODE_PORT => true,
-        CLUSTER_IP => !access::list(spec(object), "externalIPs").is_empty(),
-        _ => false,
-    }
+    matches!(kind(object), LOAD_BALANCER | NODE_PORT)
 }
 
 fn needs_health_check(object: &Value) -> bool {
@@ -120,9 +116,7 @@ fn set_defaults(object: &mut Value) {
         }
     }
     let kind = access::string(spec, "type").to_owned();
-    let external = matches!(kind.as_str(), LOAD_BALANCER | NODE_PORT)
-        || kind == CLUSTER_IP && !access::list(spec, "externalIPs").is_empty();
-    if external {
+    if matches!(kind.as_str(), LOAD_BALANCER | NODE_PORT) {
         default_to(spec, "externalTrafficPolicy", "Cluster");
     }
     if matches!(kind.as_str(), CLUSTER_IP | NODE_PORT | LOAD_BALANCER) {
@@ -302,10 +296,8 @@ fn drop_type_dependent_fields(object: &mut Value, old: &Value) {
 
 fn external_ip(object: &Value) -> String {
     let spec = spec(object);
-    let external: Vec<&str> = access::strings(spec, "externalIPs").collect();
     match kind(object) {
-        CLUSTER_IP | NODE_PORT if external.is_empty() => "<none>".to_owned(),
-        CLUSTER_IP | NODE_PORT => external.join(","),
+        CLUSTER_IP | NODE_PORT => "<none>".to_owned(),
         LOAD_BALANCER => {
             let ingress = object
                 .pointer("/status/loadBalancer/ingress")
@@ -321,7 +313,6 @@ fn external_ip(object: &Value) -> String {
                 .collect();
             names.sort_unstable();
             names.dedup();
-            names.extend(external);
             if names.is_empty() {
                 "<pending>".to_owned()
             } else {

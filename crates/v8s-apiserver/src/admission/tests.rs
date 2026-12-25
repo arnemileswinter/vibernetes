@@ -1520,7 +1520,6 @@ fn the_standard_chain_runs_in_upstream_order() {
             "ClusterTrustBundleAttest",
             "CertificateSubjectRestriction",
             "DefaultIngressClass",
-            "DenyServiceExternalIPs",
             "PodTopologyLabels",
             "NodeDeclaredFeatureValidator",
             "PodResizeValidator",
@@ -1540,10 +1539,10 @@ fn plugins_are_enabled_and_disabled_by_name() {
 
     let chosen = names(selection(
         &["AlwaysDeny", "AlwaysAdmit", "PodSecurity"],
-        &["DenyServiceExternalIPs", "PodGroupProtection"],
+        &["Priority", "DenyServiceExternalIPs"],
     ));
     let mut expected = default.clone();
-    expected.retain(|name| *name != "DenyServiceExternalIPs");
+    expected.retain(|name| *name != "Priority");
     expected.push("AlwaysDeny");
     assert_eq!(chosen, expected);
 
@@ -1579,38 +1578,6 @@ async fn always_deny_refuses_every_write() {
             .message
             .ends_with("admission control is denying all modifications")
     );
-}
-
-#[tokio::test]
-async fn services_gain_no_external_ips() {
-    static SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
-    let f = Fixture::new(vec![Step::sync(DenyServiceExternalIPs)]).await;
-    let service = |name: &str, ips: &[&str]| {
-        json!({
-            "metadata": {"name": name},
-            "spec": {
-                "clusterIP": "None",
-                "ports": [{"port": 53, "protocol": "UDP"}],
-                "externalIPs": ips,
-            },
-        })
-    };
-    let refused = f
-        .create(&SERVICES, Some("default"), service("a", &["192.0.2.1"]))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, 403);
-
-    let mut plain = f
-        .create(&SERVICES, Some("default"), service("b", &[]))
-        .await
-        .unwrap();
-    plain["spec"]["externalIPs"] = json!(["192.0.2.1"]);
-    let refused = f
-        .update(&SERVICES, Some("default"), plain)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, 403);
 }
 
 #[tokio::test]

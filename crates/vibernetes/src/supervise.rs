@@ -80,10 +80,24 @@ const BACKOFF: Backoff = Backoff {
     max: RESTART_MAX,
 };
 
+fn is_told(stopped: Option<&watch::Receiver<bool>>) -> bool {
+    stopped.is_some_and(|stopped| *stopped.borrow())
+}
+
+/// Resolves once the task is told to stop; never when nobody can tell it any more.
+async fn told(stopped: Option<&mut watch::Receiver<bool>>) {
+    if let Some(stopped) = stopped
+        && stopped.wait_for(|stop| *stop).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 async fn keep_running<F, Fut>(
     name: &'static str,
     backoff: Backoff,
-    stopped: Option<watch::Receiver<bool>>,
+    mut stopped: Option<watch::Receiver<bool>>,
     mut make: F,
 ) where
     F: FnMut() -> Fut + Send + 'static,
@@ -92,16 +106,22 @@ async fn keep_running<F, Fut>(
 {
     let mut wait = backoff.min;
     loop {
+        if is_told(stopped.as_ref()) {
+            return;
+        }
         let started = Instant::now();
         let run = ended(tokio::spawn(make())).await;
-        if stopped.as_ref().is_some_and(|stopped| *stopped.borrow()) {
+        if is_told(stopped.as_ref()) {
             return;
         }
         report(name, &run, "starting it again");
         if started.elapsed() >= backoff.max {
             wait = backoff.min;
         }
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = told(stopped.as_mut()) => return,
+        }
         wait = (wait * 2).min(backoff.max);
     }
 }
@@ -116,8 +136,19 @@ where
     tokio::spawn(keep_running(name, BACKOFF, None, make))
 }
 
-/// As [`restartable`], for a task that is told to stop through `stopped`: an end after that
-/// is the end.
+/// Runs what `make` makes, and makes it again whenever it ends, until `stopped` turns true:
+/// an end after that is the end, and nothing is made from then on. Dropping the future ends
+/// the task.
+pub async fn restarted_until<F, Fut>(name: &'static str, stopped: watch::Receiver<bool>, make: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    keep_running(name, BACKOFF, Some(stopped), make).await;
+}
+
+/// [`restarted_until`] as a task of its own.
 pub fn restartable_until<F, Fut>(
     name: &'static str,
     stopped: watch::Receiver<bool>,
@@ -128,7 +159,7 @@ where
     Fut: Future + Send + 'static,
     Fut::Output: Send + 'static,
 {
-    tokio::spawn(keep_running(name, BACKOFF, Some(stopped), make))
+    tokio::spawn(restarted_until(name, stopped, make))
 }
 
 async fn fatal_when_ended<T>(name: &'static str, run: JoinHandle<T>, fatal: impl FnOnce()) {
@@ -241,6 +272,38 @@ mod tests {
         stop.send_replace(true);
         watcher.await.unwrap();
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_told_to_stop_while_it_waits_ends_at_once_and_is_not_started_again() {
+        let (stop, stopped) = watch::channel(false);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let watcher = tokio::spawn(restarted_until("test-waiting", stopped, move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { assert!(!std::hint::black_box(true), "every run panics") }
+        }));
+        // Runs at 0, 1, 3, 7, 15 and 31 seconds; the next one would come at 63.
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(runs.load(Ordering::Relaxed), 6);
+        stop.send_replace(true);
+        let told = Instant::now();
+        watcher.await.unwrap();
+        assert!(told.elapsed() < Duration::from_secs(1));
+        assert_eq!(runs.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn a_task_already_told_to_stop_is_never_started() {
+        let (_stop, stopped) = watch::channel(true);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        restarted_until("test-never", stopped, move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            std::future::pending::<()>()
+        })
+        .await;
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

@@ -1271,9 +1271,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
             }),
     );
     let (definitions, api_services) = (custom.loaded(), aggregator.registered());
-    supervise::critical("custom-resources", {
+    supervise::restartable("custom-resources", {
         let custom = Arc::clone(&custom);
-        async move { custom.run().await }
+        move || {
+            let custom = Arc::clone(&custom);
+            async move { custom.run().await }
+        }
     });
     let (kubelet, kubelet_identity) =
         renewable_kubelet_client(pki.kubelet_ca().trust(), &pki.issue_kubelet_client(now)?)?;
@@ -1288,6 +1291,22 @@ async fn run(mut options: Options) -> Result<(), Error> {
         move || {
             let (resource_metrics, kubelets) = (resource_metrics.clone(), kubelets.clone());
             async move { resource_metrics.run(kubelets).await }
+        }
+    });
+    // Every server routes to extension API servers, so every server follows them.
+    let aggregating = supervise::restartable("aggregation", {
+        let aggregator = aggregator.clone();
+        move || {
+            let aggregator = aggregator.clone();
+            async move { aggregator.run().await }
+        }
+    });
+    // Every server keeps the flow-control objects its dispatcher reads.
+    let keeping_flows = supervise::restartable("flow-control", {
+        let registry = registry.clone();
+        move || {
+            let registry = registry.clone();
+            async move { registry.maintain_flow_control().await }
         }
     });
     let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
@@ -1453,7 +1472,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
         let settings = manifests::Settings::new(dir, options.manifests_dirs.clone());
         Some(settings.map_err(|e| format!("the directory of manifests: {e}"))?)
     };
-    let flow_objects = registry.clone();
     let settings = controllers::Settings {
         registry,
         resource_metrics,
@@ -1571,10 +1589,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
             node_ended = true;
             ended?;
         }
-        // Every server routes to extension API servers, so every server follows them.
-        () = aggregator.run() => {}
-        // Every server keeps the flow-control objects its dispatcher reads.
-        () = flow_objects.maintain_flow_control() => {}
         () = renewal => {}
         () = authorities => {}
         () = following_agent_tokens => {}
@@ -1594,6 +1608,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     if !node_ended && !options.disable_agent && *named.borrow() {
         this_node.await?;
     }
+    aggregating.abort();
+    keeping_flows.abort();
     scraping.abort();
     labelling.abort();
     backups.abort();

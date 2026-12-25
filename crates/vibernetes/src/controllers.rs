@@ -914,6 +914,29 @@ where
     tasks.spawn(supervise::watched(name, task));
 }
 
+/// As [`spawn`], for a loop whose end is no trouble to the others: when it ends, it alone is
+/// started again, by another call of `make`, and never once `stop` is true. What an object
+/// breaks in it then stops nothing else, for as long as that object exists.
+fn spawn_alone<F, Fut>(tasks: &mut JoinSet<Ended>, name: &'static str, stop: &Shutdown, make: F)
+where
+    F: Fn(Shutdown) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let stopped = stop.clone();
+    let made = move || make(stopped.clone());
+    let kept = supervise::restarted_until(name, stop.clone(), made);
+    spawn(tasks, name, kept);
+}
+
+/// Runs a loop that does not stop by itself; it does nothing once `stopped` is true.
+async fn until_stopped(mut stopped: Shutdown, run: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        _ = stopped.wait_for(|stop| *stop) => {}
+        () = run => {}
+    }
+}
+
 /// Starts every control loop; they end when `stop` turns true.
 fn start(
     settings: &Settings,
@@ -1018,28 +1041,36 @@ fn start(
     let endpoints = EndpointsController::new(&ctx, selectors);
     let endpoints = endpoints.run(ctx.informers.clone(), WORKERS, stop.clone());
     spawn(&mut tasks, "endpoints", endpoints);
-    let collector = GarbageCollector::new(&ctx, discovery).run(stop.clone());
-    spawn(&mut tasks, "garbage-collector", collector);
-    spawn(
-        &mut tasks,
-        "resource-quota-monitor",
-        quota.run(stop.clone()),
-    );
-    let pod_gc = PodGcController::new(&ctx, PodGcConfig::default()).run(stop.clone());
-    spawn(&mut tasks, "pod-garbage-collector", pod_gc);
+    let shared = ctx.clone();
+    spawn_alone(&mut tasks, "garbage-collector", stop, move |stopped| {
+        // Its graph of owners is only right from the first list on: it begins anew.
+        GarbageCollector::new(&shared, discovery.clone()).run(stopped)
+    });
+    let monitor = quota.run(stop.clone());
+    spawn(&mut tasks, "resource-quota-monitor", monitor);
+    let pod_gc = PodGcController::new(&ctx, PodGcConfig::default());
+    spawn_alone(&mut tasks, "pod-garbage-collector", stop, move |stopped| {
+        pod_gc.clone().run(stopped)
+    });
     let lifecycle = NodeLifecycleController::new(&ctx, NodeLifecycleConfig::default());
-    spawn(&mut tasks, "node-lifecycle", lifecycle.run(stop.clone()));
-    let evictions = TaintEvictionController::new(&ctx).run(stop.clone());
-    spawn(&mut tasks, "taint-eviction", evictions);
-    let publisher = root_ca_publisher.run(stop.clone());
-    spawn(&mut tasks, "root-ca-publisher-refresh", publisher);
+    spawn_alone(&mut tasks, "node-lifecycle", stop, move |stopped| {
+        lifecycle.clone().run(stopped)
+    });
+    let evictions = TaintEvictionController::new(&ctx);
+    spawn_alone(&mut tasks, "taint-eviction", stop, move |stopped| {
+        evictions.clone().run(stopped)
+    });
+    spawn_alone(
+        &mut tasks,
+        "root-ca-publisher-refresh",
+        stop,
+        move |stopped| root_ca_publisher.clone().run(stopped),
+    );
     let signer = Arc::new(SecretTokens(registry.clone()));
     let tokens = ServiceAccountTokenController::new(&ctx, signer, root_ca.subscribe());
-    spawn(
-        &mut tasks,
-        "service-account-tokens",
-        tokens.run(stop.clone()),
-    );
+    spawn_alone(&mut tasks, "service-account-tokens", stop, move |stopped| {
+        tokens.clone().run(stopped)
+    });
 
     let scheduler: Arc<dyn Client> = Arc::new(Routed {
         identity: SCHEDULER.to_owned(),
@@ -1067,12 +1098,11 @@ fn start(
             _ = stopped.wait_for(|stop| *stop) => {}
         }
     });
-    let mut stopped = stop.clone();
-    spawn(&mut tasks, "scheduler", async move {
-        tokio::select! {
-            () = v8s_scheduler::run(scheduler, scheduling) => {}
-            _ = stopped.wait_for(|stop| *stop) => {}
-        }
+    spawn_alone(&mut tasks, "scheduler", stop, move |stopped| {
+        until_stopped(
+            stopped,
+            v8s_scheduler::run(scheduler.clone(), scheduling.clone()),
+        )
     });
     let certificates = certificates::config(
         settings.pki.clone(),
@@ -1085,21 +1115,9 @@ fn start(
     });
     if let Some(files) = settings.manifests.clone() {
         let (registry, events) = (registry.clone(), ctx.recorder("manifests"));
-        let stopped = stop.clone();
-        // On its own: what lies in a file ends no other loop.
-        spawn(&mut tasks, "manifests", async move {
-            let until = stopped.clone();
-            let applying = supervise::restartable_until("manifests", until, move || {
-                let run = manifests::run(files.clone(), registry.clone(), events.clone());
-                let mut stopped = stopped.clone();
-                async move {
-                    tokio::select! {
-                        () = run => {}
-                        _ = stopped.wait_for(|stop| *stop) => {}
-                    }
-                }
-            });
-            let _ = applying.await;
+        spawn_alone(&mut tasks, "manifests", stop, move |stopped| {
+            let run = manifests::run(files.clone(), registry.clone(), events.clone());
+            until_stopped(stopped, run)
         });
     }
     let stopped = stop.clone();
@@ -1159,8 +1177,9 @@ enum Over {
 ///
 /// No loop ends by itself while this server leads. When one does, by returning or by a
 /// panic, part of the cluster is unmanaged: the end is reported under the name of the loop
-/// and counted, and all loops are stopped and started again as at the start of a term,
-/// after a wait that grows while it keeps happening.
+/// and counted, and the loop is started again after a wait that grows while it keeps
+/// happening. Most loops are started again on their own; for one the others build on, such
+/// as the informers, all are stopped and started again as at the start of a term.
 ///
 /// # Errors
 /// The settings do not make a working set of controllers, or loops that were told to stop
@@ -1941,6 +1960,45 @@ mod tests {
         });
         let ended = tasks.join_next().await.unwrap().unwrap();
         assert_eq!((ended.name, ended.panicked), ("panics", true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_that_panics_is_started_again_alone_and_not_without_the_lead() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (stop, stopped) = watch::channel(false);
+        let (steady, broken) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut tasks = JoinSet::new();
+        for (name, starts, breaks) in [("steady", &steady, false), ("broken", &broken, true)] {
+            let starts = starts.clone();
+            spawn_alone(&mut tasks, name, &stopped, move |mut stopped| {
+                starts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert!(!breaks, "an object breaks the loop");
+                    let _ = stopped.wait_for(|stop| *stop).await;
+                }
+            });
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(120), tasks.join_next()).await;
+        assert!(ended.is_err(), "no end reaches the owner of the loops");
+        assert_eq!(steady.load(Ordering::Relaxed), 1);
+        let starts = broken.load(Ordering::Relaxed);
+        assert!(starts > 5, "started again {starts} times");
+
+        // The broken loop waits up to a minute for its next start, longer than the loops
+        // have to end.
+        stop.send_replace(true);
+        assert!(stopped_within(&mut tasks, Duration::from_secs(1)).await);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(broken.load(Ordering::Relaxed), starts);
+    }
+
+    #[tokio::test]
+    async fn a_loop_without_a_stop_of_its_own_does_nothing_once_told_to() {
+        let (_stop, stopped) = watch::channel(true);
+        let mut acted = false;
+        until_stopped(stopped, async { acted = true }).await;
+        assert!(!acted);
     }
 
     fn local(group: &str, version: &str, resource: &str) -> ApiResource {

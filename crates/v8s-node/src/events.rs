@@ -10,10 +10,10 @@ use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::sync::mpsc;
 use v8s_api::client::{Client, Patch, WriteOptions};
-use v8s_api::ident::ResourceScope;
+use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use crate::Clock;
-use crate::api::{self, EVENTS};
+use crate::api::{self, EVENTS, NODES};
 
 /// Events waiting to be written.
 const QUEUE_CAPACITY: usize = 256;
@@ -24,12 +24,12 @@ const DEDUP_CAPACITY: usize = 256;
 pub(crate) const NORMAL: &str = "Normal";
 pub(crate) const WARNING: &str = "Warning";
 
-/// The object events about the node `name` are attached to.
+/// The object events about the node `name` are attached to. Its uid is filled in when
+/// the event is written.
 pub(crate) fn node_reference(name: &str) -> ObjectReference {
     ObjectReference {
         kind: Some("Node".to_owned()),
         name: Some(name.to_owned()),
-        uid: Some(name.to_owned()),
         ..ObjectReference::default()
     }
 }
@@ -118,11 +118,29 @@ impl EventRecorder {
     }
 }
 
+/// The uid of the node's object; `None` while there is none.
+async fn uid_of_node(client: &dyn Client, name: &str) -> Option<String> {
+    match client.get(&ResourceRef::cluster(NODES, name)).await {
+        Ok(node) => Some(node.meta.uid.to_string()),
+        Err(error) => {
+            tracing::debug!(%error, "event about a node of unknown uid");
+            None
+        }
+    }
+}
+
 async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Record>, node: String) {
     let mut written: VecDeque<Written> = VecDeque::with_capacity(DEDUP_CAPACITY);
     // Names carry the time of the event; two events in the same nanosecond still differ.
     let mut last_suffix = 0;
-    while let Some(record) = records.recv().await {
+    let mut node_uid = None;
+    while let Some(mut record) = records.recv().await {
+        if record.object.kind.as_deref() == Some("Node") && record.object.uid.is_none() {
+            if node_uid.is_none() {
+                node_uid = uid_of_node(&*client, &node).await;
+            }
+            record.object.uid.clone_from(&node_uid);
+        }
         let key = (
             record.object.uid.clone().unwrap_or_default(),
             record.object.field_path.clone().unwrap_or_default(),
@@ -238,5 +256,31 @@ mod tests {
                 .starts_with("web.")
         );
         assert_eq!(events[1].count, Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_about_the_node_carry_its_uid() {
+        let client: Arc<dyn Client> = Arc::new(FakeClient::new());
+        let (recorder, task) = EventRecorder::new(client.clone(), Clock::starting_at(100), "n1");
+        let task = tokio::spawn(task);
+        recorder.record(&node_reference("n1"), NORMAL, "Early", "no node yet");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let node = serde_json::json!({"apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "n1"}});
+        let created = api::create(&*client, &ResourceScope::all(NODES), &node).await;
+        let node_uid = created.unwrap().meta.uid.to_string();
+        recorder.record(&node_reference("n1"), NORMAL, "Later", "registered");
+        drop(recorder);
+        task.await.unwrap();
+
+        let scope = ResourceScope::namespaced(EVENTS, "default");
+        let list = client.list(&scope, &ListOptions::default()).await.unwrap();
+        let mut events: Vec<Event> = list.items.iter().map(|o| o.decode().unwrap()).collect();
+        events.sort_by_key(|event| event.reason.clone());
+        let uids: Vec<_> = events
+            .iter()
+            .map(|event| event.involved_object.uid.as_deref())
+            .collect();
+        assert_eq!(uids, [None, Some(node_uid.as_str())]);
     }
 }

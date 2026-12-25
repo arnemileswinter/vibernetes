@@ -12,7 +12,7 @@ use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{
     ContainerImage, DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
     NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus,
-    NodeSwapStatus, NodeSystemInfo, ObjectReference, Taint,
+    NodeSwapStatus, NodeSystemInfo, Taint,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
@@ -30,7 +30,7 @@ use crate::cluster_dns::SharedClusterDns;
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
 use crate::devices::DeviceManager;
-use crate::events::{self, EventRecorder};
+use crate::events::{self, EventRecorder, node_reference};
 use crate::eviction::{Pressure, Signal};
 use crate::flags::KUBELET_LABELS;
 use crate::network::PodNetwork;
@@ -448,18 +448,9 @@ impl<R: Runtime> NodeLifecycle<R> {
         ResourceRef::cluster(NODES, self.config.node_name.as_str())
     }
 
-    fn object_reference(&self) -> ObjectReference {
-        ObjectReference {
-            kind: Some("Node".to_owned()),
-            name: Some(self.config.node_name.clone()),
-            uid: Some(self.config.node_name.clone()),
-            ..ObjectReference::default()
-        }
-    }
-
     fn announce(&self, reason: &str) {
         self.events.record(
-            &self.object_reference(),
+            &node_reference(&self.config.node_name),
             events::NORMAL,
             reason,
             format!("Node {} status is now: {reason}", self.config.node_name),
@@ -474,7 +465,7 @@ impl<R: Runtime> NodeLifecycle<R> {
         if !boot_id.is_empty() && boot_id != self.machine.boot_id && !self.reboot_told {
             self.reboot_told = true;
             self.events.record(
-                &self.object_reference(),
+                &node_reference(&self.config.node_name),
                 events::WARNING,
                 "Rebooted",
                 format!(

@@ -12,6 +12,8 @@ switch to the new configuration.
   servers keep a majority while one restarts. The chaos scenario
   `rolling-restart --next-binary` (`docs/testing.md`) does this between two
   binaries.
+- Upgrade every server that is a member before another one joins: a new server refuses to begin with the log alone, which
+  a leader of an older version may send it instead of the state, and does not become a voter until the leader is upgraded.
 - Then restart the agents.
 - Supported while versions are mixed: servers of two neighbouring minor
   versions, for the time of the rolling restart; agents at the servers' minor

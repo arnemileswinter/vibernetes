@@ -32,7 +32,7 @@ use v8s_api::status::Status;
 use super::location::{Backend, Security};
 use super::rewrite::{MAX_HTML, Rewriter};
 use super::splice::splice;
-use super::{Connection, Dialer};
+use crate::egress::{Connection, Dialer};
 use crate::serve::{Body, BoxError, empty, full};
 
 /// Time to connect to a backend, TLS handshake included.

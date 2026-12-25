@@ -12,13 +12,13 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
-use v8s_apiserver::aggregator::egress::EndpointResolver;
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
     BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, OpenIdMetadata, RequestHeader,
     RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
 use v8s_apiserver::discovery::Discovery;
+use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::openapi::OpenApi;
@@ -26,7 +26,7 @@ use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
-use v8s_apiserver::streaming::{Direct, Streaming, kubelet_client};
+use v8s_apiserver::streaming::{Streaming, kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_crypto::alg::{Aead, KeyType};

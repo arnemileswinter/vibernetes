@@ -11,9 +11,9 @@ use hyper::body::Incoming;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use super::egress::{EgressError, ResolveError, ServiceResolver};
 use super::proxy::{Backend, Requester, set_identity};
 use crate::authz::PRIVILEGED_GROUP;
+use crate::egress::{EgressError, ResolveError, ServiceResolver};
 use crate::serve::empty;
 
 /// Probes sent at once; the first that succeeds makes the APIService available.

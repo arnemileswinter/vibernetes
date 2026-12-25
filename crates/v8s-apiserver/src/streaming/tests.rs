@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +15,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use v8s_api::client::BoxFuture;
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::inspect;
 use v8s_crypto::tls::{certified_key, mutual_server_config, server_config};
@@ -22,6 +24,7 @@ use super::location::{self, Security};
 use super::rewrite::{Rewriter, clean};
 use super::*;
 use crate::authz::Authorization;
+use crate::egress::{Connection, Direct};
 use crate::pki::{KUBELET_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, node_serving};
 use crate::serve::full;
 
@@ -331,7 +334,7 @@ struct Rig {
 async fn rig(pki: &Pki, objects: Fake, verbs: &'static [&'static str]) -> Rig {
     let identity = pki.issue_kubelet_client(SystemTime::now()).unwrap();
     let dialed = Arc::new(Loopback::default());
-    let mut unauthenticated = unauthenticated_client_config().unwrap();
+    let mut unauthenticated = insecure_client_config_without_server_verification(None).unwrap();
     unauthenticated.alpn_protocols = vec![b"http/1.1".to_vec()];
     let streaming = Arc::new(Streaming {
         objects: Box::new(objects),

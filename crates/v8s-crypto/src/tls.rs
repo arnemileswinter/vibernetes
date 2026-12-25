@@ -144,23 +144,13 @@ impl ServerCertVerifier for AnyServer {
 }
 
 /// A client configuration that encrypts without knowing whom it talks to: neither
-/// the chain nor the name of the server is checked, and no client certificate is
-/// presented. Only for the API server's proxy to pods and services, whose
-/// certificates no authority of the cluster issued; nothing secret may be sent
-/// over such a connection on the server's own behalf.
-pub fn unauthenticated_client_config() -> Result<ClientConfig, TlsError> {
-    let provider = provider();
-    Ok(ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
-        .with_no_client_auth())
-}
-
-/// A client configuration that does not authenticate the server but may present a
-/// certificate of its own. It exists only for API fields that ask for exactly this
-/// (`insecureSkipTLSVerify`); nothing may default to it.
-pub fn client_config_without_server_verification(
+/// the chain nor the name of the server is checked. It may present a certificate of
+/// its own. Only for what asks for exactly this and can be asked for nothing else:
+/// API fields named `insecureSkipTLSVerify`, and the API server's proxy to pods and
+/// Services, whose certificates no authority of the cluster issued. Nothing may
+/// default to it, and nothing secret may be sent over such a connection on the
+/// caller's own behalf.
+pub fn insecure_client_config_without_server_verification(
     identity: Option<(Vec<CertificateDer<'static>>, &PrivateKey)>,
 ) -> Result<ClientConfig, TlsError> {
     let provider = provider();
@@ -306,7 +296,7 @@ mod tests {
         handshake(client_config(&trust, None).unwrap(), server()).unwrap();
         handshake(client_config(&other, None).unwrap(), server()).unwrap_err();
         handshake(
-            client_config_without_server_verification(None).unwrap(),
+            insecure_client_config_without_server_verification(None).unwrap(),
             server(),
         )
         .unwrap();
@@ -338,7 +328,7 @@ mod tests {
         };
         handshake(probe_client_config().unwrap(), server()).unwrap();
         handshake(
-            client_config_without_server_verification(None).unwrap(),
+            insecure_client_config_without_server_verification(None).unwrap(),
             server(),
         )
         .unwrap_err();

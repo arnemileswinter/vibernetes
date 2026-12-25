@@ -1,5 +1,6 @@
-//! Calls of the API server into the cluster: resolving a Service to one of its endpoints
-//! and speaking HTTP over TLS to it. Aggregation uses it, and webhooks can.
+//! Connections of the API server into the cluster: dialing an address, resolving a
+//! Service to one of its endpoints, and speaking HTTP over TLS to it. Aggregation,
+//! webhooks and the proxy subresources all leave the server through here.
 
 use std::collections::HashMap;
 use std::io;
@@ -18,16 +19,55 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_crypto::cert::TrustBundle;
-use v8s_crypto::tls::{TlsError, client_config, client_config_without_server_verification};
+use v8s_crypto::tls::{
+    TlsError, client_config, insecure_client_config_without_server_verification,
+};
 
 use crate::pki::Identity;
 use crate::registry::{ListOptions, Registry};
 use crate::serve::Body;
+
+/// A byte stream to an address in the cluster, before TLS.
+pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
+
+/// Connects the server to addresses in the cluster: node addresses and pod addresses.
+/// Where the server is not on the pod network, an implementation routes through
+/// something that is. Whatever is confidential is protected above this, so a dialer
+/// is trusted with reachability only.
+pub trait Dialer: Send + Sync {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>>;
+}
+
+/// Connects from this machine's own network.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Direct;
+
+impl Dialer for Direct {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            let stream = TcpStream::connect((host, port)).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(stream) as Box<dyn Connection>)
+        })
+    }
+}
 
 /// How long connecting to an endpoint, TLS handshake included, may take.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,7 +142,14 @@ impl ServiceResolver for EndpointResolver {
             .iter()
             .filter_map(|bytes| serde_json::from_slice(bytes).ok())
             .collect();
-        pick_endpoint(name, &service, &slices, port, random_index)
+        pick_endpoint(
+            name,
+            &service,
+            &slices,
+            ServicePort::Number(port),
+            random_index,
+            |_| true,
+        )
     }
 }
 
@@ -115,62 +162,78 @@ fn random_index(len: usize) -> usize {
     usize::try_from(u64::from_le_bytes(bytes) % len).unwrap_or(0)
 }
 
+/// How a caller names the port of a Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServicePort<'a> {
+    /// A port number of the Service, looked up in its `spec.ports`.
+    Number(u16),
+    /// The name the port has in the Service and in its EndpointSlices.
+    Name(&'a str),
+}
+
 /// The endpoint a call to `port` of `service` goes to: slices of the Service's first IP
-/// family first, the first ready endpoint from an offset `offset(len)` into a slice.
+/// family first, in each the first ready endpoint that `accept` takes, counted from
+/// `offset(len)`. `service` may be null when the port is given by name.
 pub fn pick_endpoint(
     name: &str,
     service: &Value,
     slices: &[Value],
-    port: u16,
+    port: ServicePort<'_>,
     offset: impl Fn(usize) -> usize,
+    accept: impl Fn(&Value) -> bool,
 ) -> Result<SocketAddr, ResolveError> {
     let spec = &service["spec"];
     let kind = spec["type"].as_str().unwrap_or("ClusterIP");
     if !["ClusterIP", "LoadBalancer", "NodePort"].contains(&kind) {
         return Err(ResolveError::UnsupportedType(kind.to_owned()));
     }
-    let port_name = spec["ports"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|p| p["port"].as_u64() == Some(u64::from(port)))
-        .map(|p| p["name"].as_str().unwrap_or_default())
-        .ok_or_else(|| ResolveError::NoServicePort {
-            name: name.to_owned(),
-            port,
-        })?;
+    let port_name = match port {
+        ServicePort::Name(port_name) => port_name,
+        ServicePort::Number(port) => spec["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["port"].as_u64() == Some(u64::from(port)))
+            .map(|p| p["name"].as_str().unwrap_or_default())
+            .ok_or_else(|| ResolveError::NoServicePort {
+                name: name.to_owned(),
+                port,
+            })?,
+    };
     if slices.is_empty() {
         return Err(ResolveError::NoEndpointSlices {
             name: name.to_owned(),
         });
     }
-    let preferred = spec["ipFamilies"][0].as_str().unwrap_or_default();
-    let start = offset(slices.len());
-    let rotated = || (0..slices.len()).map(|i| &slices[(i + start) % slices.len()]);
-    let ordered = rotated()
+    let v6 = spec["clusterIP"]
+        .as_str()
+        .is_some_and(|ip| ip.contains(':'));
+    let preferred = spec["ipFamilies"][0]
+        .as_str()
+        .unwrap_or(if v6 { "IPv6" } else { "IPv4" });
+    let ordered = slices
+        .iter()
         .filter(|s| s["addressType"] == preferred)
-        .chain(rotated().filter(|s| s["addressType"] != preferred));
+        .chain(slices.iter().filter(|s| s["addressType"] != preferred));
     for slice in ordered {
-        let Some(target) = slice["ports"]
+        let targets = slice["ports"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|p| p["name"].as_str() == Some(port_name))
-            .and_then(|p| p["port"].as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-        else {
-            continue;
-        };
+            .filter(|p| p["name"].as_str().unwrap_or_default() == port_name)
+            .filter_map(|p| u16::try_from(p["port"].as_u64()?).ok());
         let Some(endpoints) = slice["endpoints"].as_array().filter(|e| !e.is_empty()) else {
             continue;
         };
-        let start = offset(endpoints.len());
-        let address = (0..endpoints.len())
-            .map(|i| &endpoints[(i + start) % endpoints.len()])
-            .filter(|e| e["conditions"]["ready"].as_bool() != Some(false))
-            .find_map(|e| e["addresses"][0].as_str()?.parse::<IpAddr>().ok());
-        if let Some(address) = address {
-            return Ok(SocketAddr::new(address, target));
+        for target in targets {
+            let start = offset(endpoints.len());
+            let address = (0..endpoints.len())
+                .map(|i| &endpoints[(i + start) % endpoints.len()])
+                .filter(|e| e["conditions"]["ready"].as_bool() != Some(false) && accept(e))
+                .find_map(|e| e["addresses"][0].as_str()?.parse::<IpAddr>().ok());
+            if let Some(address) = address {
+                return Ok(SocketAddr::new(address, target));
+            }
         }
     }
     Err(ResolveError::NoReadyEndpoint {
@@ -232,6 +295,7 @@ pub struct Client {
     negotiating: Arc<ClientConfig>,
     http1_only: Arc<ClientConfig>,
     server_name: ServerName<'static>,
+    dialer: Arc<dyn Dialer>,
     pooled: Mutex<HashMap<SocketAddr, http2::SendRequest<Body>>>,
 }
 
@@ -244,7 +308,9 @@ impl Client {
         let identity = identity.map(|i| (vec![i.certificate.clone()], &i.private_key));
         let mut config = match trust {
             ServerTrust::Bundle(bundle) => client_config(bundle, identity)?,
-            ServerTrust::Unverified => client_config_without_server_verification(identity)?,
+            ServerTrust::Unverified => {
+                insecure_client_config_without_server_verification(identity)?
+            }
         };
         let mut http1_only = config.clone();
         http1_only.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -255,17 +321,27 @@ impl Client {
             negotiating: Arc::new(config),
             http1_only: Arc::new(http1_only),
             server_name,
+            dialer: Arc::new(Direct),
             pooled: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Connects through `dialer` instead of this machine's own network.
+    #[must_use]
+    pub fn with_dialer(mut self, dialer: Arc<dyn Dialer>) -> Self {
+        self.dialer = dialer;
+        self
     }
 
     async fn dial(
         &self,
         addr: SocketAddr,
         config: &Arc<ClientConfig>,
-    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, EgressError> {
+    ) -> Result<tokio_rustls::client::TlsStream<Box<dyn Connection>>, EgressError> {
         let connect = async {
-            let tcp = TcpStream::connect(addr)
+            let tcp = self
+                .dialer
+                .dial(&addr.ip().to_string(), addr.port())
                 .await
                 .map_err(|source| EgressError::Dial { addr, source })?;
             TlsConnector::from(config.clone())
@@ -400,6 +476,33 @@ mod tests {
         ]}})
     }
 
+    fn pick(
+        service: &Value,
+        slices: &[Value],
+        port: u16,
+        offset: usize,
+    ) -> Result<SocketAddr, ResolveError> {
+        let port = ServicePort::Number(port);
+        pick_endpoint("api", service, slices, port, |_| offset, |_| true)
+    }
+
+    #[test]
+    fn a_named_port_needs_no_service_and_endpoints_can_be_refused() {
+        let slices = [slice(
+            "IPv4",
+            "https",
+            &json!([{"addresses": ["10.0.0.1"]}, {"addresses": ["10.0.0.2"]}]),
+        )];
+        let pick = |accept: &dyn Fn(&Value) -> bool| {
+            let port = ServicePort::Name("https");
+            pick_endpoint("api", &Value::Null, &slices, port, |_| 0, accept)
+        };
+        assert_eq!(pick(&|_| true).unwrap(), "10.0.0.1:8443".parse().unwrap());
+        let second = pick(&|e| e["addresses"][0] == "10.0.0.2").unwrap();
+        assert_eq!(second, "10.0.0.2:8443".parse().unwrap());
+        assert!(pick(&|_| false).is_err());
+    }
+
     fn slice(family: &str, port_name: &str, endpoints: &Value) -> Value {
         json!({"addressType": family, "ports": [{"name": port_name, "port": 8443}],
             "endpoints": endpoints})
@@ -419,10 +522,10 @@ mod tests {
             ),
         ];
         for offset in 0..2 {
-            let addr = pick_endpoint("api", &service(), &slices, 443, |_| offset).unwrap();
+            let addr = pick(&service(), &slices, 443, offset).unwrap();
             assert_eq!(addr, "10.0.0.2:8443".parse().unwrap());
         }
-        let v6 = pick_endpoint("api", &service(), &slices[..1], 443, |_| 0).unwrap();
+        let v6 = pick(&service(), &slices[..1], 443, 0).unwrap();
         assert_eq!(v6, "[fd00::1]:8443".parse().unwrap());
     }
 
@@ -434,9 +537,7 @@ mod tests {
             &json!([{"addresses": ["10.0.0.1"]}]),
         )];
         let fail = |service: &Value, slices: &[Value], port| {
-            pick_endpoint("api", service, slices, port, |_| 0)
-                .unwrap_err()
-                .to_string()
+            pick(service, slices, port, 0).unwrap_err().to_string()
         };
         assert_eq!(
             fail(&service(), &ready, 8443),
@@ -456,7 +557,7 @@ mod tests {
             &json!([{"addresses": ["10.0.0.1"], "conditions": {"ready": false}}]),
         )];
         assert!(matches!(
-            pick_endpoint("api", &service(), &unready, 443, |_| 0),
+            pick(&service(), &unready, 443, 0),
             Err(ResolveError::NoReadyEndpoint { .. })
         ));
         let external = json!({"spec": {"type": "ExternalName"}});

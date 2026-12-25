@@ -12,7 +12,6 @@ mod splice;
 #[cfg(test)]
 mod tests;
 
-use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,20 +24,20 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use rustls::ClientConfig;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupKind, GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::field::{Error as FieldError, ErrorList, Path};
 use v8s_api::status::{Reason, Status};
 use v8s_api::time::Time;
 use v8s_crypto::cert::TrustBundle;
-use v8s_crypto::tls::{TlsError, client_config, unauthenticated_client_config};
+use v8s_crypto::tls::{
+    TlsError, client_config, insecure_client_config_without_server_verification,
+};
 
 use self::location::{Backend, Objects};
 use self::proxy::{Forward, Transport};
 use crate::authn::UserInfo;
 use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::egress::Dialer;
 use crate::pki::Identity;
 use crate::query;
 use crate::registry::{ListOptions, Registry};
@@ -54,41 +53,6 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(300);
 /// How much of a kubelet's refusal is passed on.
 const MAX_REFUSAL: usize = 2048;
 const SERVICE_LABEL: &str = "kubernetes.io/service-name";
-
-/// A byte stream to an address in the cluster, before TLS.
-pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
-
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
-
-/// Connects the server to addresses in the cluster: node addresses and pod addresses.
-/// Where the server is not on the pod network, an implementation routes through
-/// something that is. Whatever is confidential is protected above this, so a dialer
-/// is trusted with reachability only.
-pub trait Dialer: Send + Sync {
-    fn dial<'a>(
-        &'a self,
-        host: &'a str,
-        port: u16,
-    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>>;
-}
-
-/// Connects from this machine's own network.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Direct;
-
-impl Dialer for Direct {
-    fn dial<'a>(
-        &'a self,
-        host: &'a str,
-        port: u16,
-    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>> {
-        Box::pin(async move {
-            let stream = TcpStream::connect((host, port)).await?;
-            stream.set_nodelay(true)?;
-            Ok(Box::new(stream) as Box<dyn Connection>)
-        })
-    }
-}
 
 /// The TLS configuration for connections to kubelets: their serving certificates
 /// must chain to `trust` and name the address that was dialed; `identity` is what the
@@ -363,7 +327,7 @@ impl Streaming {
         kubelet: ClientConfig,
         dialer: Arc<dyn Dialer>,
     ) -> Result<Self, TlsError> {
-        let mut unauthenticated = unauthenticated_client_config()?;
+        let mut unauthenticated = insecure_client_config_without_server_verification(None)?;
         unauthenticated.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             objects: Box::new(registry),

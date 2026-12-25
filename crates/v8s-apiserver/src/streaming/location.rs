@@ -7,6 +7,8 @@ use std::time::Duration;
 use serde_json::Value;
 use v8s_api::status::Status;
 
+use crate::egress::{ResolveError, ServicePort, pick_endpoint};
+
 /// The kubelet's port when the Node object names none.
 const KUBELET_PORT: u16 = 10250;
 /// Node address types in the order they are tried.
@@ -254,57 +256,35 @@ pub(super) fn service_proxy(
 ) -> Result<Backend, Status> {
     let (scheme, name, port) = split_scheme_name_port(id)
         .ok_or_else(|| Status::bad_request(format!("invalid service request {id:?}")))?;
-    let unavailable =
-        || Status::service_unavailable(format!("no endpoints available for service {name:?}"));
+    let unavailable = |error: ResolveError| Status::service_unavailable(error.to_string());
     // A port given by number is looked up in the Service; endpoints go by its name.
-    let service = match port.parse::<i64>() {
-        Ok(number) => Some((number, objects.get("services", Some(namespace), name)?)),
-        Err(_) => None,
-    };
-    let mut family = "IPv4";
-    let mut port_name = port;
-    if let Some((number, service)) = &service {
-        if text(service, "/spec/clusterIP").contains(':') {
-            family = "IPv6";
-        }
-        port_name = list(service, "/spec/ports")
-            .find(|port| port.get("port").and_then(Value::as_i64) == Some(*number))
-            .map(|port| text(port, "/name"))
-            .ok_or_else(|| {
+    let (service, port) = match port.parse::<i64>() {
+        Ok(number) => {
+            let service = objects.get("services", Some(namespace), name)?;
+            let number = u16::try_from(number).map_err(|_| {
                 Status::service_unavailable(format!(
                     "no service port {number} found for service {name:?}"
                 ))
             })?;
-    }
-    let mut slices = objects.endpoint_slices(namespace, name)?;
-    slices.sort_by_key(|slice| text(slice, "/addressType") != family);
-    for slice in &slices {
-        let ports = list(slice, "/ports").filter(|port| {
-            port.get("name").and_then(Value::as_str) == Some(port_name)
-                && port.get("port").is_some_and(Value::is_u64)
-        });
-        for port in ports {
-            let port = port.get("port").and_then(Value::as_u64).unwrap_or(0);
-            let Ok(port) = u16::try_from(port) else {
-                continue;
-            };
-            let endpoints: Vec<_> = list(slice, "/endpoints").collect();
-            let chosen = (0..endpoints.len())
-                .map(|offset| endpoints[(rotation + offset) % endpoints.len()])
-                .find(|endpoint| {
-                    endpoint.pointer("/conditions/ready") != Some(&Value::Bool(false))
-                        && endpoint_is_pod(objects, namespace, endpoint)
-                });
-            if let Some(endpoint) = chosen {
-                return Ok(Backend {
-                    security: security(scheme),
-                    host: text(endpoint, "/addresses/0").to_owned(),
-                    port,
-                });
-            }
+            (service, ServicePort::Number(number))
         }
-    }
-    Err(unavailable())
+        Err(_) => (Value::Null, ServicePort::Name(port)),
+    };
+    let slices = objects.endpoint_slices(namespace, name)?;
+    let address = pick_endpoint(
+        name,
+        &service,
+        &slices,
+        port,
+        |len| rotation % len,
+        |endpoint| endpoint_is_pod(objects, namespace, endpoint),
+    )
+    .map_err(unavailable)?;
+    Ok(Backend {
+        security: security(scheme),
+        host: address.ip().to_string(),
+        port: address.port(),
+    })
 }
 
 /// The node a `nodes/proxy` request names as `[scheme:]name[:port]`: its kubelet

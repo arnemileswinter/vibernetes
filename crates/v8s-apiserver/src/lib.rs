@@ -6,6 +6,7 @@ pub mod audit;
 pub mod authn;
 pub mod authz;
 pub mod discovery;
+pub mod egress;
 mod document;
 mod gzip;
 pub mod handlers;

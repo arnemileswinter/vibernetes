@@ -14,9 +14,9 @@ use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 
 use super::apiservice::{ApiService, ServiceReference};
-use super::egress::{Client, ServerTrust, ServiceResolver, strip_hop_by_hop};
 use crate::authn::RequestHeaderConfig;
 use crate::authn::clear_credentials;
+use crate::egress::{Client, ServerTrust, ServiceResolver, strip_hop_by_hop};
 use crate::pki::Identity;
 use crate::serve::{Body, BoxError, empty, full};
 

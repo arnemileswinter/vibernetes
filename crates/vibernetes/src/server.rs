@@ -753,12 +753,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Every server saves its own snapshots; they are asked of the socket above.
     let scheduled_snapshots = (!options.disable_snapshots).then(|| {
         let directory = options.snapshot_dir.clone();
-        tokio::spawn(snapshot_schedule::run(snapshot_schedule::Settings {
+        let settings = Arc::new(snapshot_schedule::Settings {
             data_dir: dir.clone(),
             dir: directory.unwrap_or_else(|| dir.join(snapshot_schedule::DIRECTORY)),
             schedule: options.snapshot_schedule.clone(),
             retention: options.snapshot_retention,
-        }))
+        });
+        supervise::restartable("snapshot-schedule", move || {
+            snapshot_schedule::run(settings.clone())
+        })
     });
     let registry = Registry::new(store.clone());
     let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
@@ -944,13 +947,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
         let readiness = readiness.clone();
         move || readiness.passes(READYZ)
     });
-    let becoming_ready = tokio::spawn(async move {
+    let becoming_ready = tokio::spawn(critical("first-readiness", async move {
         while !readiness.passes(READYZ) {
             tokio::time::sleep(READINESS_POLL).await;
         }
         ready_once.send_replace(true);
         on_first_ready();
-    });
+    }));
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
     let registration =

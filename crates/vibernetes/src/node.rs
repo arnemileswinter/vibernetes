@@ -21,6 +21,7 @@ use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
 use v8s_node::{Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior};
 use v8s_proxy::ProxyConfig;
+use vibernetes::panics::critical;
 
 use crate::flags::{Flag, FlagError};
 use crate::{Error, cluster_dns};
@@ -485,7 +486,8 @@ pub async fn run(
     let node_shutdown = agent.shutdown();
     // Before the checks: the one of the runtime waits for a runtime that is down.
     if let Some(announce) = options.on_ready {
-        tokio::spawn(announce_when(agent.ready(), agent.not_ready(), announce));
+        let announced = announce_when(agent.ready(), agent.not_ready(), announce);
+        tokio::spawn(critical("node-announcement", announced));
     }
     agent.check_swap()?;
     agent.check_cgroups().await?;

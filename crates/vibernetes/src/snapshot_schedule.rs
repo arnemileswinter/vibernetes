@@ -7,6 +7,7 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
@@ -246,8 +247,7 @@ fn save(settings: &Settings, now: SystemTime) -> Result<(PathBuf, u64, usize), E
 }
 
 /// Saves a snapshot at every time of the schedule, for as long as it is polled.
-pub async fn run(settings: Settings) {
-    let settings = std::sync::Arc::new(settings);
+pub async fn run(settings: Arc<Settings>) {
     loop {
         let Some(due) = settings.schedule.next(seconds(SystemTime::now())) else {
             return;

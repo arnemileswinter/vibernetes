@@ -2,7 +2,7 @@ use serde_json::json;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{default_to, existing_mut, field, int, map, remove, string};
+use super::access::{default_to, existing_mut, field, int, remove, string};
 use super::flowcontrol::{CATCH_ALL, EXEMPT, bootstrap_object, semantic, validate_status};
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
 
@@ -10,7 +10,6 @@ const TYPES: [&str; 2] = ["Exempt", "Limited"];
 const LIMIT_RESPONSES: [&str; 2] = ["Queue", "Reject"];
 const MAX_QUEUES: i64 = 10_000_000;
 const MAX_HASH_BITS: f64 = 60.0;
-const ZERO_SHARES_ANNOTATION: &str = "flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares";
 const DEFAULT_SHARES: i64 = 30;
 const DEFAULT_HAND_SIZE: i64 = 8;
 const DEFAULT_QUEUES: i64 = 64;
@@ -190,14 +189,7 @@ fn validate_mandatory(name: &str, spec: &Value) -> Option<Error> {
 fn validate(object: &Value) -> ErrorList {
     let metadata = object.get("metadata").unwrap_or(&Value::Null);
     let name = string(metadata, "name");
-    let mut errors = ErrorList::new();
-    if map(metadata, "annotations").contains_key(ZERO_SHARES_ANNOTATION) {
-        errors.push(Error::forbidden(
-            &Path::new("metadata").child("annotations"),
-            format!("annotation '{ZERO_SHARES_ANNOTATION}' is forbidden"),
-        ));
-    }
-    errors.append(validate_spec(name, spec(object)));
+    let mut errors = validate_spec(name, spec(object));
     errors.append(validate_mandatory(name, spec(object)).into_iter().collect());
     errors.append(validate_status(object));
     errors
@@ -442,8 +434,6 @@ mod tests {
         repurposed["exempt"] = exempt_with(0, 0)["exempt"].clone();
         let mut exempt_and_limited = exempt_with(0, 0);
         exempt_and_limited["limited"] = reject["limited"].clone();
-        let mut annotated = queuing(512, 4);
-        annotated["metadata"]["annotations"] = json!({ZERO_SHARES_ANNOTATION: ""});
         let type_error = "spec.type: Invalid value: \"Limited\": must be 'Exempt' if and only if \
                           `name` is 'exempt'";
         let cases: Vec<(&str, Value, Vec<String>)> = vec![
@@ -590,14 +580,6 @@ mod tests {
                 queuing(7, 8),
                 vec![format!(
                     "{QUEUING}.handSize: Invalid value: 8: should not be greater than queues (7)"
-                )],
-            ),
-            (
-                "the round-trip annotation",
-                annotated,
-                vec![format!(
-                    "metadata.annotations: Forbidden: annotation '{ZERO_SHARES_ANNOTATION}' is \
-                     forbidden"
                 )],
             ),
             (

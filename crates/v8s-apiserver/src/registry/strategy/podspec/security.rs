@@ -1,6 +1,6 @@
 //! Pod-wide security settings: the pod security context with its sysctls, user
-//! namespaces, the rules per operating system, and the seccomp and AppArmor annotations
-//! that predate the fields.
+//! namespaces, the rules per operating system, and the annotations with a meaning for the
+//! spec.
 
 use std::collections::BTreeSet;
 
@@ -8,9 +8,8 @@ use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::super::access::{boolean, field, int, is_true, list, map, string, string_map};
+use super::super::access::{boolean, field, int, is_true, list, map, string};
 use super::super::apimachinery::inclusive_range_error;
-use super::scheduling::validate_tolerations;
 use super::{MIRROR_POD_ANNOTATION, Options, WINDOWS, all_containers, containers};
 
 const MAX_ID: i64 = i32::MAX as i64;
@@ -20,15 +19,10 @@ const SYSCTL_FORMAT: &str =
 const MAX_GMSA_CREDENTIAL_SPEC_KIB: usize = 64;
 const MAX_RUN_AS_USER_NAME_DOMAIN_LENGTH: usize = 256;
 const MAX_RUN_AS_USER_NAME_USER_LENGTH: usize = 104;
-const TOLERATIONS_ANNOTATION: &str = "scheduler.alpha.kubernetes.io/tolerations";
 const DELETION_COST_ANNOTATION: &str = "controller.kubernetes.io/pod-deletion-cost";
 const SECCOMP_POD_ANNOTATION: &str = "seccomp.security.alpha.kubernetes.io/pod";
 const SECCOMP_CONTAINER_ANNOTATION_PREFIX: &str = "container.seccomp.security.alpha.kubernetes.io/";
 const APP_ARMOR_ANNOTATION_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
-const LOCALHOST_PREFIX: &str = "localhost/";
-const RUNTIME_DEFAULT: &str = "runtime/default";
-const DOCKER_DEFAULT: &str = "docker/default";
-const UNCONFINED: &str = "unconfined";
 const IPC_SYSCTLS: [&str; 11] = [
     "kernel.sem",
     "kernel.shmall",
@@ -572,33 +566,6 @@ pub(super) fn has_valid_deletion_cost(meta: &Value) -> bool {
     deletion_cost_is_valid(map(meta, "annotations"))
 }
 
-fn validate_local_descending_path(target: &str, path: &Path) -> ErrorList {
-    let mut errors = ErrorList::new();
-    if target.starts_with('/') {
-        errors.push(Error::invalid(path, target, "must be a relative path"));
-    }
-    if target.split('/').any(|part| part == "..") {
-        errors.push(Error::invalid(path, target, "must not contain '..'"));
-    }
-    errors
-}
-
-fn validate_seccomp_annotation(profile: &str, path: &Path) -> ErrorList {
-    if [RUNTIME_DEFAULT, DOCKER_DEFAULT, UNCONFINED].contains(&profile) {
-        return ErrorList::new();
-    }
-    match profile.strip_prefix(LOCALHOST_PREFIX) {
-        Some(local) => validate_local_descending_path(local, path),
-        None => Error::invalid(path, profile, "must be a valid seccomp profile").into(),
-    }
-}
-
-fn has_container(spec: &Value, name: &str) -> bool {
-    ["containers", "initContainers", "ephemeralContainers"]
-        .iter()
-        .any(|key| list(spec, key).iter().any(|c| string(c, "name") == name))
-}
-
 /// Validates the annotations of a pod or template that carry meaning for its spec.
 /// `meta` is the object metadata, `path` that of its annotations.
 pub(crate) fn validate_pod_specific_annotations(
@@ -619,20 +586,6 @@ pub(crate) fn validate_pod_specific_annotations(
             "must set spec.nodeName if mirror pod annotation is set",
         ));
     }
-    if let Some(tolerations) = text(TOLERATIONS_ANNOTATION).filter(|t| !t.is_empty()) {
-        match serde_json::from_str::<Vec<Value>>(tolerations) {
-            Err(error) => errors.push(Error::invalid(
-                path,
-                TOLERATIONS_ANNOTATION,
-                error.to_string(),
-            )),
-            Ok(tolerations) => errors.append(validate_tolerations(
-                &tolerations,
-                &path.child(TOLERATIONS_ANNOTATION),
-                options,
-            )),
-        }
-    }
     if !options.allow_invalid_pod_deletion_cost && !deletion_cost_is_valid(annotations) {
         errors.push(Error::invalid(
             &path.key(DELETION_COST_ANNOTATION),
@@ -640,39 +593,17 @@ pub(crate) fn validate_pod_specific_annotations(
             "must be a 32bit integer",
         ));
     }
-    if let Some(profile) = text(SECCOMP_POD_ANNOTATION) {
-        errors.append(validate_seccomp_annotation(
-            profile,
-            &path.child(SECCOMP_POD_ANNOTATION),
-        ));
-    }
-    for (key, profile) in string_map(meta, "annotations") {
-        if key.starts_with(SECCOMP_CONTAINER_ANNOTATION_PREFIX) {
-            errors.append(validate_seccomp_annotation(profile, &path.child(key)));
-        }
-    }
-    for (key, profile) in string_map(meta, "annotations") {
-        let Some(container) = key.strip_prefix(APP_ARMOR_ANNOTATION_PREFIX) else {
+    for key in annotations.keys() {
+        let replacement = if key.starts_with(APP_ARMOR_ANNOTATION_PREFIX) {
+            "use securityContext.appArmorProfile"
+        } else if key == SECCOMP_POD_ANNOTATION
+            || key.starts_with(SECCOMP_CONTAINER_ANNOTATION_PREFIX)
+        {
+            "use securityContext.seccompProfile"
+        } else {
             continue;
         };
-        if !has_container(spec, container) {
-            errors.push(Error::invalid(
-                &path.key(key),
-                container,
-                "container not found",
-            ));
-        }
-        let known = profile.is_empty()
-            || profile == RUNTIME_DEFAULT
-            || profile == UNCONFINED
-            || profile.starts_with(LOCALHOST_PREFIX);
-        if !known {
-            errors.push(Error::invalid(
-                &path.key(key),
-                profile,
-                format!("invalid AppArmor profile name: {profile:?}"),
-            ));
-        }
+        errors.push(Error::forbidden(&path.key(key), replacement));
     }
     errors
 }
@@ -692,12 +623,6 @@ pub(crate) fn validate_pod_specific_annotation_updates(
         if new.get(key) == Some(old_value) {
             continue;
         }
-        if key.starts_with(APP_ARMOR_ANNOTATION_PREFIX) {
-            errors.push(Error::forbidden(
-                &path.key(key),
-                "may not remove or update AppArmor annotations",
-            ));
-        }
         if key == MIRROR_POD_ANNOTATION {
             errors.push(Error::forbidden(
                 &path.key(key),
@@ -705,130 +630,12 @@ pub(crate) fn validate_pod_specific_annotation_updates(
             ));
         }
     }
-    for key in new.keys().filter(|key| !old.contains_key(*key)) {
-        if key.starts_with(APP_ARMOR_ANNOTATION_PREFIX) {
-            errors.push(Error::forbidden(
-                &path.key(key),
-                "may not add AppArmor annotations",
-            ));
-        }
-        if key == MIRROR_POD_ANNOTATION {
-            errors.push(Error::forbidden(
-                &path.key(key),
-                "may not add mirror pod annotation",
-            ));
-        }
+    if new.contains_key(MIRROR_POD_ANNOTATION) && !old.contains_key(MIRROR_POD_ANNOTATION) {
+        errors.push(Error::forbidden(
+            &path.key(MIRROR_POD_ANNOTATION),
+            "may not add mirror pod annotation",
+        ));
     }
     errors.append(validate_pod_specific_annotations(meta, spec, path, options));
-    errors
-}
-
-fn seccomp_annotation_mismatch(annotation: &str, profile: &Value, path: &Path) -> Option<Error> {
-    const TYPE_DETAIL: &str = "seccomp type in annotation and field must match";
-    let type_error = || Some(Error::forbidden(&path.child("type"), TYPE_DETAIL));
-    match string(profile, "type") {
-        "Unconfined" if annotation != UNCONFINED => type_error(),
-        "RuntimeDefault" if annotation != RUNTIME_DEFAULT && annotation != DOCKER_DEFAULT => {
-            type_error()
-        }
-        "Localhost" => match annotation.strip_prefix(LOCALHOST_PREFIX) {
-            None => type_error(),
-            Some(local)
-                if profile.get("localhostProfile").and_then(Value::as_str) != Some(local) =>
-            {
-                Some(Error::forbidden(
-                    &path.child("localhostProfile"),
-                    "seccomp profile in annotation and field must match",
-                ))
-            }
-            Some(_) => None,
-        },
-        "OCI" => type_error(),
-        _ => None,
-    }
-}
-
-/// The seccomp annotations of a pod must agree with the seccomp fields where both are set.
-/// `meta` is the object metadata.
-pub(crate) fn validate_seccomp_annotations_and_fields(
-    meta: &Value,
-    spec: &Value,
-    spec_path: &Path,
-) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let annotations = map(meta, "annotations");
-    let text = |key: &str| annotations.get(key).and_then(Value::as_str);
-    if let (Some(profile), Some(annotation)) =
-        (seccomp_profile_of(spec), text(SECCOMP_POD_ANNOTATION))
-    {
-        let at = spec_path.child("securityContext").child("seccompProfile");
-        errors
-            .0
-            .extend(seccomp_annotation_mismatch(annotation, profile, &at));
-    }
-    for (container, at) in all_containers(spec, spec_path) {
-        let key = format!(
-            "{SECCOMP_CONTAINER_ANNOTATION_PREFIX}{}",
-            string(container, "name")
-        );
-        if let (Some(profile), Some(annotation)) = (seccomp_profile_of(container), text(&key)) {
-            let at = at.child("securityContext").child("seccompProfile");
-            errors
-                .0
-                .extend(seccomp_annotation_mismatch(annotation, profile, &at));
-        }
-    }
-    errors
-}
-
-/// The AppArmor annotations of a new pod must agree with the AppArmor fields where both
-/// are set. `meta` is the object metadata.
-pub(crate) fn validate_app_armor_annotations_and_fields_match_on_create(
-    meta: &Value,
-    spec: &Value,
-    spec_path: &Path,
-) -> ErrorList {
-    let mut errors = ErrorList::new();
-    if field(spec, "os").is_some_and(|os| string(os, "name") == WINDOWS) {
-        return errors;
-    }
-    let profile_of = |holder: &'_ Value| {
-        field(holder, "securityContext")
-            .and_then(|context| field(context, "appArmorProfile"))
-            .cloned()
-    };
-    let pod_profile = profile_of(spec);
-    let annotations = map(meta, "annotations");
-    for (container, at) in all_containers(spec, spec_path) {
-        let Some(profile) = profile_of(container).or_else(|| pod_profile.clone()) else {
-            continue;
-        };
-        let key = format!("{APP_ARMOR_ANNOTATION_PREFIX}{}", string(container, "name"));
-        let Some(annotation) = annotations.get(&key).and_then(Value::as_str) else {
-            continue;
-        };
-        let at = at.child("securityContext").child("appArmorProfile");
-        const TYPE_DETAIL: &str = "apparmor type in annotation and field must match";
-        let mismatch = match string(&profile, "type") {
-            "Unconfined" => (annotation != UNCONFINED).then_some(("type", TYPE_DETAIL)),
-            "RuntimeDefault" => (annotation != RUNTIME_DEFAULT).then_some(("type", TYPE_DETAIL)),
-            "Localhost" => match annotation.strip_prefix(LOCALHOST_PREFIX) {
-                None => Some(("type", TYPE_DETAIL)),
-                Some(local)
-                    if profile.get("localhostProfile").and_then(Value::as_str) != Some(local) =>
-                {
-                    Some((
-                        "localhostProfile",
-                        "apparmor profile in annotation and field must match",
-                    ))
-                }
-                Some(_) => None,
-            },
-            _ => None,
-        };
-        if let Some((child, detail)) = mismatch {
-            errors.push(Error::forbidden(&at.child(child), detail));
-        }
-    }
     errors
 }

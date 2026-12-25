@@ -9,10 +9,8 @@ use super::scheduling::{
     validate_scheduling_gates, validate_tolerations, validate_topology_spread_constraints,
 };
 use super::security::{
-    validate_app_armor_annotations_and_fields_match_on_create, validate_host_users,
-    validate_pod_security_context, validate_pod_specific_annotations,
-    validate_seccomp_annotations_and_fields, validate_windows_host_process_pod,
-    validate_windows_security_context_options,
+    validate_host_users, validate_pod_security_context, validate_pod_specific_annotations,
+    validate_windows_host_process_pod, validate_windows_security_context_options,
 };
 use super::{
     Options, not_supported_or_required, set_pod_defaults, validate, validate_dns_config,
@@ -2028,58 +2026,27 @@ fn init_containers_count_towards_the_aggregate() {
 fn pod_specific_annotations() {
     let annotated = |key: &str, value: &str| json!({ "annotations": { key: value } });
     let one = spec(json!({}));
-    let cases: [(&str, Value, &str); 13] = [
+    let cases: [(&str, Value, &str); 8] = [
         (
-            "must be a valid pod seccomp profile",
-            annotated("seccomp.security.alpha.kubernetes.io/pod", "foo"),
-            "must be a valid seccomp profile",
+            "seccomp profile of the pod",
+            annotated("seccomp.security.alpha.kubernetes.io/pod", "unconfined"),
+            "metadata.annotations[seccomp.security.alpha.kubernetes.io/pod]: Forbidden: use securityContext.seccompProfile",
         ),
         (
-            "must be a valid container seccomp profile",
-            annotated("container.seccomp.security.alpha.kubernetes.io/foo", "foo"),
-            "must be a valid seccomp profile",
-        ),
-        (
-            "must be a non-empty container profile in seccomp annotation",
-            annotated("container.seccomp.security.alpha.kubernetes.io/foo", ""),
-            "must be a valid seccomp profile",
-        ),
-        (
-            "must be a relative path in a node-local seccomp profile annotation",
-            annotated("seccomp.security.alpha.kubernetes.io/pod", "localhost//foo"),
-            "must be a relative path",
-        ),
-        (
-            "must not start with '../'",
+            "seccomp profile of a container",
             annotated(
-                "seccomp.security.alpha.kubernetes.io/pod",
-                "localhost/../foo",
-            ),
-            "must not contain '..'",
-        ),
-        (
-            "AppArmor profile must apply to a container",
-            annotated(
-                "container.apparmor.security.beta.kubernetes.io/fake-ctr",
+                "container.seccomp.security.alpha.kubernetes.io/ctr",
                 "runtime/default",
             ),
-            "metadata.annotations[container.apparmor.security.beta.kubernetes.io/fake-ctr]: Invalid value: \"fake-ctr\": container not found",
+            "Forbidden: use securityContext.seccompProfile",
         ),
         (
-            "AppArmor profile format must be valid",
+            "AppArmor profile of a container",
             annotated(
                 "container.apparmor.security.beta.kubernetes.io/ctr",
-                "bad-name",
+                "runtime/default",
             ),
-            "invalid AppArmor profile name",
-        ),
-        (
-            "only default AppArmor profile may start with runtime/",
-            annotated(
-                "container.apparmor.security.beta.kubernetes.io/ctr",
-                "runtime/foo",
-            ),
-            "invalid AppArmor profile name",
+            "metadata.annotations[container.apparmor.security.beta.kubernetes.io/ctr]: Forbidden: use securityContext.appArmorProfile",
         ),
         (
             "mirror-pod present without nodeName",
@@ -2114,87 +2081,10 @@ fn pod_specific_annotations() {
     }
     let valid = json!({ "annotations": {
         "controller.kubernetes.io/pod-deletion-cost": "-100",
-        "seccomp.security.alpha.kubernetes.io/pod": "localhost/foo",
-        "container.apparmor.security.beta.kubernetes.io/ctr": "localhost/foo",
-        "scheduler.alpha.kubernetes.io/tolerations": "[{\"key\":\"foo\",\"operator\":\"Exists\"}]",
+        "scheduler.alpha.kubernetes.io/tolerations": "ignored",
     }});
     let errors = validate_pod_specific_annotations(&valid, &one, &path, &Options::default());
     assert_errors("valid annotations", &errors, &[]);
-}
-
-#[test]
-fn seccomp_and_app_armor_fields_match_annotations() {
-    let annotated = |key: &str, value: &str| json!({ "annotations": { key: value } });
-    let path = Path::new("spec");
-    let pod = json!({ "securityContext": { "seccompProfile": { "type": "Unconfined" } }, "containers": [container("ctr")] });
-    let errors = validate_seccomp_annotations_and_fields(
-        &annotated(
-            "seccomp.security.alpha.kubernetes.io/pod",
-            "runtime/default",
-        ),
-        &pod,
-        &path,
-    );
-    assert_errors(
-        "must match seccomp profile type and pod annotation",
-        &errors,
-        &[
-            "spec.securityContext.seccompProfile.type: Forbidden: seccomp type in annotation and field must match",
-        ],
-    );
-    let in_container = |context: Value| json!({ "containers": [merged(container("ctr"), json!({ "securityContext": context }))] });
-    let errors = validate_seccomp_annotations_and_fields(
-        &annotated(
-            "container.seccomp.security.alpha.kubernetes.io/ctr",
-            "runtime/default",
-        ),
-        &in_container(json!({ "seccompProfile": { "type": "Unconfined" } })),
-        &path,
-    );
-    assert_errors(
-        "must match seccomp profile type and container annotation",
-        &errors,
-        &[
-            "spec.containers[0].securityContext.seccompProfile.type: Forbidden: seccomp type in annotation and field must match",
-        ],
-    );
-    let app_armor = "container.apparmor.security.beta.kubernetes.io/ctr";
-    let errors = validate_app_armor_annotations_and_fields_match_on_create(
-        &annotated(app_armor, "runtime/default"),
-        &in_container(json!({ "appArmorProfile": { "type": "Unconfined" } })),
-        &path,
-    );
-    assert_errors(
-        "mismatched AppArmor field and annotation types",
-        &errors,
-        &[
-            "spec.containers[0].securityContext.appArmorProfile.type: Forbidden: apparmor type in annotation and field must match",
-        ],
-    );
-    let errors = validate_app_armor_annotations_and_fields_match_on_create(
-        &annotated(app_armor, "runtime/default"),
-        &json!({ "securityContext": { "appArmorProfile": { "type": "Unconfined" } }, "containers": [container("ctr")] }),
-        &path,
-    );
-    assert_errors(
-        "mismatched AppArmor pod field and annotation types",
-        &errors,
-        &["Forbidden: apparmor type in annotation and field must match"],
-    );
-    let errors = validate_app_armor_annotations_and_fields_match_on_create(
-        &annotated(app_armor, "localhost/foo"),
-        &in_container(
-            json!({ "appArmorProfile": { "type": "Localhost", "localhostProfile": "bar" } }),
-        ),
-        &path,
-    );
-    assert_errors(
-        "mismatched AppArmor localhost profiles",
-        &errors,
-        &[
-            "spec.containers[0].securityContext.appArmorProfile.localhostProfile: Forbidden: apparmor profile in annotation and field must match",
-        ],
-    );
 }
 
 #[test]
@@ -2207,6 +2097,19 @@ fn template() {
         "valid template",
         &validate_template(&good, &path, &options),
         &[],
+    );
+    let app_armor = "container.apparmor.security.beta.kubernetes.io/ctr";
+    assert_mentions(
+        "AppArmor annotation",
+        &validate_template(
+            &template(
+                json!({ "annotations": { app_armor: "unconfined" } }),
+                json!({}),
+            ),
+            &path,
+            &options,
+        ),
+        "Forbidden: use securityContext.appArmorProfile",
     );
     let bad_label = template(
         json!({ "labels": { "NoUppercaseOrSpecialCharsLike=Equals": "bar" } }),

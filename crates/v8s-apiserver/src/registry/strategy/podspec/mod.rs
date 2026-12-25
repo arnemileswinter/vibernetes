@@ -29,18 +29,14 @@ use super::apimachinery::{
 use super::resources::{self, RequirementOptions, resource_list};
 
 pub(crate) use self::defaults::{set_defaults, set_pod_defaults, set_template_defaults};
-pub(crate) use self::disabled::{
-    drop_disabled_fields, drop_disabled_status_fields, drop_init_container_annotations,
-};
+pub(crate) use self::disabled::{drop_disabled_fields, drop_disabled_status_fields};
 pub(crate) use self::options::node_selector_has_invalid_label_value;
 pub(crate) use self::scheduling::{
     validate_affinity, validate_node_selector, validate_only_added_tolerations,
     validate_only_deleted_scheduling_gates, validate_tolerations, validate_topology_selector_term,
 };
 pub(crate) use self::security::{
-    validate_app_armor_annotations_and_fields_match_on_create,
     validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
-    validate_seccomp_annotations_and_fields,
 };
 
 const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
@@ -920,12 +916,6 @@ pub(crate) fn validate_template(template: &Value, path: &Path, options: &Options
     ));
     let spec_path = path.child("spec");
     errors.append(validate(spec, None, &spec_path, options));
-    errors.append(validate_seccomp_annotations_and_fields(
-        meta, spec, &spec_path,
-    ));
-    errors.append(validate_app_armor_annotations_and_fields_match_on_create(
-        meta, spec, &spec_path,
-    ));
     if !list(spec, "ephemeralContainers").is_empty() {
         errors.push(Error::forbidden(
             &spec_path.child("ephemeralContainers"),

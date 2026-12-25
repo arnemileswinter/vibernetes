@@ -436,18 +436,6 @@ fn validate_create(pod: &Value) -> ErrorList {
     let mut errors = validate_metadata_and_spec(pod, &options(pod, None));
     let spec_path = Path::new("spec");
     let pod_spec = spec(pod);
-    errors.append(podspec::validate_seccomp_annotations_and_fields(
-        metadata(pod),
-        pod_spec,
-        &spec_path,
-    ));
-    errors.append(
-        podspec::validate_app_armor_annotations_and_fields_match_on_create(
-            metadata(pod),
-            pod_spec,
-            &spec_path,
-        ),
-    );
     if !list(pod_spec, "ephemeralContainers").is_empty() {
         errors.push(Error::forbidden(
             &spec_path.child("ephemeralContainers"),

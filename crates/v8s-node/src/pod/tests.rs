@@ -2776,6 +2776,53 @@ async fn pod_ordered_to_terminate_fails_with_the_reason_given() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_that_is_stopping_can_be_given_less_time() {
+    let cluster = Cluster::start();
+    let order = |grace_seconds: i64| Termination {
+        reason: "Evicted".to_owned(),
+        message: "low".to_owned(),
+        grace_seconds,
+        disruption: None,
+    };
+    let stops = || -> Vec<String> {
+        let calls = cluster.calls_of("StopContainer");
+        let graces = calls.iter().map(|c| c.rsplit(' ').next().unwrap());
+        graces.map(str::to_owned).collect()
+    };
+    let spec =
+        |name: &str| json!({"terminationGracePeriodSeconds": 300, "containers": [{"name": name}]});
+    for name in ["deleted", "evicted"] {
+        cluster.create_pod(name, spec(name)).await;
+        cluster.runtime.ignore_sigterm(name);
+        cluster.wait_for(name, "ready", is_ready).await;
+    }
+    let uid_of = async |name: &str| cluster.pod(name).await.unwrap().metadata.uid.unwrap();
+    let (deleted, evicted) = (uid_of("deleted").await, uid_of("evicted").await);
+
+    let began = tokio::time::Instant::now();
+    cluster.delete_pod("deleted", None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(stops(), ["300"]);
+    assert!(cluster.pods.terminate(&deleted, order(3)));
+    cluster.wait_until_gone("deleted").await;
+    assert_eq!(stops(), ["300", "3"]);
+    assert!(began.elapsed() < Duration::from_secs(60));
+
+    // An order that leaves the time the pod has already does not start over, and one with
+    // less than the deletion gives is not undone by it.
+    cluster.runtime.clear_calls();
+    assert!(cluster.pods.terminate(&evicted, order(200)));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cluster.delete_pod("evicted", Some(250)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(stops(), ["200"]);
+    assert!(!cluster.pods.terminate(&evicted, order(200)));
+    assert!(cluster.pods.terminate(&evicted, order(4)));
+    cluster.wait_until_gone("evicted").await;
+    assert_eq!(stops(), ["200", "4"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_the_runtime_does_not_stop_in_time_is_told_once() {
     let cluster = Cluster::start();
     let containers = json!({"containers": [{"name": "a"}]});

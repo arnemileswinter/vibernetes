@@ -29,7 +29,8 @@ struct Entry {
     pod: Arc<Pod>,
     poke: Arc<Notify>,
     ordered: Option<Termination>,
-    terminating: bool,
+    /// The shortest grace an order has given the pod.
+    grace: Option<i64>,
 }
 
 #[derive(Default)]
@@ -70,7 +71,7 @@ impl PodDirectory {
                         pod,
                         poke: poke.clone(),
                         ordered: None,
-                        terminating: false,
+                        grace: None,
                     },
                 );
             }
@@ -113,20 +114,24 @@ impl PodDirectory {
     pub(crate) fn active(&self) -> Vec<Arc<Pod>> {
         self.lock()
             .values()
-            .filter(|e| !e.terminating && !is_terminal(&e.pod))
+            .filter(|e| e.grace.is_none() && !is_terminal(&e.pod))
             .map(|e| e.pod.clone())
             .collect()
     }
 
-    /// Orders the pod's worker to terminate it. `false` when the pod is not known or
-    /// already ordered to terminate.
+    /// Orders the pod's worker to terminate it. `false` when the pod is not known or an
+    /// earlier order gives it no more time than this one.
     pub(crate) fn terminate(&self, uid: &str, termination: Termination) -> bool {
         let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(uid).filter(|e| !e.terminating) else {
+        let grace = termination.grace_seconds;
+        let Some(entry) = entries
+            .get_mut(uid)
+            .filter(|e| e.grace.is_none_or(|given| grace < given))
+        else {
             return false;
         };
         entry.ordered = Some(termination);
-        entry.terminating = true;
+        entry.grace = Some(grace);
         entry.poke.notify_one();
         self.changed.notify_one();
         true
@@ -151,15 +156,22 @@ mod tests {
         let order = Termination {
             reason: "Evicted".to_owned(),
             message: "low".to_owned(),
-            grace_seconds: 1,
+            grace_seconds: 5,
             disruption: None,
         };
         assert!(!directory.terminate("u2", order.clone()));
         assert!(directory.terminate("u1", order.clone()));
         assert!(!directory.terminate("u1", order.clone()));
         assert!(directory.active().is_empty());
-        assert_eq!(directory.take_order("u1"), Some(order));
+        assert_eq!(directory.take_order("u1"), Some(order.clone()));
         assert_eq!(directory.take_order("u1"), None);
+        let shorter = Termination {
+            grace_seconds: 4,
+            ..order.clone()
+        };
+        assert!(directory.terminate("u1", shorter.clone()));
+        assert!(!directory.terminate("u1", order));
+        assert_eq!(directory.take_order("u1"), Some(shorter));
         assert_eq!(directory.is_finished("u1"), Some(false));
         directory.remove("u1");
         assert_eq!(directory.is_finished("u1"), None);

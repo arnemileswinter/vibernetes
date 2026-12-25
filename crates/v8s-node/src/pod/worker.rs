@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::actions;
 use super::admission::Rejection;
-use super::directory::{PodDirectory, TERMINATION_BY_KUBELET};
+use super::directory::{PodDirectory, TERMINATION_BY_KUBELET, Termination};
 use super::generate::pod_log_dir;
 use super::host::PodView;
 use super::probe::ProbeManager;
@@ -144,7 +144,7 @@ pub(crate) struct Worker<R> {
     /// Why the agent failed the pod, if it did.
     failed: Option<(String, String)>,
     /// Set when another part of the agent ordered the pod to terminate: the grace its
-    /// containers get, and the message of its `DisruptionTarget` condition.
+    /// containers get at most, and the message of its `DisruptionTarget` condition.
     kill_grace: Option<i64>,
     /// When the containers should have stopped by, until an event told that they had not.
     kill_deadline: Option<Instant>,
@@ -238,15 +238,41 @@ impl<R: Runtime> Worker<R> {
         )
     }
 
-    /// Stops the pod's containers. `None` when the pod changed in a way that calls for
-    /// starting over: it left the API, or its deletion got less patient.
+    /// Makes the pod fail as another part of the agent ordered.
+    fn obey(&mut self, order: Termination) {
+        if self.last_status.phase.as_deref() != Some("Succeeded") {
+            self.failed = Some((order.reason, order.message));
+        }
+        let grace = order.grace_seconds;
+        self.kill_grace = Some(self.kill_grace.map_or(grace, |given| given.min(grace)));
+        self.kill_deadline = Instant::now().checked_add(time_to_kill(grace));
+        if order.disruption.is_some() {
+            self.disruption = order.disruption;
+        }
+    }
+
+    /// Seconds the pod's containers get to stop: what its deletion or an order of the
+    /// agent leaves them, whichever is less, or else what the pod asks for.
+    fn stopping_grace(&self, pod: &Pod) -> Option<i64> {
+        let deletion = pod.metadata.deletion_grace_period_seconds;
+        let given = self.kill_grace.into_iter().chain(deletion).min();
+        given.or_else(|| pod.spec.as_ref()?.termination_grace_period_seconds)
+    }
+
+    /// Stops the pod's containers. `None` when that calls for starting over: the pod left
+    /// the API, or it is given less time than before.
     async fn terminate(&mut self, pod: &Arc<Pod>, status: &RuntimePod) -> Option<bool> {
         let syncer = self.shared.syncer.clone();
-        let kill = syncer.kill_pod(Some(pod), status, self.kill_grace);
+        let grace = self.stopping_grace(pod);
+        let kill = syncer.kill_pod(Some(pod), status, grace);
         tokio::pin!(kill);
         let overdue = tokio::time::sleep_until(self.kill_deadline.unwrap_or_else(Instant::now));
         tokio::pin!(overdue);
-        let grace = pod.metadata.deletion_grace_period_seconds;
+        let is_shorter = |new: Option<i64>| match (new, grace) {
+            (Some(new), Some(old)) => new < old,
+            (Some(_), None) => true,
+            _ => false,
+        };
         let mut watching = true;
         loop {
             tokio::select! {
@@ -278,16 +304,21 @@ impl<R: Runtime> Worker<R> {
                     }
                     let impatient = match &*self.updates.borrow() {
                         PodUpdate::Removed(_) => true,
-                        PodUpdate::Present(new) => {
-                            match (new.metadata.deletion_grace_period_seconds, grace) {
-                                (Some(new), Some(old)) => new < old,
-                                (Some(_), None) => true,
-                                _ => false,
-                            }
-                        }
+                        PodUpdate::Present(new) => is_shorter(self.stopping_grace(new)),
                     };
                     if impatient {
                         return None;
+                    }
+                }
+                () = self.poke.notified() => {
+                    if let Some(order) = self.shared.pods.take_order(uid(pod)) {
+                        self.obey(order);
+                        if is_shorter(self.stopping_grace(pod)) {
+                            return None;
+                        }
+                        if let Some(deadline) = self.kill_deadline {
+                            overdue.as_mut().reset(deadline);
+                        }
                     }
                 }
             }
@@ -332,13 +363,12 @@ impl<R: Runtime> Worker<R> {
             return Next::Done;
         }
 
+        if self.phase != Phase::Terminated
+            && let Some(order) = shared.pods.take_order(pod_uid)
+        {
+            self.obey(order);
+        }
         if self.phase == Phase::Syncing {
-            if let Some(order) = shared.pods.take_order(pod_uid) {
-                self.failed = Some((order.reason, order.message));
-                self.kill_grace = Some(order.grace_seconds);
-                self.kill_deadline = Instant::now().checked_add(time_to_kill(order.grace_seconds));
-                self.disruption = order.disruption;
-            }
             if self.deadline_in(pod).is_some_and(|left| left <= 0) {
                 self.failed = Some((
                     "DeadlineExceeded".to_owned(),

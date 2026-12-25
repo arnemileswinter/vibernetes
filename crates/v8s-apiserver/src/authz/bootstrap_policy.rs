@@ -228,7 +228,7 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32 + 40 + 1 + 6);
+        assert_eq!(cluster_roles, 30 + 40 + 1 + 6);
         assert_eq!(policy.roles.len() - cluster_roles, 6 + 2 + 5);
         assert_eq!(policy.cluster_role_bindings.len(), 12 + 40 + 2 + 3 + 1 + 6);
         assert_eq!(

@@ -102,7 +102,7 @@ exception for objects already stored.
 | Annotations `deprecated.deployment.rollback.to`, `deprecated.daemonset.template.generation`, `scheduler.alpha.kubernetes.io/*`, `pod.{alpha,beta}.kubernetes.io/init-container*`, `flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares` | no effect |
 | Labels `kubernetes.io/legacy-token-last-used` and `legacy-token-invalid-since` on token Secrets | not written, no effect: deleting the Secret revokes its token |
 | Admission plugins `AlwaysAdmit`, `AlwaysDeny` | unknown |
-| Roles for the cloud provider and the cleaner of token Secrets, rules for the group `extensions` | absent |
+| Roles for the cloud provider, the cleaner of token Secrets, Heapster and the approver of `kubernetes.io/legacy-unknown`, rules for the group `extensions` | absent |
 | Device health of DRA drivers in `v1alpha1` | not read; the devices are of unknown health |
 | Metrics `apiserver_admission_webhook_rejection_count`, `…_fail_open_count`, `apiserver_storage_objects`, `endpoint_slice_controller_changes` | under the names that replace them |
 

@@ -31,6 +31,7 @@ use v8s_controllers::serviceaccount::ServiceAccountController;
 use v8s_controllers::serviceaccount_token::{
     LegacyTokenClaims, ServiceAccountTokenController, TokenSignError, TokenSigner,
 };
+use v8s_controllers::storage;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
 use v8s_controllers::workloads;
@@ -131,6 +132,10 @@ fn start(
     tasks.spawn(async move {
         let targets = Arc::new(BuiltinScaleTargets);
         workloads::run(&shared, targets, workloads::DEFAULT_WORKERS, stopped).await;
+    });
+    let (shared, stopped) = (ctx.clone(), stop.clone());
+    tasks.spawn(async move {
+        storage::run(&shared, v8s_crypto::digest::sha256, WORKERS, stopped).await;
     });
     for controller in queued {
         tasks.spawn(run_workers(

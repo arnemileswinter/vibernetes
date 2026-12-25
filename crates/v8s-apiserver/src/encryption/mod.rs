@@ -258,7 +258,7 @@ impl Rules {
         let wrapped = Wrapped::of(stored)?;
         let mut plugins = rule.into_iter().flat_map(|rule| &rule.plugins);
         match plugins.find(|plugin| plugin.name() == wrapped.provider) {
-            Some(plugin) => Ok(plugin.open(path, stored, wrapped)?),
+            Some(plugin) => Ok(plugin.open(path, stored, &wrapped)?),
             None => Err(OpenFailure::UnknownProvider(wrapped.provider)),
         }
     }

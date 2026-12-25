@@ -881,7 +881,8 @@ mod tests {
     #[test]
     fn node_ports_of_a_service_as_upstream() {
         let (tcp, udp) = ("TCP", "UDP");
-        let cases: [(&[(i64, &str)], i64, &[i64]); 7] = [
+        type Case<'a> = (&'a [(i64, &'a str)], i64, &'a [i64]);
+        let cases: [Case<'_>; 7] = [
             (&[(111, tcp), (112, udp), (113, udp)], 0, &[111, 112, 113]),
             (&[(111, tcp), (111, tcp), (112, udp)], 0, &[111, 111, 112]),
             (&[(111, udp), (111, udp), (112, tcp)], 0, &[111, 111, 112]),

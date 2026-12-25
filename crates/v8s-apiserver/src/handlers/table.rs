@@ -153,8 +153,8 @@ fn scale_table(
 ) -> Value {
     let custom = info.strategy.custom_columns().is_some();
     let (columns, cells) = scale_columns(&scale, custom, now);
-    let columns = columns.iter().map(definition).collect();
-    let mut table = envelope(columns, meta, meta_version);
+    let columns: Vec<Value> = columns.iter().map(definition).collect();
+    let mut table = envelope(&columns, meta, meta_version);
     table["rows"] = vec![with_object(cells, scale, include, meta_version)].into();
     table
 }
@@ -196,7 +196,7 @@ fn definition(column: &Column) -> Value {
     })
 }
 
-fn envelope(definitions: Vec<Value>, meta: &Value, meta_version: &str) -> Value {
+fn envelope(definitions: &[Value], meta: &Value, meta_version: &str) -> Value {
     json!({
         "kind": "Table",
         "apiVersion": format!("meta.k8s.io/{meta_version}"),
@@ -223,7 +223,7 @@ pub(super) fn head(info: &ResourceInfo, meta: &Value, meta_version: &str) -> Val
             .collect(),
         None => info.strategy.columns().iter().map(definition).collect(),
     };
-    envelope(definitions, meta, meta_version)
+    envelope(&definitions, meta, meta_version)
 }
 
 /// A row with as much of its object as was asked for.

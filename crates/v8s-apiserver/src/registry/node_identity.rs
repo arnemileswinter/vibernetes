@@ -354,8 +354,11 @@ enum Unreadable {
     Replace,
 }
 
-/// The records of all names a node can have; an error for one that cannot be read.
-fn all(store: &Store) -> Result<Vec<(String, Result<Record, LookupError>)>, LookupError> {
+/// A name a node can have and its record, or why that cannot be read.
+type Recorded = (String, Result<Record, LookupError>);
+
+/// The records of all names a node can have.
+fn all(store: &Store) -> Result<Vec<Recorded>, LookupError> {
     let page = store
         .range(Range {
             prefix: PREFIX,
@@ -390,7 +393,7 @@ fn given_up(record: Record, member: u64) -> Option<Record> {
             ..Record::default()
         });
     }
-    record.claim.is_some().then(|| Record {
+    record.claim.is_some().then_some(Record {
         claim: None,
         serving: None,
         member: 0,

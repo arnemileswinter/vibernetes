@@ -275,7 +275,7 @@ impl Plugin {
         &self,
         path: &[u8],
         envelope: &[u8],
-        wrapped: Wrapped,
+        wrapped: &Wrapped,
     ) -> Result<Vec<u8>, KmsError> {
         let current = lock(&self.state)
             .current
@@ -306,7 +306,7 @@ impl Plugin {
     }
 
     /// Asks the plugin for the data key, again and again for a while if it is not there.
-    fn unwrap(&self, wrapped: Wrapped) -> Result<Vec<u8>, KmsError> {
+    fn unwrap(&self, wrapped: &Wrapped) -> Result<Vec<u8>, KmsError> {
         let started = Instant::now();
         loop {
             let (reply, answer) = sync_channel(1);
@@ -702,7 +702,7 @@ mod tests {
     }
 
     fn open(plugin: &Plugin, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, KmsError> {
-        plugin.open(path, envelope, Wrapped::of(envelope)?)
+        plugin.open(path, envelope, &Wrapped::of(envelope)?)
     }
 
     #[test]

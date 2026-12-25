@@ -6,6 +6,7 @@ mod certificates;
 mod cluster_dns;
 mod controllers;
 mod flags;
+mod members;
 mod node;
 mod server;
 mod snapshot;
@@ -23,6 +24,7 @@ commands:
   agent      run a worker node
   token      manage the tokens nodes join with
   snapshot   back up a running server, or restore a backup
+  member     list or remove the servers of a replicated control plane
   version    print the version
 
 `vibernetes <command> --help` lists the flags of a command.";
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         Some("agent") => agent::main(args),
         Some("token") => token::main(args),
         Some("snapshot") => snapshot::main(args),
+        Some("member") => members::main(args),
         Some("version" | "--version") => {
             println!("vibernetes {}", env!("CARGO_PKG_VERSION"));
             Ok(())

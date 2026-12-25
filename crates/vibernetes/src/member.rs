@@ -9,7 +9,7 @@
 //! every control-plane server must share and the log must never carry: the
 //! authorities with their keys and the key values are sealed with.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::CertificateDer;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -25,7 +26,7 @@ use v8s_apiserver::pki::write_private;
 use v8s_consensus::core::Config as CoreConfig;
 use v8s_consensus::net::{Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Tls};
-use v8s_consensus::{Identity, LogStore, Node, NodeId, Options, Redb, cluster};
+use v8s_consensus::{ChangeError, Identity, LogStore, Node, NodeId, Options, Redb, cluster};
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
 use v8s_crypto::key::PrivateKey;
@@ -46,6 +47,8 @@ const JOINING: &str = "joining";
 const TOKEN_PREFIX: &str = "v8s1";
 const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
+const CONTROL: &str = "control/members.sock";
+const CONTROL_REQUEST: u64 = 64;
 const JOIN_PATIENCE: Duration = Duration::from_secs(3600);
 
 pub enum Mode {
@@ -429,6 +432,86 @@ fn enroller(dir: PathBuf, cluster: u64) -> Enroller {
     })
 }
 
+async fn answer(node: &Node, request: &str) -> Result<String, String> {
+    if request == "list" {
+        let status = node.status().await.ok_or("consensus is shut down")?;
+        let mut out = String::new();
+        for (id, member) in &status.membership.members {
+            let role = match (status.leader == Some(*id), member.voter) {
+                (true, _) => "leader",
+                (false, true) => "voter",
+                (false, false) => "learner",
+            };
+            let own = if *id == status.id {
+                "  (this server)"
+            } else {
+                ""
+            };
+            out.push_str(&format!("{id:016x}  {role:7}  {}{own}\n", member.address));
+        }
+        return Ok(out);
+    }
+    let id = request
+        .strip_prefix("remove ")
+        .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
+        .ok_or("unknown request")?;
+    match node.remove(id).await {
+        Ok(()) => Ok(format!("removed {id:016x}\n")),
+        Err(ChangeError::NotLeader { .. }) => {
+            Err("leadership is moving to another server; ask again".to_owned())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Answers [`ask`] on a socket that only the owner of the data directory reaches.
+fn control(dir: &Path, node: Node) -> Result<JoinHandle<()>, Error> {
+    let path = dir.join(CONTROL);
+    if let Some(parent) = path.parent() {
+        private_dir(parent)?;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            let exchange = async {
+                let mut request = String::new();
+                (&mut stream)
+                    .take(CONTROL_REQUEST)
+                    .read_to_string(&mut request)
+                    .await?;
+                let answer = match answer(&node, request.trim()).await {
+                    Ok(answer) => answer,
+                    Err(error) => format!("error: {error}\n"),
+                };
+                stream.write_all(answer.as_bytes()).await
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+        }
+    }))
+}
+
+/// Asks the member that runs on the data directory `dir` to `list` the
+/// servers of the control plane or to `remove <id>` one of them for good,
+/// and returns its answer for the operator to read.
+pub fn ask(dir: &Path, request: &str) -> Result<String, Error> {
+    let path = dir.join(CONTROL);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .map_err(|e| format!("no member to ask at {}: {e}", path.display()))?;
+    stream.write_all(request.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    match answer.strip_prefix("error: ") {
+        Some(error) => Err(error.trim().into()),
+        None => Ok(answer),
+    }
+}
+
 /// A running member.
 pub struct Member {
     pub store: Store,
@@ -492,6 +575,7 @@ impl Member {
         store.forward(forward.clone());
         store.barrier(forward::barrier(node.clone()));
         let mut tasks = vec![
+            control(&settings.dir, node.clone())?,
             net.listen(node.clone()),
             tokio::spawn(replica::drive(driver, node.clone(), proposals)),
         ];

@@ -166,6 +166,12 @@ class Cluster:
         done = subprocess.run([self.binary, *map(str, args)], capture_output=True, text=True)
         if done.returncode != 0:
             raise Failed(f"vibernetes {' '.join(map(str, args[:2]))}: {done.stderr.strip()[-200:]}")
+        return done.stdout
+
+    def members(self, via):
+        """Address to (id, role) as server `via` lists the control plane."""
+        rows = [line.split() for line in self.run("member", "list", f"--data-dir={self.dir(via)}").splitlines()]
+        return {row[2]: (row[0], row[1]) for row in rows if len(row) >= 3}
 
     def restart(self, n):
         self.start(n)
@@ -571,6 +577,33 @@ def restore(c, w):
     return took, [f"snapshot of {snapshot.stat().st_size} bytes from a follower; column is seconds until the restored server serves"]
 
 
+def member_replace(c, w):
+    leader = c.leaders()[0]
+    gone = next(n for n in c.procs if n != leader)
+    via = next(n for n in c.procs if n not in (leader, gone))
+    w.start(watch_on=leader)
+    time.sleep(3)
+    w.exclude(gone)
+    c.signal(gone, signal.SIGKILL)
+    address = f"127.0.0.1:{c.ports[gone][1]}"
+    identity, _ = c.members(via)[address]
+    # The machine is gone for good: taken out through a follower, replaced by a new server.
+    c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
+    if address in c.members(via):
+        raise Failed("the removed server is still listed")
+    shutil.rmtree(c.dir(gone))
+    began = time.time()
+    c.join(gone)
+    took = time.time() - began
+    w.include(gone)
+    members = c.members(gone)
+    roles = sorted(role for _, role in members.values())
+    if roles != ["leader", "voter", "voter"] or members[address][0] == identity:
+        raise Failed(f"after the replacement the control plane is {members}")
+    time.sleep(3)
+    return None, [f"replacement joined and serves after {took:.1f} s"]
+
+
 def all_down(c, w):
     w.start(watch_on=1)
     time.sleep(5)
@@ -610,6 +643,7 @@ SCENARIOS = {
     "rolling-restart": rolling_restart,
     "corrupt-tail": corrupt_tail,
     "torn-write": torn_write,
+    "member-replace": member_replace,
     "all-down": all_down,
     "restore": restore,
 }

@@ -38,6 +38,7 @@ use self::plugin::{Plugin, Plugins};
 use crate::Clock;
 use crate::api::PODS;
 use crate::pod::runtime_pod::{namespace, uid};
+use crate::supervision;
 use crate::volume::csi::PluginHandler;
 
 /// The generated bindings, nested as their packages are.
@@ -85,7 +86,9 @@ const PROBE_PERIOD: Duration = Duration::from_secs(2);
 const WIPING_DELAY: Duration = Duration::from_secs(30);
 const WIPE_RETRY_MIN: Duration = Duration::from_secs(1);
 const WIPE_RETRY_MAX: Duration = Duration::from_secs(300);
-const HEALTH_STREAM_RETRY: Duration = Duration::from_secs(5);
+const HEALTH_STREAM_TASK: &str = "DRA health stream";
+/// A health stream that lasted this long ended for a new reason: the pauses start over.
+const HEALTH_STREAM_STEADY: Duration = Duration::from_secs(60);
 const DEFAULT_HEALTH_TIMEOUT_SECONDS: i64 = 30;
 /// The pending wipe of every driver's slices, which a starting agent owes.
 const ALL_DRIVERS: &str = "";
@@ -444,44 +447,9 @@ impl Dra {
         pod: &Pod,
         container: &Container,
     ) -> Result<Vec<String>, DraError> {
-        let container_claims = container
-            .resources
-            .as_ref()
-            .and_then(|resources| resources.claims.as_ref());
-        // Claim object name to the requests wanted of it; an empty request wants all.
-        let mut wanted: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        if let Some(container_claims) = container_claims {
-            let entries = pod
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.resource_claims.as_ref());
-            for entry in entries.into_iter().flatten() {
-                let mut requests = container_claims
-                    .iter()
-                    .filter(|claim| claim.name == entry.name)
-                    .map(|claim| claim.request.as_deref().unwrap_or_default())
-                    .peekable();
-                if requests.peek().is_none() {
-                    continue;
-                }
-                if let Some(claim) = claim_of(pod, entry)? {
-                    wanted.entry(claim.claim_name).or_default().extend(requests);
-                }
-            }
-        }
-        if let Some(claim_name) = claim::extended_resource_claim(pod) {
-            let requests: Vec<&str> = extended_resource_requests(pod, container).collect();
-            if !requests.is_empty() {
-                wanted
-                    .entry(claim_name.to_owned())
-                    .or_default()
-                    .extend(requests);
-            }
-        }
-
         let cache = self.cache();
         let mut devices = Vec::new();
-        for (claim_name, requests) in wanted {
+        for (claim_name, requests) in wanted_claims(pod, container)? {
             let info = cache.get(namespace(pod), &claim_name).ok_or_else(|| {
                 DraError(format!(
                     "internal error: unable to get claim info for ResourceClaim {claim_name} in namespace {}",
@@ -493,6 +461,45 @@ impl Dra {
             }
         }
         Ok(devices)
+    }
+
+    /// The devices of the prepared claims a container uses, claim by claim, for the pod
+    /// resources API.
+    pub(crate) fn container_claims(&self, pod: &Pod, container: &Container) -> Vec<ClaimDevices> {
+        let Ok(wanted) = wanted_claims(pod, container) else {
+            return Vec::new();
+        };
+        let cache = self.cache();
+        let mut claims = Vec::new();
+        for (claim_name, requests) in wanted {
+            let Some(info) = cache.get(namespace(pod), &claim_name) else {
+                continue;
+            };
+            let mut devices = Vec::new();
+            for (driver, state) in &info.state.driver_state {
+                for device in &state.devices {
+                    let used = device.request_names.is_empty()
+                        || requests.iter().any(|request| {
+                            request.is_empty() || device.request_names.iter().any(|n| n == request)
+                        });
+                    if used {
+                        devices.push(ClaimDevice {
+                            driver: driver.clone(),
+                            pool: device.pool_name.clone(),
+                            device: device.device_name.clone(),
+                            share_id: device.share_id.clone(),
+                            cdi_devices: device.cdi_device_ids.clone(),
+                        });
+                    }
+                }
+            }
+            claims.push(ClaimDevices {
+                claim_name,
+                namespace: namespace(pod).to_owned(),
+                devices,
+            });
+        }
+        claims
     }
 
     /// Fills in, per container, the devices of its claims with their health.
@@ -716,34 +723,55 @@ impl Dra {
         }
     }
 
-    /// Reads a plugin's health reports for as long as it is registered.
+    /// Owns a plugin's health stream for as long as the plugin is registered: the
+    /// stream's end, however it ends, is counted and leaves the driver's devices
+    /// without a known health; while the plugin's socket is there the stream is opened
+    /// again, after a pause that grows while it keeps ending early.
     async fn watch_health(dra: Weak<Self>, plugin: Plugin) {
+        let mut times = 0;
         loop {
-            let ended = match plugin.watch_resources().await {
-                Ok(mut stream) => loop {
-                    match stream.message().await {
-                        Ok(Some(report)) => {
-                            let Some(dra) = dra.upgrade() else {
-                                return;
-                            };
-                            dra.take_health_report(&plugin.driver, report);
-                        }
-                        Ok(None) => break None,
-                        Err(status) => break Some(status),
-                    }
-                },
-                Err(status) => Some(status),
-            };
-            let Some(dra) = dra.upgrade() else {
+            let began = Instant::now();
+            let stream = Self::read_health(dra.clone(), plugin.clone());
+            let ended = supervision::isolated(stream).await;
+            let Some(owner) = dra.upgrade() else {
                 return;
             };
-            dra.health.clear_driver(&plugin.driver);
-            drop(dra);
-            if ended.is_some_and(|status| status.code() == Code::Unimplemented) {
-                tracing::debug!(driver = %plugin.driver, "driver does not report device health");
+            owner.health.clear_driver(&plugin.driver);
+            drop(owner);
+            match ended {
+                Ok(Some(status)) if status.code() == Code::Unimplemented => {
+                    tracing::debug!(driver = %plugin.driver, "driver does not report device health");
+                    return;
+                }
+                Ok(_) => supervision::ended(HEALTH_STREAM_TASK, &plugin.driver),
+                Err(error) => supervision::crashed(HEALTH_STREAM_TASK, &plugin.driver, &error),
+            }
+            if !plugin.endpoint.exists() {
                 return;
             }
-            tokio::time::sleep(HEALTH_STREAM_RETRY).await;
+            times = if began.elapsed() >= HEALTH_STREAM_STEADY {
+                1
+            } else {
+                times + 1
+            };
+            tokio::time::sleep(supervision::restart_delay(times)).await;
+        }
+    }
+
+    // Takes in the plugin's reports until the stream ends; the status it ended with, if
+    // any.
+    async fn read_health(dra: Weak<Self>, plugin: Plugin) -> Option<tonic::Status> {
+        match plugin.watch_resources().await {
+            Ok(mut stream) => loop {
+                match stream.message().await {
+                    Ok(Some(report)) => {
+                        dra.upgrade()?.take_health_report(&plugin.driver, report);
+                    }
+                    Ok(None) => break None,
+                    Err(status) => break Some(status),
+                }
+            },
+            Err(status) => Some(status),
         }
     }
 
@@ -800,6 +828,67 @@ impl Dra {
             }
         }
     }
+}
+
+/// One device of a claim as a container uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimDevice {
+    pub driver: String,
+    pub pool: String,
+    pub device: String,
+    pub share_id: Option<String>,
+    pub cdi_devices: Vec<String>,
+}
+
+/// The devices a container uses of one claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimDevices {
+    pub claim_name: String,
+    pub namespace: String,
+    pub devices: Vec<ClaimDevice>,
+}
+
+// Claim object name to the requests the container wants of it; an empty request wants
+// all.
+fn wanted_claims<'a>(
+    pod: &'a Pod,
+    container: &'a Container,
+) -> Result<BTreeMap<String, Vec<&'a str>>, DraError> {
+    let container_claims = container
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.claims.as_ref());
+    let mut wanted: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    if let Some(container_claims) = container_claims {
+        let entries = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.resource_claims.as_ref());
+        for entry in entries.into_iter().flatten() {
+            let mut requests = container_claims
+                .iter()
+                .filter(|claim| claim.name == entry.name)
+                .map(|claim| claim.request.as_deref().unwrap_or_default())
+                .peekable();
+            if requests.peek().is_none() {
+                continue;
+            }
+            if let Some(claim) = claim_of(pod, entry)? {
+                wanted.entry(claim.claim_name).or_default().extend(requests);
+            }
+        }
+    }
+    if let Some(claim_name) = claim::extended_resource_claim(pod) {
+        let requests: Vec<&str> = extended_resource_requests(pod, container).collect();
+        if !requests.is_empty() {
+            wanted
+                .entry(claim_name.to_owned())
+                .or_default()
+                .extend(requests);
+        }
+    }
+
+    Ok(wanted)
 }
 
 impl PluginHandler for Arc<Dra> {

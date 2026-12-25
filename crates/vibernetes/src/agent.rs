@@ -20,7 +20,8 @@ use crate::{Error, address, cluster_dns, logging, node};
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
 
-  --server=<url>             the API server, https://<host>:<port>
+  --server=<url>             an API server, https://<host>:<port>; repeatable, tried in
+                             the order given
   --token-file=<file>        file holding the token to join with: <id>.<secret>, optionally
                              followed by the hash of the cluster's certificate authority
   --ca-cert-hash=<hash>      hash of the cluster's certificate authority, sha384:<hex>,
@@ -73,6 +74,12 @@ usage: vibernetes agent [flags]
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
 file that carries the hash. A node that has joined needs none of them again.
 
+A node that has joined learns the API servers of its cluster from the cluster, keeps them
+in its state directory and turns to another when the one it talks to is not reachable.
+--server names where to begin; name several, or a name that stands for all of them, so
+that the first join does not depend on one machine. With --kubeconfig the agent has the
+one server of that file.
+
 A node that joins gets two identities from the cluster: its own, and one for its proxy
 and pod network, which may read Services, EndpointSlices, NetworkPolicies and the Pods of
 all nodes, which a node itself may not. With --kubeconfig the agent asks the cluster for
@@ -82,7 +89,7 @@ user.";
 
 #[derive(Debug, Default)]
 struct Options {
-    server: Option<String>,
+    servers: Vec<String>,
     token_file: Option<PathBuf>,
     pin: Option<CaPin>,
     ca_file: Option<PathBuf>,
@@ -115,7 +122,7 @@ impl Options {
         let mut options = Self::default();
         flags::parse(args, |flag| {
             match flag.name() {
-                "server" => options.server = Some(flag.value()?),
+                "server" => options.servers.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
                 "ca-cert-hash" => options.pin = Some(flag.parse()?),
                 "ca-file" => options.ca_file = Some(flag.value()?.into()),
@@ -237,11 +244,18 @@ async fn join(
     node_name: &str,
     dir: PathBuf,
 ) -> Result<Joined, Error> {
-    let server = options.server.as_deref().ok_or("--server is required")?;
+    if options.servers.is_empty() {
+        return Err("--server is required".into());
+    }
+    let servers = options
+        .servers
+        .iter()
+        .map(|url| Server::parse(url, None))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut attempt = 0u32;
     loop {
         let join = Join {
-            server: Server::parse(server, None)?,
+            servers: servers.clone(),
             node_name: node_name.to_owned(),
             node_ips: options.node_ips.clone(),
             dir: dir.clone(),
@@ -417,7 +431,7 @@ mod tests {
             "--token-file=/t",
         ])
         .unwrap();
-        assert_eq!(options.server.as_deref(), Some("https://server:6443"));
+        assert_eq!(options.servers, ["https://server:6443"]);
         assert_eq!(options.node_ips.len(), 2);
         assert_eq!(options.token_file, Some(PathBuf::from("/t")));
         assert!(options.pin.is_none() && options.ca_file.is_none());

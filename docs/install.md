@@ -233,7 +233,8 @@ bootstrap token and the hash of the cluster's certificate authority.
    ```
 
    `--server` takes `https` only and must name the server by something its
-   serving certificate holds. `--node-ip` is repeatable,
+   serving certificate holds; it is repeatable, see
+   [Three control-plane servers](#three-control-plane-servers). `--node-ip` is repeatable,
    one per address family, the primary first.
 
 The pin can also come from `--ca-cert-hash=sha384:<hex>`, or the authority's
@@ -323,9 +324,17 @@ token that server issued before.
   not covered by a test. The proven way from one server to three is
   `snapshot save`, `snapshot restore --cluster-init`
   ([operations.md § Backup and restore](operations.md#backup-and-restore)).
-- An agent has one `--server` URL and does not fail over between servers by
-  itself. Give it a name or address that reaches a live server, and add that
-  name to every server with `--tls-san`.
+- An agent that has joined learns the servers from the cluster (the endpoints
+  of the `kubernetes` Service, read every 30 to 60 s), keeps them in
+  `<data-dir>/agent/servers` and turns to the next one when the server it talks
+  to is not reachable; a restart begins with `--server` and goes on with that
+  file. Every connection is verified against the cluster's authority, whichever
+  server it reaches.
+- The first join knows only what `--server` names. Repeat `--server` for
+  several servers, or give a name that reaches a live one and add that name to
+  every server with `--tls-san`.
+- An agent started with `--kubeconfig` has the one server of that file and
+  does not fail over.
 
 ### Members
 

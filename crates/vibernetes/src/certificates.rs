@@ -68,6 +68,8 @@ fn recorded<'a>(request: &KeyRequest<'a>) -> record::KeyRequest<'a> {
         pin: request.key_pin,
         by_node: request.by_node,
         asked: request.asked,
+        dns_names: request.dns_names,
+        ip_addresses: request.ip_addresses,
     }
 }
 
@@ -97,6 +99,11 @@ impl NodeIdentities for Recorded {
             let bound = self.0.node_identities().bind(&request, until).await;
             bound.map(verdict).map_err(|status| status.to_string())
         })
+    }
+
+    fn serves_under(&self, node: &str) -> Result<Vec<String>, String> {
+        let names = self.0.node_identities().serves_under(node);
+        names.map_err(|e| e.to_string())
     }
 
     fn server_names(&self) -> Result<Vec<String>, String> {

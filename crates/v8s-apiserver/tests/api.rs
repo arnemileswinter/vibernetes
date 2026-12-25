@@ -245,6 +245,8 @@ impl Server {
             pin,
             by_node: true,
             asked: i64::MAX,
+            dns_names: &[],
+            ip_addresses: &[],
         };
         let bound = registry.node_identities().bind(&request, i64::MAX).await;
         assert_eq!(bound.unwrap(), Verdict::Fits);

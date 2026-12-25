@@ -227,7 +227,9 @@ the addresses on its Node object. Those addresses are the node's own report:
 nothing checks that the node is reachable at them. What is checked is that
 each is a plain host name in lower case or an IP address, never a wildcard, and
 that none is the name or an address of another Node, of the API server or of
-any server of the control plane. A
+any server of the control plane. An address in the node's last serving
+certificate stays its own when another Node reports it too: the node that came
+first renews, the other gets no certificate for it. A
 compromised node can therefore obtain a certificate for an address no other
 node has reported, and for no other node's name. Every address family the node
 reports is covered. Requests for this signer from anyone else wait for

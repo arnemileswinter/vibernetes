@@ -93,6 +93,9 @@ pub struct KeyRequest<'a> {
     pub by_node: bool,
     /// When it was asked for, in seconds since the epoch.
     pub asked: i64,
+    /// The host names and addresses the certificate is to name.
+    pub dns_names: &'a [String],
+    pub ip_addresses: &'a [IpAddr],
 }
 
 /// Why a node name is not given to a key.
@@ -130,6 +133,13 @@ pub trait NodeIdentities: Send + Sync {
         request: &'a KeyRequest<'a>,
         until: i64,
     ) -> BoxFuture<'a, Result<Verdict, String>>;
+
+    /// The host names and addresses in the last serving certificate of `node`, while that
+    /// is valid.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    fn serves_under(&self, node: &str) -> Result<Vec<String>, String>;
 
     /// The names and addresses of all servers of the control plane.
     ///
@@ -272,6 +282,8 @@ pub(crate) fn key_request<'a>(
         key_pin: &request.key_pin,
         by_node: requester.strip_prefix(NODE_USER_PREFIX) == Some(node),
         asked: created.map_or(0, |created| created.0.as_second()),
+        dns_names: &request.dns_names,
+        ip_addresses: &request.ip_addresses,
     })
 }
 
@@ -440,6 +452,8 @@ pub(crate) mod testing {
         pub(crate) refused: Vec<&'static str>,
         pub(crate) fitting: Vec<&'static str>,
         pub(crate) servers: Vec<String>,
+        /// A node and what its last serving certificate names.
+        pub(crate) serving: Option<(&'static str, Vec<String>)>,
         /// The names and roles of the keys that were bound.
         pub(crate) bound: std::sync::Mutex<Vec<(String, KeyRole)>>,
     }
@@ -475,6 +489,11 @@ pub(crate) mod testing {
                 self.bound.lock().unwrap().push(bound);
                 Ok(Verdict::Fits)
             })
+        }
+
+        fn serves_under(&self, node: &str) -> Result<Vec<String>, String> {
+            let serving = self.serving.iter().filter(|(name, _)| *name == node);
+            Ok(serving.flat_map(|(_, names)| names.clone()).collect())
         }
 
         fn server_names(&self) -> Result<Vec<String>, String> {

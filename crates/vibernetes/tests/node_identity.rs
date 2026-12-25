@@ -58,6 +58,8 @@ async fn refused(registry: &Registry, node: &str, key: u8) -> Option<&'static st
         pin: &[key; 48],
         by_node: false,
         asked: i64::MAX,
+        dns_names: &[],
+        ip_addresses: &[],
     };
     let nodes = registry.node_identities();
     match nodes.bind(&request, i64::MAX).await.unwrap() {

@@ -358,7 +358,8 @@ fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
     ];
     let reserved = ["kubernetes", "10.43.0.1", "API.Example.org", "192.0.2.1"].map(str::to_owned);
     let check = |dns: &[&str], ips: &[&str]| {
-        serving_names_are_the_nodes("n1", &serving_request("n1", dns, ips), &nodes, &reserved)
+        let request = serving_request("n1", dns, ips);
+        serving_names_are_the_nodes("n1", &request, &nodes, &[], &reserved)
     };
     assert_eq!(check(&["n1"], &[]), Ok(()));
     assert_eq!(
@@ -397,9 +398,51 @@ fn serving_names_must_be_the_nodes_own_and_nobody_elses() {
         "n9",
         &serving_request("n9", &["n9"], &[]),
         &nodes,
+        &[],
         &reserved,
     );
     assert!(unregistered.unwrap_err().contains("not registered"));
+
+    // What it holds stays its own when another reports it, but never another's name.
+    let holds = ["n1", "::ffff:10.0.0.2", "n2", "kubernetes"].map(str::to_owned);
+    let renew = |dns: &[&str], ips: &[&str]| {
+        let request = serving_request("n1", dns, ips);
+        serving_names_are_the_nodes("n1", &request, &nodes, &holds, &reserved)
+    };
+    assert_eq!(renew(&["n1"], &["10.0.0.2"]), Ok(()));
+    assert!(renew(&[], &["10.9.9.9"]).is_err());
+    assert!(renew(&["n2"], &[]).unwrap_err().contains("node \"n2\""));
+    assert!(renew(&["kubernetes"], &[]).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_keeps_the_address_it_serves_under_when_another_reports_it() {
+    let h = start_with(FakeNodes {
+        fitting: vec!["n1", "n2"],
+        serving: Some(("n1", vec!["n1".to_owned(), "10.0.0.1".to_owned()])),
+        ..FakeNodes::default()
+    });
+    grant(&h, &[]);
+    for name in ["n1", "n2"] {
+        let reported = node(name, &[("InternalIP", "10.0.0.1")]);
+        h.create(&crate::framework::resource::NODES, "", &reported)
+            .await;
+    }
+    for name in ["n1", "n2"] {
+        let request = csr(
+            &format!("of-{name}"),
+            KUBELET_SERVING,
+            &format!("system:node:{name}"),
+            NODES,
+            &serving_request(name, &[name], &["10.0.0.1"]),
+            SERVING_USAGES,
+        );
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    assert!(approval(&h, "of-n1").await.is_some());
+    assert_eq!(approval(&h, "of-n2").await, None);
+    h.stop().await;
 }
 
 #[tokio::test(start_paused = true)]

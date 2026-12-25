@@ -115,18 +115,20 @@ impl NodeNames {
         })
     }
 
-    /// Whether the text or address is this node's in any role.
-    fn claims(&self, name: &str) -> bool {
-        same_host(&self.name, name) || self.addresses.iter().any(|a| same_host(&a.address, name))
+    /// Whether the node reports the name or address as its own.
+    fn reports(&self, name: &str) -> bool {
+        self.addresses.iter().any(|a| same_host(&a.address, name))
     }
 }
 
 /// What the serving rule says of names: they are host names or addresses, the node's, and
-/// nobody else's.
+/// nobody else's. What the node `holds` already, in a certificate that is valid, another
+/// one does not take from it by reporting it.
 fn serving_names_are_the_nodes(
     node_name: &str,
     request: &Request,
     nodes: &[NodeNames],
+    holds: &[String],
     reserved: &[String],
 ) -> Result<(), String> {
     let own = nodes
@@ -152,10 +154,11 @@ fn serving_names_are_the_nodes(
         }
     }
     for name in requested {
-        if let Some(other) = nodes
-            .iter()
-            .find(|node| node.name != node_name && node.claims(&name))
-        {
+        let held = holds.iter().any(|held| same_host(held, &name));
+        if let Some(other) = nodes.iter().find(|node| {
+            node.name != node_name
+                && (same_host(&node.name, &name) || (!held && node.reports(&name)))
+        }) {
             return Err(format!("{name:?} belongs to node {:?}", other.name));
         }
         if reserved.iter().any(|reserved| same_host(reserved, &name)) {
@@ -460,7 +463,9 @@ impl CsrApprovingController {
             let servers = self.identities.server_names();
             let mut reserved = servers.map_err(|e| Error::Invalid(format!("csr {name:?}: {e}")))?;
             reserved.extend(self.reserved.iter().cloned());
-            return match serving_names_are_the_nodes(node, &request, &nodes, &reserved) {
+            let holds = self.identities.serves_under(node);
+            let holds = holds.map_err(|e| Error::Invalid(format!("csr {name:?}: {e}")))?;
+            return match serving_names_are_the_nodes(node, &request, &nodes, &holds, &reserved) {
                 Ok(()) => {
                     let message = "Auto approving kubelet serving certificate requested by the \
                                    node for its own name and addresses.";

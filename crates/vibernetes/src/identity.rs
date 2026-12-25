@@ -269,6 +269,8 @@ mod tests {
             pin: &[key; 48],
             by_node: false,
             asked: i64::MAX,
+            dns_names: &[],
+            ip_addresses: &[],
         };
         let nodes = registry.node_identities();
         nodes.bind(&request, i64::MAX).await.unwrap() == Verdict::Fits

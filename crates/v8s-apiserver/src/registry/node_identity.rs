@@ -13,6 +13,7 @@
 mod withdrawal;
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,9 @@ struct Record {
     /// Those of the holder, in the state [`State::Bound`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keys: Vec<Key>,
+    /// The host names and addresses in the holder's last serving certificate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    serves: Vec<String>,
     /// What a server is reached under, in the state [`State::Server`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<String>,
@@ -122,6 +126,9 @@ pub struct KeyRequest<'a> {
     pub by_node: bool,
     /// When it was asked for, in seconds since the epoch.
     pub asked: i64,
+    /// The host names and addresses the certificate is to name.
+    pub dns_names: &'a [String],
+    pub ip_addresses: &'a [IpAddr],
 }
 
 /// Why a name's record refuses a certificate.
@@ -284,7 +291,12 @@ impl Record {
     fn bind(&mut self, request: &KeyRequest<'_>, until: i64, now: i64) {
         if self.state == State::Open {
             self.keys.clear();
+            self.serves.clear();
             self.state = State::Bound;
+        }
+        if request.role == KeyRole::Serving {
+            let addresses = request.ip_addresses.iter().map(ToString::to_string);
+            self.serves = request.dns_names.iter().cloned().chain(addresses).collect();
         }
         let (role, pin) = (request.role, hex(request.pin));
         let mut until = until;
@@ -413,6 +425,22 @@ impl NodeIdentities<'_> {
             State::Bound => record.holds(KeyRole::Serving, &hex(pin)),
             State::Open | State::Revoked => false,
         }))
+    }
+
+    /// The host names and addresses in the last serving certificate the node has, while
+    /// that is valid.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    pub fn serves_under(&self, node: &str) -> Result<Vec<String>, LookupError> {
+        let now = now().unix();
+        let serves = |record: &Record| {
+            let mut keys = record.keys.iter();
+            record.state == State::Bound
+                && keys.any(|key| key.role == KeyRole::Serving && key.until >= now)
+        };
+        let record = self.record(node)?.filter(serves);
+        Ok(record.map(|record| record.serves).unwrap_or_default())
     }
 
     /// Whether what a machine was given as this node at `issued` no longer counts, be it
@@ -624,6 +652,7 @@ impl NodeIdentities<'_> {
             }
             record.state = State::Revoked;
             record.keys.clear();
+            record.serves.clear();
             record.since = now().unix();
             (Some(record), Ok(()))
         })
@@ -798,6 +827,8 @@ mod tests {
             pin,
             by_node: false,
             asked: now().unix() + 1,
+            dns_names: &[],
+            ip_addresses: &[],
         }
     }
 
@@ -861,6 +892,33 @@ mod tests {
         assert!(!nodes.serves("n1", ONE).unwrap());
         assert!(!nodes.serves("n2", TWO).unwrap());
         assert!(!nodes.holds("n1", KeyRole::Client, TWO).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_names_a_node_serves_under_are_those_of_its_last_certificate() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert!(nodes.serves_under("n1").unwrap().is_empty());
+        let names = ["n1".to_owned()];
+        for address in ["10.0.0.1", "10.0.0.2"] {
+            let serving = KeyRequest {
+                role: KeyRole::Serving,
+                dns_names: &names,
+                ip_addresses: &[address.parse().unwrap()],
+                ..renewing("n1", TWO)
+            };
+            assert_eq!(refused(&registry, &serving).await, None);
+            assert_eq!(nodes.serves_under("n1").unwrap(), ["n1", address]);
+        }
+        // A renewal of the other kinds leaves them.
+        assert_eq!(refused(&registry, &renewing("n1", THREE)).await, None);
+        assert_eq!(nodes.serves_under("n1").unwrap(), ["n1", "10.0.0.2"]);
+        nodes.revoke("n1").await.unwrap();
+        assert!(nodes.serves_under("n1").unwrap().is_empty());
+        nodes.allow("n1", &NOBODY).await.unwrap();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert!(nodes.serves_under("n1").unwrap().is_empty());
     }
 
     #[tokio::test]

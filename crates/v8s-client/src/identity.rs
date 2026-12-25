@@ -504,9 +504,11 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
 }
 
-/// Waits until the request is decided and, if approved, signed.
+/// Waits until the request is decided and, if approved, signed, for as long as the
+/// cluster knows the request and hears who asks.
 async fn issued(client: &dyn Client, name: &str, mut object: Object) -> Result<Vec<u8>, JoinError> {
     let scope = requests();
+    let mut failures = 0u32;
     loop {
         if let Some(certificate) = outcome(name, &object)? {
             return Ok(certificate);
@@ -535,8 +537,20 @@ async fn issued(client: &dyn Client, name: &str, mut object: Object) -> Result<V
                 }
             }
         }
-        tokio::time::sleep(jitter(Duration::from_secs(1), Duration::from_secs(2))).await;
-        object = client.get(&scope.object(name)).await?;
+        let pause = jitter(Duration::from_secs(1), Duration::from_secs(2));
+        tokio::time::sleep(pause * (failures + 1).min(15)).await;
+        match client.get(&scope.object(name)).await {
+            Ok(current) => {
+                object = current;
+                failures = 0;
+            }
+            Err(status) if matches!(status.code, 401 | 403 | 404) => return Err(status.into()),
+            // A server that restarts, or none that answers: the request is still there.
+            Err(status) => {
+                failures += 1;
+                tracing::warn!(name, %status, "still waiting for the certificate");
+            }
+        }
     }
 }
 
@@ -668,6 +682,9 @@ pub(crate) struct Published {
     pub(crate) client: TrustBundle,
     pub(crate) server: Option<TrustBundle>,
 }
+
+/// How soon a token file that was exchanged is noticed while a request waits.
+const TOKEN_FILE_CHECK: Duration = Duration::from_secs(5);
 
 /// Whether the cluster does not take the credentials of `client`. One that does not
 /// answer has not said so.
@@ -825,6 +842,19 @@ impl Rotation {
         }
     }
 
+    /// Resolves when the token file holds another token than `token`.
+    async fn exchanged(&self, token: &Token) {
+        let Some(file) = &self.token_file else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(TOKEN_FILE_CHECK).await;
+            if JoinToken::read(file).is_ok_and(|read| read.token != *token) {
+                return;
+            }
+        }
+    }
+
     /// The next certificate of a kind that is asked for as the node: again at once when the
     /// node has a new client certificate to ask with.
     async fn renew(&self, kind: Kind, renewed: &mut tokio::sync::watch::Receiver<()>) -> Issued {
@@ -871,7 +901,11 @@ impl Rotation {
                 None
             };
             let asked = match token {
-                Some(token) => self.readmission(token, current).await,
+                Some(token) => tokio::select! {
+                    asked = self.readmission(token.clone(), current) => asked,
+                    // What was asked for with the old one may never be decided.
+                    () = self.exchanged(&token) => continue,
+                },
                 None => request(&self.client, &self.dir, Kind::Client, &self.node, None).await,
             };
             let error = match asked {

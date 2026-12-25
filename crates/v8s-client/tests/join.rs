@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use common::{TempDir, TestServer};
+use common::{Fault, TempDir, TestServer};
 use http::Method;
 use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
@@ -543,6 +543,106 @@ async fn a_join_interrupted_while_waiting_resumes_with_the_same_request() {
     // The one for the node, resumed, and the one for its network identity.
     assert_eq!(all.items.len(), 2);
     assert!(!state.join("client.key.pending").exists());
+}
+
+async fn waits_for_an_answer(cluster: &Cluster) {
+    let watching = || {
+        let seen = cluster.server.api.seen();
+        seen.iter()
+            .any(|seen| seen.target.starts_with(CSRS) && seen.target.contains("watch=true"))
+    };
+    while !watching() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The server has seen the watch and now opens it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_wait_for_a_certificate_outlasts_a_server_that_restarts() {
+    let cluster = Cluster::start(Decision::Wait).await;
+    let waiting = tokio::spawn(cluster.join(Some(TOKEN), Some(cluster.pin())).run());
+    waits_for_an_answer(&cluster).await;
+    let api = &cluster.server.api;
+    for _ in 0..2 {
+        api.fault(Fault::status(500, &[]));
+    }
+    api.fake.close_watches();
+    while !api.faults.lock().unwrap().is_empty() {
+        assert!(!waiting.is_finished(), "gave up on a request that is there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    *cluster.decision.lock().unwrap() = Decision::Sign;
+    let joined = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+    joined.unwrap().unwrap().unwrap();
+    assert_eq!(keys_asked_for(&cluster, NODE_SIGNER).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_certificate_ends_when_the_token_or_the_request_is_gone() {
+    for code in [401, 403, 404] {
+        let cluster = Cluster::start(Decision::Wait).await;
+        let waiting = tokio::spawn(cluster.join(Some(TOKEN), Some(cluster.pin())).run());
+        waits_for_an_answer(&cluster).await;
+        let api = &cluster.server.api;
+        api.fault(Fault::status(code, &[]));
+        api.fake.close_watches();
+        let ended = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+        let error = ended.unwrap().unwrap().err().unwrap();
+        assert!(
+            matches!(&error, JoinError::Api(status) if status.code == code),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_waits_to_be_let_in_again_takes_up_a_new_token() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    let file = cluster.dir.0.join("token");
+    v8s_apiserver::pki::write_private(&file, TOKEN.as_bytes()).unwrap();
+    let mut join = cluster.join(Some(TOKEN), Some(cluster.pin()));
+    join.token_file = Some(file.clone());
+    let joined = join.run().await.unwrap();
+
+    *cluster.decision.lock().unwrap() = Decision::Wait;
+    let api = &cluster.server.api;
+    api.turned_away
+        .lock()
+        .unwrap()
+        .push("system:node:n1".to_owned());
+    let client = joined.client.clone();
+    let rotation = tokio::spawn(joined.rotation.run());
+    let refused = client.list(&requests(), &ListOptions::default()).await;
+    assert_eq!(refused.unwrap_err().code, 401);
+    let asked_with = async |token: &str| {
+        let bearer = format!("Bearer {token}");
+        let asked = || {
+            let seen = api.seen();
+            seen.iter().any(|seen| {
+                seen.method == Method::POST
+                    && seen.header("authorization") == bearer
+                    && String::from_utf8_lossy(&seen.body).contains(NODE_SIGNER)
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !asked() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+    };
+    while pending(&api.fake).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let new = "fedcba.fedcba9876543210";
+    v8s_apiserver::pki::write_private(&file, new.as_bytes()).unwrap();
+    asked_with(new).await.unwrap();
+    // Over the key that has the name.
+    let asked = keys_asked_for(&cluster, NODE_SIGNER).await;
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|(_, key)| *key == asked[0].1));
+    rotation.abort();
 }
 
 #[tokio::test]

@@ -433,6 +433,7 @@ mod tests {
             organizations: vec![],
             uids: vec![],
             fingerprint: [0; 32],
+            key_pin: [0; 48],
             not_after: 1000,
         }
     }

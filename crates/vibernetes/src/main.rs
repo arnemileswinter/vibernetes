@@ -20,6 +20,7 @@ mod logging;
 mod manifests;
 mod members;
 mod node;
+mod nodes;
 mod notify;
 mod private;
 mod scheduling;
@@ -45,6 +46,7 @@ commands:
   server     run a control plane
   agent      run a worker node
   token      manage the tokens nodes join with
+  node       take a node's identity away, or give its name free
   snapshot   back up a running server, or restore a backup
   certificate make or replace a certificate authority of the cluster
   member     list or remove the servers of a replicated control plane
@@ -62,6 +64,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         "server" => (server::main(args), server::usage()),
         "agent" => (agent::main(args), agent::usage()),
         "token" => (token::main(args), token::USAGE.to_owned()),
+        "node" => (nodes::main(args), nodes::USAGE.to_owned()),
         "snapshot" => (snapshot::main(args), snapshot::USAGE.to_owned()),
         "certificate" => (authority::main(args), authority::USAGE.to_owned()),
         "member" => (members::main(args), members::USAGE.to_owned()),

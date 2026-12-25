@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, RETRY_AFTER, UPGRADE, USER_AGENT,
     X_CONTENT_TYPE_OPTIONS,
 };
 use http::request::Parts;
@@ -52,6 +52,7 @@ use crate::health::HealthChecks;
 use crate::limits::{self, RequestLimits};
 use crate::openapi::OpenApi;
 use crate::query;
+use crate::registry::node_identity::Withdrawal;
 use crate::registry::{
     Cursor, Deleted, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue,
     not_served,
@@ -961,6 +962,14 @@ impl Api {
             self.join_attempts.succeeded(address);
         }
         let authenticated = user.clone();
+        // What stays open ends with the identity it was opened with.
+        let open_ended = limits::is_long_running(&info) || parts.headers.contains_key(UPGRADE);
+        let withdrawal = open_ended
+            .then(|| Withdrawal::of(&self.registry, &authenticated, received))
+            .flatten();
+        if let Some(withdrawal) = &withdrawal {
+            parts.extensions.insert(withdrawal.clone());
+        }
         let impersonated = match impersonate::requested(&mut parts.headers) {
             Ok(None) => Ok(None),
             Ok(Some(wanted)) => {
@@ -1107,7 +1116,10 @@ impl Api {
         };
         let mut response = result.unwrap_or_else(|status| error(&status));
         classification.stamp(response.headers_mut());
-        audited.respond(response)
+        audited.respond(match withdrawal {
+            Some(withdrawal) => response.map(|body| withdrawal.ending(body)),
+            None => response,
+        })
     }
 }
 

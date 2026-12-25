@@ -1,0 +1,822 @@
+//! Which keys a node name belongs to: what makes a node certificate revocable.
+//!
+//! Every certificate that says `system:node:<name>` or `system:node-network:<name>`, and
+//! every one a node serves with, counts only while the record of that name holds its key.
+//! The first client certificate issued for a name puts the key there; from then on the
+//! node itself adds keys as it renews, and nobody else gets a certificate for the name
+//! until an operator allows it. The names of the servers of the control plane are kept
+//! here too, with everything the servers are reached under.
+//!
+//! A record is no object of the API: no role, however wide, reads or changes one. It is
+//! part of the replicated state, so every server decides alike, and a snapshot has it.
+
+mod withdrawal;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use v8s_api::meta::validation::is_dns1123_subdomain;
+use v8s_api::status::Status;
+use v8s_store::{Expect, Op, Range, Store, TxnError};
+
+pub use self::withdrawal::{Withdrawal, withdrawn};
+use super::{Registry, now, store_error};
+use crate::authn::LookupError;
+pub use crate::authz::node::{NODE_NETWORK_USER_PREFIX, NODE_USER_PREFIX};
+
+const PREFIX: &[u8] = b"vibernetes/node/";
+/// Keys a node holds at once in one role. A renewal adds one, and the one before it goes
+/// when its certificate has expired, or when there are more than this.
+const KEYS_PER_ROLE: usize = 8;
+/// Attempts at a change that others make at the same time.
+const ATTEMPTS: u32 = 20;
+const RETRY: Duration = Duration::from_millis(50);
+
+/// What a certificate over a key lets its holder be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyRole {
+    /// `system:node:<name>` towards the API server.
+    Client,
+    /// `system:node-network:<name>` towards the API server.
+    Network,
+    /// The node's own endpoint.
+    Serving,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// The next machine that may join under the name gets it.
+    #[default]
+    Open,
+    /// The name belongs to the keys of the record.
+    Bound,
+    /// Nobody is this node.
+    Revoked,
+    /// The node of a control-plane server: it is part of the server's process and has no
+    /// client certificate.
+    Server,
+}
+
+impl State {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Bound => "bound",
+            Self::Revoked => "revoked",
+            Self::Server => "server",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Key {
+    role: KeyRole,
+    /// Hexadecimal SHA-384 of the public key.
+    pin: String,
+    /// When the last certificate issued for it ends, in seconds since the epoch.
+    until: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    state: State,
+    /// Those of the holder in the state [`State::Bound`], of the last one in any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keys: Vec<Key>,
+    /// What a server is reached under, in the state [`State::Server`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<String>,
+    /// The same of a server that asked for a name another machine holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim: Option<Vec<String>>,
+    /// When an operator last took the name from its holder. What was asked for or issued
+    /// up to then is the former holder's.
+    #[serde(default)]
+    since: i64,
+}
+
+/// A request for a certificate over a key, as far as the name's record decides it.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyRequest<'a> {
+    pub node: &'a str,
+    pub role: KeyRole,
+    /// SHA-384 of the public key.
+    pub pin: &'a [u8],
+    /// Whether the node itself asks, with a certificate it has.
+    pub by_node: bool,
+    /// When it was asked for, in seconds since the epoch.
+    pub asked: i64,
+}
+
+/// Why a name's record refuses a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// In CamelCase, for a condition.
+    pub reason: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing is recorded of the name: the first client certificate binds it.
+    Unknown,
+    /// The key is one of the node's, or may become one.
+    Fits,
+    Refused(Refusal),
+}
+
+/// What became of a server's claim on its node name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Held,
+    /// Another machine has joined under the name, or it is revoked. The claim is
+    /// recorded; allowing the name gives it to the server.
+    Taken,
+}
+
+/// Why an operator's change was not made.
+#[derive(Debug, thiserror::Error)]
+pub enum ChangeError {
+    #[error("{0:?} is not a valid node name")]
+    InvalidName(String),
+    #[error(
+        "{0:?} is the node of a control-plane server and has no identity but the server's: \
+         remove the server with `vibernetes member remove`"
+    )]
+    Server(String),
+    #[error("{}", .0.message)]
+    Store(Status),
+}
+
+/// The record of one name, for a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub state: State,
+    /// A server waits for the name.
+    pub claimed: bool,
+    /// The keys of its client certificates, shortened.
+    pub keys: Vec<String>,
+    /// When an operator last revoked or allowed it, in seconds since the epoch.
+    pub since: Option<i64>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_name(name: &str) -> bool {
+    is_dns1123_subdomain(name).is_empty()
+}
+
+fn key_of(name: &str) -> Vec<u8> {
+    [PREFIX, name.as_bytes()].concat()
+}
+
+fn not_joined(node: &str) -> Verdict {
+    Verdict::Refused(Refusal {
+        reason: "NodeNotJoined",
+        message: format!("no machine has joined as node {node:?}"),
+    })
+}
+
+impl Record {
+    fn holds(&self, role: KeyRole, pin: &str) -> bool {
+        self.keys
+            .iter()
+            .any(|key| key.role == role && key.pin == pin)
+    }
+
+    /// What was asked for before the name changed hands is not for the new holder. The
+    /// clock counts whole seconds: in the one of the change, only who was the node before
+    /// it is refused.
+    fn is_outdated(&self, request: &KeyRequest<'_>) -> bool {
+        self.since != 0
+            && (request.asked < self.since || (request.by_node && request.asked == self.since))
+    }
+
+    fn verdict(&self, request: &KeyRequest<'_>) -> Verdict {
+        let node = request.node;
+        let refused = |reason, message| Verdict::Refused(Refusal { reason, message });
+        match self.state {
+            State::Revoked => refused(
+                "NodeRevoked",
+                format!(
+                    "node {node:?} is revoked: it gets no certificate until an administrator \
+                     runs `vibernetes node allow {node}` on a server"
+                ),
+            ),
+            State::Server => refused(
+                "NodeIsServer",
+                format!(
+                    "{node:?} is the node of a control-plane server: no other machine joins \
+                     under its name. If that server was removed for good, `vibernetes node \
+                     allow {node}` on another one frees the name"
+                ),
+            ),
+            State::Open | State::Bound if self.is_outdated(request) => refused(
+                "RequestOutdated",
+                format!("asked for before node {node:?} was given to another machine"),
+            ),
+            State::Open if request.role == KeyRole::Client && !request.by_node => Verdict::Fits,
+            State::Open => not_joined(node),
+            State::Bound => {
+                let first = request.role != KeyRole::Client
+                    && !self.keys.iter().any(|key| key.role == request.role);
+                if request.by_node || first || self.holds(request.role, &hex(request.pin)) {
+                    return Verdict::Fits;
+                }
+                refused(
+                    "NodeKeyMismatch",
+                    format!(
+                        "node {node:?} belongs to another key: another machine has joined under \
+                         the name, or this one has lost the key it joined with. To give the name \
+                         to the machine that asks now, run `vibernetes node allow {node}` on a \
+                         server and join again"
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Records the key of a certificate that ends at `until`.
+    fn bind(&mut self, request: &KeyRequest<'_>, until: i64, now: i64) {
+        if self.state == State::Open {
+            self.keys.clear();
+            self.state = State::Bound;
+        }
+        let (role, pin) = (request.role, hex(request.pin));
+        let mut until = until;
+        self.keys.retain(|key| {
+            let same = key.role == role && key.pin == pin;
+            if same {
+                until = until.max(key.until);
+            }
+            !same && key.until >= now
+        });
+        let held = self.keys.iter().filter(|key| key.role == role).count();
+        if held >= KEYS_PER_ROLE
+            && let Some(oldest) = self.keys.iter().position(|key| key.role == role)
+        {
+            self.keys.remove(oldest);
+        }
+        self.keys.push(Key { role, pin, until });
+    }
+}
+
+/// The records of all node names, in the registry's store.
+#[derive(Clone, Copy)]
+pub struct NodeIdentities<'a>(&'a Registry);
+
+impl Registry {
+    #[must_use]
+    pub fn node_identities(&self) -> NodeIdentities<'_> {
+        NodeIdentities(self)
+    }
+}
+
+fn parse(name: &str, bytes: &[u8]) -> Result<Record, LookupError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| LookupError(format!("the record of node {name:?}: {error}")))
+}
+
+fn all(store: &Store) -> Result<Vec<(String, Record)>, LookupError> {
+    let page = store
+        .range(Range {
+            prefix: PREFIX,
+            after: None,
+            revision: None,
+            limit: 0,
+        })
+        .map_err(|error| LookupError(format!("the records of nodes: {error}")))?;
+    page.items
+        .iter()
+        .map(|item| {
+            let name = String::from_utf8_lossy(&item.key[PREFIX.len()..]).into_owned();
+            let record = parse(&name, &item.value.bytes)?;
+            Ok((name, record))
+        })
+        .collect()
+}
+
+impl NodeIdentities<'_> {
+    fn record(&self, name: &str) -> Result<Option<Record>, LookupError> {
+        match self.0.store().get(&key_of(name)) {
+            Some(value) => parse(name, &value.bytes).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `pin` is a key of the node in that role now. A name without a record has
+    /// no key.
+    ///
+    /// # Errors
+    /// When the record cannot be read; the key then counts for nothing.
+    pub fn holds(&self, node: &str, role: KeyRole, pin: &[u8]) -> Result<bool, LookupError> {
+        let record = self.record(node)?;
+        Ok(record
+            .is_some_and(|record| record.state == State::Bound && record.holds(role, &hex(pin))))
+    }
+
+    /// Whether a certificate over `pin`, issued by the kubelet authority for `node`, is
+    /// shown by the node itself: it is one of its keys, or the node is a server's, which
+    /// signs for itself, and the key was not of a machine that had the name before.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    pub fn serves(&self, node: &str, pin: &[u8]) -> Result<bool, LookupError> {
+        let record = self.record(node)?;
+        Ok(record.is_some_and(|record| match record.state {
+            State::Server => !record.holds(KeyRole::Serving, &hex(pin)),
+            State::Bound => record.holds(KeyRole::Serving, &hex(pin)),
+            State::Open | State::Revoked => false,
+        }))
+    }
+
+    /// Whether what a machine was given as this node at `issued` no longer counts, be it
+    /// a token or a request it has open.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    pub fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError> {
+        let record = self.record(node)?;
+        Ok(record.is_some_and(|record| {
+            record.state == State::Revoked || (record.since != 0 && issued <= record.since)
+        }))
+    }
+
+    /// What the record says of a request, changing nothing.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    pub fn check(&self, request: &KeyRequest<'_>) -> Result<Verdict, LookupError> {
+        Ok(match self.record(request.node)? {
+            Some(record) => record.verdict(request),
+            None => Verdict::Unknown,
+        })
+    }
+
+    /// The names and addresses of every server of the control plane that has started,
+    /// and of those that wait for their node's name.
+    ///
+    /// # Errors
+    /// When a record cannot be read.
+    pub fn server_names(&self) -> Result<Vec<String>, LookupError> {
+        let mut names = BTreeSet::new();
+        for (name, record) in all(self.0.store())? {
+            if record.state == State::Server {
+                names.insert(name);
+            }
+            names.extend(record.names);
+            names.extend(record.claim.into_iter().flatten());
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// # Errors
+    /// When a record cannot be read.
+    pub fn list(&self) -> Result<Vec<Listed>, LookupError> {
+        let listed = |(name, record): (String, Record)| {
+            let bound = record.state == State::Bound;
+            let keys = record.keys.iter();
+            Listed {
+                name,
+                state: record.state,
+                claimed: record.claim.is_some(),
+                keys: keys
+                    .filter(|key| bound && key.role == KeyRole::Client)
+                    .map(|key| key.pin.chars().take(16).collect())
+                    .collect(),
+                since: (record.since != 0).then_some(record.since),
+            }
+        };
+        Ok(all(self.0.store())?.into_iter().map(listed).collect())
+    }
+
+    /// Changes the record of a name as `change` says, which sees the current one and is
+    /// asked again when another server was faster. `None` leaves it as it is.
+    async fn change<T>(
+        &self,
+        name: &str,
+        change: impl Fn(Option<Record>) -> (Option<Record>, T),
+    ) -> Result<T, Status> {
+        let key = key_of(name);
+        let mut attempt = 0;
+        loop {
+            // A server that follows, or that led until a moment ago, may be behind.
+            self.0.linearize().await?;
+            let stored = self.0.store().get(&key);
+            let expect = match &stored {
+                Some(value) => Expect::ModRevision(value.mod_revision),
+                None => Expect::Absent,
+            };
+            let record = stored
+                .map(|value| parse(name, &value.bytes))
+                .transpose()
+                .map_err(Status::internal_error)?;
+            let (changed, outcome) = change(record);
+            let Some(changed) = changed else {
+                return Ok(outcome);
+            };
+            let put = Op::Put {
+                key: key.clone().into(),
+                value: serde_json::to_vec(&changed)
+                    .map_err(Status::internal_error)?
+                    .into(),
+                revision_at: None,
+                expect,
+                ttl: None,
+            };
+            match self.0.commit(vec![put]).await {
+                Ok(_) => return Ok(outcome),
+                Err(TxnError::Conflict { .. }) if attempt < ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(RETRY).await;
+                }
+                Err(error) => return Err(store_error(&error)),
+            }
+        }
+    }
+
+    /// Records the key of a request whose certificate, valid until `until`, is issued
+    /// next. Once this returns [`Verdict::Fits`], every server accepts the certificate,
+    /// and none gives the name to another key.
+    ///
+    /// # Errors
+    /// When the record cannot be read or written; no certificate may be issued then.
+    pub async fn bind(&self, request: &KeyRequest<'_>, until: i64) -> Result<Verdict, Status> {
+        if !valid_name(request.node) {
+            return Ok(Verdict::Refused(Refusal {
+                reason: "InvalidNodeName",
+                message: format!("{:?} is not a valid node name", request.node),
+            }));
+        }
+        self.change(request.node, |record| {
+            if record.is_none() && request.role != KeyRole::Client {
+                return (None, not_joined(request.node));
+            }
+            // The first key binds a name of which nothing is recorded, whoever asks.
+            let verdict = record
+                .as_ref()
+                .map_or(Verdict::Fits, |record| record.verdict(request));
+            if verdict != Verdict::Fits {
+                return (None, verdict);
+            }
+            let mut record = record.unwrap_or_default();
+            record.bind(request, until, now().unix());
+            (Some(record), Verdict::Fits)
+        })
+        .await
+    }
+
+    /// Makes `name` the node name of a server that is reached under `names`. It stays
+    /// the server's while the server is down.
+    ///
+    /// # Errors
+    /// When the record cannot be read or written.
+    pub async fn claim(&self, name: &str, names: &[String]) -> Result<Claim, Status> {
+        self.change(name, |record| {
+            let before = record.clone();
+            let mut record = record.unwrap_or_default();
+            let claim = match record.state {
+                State::Open | State::Server => {
+                    record.state = State::Server;
+                    record.claim = None;
+                    record.names = names.to_vec();
+                    Claim::Held
+                }
+                State::Bound | State::Revoked => {
+                    record.claim = Some(names.to_vec());
+                    Claim::Taken
+                }
+            };
+            let record = Some(record);
+            ((record != before).then_some(record).flatten(), claim)
+        })
+        .await
+    }
+
+    /// Ends the identity of a node on every server: its certificates, those it serves
+    /// with included, and the tokens of its pods.
+    ///
+    /// # Errors
+    /// When the name is no node name or a server's, or the record cannot be written.
+    pub async fn revoke(&self, name: &str) -> Result<(), ChangeError> {
+        if !valid_name(name) {
+            return Err(ChangeError::InvalidName(name.to_owned()));
+        }
+        self.change(name, |record| {
+            let mut record = record.unwrap_or_default();
+            if record.state == State::Server {
+                return (None, Err(ChangeError::Server(name.to_owned())));
+            }
+            record.state = State::Revoked;
+            record.since = now().unix();
+            (Some(record), Ok(()))
+        })
+        .await
+        .map_err(ChangeError::Store)?
+    }
+
+    /// Gives a name free: the next machine that may join gets it, or the server that
+    /// waits for it. Returns the state the name is in afterwards.
+    ///
+    /// # Errors
+    /// When the name is no node name or the record cannot be written.
+    pub async fn allow(&self, name: &str) -> Result<State, ChangeError> {
+        if !valid_name(name) {
+            return Err(ChangeError::InvalidName(name.to_owned()));
+        }
+        self.change(name, |record| {
+            let record = record.unwrap_or_default();
+            let state = match record.claim {
+                Some(_) => State::Server,
+                None => State::Open,
+            };
+            let record = Record {
+                state,
+                keys: record.keys,
+                names: record.claim.unwrap_or_default(),
+                claim: None,
+                since: now().unix(),
+            };
+            (Some(record), state)
+        })
+        .await
+        .map_err(ChangeError::Store)
+    }
+
+    /// Opens every bound name, for a control plane that starts with new authorities:
+    /// every node joins it anew. What is revoked, or a server's, stays so.
+    ///
+    /// # Errors
+    /// When the records cannot be read or written.
+    pub async fn start_over(&self) -> Result<(), Status> {
+        for (name, _) in all(self.0.store()).map_err(Status::internal_error)? {
+            self.change(&name, |record| {
+                let bound = record.filter(|record| record.state == State::Bound);
+                let opened = bound.map(|record| Record {
+                    state: State::Open,
+                    since: now().unix(),
+                    ..record
+                });
+                (opened, ())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use v8s_store::{Config, Memory};
+
+    use super::*;
+
+    type Pin = [u8; 48];
+
+    const ONE: &Pin = &[1; 48];
+    const TWO: &Pin = &[2; 48];
+    const THREE: &Pin = &[3; 48];
+
+    fn registry() -> Registry {
+        let config = Registry::store_config(Config::default());
+        Registry::new(Store::open(Box::new(Memory::new()), config).unwrap())
+    }
+
+    fn joining<'a>(node: &'a str, pin: &'a Pin) -> KeyRequest<'a> {
+        KeyRequest {
+            node,
+            role: KeyRole::Client,
+            pin,
+            by_node: false,
+            asked: now().unix() + 1,
+        }
+    }
+
+    fn renewing<'a>(node: &'a str, pin: &'a Pin) -> KeyRequest<'a> {
+        KeyRequest {
+            by_node: true,
+            ..joining(node, pin)
+        }
+    }
+
+    fn later() -> i64 {
+        now().unix() + 3600
+    }
+
+    /// Asks for a certificate; the reason when it is refused.
+    async fn refused(registry: &Registry, request: &KeyRequest<'_>) -> Option<&'static str> {
+        let nodes = registry.node_identities();
+        match nodes.bind(request, later()).await.unwrap() {
+            Verdict::Refused(refusal) => Some(refusal.reason),
+            Verdict::Fits => None,
+            Verdict::Unknown => panic!("the name is still unknown"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_key_has_the_name_and_only_the_node_adds_another() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(nodes.check(&joining("n1", ONE)).unwrap(), Verdict::Unknown);
+        assert!(!nodes.holds("n1", KeyRole::Client, ONE).unwrap());
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert!(nodes.holds("n1", KeyRole::Client, ONE).unwrap());
+        assert!(!nodes.holds("n1", KeyRole::Network, ONE).unwrap());
+        assert!(!nodes.holds("n2", KeyRole::Client, ONE).unwrap());
+
+        // Again with the same key, as a machine does whose certificate has expired.
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert_eq!(
+            refused(&registry, &joining("n1", TWO)).await,
+            Some("NodeKeyMismatch")
+        );
+        assert!(!nodes.holds("n1", KeyRole::Client, TWO).unwrap());
+
+        assert_eq!(refused(&registry, &renewing("n1", THREE)).await, None);
+        assert!(nodes.holds("n1", KeyRole::Client, ONE).unwrap());
+        assert!(nodes.holds("n1", KeyRole::Client, THREE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_other_roles_need_a_node_that_has_joined() {
+        let registry = registry();
+        let serving = KeyRequest {
+            role: KeyRole::Serving,
+            ..renewing("n1", TWO)
+        };
+        assert_eq!(refused(&registry, &serving).await, Some("NodeNotJoined"));
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert_eq!(refused(&registry, &serving).await, None);
+        let nodes = registry.node_identities();
+        assert!(nodes.serves("n1", TWO).unwrap());
+        assert!(!nodes.serves("n1", ONE).unwrap());
+        assert!(!nodes.serves("n2", TWO).unwrap());
+        assert!(!nodes.holds("n1", KeyRole::Client, TWO).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_node_is_nobody_until_it_is_allowed() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert!(!nodes.is_withdrawn("n1", now().unix()).unwrap());
+        nodes.revoke("n1").await.unwrap();
+        assert!(!nodes.holds("n1", KeyRole::Client, ONE).unwrap());
+        assert!(nodes.is_withdrawn("n1", later()).unwrap());
+        for request in [joining("n1", ONE), renewing("n1", ONE)] {
+            assert_eq!(refused(&registry, &request).await, Some("NodeRevoked"));
+        }
+
+        assert_eq!(nodes.allow("n1").await.unwrap(), State::Open);
+        assert!(nodes.is_withdrawn("n1", now().unix() - 1).unwrap());
+        assert!(!nodes.is_withdrawn("n1", later()).unwrap());
+        // What the former machine left behind does not get the name back.
+        let left = KeyRequest {
+            asked: now().unix() - 10,
+            ..joining("n1", ONE)
+        };
+        assert_eq!(refused(&registry, &left).await, Some("RequestOutdated"));
+        assert_eq!(
+            refused(&registry, &renewing("n1", ONE)).await,
+            Some("NodeNotJoined")
+        );
+        assert_eq!(refused(&registry, &joining("n1", TWO)).await, None);
+        assert_eq!(
+            refused(&registry, &joining("n1", ONE)).await,
+            Some("NodeKeyMismatch")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_nobody_has_joined_under_can_be_revoked() {
+        let registry = registry();
+        registry.node_identities().revoke("n1").await.unwrap();
+        assert_eq!(
+            refused(&registry, &joining("n1", ONE)).await,
+            Some("NodeRevoked")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_servers_name_is_nobody_elses() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        let names = ["10.0.0.1".to_owned(), "api.example".to_owned()];
+        assert_eq!(nodes.claim("s1", &names).await.unwrap(), Claim::Held);
+        assert_eq!(
+            refused(&registry, &joining("s1", ONE)).await,
+            Some("NodeIsServer")
+        );
+        let revoked = nodes.revoke("s1").await;
+        assert!(matches!(revoked, Err(ChangeError::Server(_))));
+        assert!(nodes.serves("s1", ONE).unwrap());
+        assert_eq!(
+            nodes.server_names().unwrap(),
+            ["10.0.0.1", "api.example", "s1"]
+        );
+        // Started again under another address.
+        assert_eq!(nodes.claim("s1", &names[1..]).await.unwrap(), Claim::Held);
+        assert_eq!(nodes.server_names().unwrap(), ["api.example", "s1"]);
+
+        assert_eq!(nodes.allow("s1").await.unwrap(), State::Open);
+        assert!(nodes.server_names().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_gets_a_taken_name_when_it_is_allowed() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(refused(&registry, &joining("s2", ONE)).await, None);
+        let serving = KeyRequest {
+            role: KeyRole::Serving,
+            ..renewing("s2", TWO)
+        };
+        assert_eq!(refused(&registry, &serving).await, None);
+        let names = ["10.0.0.2".to_owned()];
+        assert_eq!(nodes.claim("s2", &names).await.unwrap(), Claim::Taken);
+        assert!(nodes.holds("s2", KeyRole::Client, ONE).unwrap());
+        assert_eq!(nodes.server_names().unwrap(), names);
+        assert_eq!(nodes.allow("s2").await.unwrap(), State::Server);
+        assert!(!nodes.holds("s2", KeyRole::Client, ONE).unwrap());
+        assert_eq!(nodes.claim("s2", &names).await.unwrap(), Claim::Held);
+        // The machine that had the name does not pass for the server's node.
+        assert!(!nodes.serves("s2", TWO).unwrap());
+        assert!(nodes.serves("s2", THREE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn keys_are_dropped_when_expired_or_too_many() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        let ended = now().unix() - 1;
+        let bound = nodes.bind(&joining("n1", &[0; 48]), ended).await.unwrap();
+        assert_eq!(bound, Verdict::Fits);
+        for pin in 1..=9 {
+            let pin = [pin; 48];
+            assert_eq!(refused(&registry, &renewing("n1", &pin)).await, None);
+        }
+        let held = |pin: u8| nodes.holds("n1", KeyRole::Client, &[pin; 48]).unwrap();
+        assert!(!held(0) && !held(1));
+        assert!((2..=9).all(held));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_lets_nobody_in() {
+        let registry = registry();
+        let put = Op::Put {
+            key: key_of("n1").into(),
+            value: b"{".to_vec().into(),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        registry.commit(vec![put]).await.unwrap();
+        let nodes = registry.node_identities();
+        assert!(nodes.holds("n1", KeyRole::Client, ONE).is_err());
+        assert!(nodes.check(&joining("n1", ONE)).is_err());
+        assert!(nodes.bind(&joining("n1", ONE), later()).await.is_err());
+        assert!(nodes.is_withdrawn("n1", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn names_that_are_no_node_names_are_refused() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        for name in ["", "N1", "*.example.org", "n1/../n2", "a b"] {
+            assert_eq!(
+                refused(&registry, &joining(name, ONE)).await,
+                Some("InvalidNodeName"),
+                "{name:?}"
+            );
+            assert!(nodes.revoke(name).await.is_err());
+            assert!(nodes.allow(name).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn new_authorities_open_the_bound_names_and_no_other() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        nodes.revoke("n2").await.unwrap();
+        nodes.claim("s1", &["10.0.0.1".to_owned()]).await.unwrap();
+        nodes.start_over().await.unwrap();
+        let listed = nodes.list().unwrap();
+        let states: Vec<_> = listed.iter().map(|n| (&*n.name, n.state)).collect();
+        assert_eq!(
+            states,
+            [
+                ("n1", State::Open),
+                ("n2", State::Revoked),
+                ("s1", State::Server),
+            ]
+        );
+    }
+}

@@ -153,6 +153,10 @@ impl ServiceAccountLookup for Registry {
     fn record_use(&self, namespace: &str, name: &str, uid: &str, day: &str) {
         self.record_token_use(namespace, name, uid, day);
     }
+
+    fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError> {
+        self.node_identities().is_withdrawn(node, issued)
+    }
 }
 
 impl BootstrapTokens for Registry {

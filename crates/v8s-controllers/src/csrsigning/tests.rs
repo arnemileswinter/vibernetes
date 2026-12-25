@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::certificates::testing::{CLIENT_USAGES, FakePki, SERVING_USAGES, csr, node_request};
+use crate::certificates::KeyRole;
+use crate::certificates::testing::{
+    CLIENT_USAGES, FakeNodes, FakePki, SERVING_USAGES, csr, node_request,
+};
 use crate::framework::testing::Harness;
 
 const YEAR: Duration = Duration::from_secs(365 * 86400);
@@ -75,7 +78,12 @@ async fn outcome(h: &Harness, name: &str) -> (Option<Value>, Option<String>) {
 #[tokio::test(start_paused = true)]
 async fn approved_requests_of_built_in_signers_are_signed() {
     let mut h = Harness::new();
-    h.start(CsrSigningController::new(&h.ctx, Arc::new(FakePki), YEAR));
+    h.start(CsrSigningController::new(
+        &h.ctx,
+        Arc::new(FakePki),
+        Arc::new(FakeNodes::default()),
+        YEAR,
+    ));
     let user = Request {
         common_name: "jane".to_owned(),
         organizations: vec!["dev".to_owned(), "ops".to_owned()],
@@ -146,7 +154,12 @@ async fn approved_requests_of_built_in_signers_are_signed() {
 #[tokio::test(start_paused = true)]
 async fn requests_that_do_not_fit_their_signer_fail() {
     let mut h = Harness::new();
-    h.start(CsrSigningController::new(&h.ctx, Arc::new(FakePki), YEAR));
+    h.start(CsrSigningController::new(
+        &h.ctx,
+        Arc::new(FakePki),
+        Arc::new(FakeNodes::default()),
+        YEAR,
+    ));
     let node = node_request("n1");
     let mut serving = node.clone();
     serving.dns_names = vec!["n1".to_owned()];
@@ -221,7 +234,12 @@ async fn requests_that_do_not_fit_their_signer_fail() {
 #[tokio::test(start_paused = true)]
 async fn everything_else_is_left_alone() {
     let mut h = Harness::new();
-    h.start(CsrSigningController::new(&h.ctx, Arc::new(FakePki), YEAR));
+    h.start(CsrSigningController::new(
+        &h.ctx,
+        Arc::new(FakePki),
+        Arc::new(FakeNodes::default()),
+        YEAR,
+    ));
     let node = node_request("n1");
     let pending = csr(
         "pending",
@@ -262,5 +280,79 @@ async fn everything_else_is_left_alone() {
     let before = h.client.revision();
     h.settle().await;
     assert_eq!(h.client.revision(), before);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_name_is_signed_only_for_a_key_it_belongs_to() {
+    let mut h = Harness::new();
+    let nodes = Arc::new(FakeNodes {
+        refused: vec!["taken"],
+        ..FakeNodes::default()
+    });
+    h.start(CsrSigningController::new(
+        &h.ctx,
+        Arc::new(FakePki),
+        nodes.clone(),
+        YEAR,
+    ));
+    let network = |node: &str| Request {
+        common_name: format!("system:node-network:{node}"),
+        organizations: vec!["system:node-networks".to_owned()],
+        ..Request::default()
+    };
+    let serving = |node: &str| Request {
+        dns_names: vec![node.to_owned()],
+        ..node_request(node)
+    };
+    let kinds: [(&str, &str, &dyn Fn(&str) -> Request, _); 5] = [
+        (
+            "kubelet",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            &node_request,
+            CLIENT_USAGES,
+        ),
+        ("network", NODE_NETWORK_CLIENT, &network, CLIENT_USAGES),
+        ("serving", KUBELET_SERVING, &serving, SERVING_USAGES),
+        // An administrator who approves by hand does not give the name away either.
+        (
+            "client",
+            KUBE_APISERVER_CLIENT,
+            &node_request,
+            CLIENT_USAGES,
+        ),
+        ("legacy", LEGACY_UNKNOWN, &node_request, CLIENT_USAGES),
+    ];
+    for (kind, signer, request, usages) in kinds {
+        for node in ["free", "taken", "unreadable"] {
+            let name = format!("{kind}-{node}");
+            let request = csr(&name, signer, "admin", &[], &request(node), usages);
+            h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &approved(request))
+                .await;
+        }
+    }
+    h.settle().await;
+    for (kind, ..) in kinds {
+        assert!(outcome(&h, &format!("{kind}-free")).await.0.is_some());
+        for (node, reason) in [("taken", Some("NodeKeyMismatch")), ("unreadable", None)] {
+            let csr: CertificateSigningRequest = h
+                .get(&CERTIFICATE_SIGNING_REQUESTS, "", &format!("{kind}-{node}"))
+                .await;
+            assert!(certificates::certificate(&csr).is_empty(), "{kind} {node}");
+            let failed = certificates::conditions(&csr)
+                .iter()
+                .find(|condition| condition.type_ == "Failed");
+            assert_eq!(
+                failed.and_then(|failed| failed.reason.as_deref()),
+                reason,
+                "{kind} {node}"
+            );
+        }
+    }
+    let bound = nodes.bound.lock().unwrap().clone();
+    assert!(bound.iter().all(|(node, _)| node == "free"), "{bound:?}");
+    for role in [KeyRole::Client, KeyRole::Network, KeyRole::Serving] {
+        assert!(bound.iter().any(|(_, bound)| *bound == role), "{role:?}");
+    }
     h.stop().await;
 }

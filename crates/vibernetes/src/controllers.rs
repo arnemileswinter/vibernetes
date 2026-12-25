@@ -1062,8 +1062,11 @@ fn start(
             _ = stopped.wait_for(|stop| *stop) => {}
         }
     });
-    let certificates =
-        certificates::config(settings.pki.clone(), settings.api_server_names.clone());
+    let certificates = certificates::config(
+        settings.pki.clone(),
+        registry.clone(),
+        settings.api_server_names.clone(),
+    );
     let (certificates_ctx, stopped) = (ctx.clone(), stop.clone());
     spawn(&mut tasks, "certificates", async move {
         v8s_controllers::certificates::run(&certificates_ctx, certificates, stopped).await;

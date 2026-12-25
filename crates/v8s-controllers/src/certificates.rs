@@ -1,5 +1,6 @@
-//! What the certificate controllers share: the seam to the cluster's PKI, what a
-//! certification request asks for, and the rules of the built-in signers.
+//! What the certificate controllers share: the seams to the cluster's PKI and to the
+//! record of whose a node name is, what a certification request asks for, and the rules of
+//! the built-in signers.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -11,6 +12,7 @@ use k8s_openapi::api::certificates::v1::{
 };
 use k8s_openapi::jiff::Timestamp;
 use tokio::task::JoinSet;
+use v8s_api::client::BoxFuture;
 
 use crate::bootstrap_token_cleaner::BootstrapTokenCleaner;
 use crate::csrapproving::CsrApprovingController;
@@ -53,6 +55,9 @@ const NODE_ORGANIZATION: &str = "system:nodes";
 pub(crate) const NODE_USER_PREFIX: &str = "system:node:";
 const NODE_NETWORK_ORGANIZATION: &str = "system:node-networks";
 pub(crate) const NODE_NETWORK_USER_PREFIX: &str = "system:node-network:";
+/// What the server says of a requester whose join token is for certain nodes only: their
+/// names.
+pub const NODE_NAMES_EXTRA: &str = "vibernetes.io/node-names";
 
 /// The content of a PKCS#10 certification request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -63,6 +68,74 @@ pub struct Request {
     pub ip_addresses: Vec<IpAddr>,
     pub email_addresses: Vec<String>,
     pub uris: Vec<String>,
+    /// SHA-384 of the public key.
+    pub key_pin: Vec<u8>,
+}
+
+/// What a certificate over a key lets its holder be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRole {
+    /// The node towards the API server.
+    Client,
+    /// The node's network identity towards the API server.
+    Network,
+    /// The node's own endpoint.
+    Serving,
+}
+
+/// A request for a certificate that says its holder is a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRequest<'a> {
+    pub node: &'a str,
+    pub role: KeyRole,
+    pub key_pin: &'a [u8],
+    /// Whether the node itself asks, with a certificate it has.
+    pub by_node: bool,
+    /// When it was asked for, in seconds since the epoch.
+    pub asked: i64,
+}
+
+/// Why a node name is not given to a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// In CamelCase, for a condition.
+    pub reason: &'static str,
+    /// For whoever asked and for the administrator: what is wrong and what helps.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing is recorded of the name.
+    Unknown,
+    /// The key is one of the node's, or may become one.
+    Fits,
+    Refused(Refusal),
+}
+
+/// The record of which keys a node name belongs to. The server keeps it where no client
+/// of the API reads or changes it.
+pub trait NodeIdentities: Send + Sync {
+    /// What the record says of a request now.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    fn check(&self, request: &KeyRequest<'_>) -> Result<Verdict, String>;
+
+    /// Records the key as the node's before a certificate over it, valid until `until`
+    /// in seconds since the epoch, is issued. None may be issued unless this returns
+    /// [`Verdict::Fits`].
+    fn bind<'a>(
+        &'a self,
+        request: &'a KeyRequest<'a>,
+        until: i64,
+    ) -> BoxFuture<'a, Result<Verdict, String>>;
+
+    /// The names and addresses of all servers of the control plane.
+    ///
+    /// # Errors
+    /// When the record cannot be read.
+    fn server_names(&self) -> Result<Vec<String>, String>;
 }
 
 /// The cluster's PKI as the certificate controllers use it. The server provides it; the
@@ -96,17 +169,29 @@ pub trait Pki: Send + Sync {
 /// What the server tells the certificate controllers.
 pub struct Config {
     pub pki: Arc<dyn Pki>,
+    pub nodes: Arc<dyn NodeIdentities>,
     /// Lifetime of certificates whose request names none or a longer one.
     pub longest_lifetime: Duration,
-    /// Names and addresses of the API server; no node gets a serving certificate for one.
+    /// Names and addresses of the API server as this server knows them; no node gets a
+    /// serving certificate for one.
     pub api_server_names: Vec<String>,
 }
 
 /// Runs approver, signer and the cleaners until shutdown, beside [`Context::run`].
 pub async fn run(ctx: &Context, config: Config, shutdown: Shutdown) {
     let controllers: [Arc<dyn Reconciler>; 3] = [
-        CsrApprovingController::new(ctx, config.pki.clone(), config.api_server_names),
-        CsrSigningController::new(ctx, config.pki.clone(), config.longest_lifetime),
+        CsrApprovingController::new(
+            ctx,
+            config.pki.clone(),
+            config.nodes.clone(),
+            config.api_server_names,
+        ),
+        CsrSigningController::new(
+            ctx,
+            config.pki.clone(),
+            config.nodes,
+            config.longest_lifetime,
+        ),
         BootstrapTokenCleaner::new(ctx),
     ];
     let cleaner = CsrCleanerController::new(ctx, config.pki);
@@ -159,6 +244,35 @@ pub(crate) fn certificate(csr: &CertificateSigningRequest) -> &[u8] {
 
 pub(crate) fn usages(csr: &CertificateSigningRequest) -> &[String] {
     csr.spec.usages.as_deref().unwrap_or_default()
+}
+
+/// Which node a certificate for this request would be, whoever signs it and approved it;
+/// `None` when it names no node.
+pub(crate) fn key_request<'a>(
+    csr: &CertificateSigningRequest,
+    request: &'a Request,
+) -> Option<KeyRequest<'a>> {
+    let name = request.common_name.as_str();
+    let node = name.strip_prefix(NODE_USER_PREFIX);
+    let (node, role) = if usages(csr).iter().any(|usage| usage == "server auth") {
+        (node?, KeyRole::Serving)
+    } else if let Some(node) = node {
+        (node, KeyRole::Client)
+    } else {
+        (
+            name.strip_prefix(NODE_NETWORK_USER_PREFIX)?,
+            KeyRole::Network,
+        )
+    };
+    let requester = csr.spec.username.as_deref().unwrap_or_default();
+    let created = csr.metadata.creation_timestamp.as_ref();
+    Some(KeyRequest {
+        node,
+        role,
+        key_pin: &request.key_pin,
+        by_node: requester.strip_prefix(NODE_USER_PREFIX) == Some(node),
+        asked: created.map_or(0, |created| created.0.as_second()),
+    })
 }
 
 fn usages_are(usages: &[String], with_rsa: &[&str], without_rsa: &[&str]) -> Result<(), String> {
@@ -277,6 +391,7 @@ pub(crate) mod testing {
         json!({
             "cn": request.common_name, "o": request.organizations, "dns": request.dns_names,
             "ip": request.ip_addresses, "email": request.email_addresses, "uri": request.uris,
+            "key": request.key_pin,
         })
         .to_string()
         .into_bytes()
@@ -318,6 +433,55 @@ pub(crate) mod testing {
 
     pub(crate) struct FakePki;
 
+    /// A record that refuses the names it is given, says others fit, and knows nothing of
+    /// the rest.
+    #[derive(Default)]
+    pub(crate) struct FakeNodes {
+        pub(crate) refused: Vec<&'static str>,
+        pub(crate) fitting: Vec<&'static str>,
+        pub(crate) servers: Vec<String>,
+        /// The names and roles of the keys that were bound.
+        pub(crate) bound: std::sync::Mutex<Vec<(String, KeyRole)>>,
+    }
+
+    impl NodeIdentities for FakeNodes {
+        fn check(&self, request: &KeyRequest<'_>) -> Result<Verdict, String> {
+            if request.node == "unreadable" {
+                return Err("damaged".to_owned());
+            }
+            Ok(if self.refused.contains(&request.node) {
+                Verdict::Refused(Refusal {
+                    reason: "NodeKeyMismatch",
+                    message: format!("{} is another machine", request.node),
+                })
+            } else if self.fitting.contains(&request.node) {
+                Verdict::Fits
+            } else {
+                Verdict::Unknown
+            })
+        }
+
+        fn bind<'a>(
+            &'a self,
+            request: &'a KeyRequest<'a>,
+            _until: i64,
+        ) -> BoxFuture<'a, Result<Verdict, String>> {
+            Box::pin(async move {
+                let verdict = self.check(request)?;
+                if let Verdict::Refused(_) = verdict {
+                    return Ok(verdict);
+                }
+                let bound = (request.node.to_owned(), request.role);
+                self.bound.lock().unwrap().push(bound);
+                Ok(Verdict::Fits)
+            })
+        }
+
+        fn server_names(&self) -> Result<Vec<String>, String> {
+            Ok(self.servers.clone())
+        }
+    }
+
     impl Pki for FakePki {
         fn inspect(&self, request: &[u8]) -> Result<Request, String> {
             let value: Value = serde_json::from_slice(request).map_err(|e| e.to_string())?;
@@ -331,6 +495,7 @@ pub(crate) mod testing {
                 ip_addresses: serde_json::from_value(value["ip"].clone()).unwrap_or_default(),
                 email_addresses: strings("email"),
                 uris: strings("uri"),
+                key_pin: serde_json::from_value(value["key"].clone()).unwrap_or_default(),
             })
         }
 

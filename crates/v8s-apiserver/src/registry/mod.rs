@@ -14,6 +14,7 @@ mod legacy_tokens;
 mod list;
 mod lookups;
 mod node_graph;
+pub mod node_identity;
 mod objectmeta;
 mod patch;
 mod resource;

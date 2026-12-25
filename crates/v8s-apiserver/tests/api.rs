@@ -34,12 +34,14 @@ use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::limits::{self, RequestLimits};
 use v8s_apiserver::openapi::OpenApi;
-use v8s_apiserver::pki::{LeafSpec, Pki, Usage};
+use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
+use v8s_apiserver::registry::node_identity::{KeyRequest, KeyRole, Verdict};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
 use v8s_apiserver::zpages::Process;
 use v8s_crypto::alg::KeyType;
+use v8s_crypto::cert::key_pin;
 use v8s_store::{Backend, BackendError, Batch, Config, Expect, Memory, Op, Record, Store};
 
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
@@ -139,7 +141,7 @@ async fn server_asking(
     };
     let api = Arc::new(Api {
         authenticator: Chain::new(vec![
-            Box::new(X509),
+            Box::new(X509::new(registry.clone())),
             Box::new(BearerToken::new(authenticators())),
         ]),
         authorizer: Box::new(registry.authorizer()),
@@ -206,7 +208,31 @@ impl Server {
                 .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
                 .unwrap()
         });
-        let config = client_config(&self.pki, identity.as_ref(), &["http/1.1"]);
+        if let (Some((name, _)), Some(identity)) = (user, &identity)
+            && let Some(node) = name.strip_prefix("system:node:")
+        {
+            let pin = key_pin(&identity.certificate).unwrap();
+            self.bind(node, &pin).await;
+        }
+        self.connected(identity.as_ref()).await
+    }
+
+    /// Records a key as the node's, as the signer does before it issues a certificate.
+    async fn bind(&self, node: &str, pin: &[u8]) {
+        let registry = Registry::new(self.store.clone());
+        let request = KeyRequest {
+            node,
+            role: KeyRole::Client,
+            pin,
+            by_node: true,
+            asked: i64::MAX,
+        };
+        let bound = registry.node_identities().bind(&request, i64::MAX).await;
+        assert_eq!(bound.unwrap(), Verdict::Fits);
+    }
+
+    async fn connected(&self, identity: Option<&Identity>) -> Client {
+        let config = client_config(&self.pki, identity, &["http/1.1"]);
         let stream = connect(self.address, config).await.unwrap();
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -1392,6 +1418,55 @@ async fn a_node_sees_its_own_pods_whole_and_the_others_as_network_peers() {
         other.get(&format!("{pods}/mine")).await.status,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn a_node_certificate_is_nobody_without_the_nodes_key() {
+    let server = server().await;
+    let spec = LeafSpec {
+        common_name: "system:node:n1",
+        organization: Some("system:nodes"),
+        usage: Usage::Client,
+        dns_names: &[],
+        ip_addresses: &[],
+    };
+    let issue = || {
+        let lifetime = Duration::from_secs(3600);
+        let authority = server.pki.client_ca();
+        authority
+            .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
+            .unwrap()
+    };
+    let (own, squatter) = (issue(), issue());
+    let pods = "/api/v1/pods?fieldSelector=spec.nodeName%3Dn1";
+    let mut node = server.connected(Some(&own)).await;
+    assert_eq!(node.get(pods).await.status, StatusCode::UNAUTHORIZED);
+    let pin = key_pin(&own.certificate).unwrap();
+    server.bind("n1", &pin).await;
+    assert_eq!(node.get(pods).await.status, StatusCode::OK);
+    let mut other = server.connected(Some(&squatter)).await;
+    assert_eq!(other.get(pods).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_revoked_node_loses_its_open_watches_and_is_nobody() {
+    let server = server().await;
+    let node = Some(("system:node:n1", "system:nodes"));
+    let mut watcher = server.client(node).await;
+    let mut client = server.client(node).await;
+    let pods = "/api/v1/pods?fieldSelector=spec.nodeName%3Dn1";
+    let response = watcher
+        .send(Method::GET, &format!("{pods}&watch=1"), &[], "")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(client.get(pods).await.status, StatusCode::OK);
+
+    let registry = Registry::new(server.store.clone());
+    registry.node_identities().revoke("n1").await.unwrap();
+    let ended = timeout(Duration::from_secs(10), response.into_body().collect()).await;
+    assert!(ended.is_ok(), "the watch is still open");
+    // On the connection it already had.
+    assert_eq!(client.get(pods).await.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

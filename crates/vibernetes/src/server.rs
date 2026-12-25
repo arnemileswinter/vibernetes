@@ -53,6 +53,7 @@ use v8s_store::{Backend, Config, Memory, Redb, Sealer, Store};
 
 use vibernetes::backup;
 use vibernetes::declared;
+use vibernetes::identity;
 use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 use vibernetes::renewal;
@@ -497,6 +498,14 @@ impl Options {
             .unwrap_or(Ipv4Addr::LOCALHOST.into())
     }
 
+    /// The name of this machine, as the node it is or would be.
+    fn own_name(&self) -> Result<String, Error> {
+        match &self.node_name {
+            Some(name) => Ok(name.clone()),
+            None => node::host_name(),
+        }
+    }
+
     /// How this server takes part in a replicated control plane, if it does.
     fn membership(&self) -> Result<Option<member::Settings>, Error> {
         let mode = match (&self.join, &self.join_token_file, self.cluster_init) {
@@ -563,10 +572,7 @@ impl Options {
         if self.disable_agent {
             return Ok(None);
         }
-        match &self.node_name {
-            Some(name) => Ok(Some(name.clone())),
-            None => node::host_name().map(Some),
-        }
+        self.own_name().map(Some)
     }
 
     /// The Service ranges, the primary IP family first.
@@ -751,9 +757,10 @@ fn health_checks(
 }
 
 /// The node this machine is, on the server's own registry: no join, no connection. Without
-/// one it never ends.
+/// one it never ends. It starts when the name is the server's own, as `named` tells.
 async fn own_node(
     options: &Options,
+    mut named: watch::Receiver<bool>,
     pki: &Pki,
     registry: Registry,
     cluster_cidrs: &[Cidr],
@@ -763,6 +770,9 @@ async fn own_node(
     let Some(node_name) = options.own_node_name()? else {
         return std::future::pending().await;
     };
+    if named.wait_for(|named| *named).await.is_err() {
+        return std::future::pending().await;
+    }
     let node_ips = if options.node_ips.is_empty() {
         vec![options.advertised()]
     } else {
@@ -1084,6 +1094,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
         member.settled().await;
     }
     registry.bootstrap().await?;
+    // Before the API is served and the control loops start, so that no other machine gets
+    // the name of this one.
+    let named = identity::claim(
+        registry.clone(),
+        options.own_name()?,
+        api_server_names.clone(),
+    )
+    .await;
+    let node_socket = identity::serve(dir, registry.clone())?;
     if let Some(token) = &join_token {
         let system = InProcess::user(registry.clone(), "vibernetes:join-token");
         let description = "The token of the server's --token-file.";
@@ -1238,7 +1257,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
-            Box::new(X509),
+            Box::new(X509::new(registry.clone())),
             Box::new(BearerToken::new(token_authenticators())),
         ])
         .with_anonymous_health_checks(anonymous_health_checks),
@@ -1326,7 +1345,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
         kubernetes.leave().await;
     };
 
-    let this_node = own_node(&options, &pki, registry.clone(), &cluster_cidrs, dns, now);
+    let this_node = own_node(
+        &options,
+        named.clone(),
+        &pki,
+        registry.clone(),
+        &cluster_cidrs,
+        dns,
+        now,
+    );
     let labelling = supervise::restartable("server-label", {
         let client = Arc::new(InProcess::user(registry.clone(), server_label::IDENTITY));
         let own_node = options.own_node_name()?;
@@ -1488,12 +1515,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
     stop_registration.send_replace(true);
     registration.await?;
     // The node stops its pods first when the machine is going down; they need the API.
-    if !node_ended && !options.disable_agent {
+    if !node_ended && !options.disable_agent && *named.borrow() {
         this_node.await?;
     }
     scraping.abort();
     labelling.abort();
     backups.abort();
+    node_socket.abort();
     becoming_ready.abort();
     if let Some(scheduled) = &scheduled_snapshots {
         scheduled.abort();

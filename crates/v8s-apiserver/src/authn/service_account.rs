@@ -30,7 +30,8 @@ const LEEWAY: i64 = 60;
 
 const POD_NAME_KEY: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID_KEY: &str = "authentication.kubernetes.io/pod-uid";
-const NODE_NAME_KEY: &str = "authentication.kubernetes.io/node-name";
+/// Names the node of the pod a token was issued for.
+pub(crate) const NODE_NAME_KEY: &str = "authentication.kubernetes.io/node-name";
 const NODE_UID_KEY: &str = "authentication.kubernetes.io/node-uid";
 
 static STALE: CounterVec<0> = CounterVec::new(
@@ -363,6 +364,10 @@ pub trait ServiceAccountLookup: Send + Sync {
     /// Records on the Secret `name` with that UID that its token was used on `day`. The
     /// answer to the request does not wait for it.
     fn record_use(&self, namespace: &str, name: &str, uid: &str, day: &str);
+
+    /// Whether what was issued at `issued` for something on `node` counts no more,
+    /// because the node's identity was withdrawn since.
+    fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError>;
 }
 
 /// The outcome of a successful verification.
@@ -563,6 +568,11 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
             }
         }
         if let Some(node) = &private.node {
+            let issued = claims.iat.unwrap_or(i64::MIN);
+            if !node.name.is_empty() && self.lookup.is_withdrawn(&node.name, issued).unwrap_or(true)
+            {
+                return Err(TokenError::Invalidated);
+            }
             // The node of a pod-bound token is only reported; the pod is what binds.
             if private.pod.is_none() {
                 bound(
@@ -833,6 +843,10 @@ mod tests {
         }
 
         fn record_use(&self, _namespace: &str, _name: &str, _uid: &str, _day: &str) {}
+
+        fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError> {
+            Ok(node == "stolen" || (node == "replaced" && issued <= NOW))
+        }
     }
 
     fn at(seconds: i64) -> SystemTime {
@@ -997,6 +1011,21 @@ mod tests {
         assert!(extra[CREDENTIAL_ID_KEY][0].starts_with("JTI="));
         assert_eq!(verified.audiences, ["api"]);
         assert_eq!(verified.stale_seconds, None);
+    }
+
+    #[test]
+    fn tokens_of_pods_on_a_withdrawn_node_count_no_more() {
+        let fixture = Fixture::new();
+        for (node, valid) in [("honest", true), ("stolen", false), ("replaced", false)] {
+            let binding = Binding::Pod {
+                pod: reference("podname", "poduid"),
+                node: Some(reference(node, "nodeuid")),
+            };
+            let token = fixture.token(&binding, &["api"], 0);
+            let objects = account().with(BoundKind::Pod, "ns", "podname", "poduid", None);
+            let result = fixture.verifier(objects).verify(&token, None, at(NOW + 5));
+            assert_eq!(result.is_ok(), valid, "{node}");
+        }
     }
 
     #[test]

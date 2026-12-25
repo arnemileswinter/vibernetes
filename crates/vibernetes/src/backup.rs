@@ -284,7 +284,8 @@ fn sealing_key(path: &Path, id: &str) -> Result<SealingKey, Error> {
 /// Every credential the snapshot remembers from a file ([`declared`]) goes into the list
 /// of what the new control plane never takes again; returns how many there are. The
 /// tokens nodes join with are left out of the state: the one who has the lost server has
-/// them, and anybody else needs a new one with the hash of the new authority.
+/// them, and anybody else needs a new one with the hash of the new authority. Every node
+/// name is open for the machine that joins next; the revoked ones stay revoked.
 pub async fn restore_with_new_keys(
     file: &Path,
     old_key: &Path,
@@ -345,6 +346,9 @@ pub async fn restore_with_new_keys(
     let store = open(Keyring::new(sealing_key(&new_key, KEY)?))?;
     let finished = async {
         forget_join_tokens(&store).await?;
+        // The keys of the nodes were certified by the authorities that are gone.
+        let registry = Registry::new(store.clone());
+        registry.node_identities().start_over().await?;
         let retired = declared::remembered(&store)?;
         let count = retired.len();
         Retired::write(&dir.join("pki"), retired)?;

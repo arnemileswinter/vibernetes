@@ -1,12 +1,44 @@
 //! Client certificates of the cluster authority: the common name is the
-//! user, the organizations are the groups.
+//! user, the organizations are the groups. The certificate of a node counts only while
+//! its key is the node's.
 
-use super::{Authenticator, AuthnError, CREDENTIAL_ID_KEY, Credentials, UserInfo};
+use super::{Authenticator, AuthnError, CREDENTIAL_ID_KEY, Credentials, LookupError, UserInfo};
+use crate::registry::Registry;
+use crate::registry::node_identity::{KeyRole, NODE_NETWORK_USER_PREFIX, NODE_USER_PREFIX};
 use crate::tls::ClientAuthority;
 
-pub struct X509;
+/// Who a node name belongs to now.
+pub trait NodeKeys: Send + Sync {
+    /// Whether `pin`, the SHA-384 of a public key, is a key of `node` in that role.
+    fn holds(&self, node: &str, role: KeyRole, pin: &[u8]) -> Result<bool, LookupError>;
+}
 
-impl Authenticator for X509 {
+impl NodeKeys for Registry {
+    fn holds(&self, node: &str, role: KeyRole, pin: &[u8]) -> Result<bool, LookupError> {
+        self.node_identities().holds(node, role, pin)
+    }
+}
+
+pub struct X509<N> {
+    nodes: N,
+}
+
+impl<N: NodeKeys> X509<N> {
+    pub fn new(nodes: N) -> Self {
+        Self { nodes }
+    }
+}
+
+/// The node a common name says it is, and as what.
+fn node_of(common_name: &str) -> Option<(&str, KeyRole)> {
+    let client = common_name.strip_prefix(NODE_USER_PREFIX);
+    let network = common_name.strip_prefix(NODE_NETWORK_USER_PREFIX);
+    client
+        .map(|node| (node, KeyRole::Client))
+        .or(network.map(|node| (node, KeyRole::Network)))
+}
+
+impl<N: NodeKeys> Authenticator for X509<N> {
     fn authenticate(&self, credentials: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError> {
         let Some(certificate) = credentials.peer_certificate else {
             return Ok(None);
@@ -25,6 +57,11 @@ impl Authenticator for X509 {
         else {
             return Ok(None);
         };
+        if let Some((node, role)) = node_of(name)
+            && !self.nodes.holds(node, role, &certificate.key_pin)?
+        {
+            return Err(AuthnError::NotTheNode(node.to_owned()));
+        }
         let uid = match certificate.uids.as_slice() {
             [] => String::new(),
             [uid] if uid.is_empty() => return Err(AuthnError::EmptyCertificateUid),
@@ -58,6 +95,23 @@ mod tests {
     use super::*;
     use crate::tls::PeerCertificate;
 
+    /// Node `n1` has the key [1; 48] as a client and [2; 48] as a network client.
+    struct Bound;
+
+    impl NodeKeys for Bound {
+        fn holds(&self, node: &str, role: KeyRole, pin: &[u8]) -> Result<bool, LookupError> {
+            if node == "unreadable" {
+                return Err(LookupError("damaged".to_owned()));
+            }
+            let own = match role {
+                KeyRole::Client => 1,
+                KeyRole::Network => 2,
+                KeyRole::Serving => return Ok(false),
+            };
+            Ok(node == "n1" && pin == [own; 48])
+        }
+    }
+
     fn certificate() -> PeerCertificate {
         PeerCertificate {
             authority: ClientAuthority::Cluster,
@@ -65,6 +119,7 @@ mod tests {
             organizations: vec!["devs".to_owned(), "ops".to_owned()],
             uids: vec![],
             fingerprint: [0xab; 32],
+            key_pin: [1; 48],
             not_after: 1000,
         }
     }
@@ -73,7 +128,7 @@ mod tests {
         certificate: Option<&PeerCertificate>,
         now: u64,
     ) -> Result<Option<UserInfo>, AuthnError> {
-        X509.authenticate(&Credentials {
+        X509::new(Bound).authenticate(&Credentials {
             peer_certificate: certificate,
             headers: &HeaderMap::new(),
             now: SystemTime::UNIX_EPOCH + Duration::from_secs(now),
@@ -119,6 +174,42 @@ mod tests {
             authenticate(Some(&certificate()), 1001),
             Err(AuthnError::CertificateExpired)
         ));
+    }
+
+    #[test]
+    fn a_node_certificate_counts_only_while_its_key_is_the_nodes() {
+        let with = |common_name: &str, key: u8| {
+            authenticate(
+                Some(&PeerCertificate {
+                    common_name: Some(common_name.to_owned()),
+                    key_pin: [key; 48],
+                    ..certificate()
+                }),
+                10,
+            )
+        };
+        assert_eq!(
+            with("system:node:n1", 1).unwrap().unwrap().name,
+            "system:node:n1"
+        );
+        assert!(with("system:node-network:n1", 2).unwrap().is_some());
+        for (name, key) in [
+            ("system:node:n1", 2),
+            ("system:node:n1", 3),
+            ("system:node-network:n1", 1),
+            ("system:node:n2", 1),
+            ("system:node:", 1),
+        ] {
+            assert!(
+                matches!(with(name, key), Err(AuthnError::NotTheNode(_))),
+                "{name} {key}"
+            );
+        }
+        assert!(matches!(
+            with("system:node:unreadable", 1),
+            Err(AuthnError::Lookup(_))
+        ));
+        assert!(with("jane", 9).unwrap().is_some());
     }
 
     #[test]

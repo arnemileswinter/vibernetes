@@ -3,7 +3,12 @@
 //! Client certificates (`kubernetes.io/kube-apiserver-client-kubelet`) are approved when
 //! the request has the shape of a kubelet's and a SubjectAccessReview grants the requester
 //! `create` on `certificatesigningrequests/selfnodeclient` (a node renewing its own
-//! certificate) or `certificatesigningrequests/nodeclient` (a bootstrapper).
+//! certificate) or `certificatesigningrequests/nodeclient` (a bootstrapper). A bootstrapper
+//! whose join token is for certain nodes asks for those only.
+//!
+//! No request for a node name is approved that the record of node names refuses
+//! ([`NodeIdentities`]): one for a name that belongs to another key, is revoked or is a
+//! server's. It is denied, and an event says so.
 //!
 //! Serving certificates (`kubernetes.io/kubelet-serving`) are approved only when all of
 //! this holds, and are otherwise left for an administrator:
@@ -37,11 +42,12 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::meta::validation::is_dns1123_subdomain;
 
 use crate::certificates::{
-    self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING, NODE_NETWORK_CLIENT,
-    NODE_NETWORK_USER_PREFIX, NODE_USER_PREFIX, Pki, Request,
+    self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING, NODE_NAMES_EXTRA,
+    NODE_NETWORK_CLIENT, NODE_NETWORK_USER_PREFIX, NODE_USER_PREFIX, NodeIdentities, Pki, Refusal,
+    Request, Verdict,
 };
 use crate::framework::resource::{CERTIFICATE_SIGNING_REQUESTS, NODES, SUBJECT_ACCESS_REVIEWS};
-use crate::framework::{Context, Error, Informer, Reconciler};
+use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 
 const NODES_GROUP: &str = "system:nodes";
 
@@ -194,11 +200,29 @@ fn serving_requester<'a>(csr: &'a CertificateSigningRequest, request: &Request) 
     (in_group && request.common_name == username).then_some(node)
 }
 
+/// Why a join token does not reach to `node`, when it is limited to others.
+fn beyond_the_token(csr: &CertificateSigningRequest, node: &str) -> Option<Refusal> {
+    let names = csr.spec.extra.as_ref()?.get(NODE_NAMES_EXTRA)?;
+    if names.iter().any(|name| name == node) {
+        return None;
+    }
+    let token = csr.spec.username.as_deref().unwrap_or_default();
+    Some(Refusal {
+        reason: "NodeNameNotAllowed",
+        message: format!(
+            "the join token of {token} is for {}, not for node {node:?}",
+            names.join(", ")
+        ),
+    })
+}
+
 pub struct CsrApprovingController {
     client: Arc<dyn Client>,
     requests: Arc<Informer>,
     nodes: Arc<Informer>,
     pki: Arc<dyn Pki>,
+    identities: Arc<dyn NodeIdentities>,
+    recorder: EventRecorder,
     /// Names and addresses of the API server, which no node's certificate may carry.
     reserved: Vec<String>,
     queue: WorkQueue<ObjectKey>,
@@ -206,12 +230,19 @@ pub struct CsrApprovingController {
 
 impl CsrApprovingController {
     #[must_use]
-    pub fn new(ctx: &Context, pki: Arc<dyn Pki>, api_server_names: Vec<String>) -> Arc<Self> {
+    pub fn new(
+        ctx: &Context,
+        pki: Arc<dyn Pki>,
+        identities: Arc<dyn NodeIdentities>,
+        api_server_names: Vec<String>,
+    ) -> Arc<Self> {
         let controller = Arc::new(Self {
             client: ctx.client_for("certificate-controller"),
             requests: ctx.informers.informer(&CERTIFICATE_SIGNING_REQUESTS),
             nodes: ctx.informers.informer(&NODES),
             pki,
+            identities,
+            recorder: ctx.recorder("certificate-controller"),
             reserved: api_server_names,
             queue: WorkQueue::default(),
         });
@@ -288,6 +319,22 @@ impl CsrApprovingController {
         self.decide(cached, APPROVED, "AutoApproved", message).await
     }
 
+    /// Denies a request so that nobody has to look for the reason.
+    async fn deny(&self, cached: &Object, refusal: &Refusal) -> Result<(), Error> {
+        let Refusal { reason, message } = refusal;
+        self.decide(cached, DENIED, reason, message).await?;
+        tracing::warn!(csr = %cached.meta.name, reason, detail = message.as_str(), "certificate denied");
+        let regarding = Owner {
+            resource: &CERTIFICATE_SIGNING_REQUESTS,
+            api_version: "certificates.k8s.io/v1",
+            kind: "CertificateSigningRequest",
+            meta: &cached.meta,
+        };
+        self.recorder
+            .event(&regarding, EventType::Warning, reason, message.as_str());
+        Ok(())
+    }
+
     async fn decide(
         &self,
         cached: &Object,
@@ -333,10 +380,27 @@ impl CsrApprovingController {
             .inspect(&csr.spec.request.0)
             .map_err(|e| Error::Invalid(format!("unable to parse csr {name:?}: {e}")))?;
         let usages = certificates::usages(&csr);
+        let verdict = match certificates::key_request(&csr, &request) {
+            Some(key) => self
+                .identities
+                .check(&key)
+                .map_err(|e| Error::Invalid(format!("csr {name:?}: {e}")))?,
+            None => Verdict::Unknown,
+        };
 
         if csr.spec.signer_name == KUBE_APISERVER_CLIENT_KUBELET
             && certificates::validate_kubelet_client(&request, usages).is_ok()
         {
+            let node = request
+                .common_name
+                .strip_prefix(NODE_USER_PREFIX)
+                .unwrap_or_default();
+            if let Some(refusal) = beyond_the_token(&csr, node) {
+                return self.deny(&cached, &refusal).await;
+            }
+            if let Verdict::Refused(refusal) = &verdict {
+                return self.deny(&cached, refusal).await;
+            }
             let mut tried = Vec::new();
             if csr.spec.username.as_deref() == Some(&request.common_name) {
                 tried.push("selfnodeclient");
@@ -346,18 +410,19 @@ impl CsrApprovingController {
                     return self.approve(&cached, message).await;
                 }
             }
-            // Whoever is not the node itself gets the identity of a new node only. The
-            // name of a registered node is that node's: with it come its pods' secrets.
-            let node = request
-                .common_name
-                .strip_prefix(NODE_USER_PREFIX)
-                .unwrap_or_default();
-            if self.nodes.list().iter().any(|n| *n.meta.name == *node) {
-                let message = format!(
-                    "Node {node:?} is registered: only the node itself renews its certificate. \
-                     Delete the Node to let another machine join under its name."
-                );
-                return self.decide(&cached, DENIED, "NodeExists", &message).await;
+            // Of a registered node without a record nothing says whose the name is.
+            if verdict == Verdict::Unknown
+                && self.nodes.list().iter().any(|n| *n.meta.name == *node)
+            {
+                let refusal = Refusal {
+                    reason: "NodeExists",
+                    message: format!(
+                        "node {node:?} is registered, and no machine is known to have joined \
+                         under its name. To give the name to the machine that asks now, run \
+                         `vibernetes node allow {node}` on a server and join again"
+                    ),
+                };
+                return self.deny(&cached, &refusal).await;
             }
             tried.push("nodeclient");
             if self.is_authorized(&csr, "nodeclient").await? {
@@ -375,6 +440,9 @@ impl CsrApprovingController {
             && certificates::validate_node_network_client(&request, usages).is_ok()
             && asks_for_its_own_network_identity(&csr, &request)
         {
+            if let Verdict::Refused(refusal) = &verdict {
+                return self.deny(&cached, refusal).await;
+            }
             let message = "Auto approving the network client certificate requested by the \
                            node for its own name.";
             return self.approve(&cached, message).await;
@@ -384,8 +452,15 @@ impl CsrApprovingController {
             && let Some(node) = serving_requester(&csr, &request)
             && certificates::validate_kubelet_serving(&request, usages).is_ok()
         {
+            if let Verdict::Refused(refusal) = &verdict {
+                return self.deny(&cached, refusal).await;
+            }
             let nodes: Vec<NodeNames> = self.nodes.list().iter().map(NodeNames::of).collect();
-            return match serving_names_are_the_nodes(node, &request, &nodes, &self.reserved) {
+            // This server knows its own names, the record those of the others.
+            let servers = self.identities.server_names();
+            let mut reserved = servers.map_err(|e| Error::Invalid(format!("csr {name:?}: {e}")))?;
+            reserved.extend(self.reserved.iter().cloned());
+            return match serving_names_are_the_nodes(node, &request, &nodes, &reserved) {
                 Ok(()) => {
                     let message = "Auto approving kubelet serving certificate requested by the \
                                    node for its own name and addresses.";

@@ -18,6 +18,7 @@ use crate::authn::RequestHeaderConfig;
 use crate::authn::clear_credentials;
 use crate::egress::{Client, ServerTrust, ServiceResolver, strip_hop_by_hop};
 use crate::pki::Identity;
+use crate::registry::node_identity::{Withdrawal, withdrawn};
 use crate::serve::{Body, BoxError, empty, full};
 
 /// APIServices the routing table holds; any beyond are not routed.
@@ -240,6 +241,7 @@ impl Proxy {
         }
         let upgrade = is_upgrade(request.headers());
         let inbound = upgrade.then(|| hyper::upgrade::on(&mut request));
+        let withdrawal = request.extensions().get::<Withdrawal>().cloned();
         let request = request.map(|body| body.map_err(Into::into).boxed());
         let sent = if upgrade {
             client.send_upgrade(to, request).await
@@ -265,7 +267,10 @@ impl Proxy {
                     let (mut inbound, mut outbound) =
                         (TokioIo::new(inbound), TokioIo::new(outbound));
                     // Either side closing ends the pipe; there is nobody to report to.
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        () = withdrawn(withdrawal.as_ref()) => {}
+                    }
                 }
             });
             let (parts, _) = response.into_parts();

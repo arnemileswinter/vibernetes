@@ -57,6 +57,8 @@ pub(super) enum Security {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Backend {
     pub security: Security,
+    /// The node whose kubelet it is, when it is one.
+    pub kubelet_of: Option<String>,
     /// An IP address, or for a node possibly a DNS name.
     pub host: String,
     pub port: u16,
@@ -143,7 +145,8 @@ pub(super) fn container(pod: &Value, requested: &str) -> Result<String, Status> 
 
 /// The kubelet of `node`.
 pub(super) fn kubelet(objects: &dyn Objects, node: &str) -> Result<Backend, Status> {
-    let node = objects.get("nodes", None, node)?;
+    let name = node;
+    let node = objects.get("nodes", None, name)?;
     let host = ADDRESS_TYPES
         .iter()
         .find_map(|kind| {
@@ -169,6 +172,7 @@ pub(super) fn kubelet(objects: &dyn Objects, node: &str) -> Result<Backend, Stat
         .unwrap_or(KUBELET_PORT);
     Ok(Backend {
         security: Security::Kubelet,
+        kubelet_of: Some(name.to_owned()),
         host: host.to_owned(),
         port,
     })
@@ -214,6 +218,7 @@ pub(super) fn pod_proxy(
     match ip {
         Some(ip) if is_global_unicast(ip) => Ok(Backend {
             security,
+            kubelet_of: None,
             host: ip.to_string(),
             port,
         }),
@@ -270,6 +275,7 @@ pub(super) fn service_proxy(
     .map_err(unavailable)?;
     Ok(Backend {
         security: security(scheme),
+        kubelet_of: None,
         host: address.ip().to_string(),
         port: address.port(),
     })
@@ -305,6 +311,7 @@ pub(super) async fn node_proxy(objects: &dyn Objects, id: &str) -> Result<Backen
     // is the one dialled: a second lookup of the name could give a different one.
     Ok(Backend {
         security: security(scheme),
+        kubelet_of: None,
         host: addresses[0].to_string(),
         port: port.parse().map_err(|_| invalid())?,
     })

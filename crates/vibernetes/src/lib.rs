@@ -3,6 +3,7 @@
 pub mod backup;
 pub mod declared;
 pub mod forward;
+pub mod identity;
 pub mod member;
 pub mod panics;
 pub mod renewal;

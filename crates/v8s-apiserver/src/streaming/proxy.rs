@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use http::header::{
@@ -24,15 +24,19 @@ use hyper::client::conn::http1;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
-use rustls_pki_types::ServerName;
+use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use v8s_api::status::Status;
+use v8s_crypto::cert::{inspect, key_pin};
 
 use super::location::{Backend, Security};
 use super::rewrite::{MAX_HTML, Rewriter};
 use super::splice::splice;
+use crate::authn::LookupError;
 use crate::egress::{Connection, Dialer};
+use crate::registry::Registry;
+use crate::registry::node_identity::{NODE_USER_PREFIX, Withdrawal};
 use crate::serve::{Body, BoxError, empty, full};
 
 /// Time to connect to a backend, TLS handshake included.
@@ -49,9 +53,28 @@ static FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 static FORWARDED_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
 const IMPERSONATION: &str = "impersonate-";
 
+/// Which keys nodes serve with now.
+pub(super) trait ServingKeys: Send + Sync {
+    fn serves(&self, node: &str, pin: &[u8]) -> Result<bool, LookupError>;
+
+    /// What ends a connection to `node` that begins now, when there is such a thing.
+    fn withdrawal(&self, node: &str) -> Option<Withdrawal>;
+}
+
+impl ServingKeys for Registry {
+    fn serves(&self, node: &str, pin: &[u8]) -> Result<bool, LookupError> {
+        self.node_identities().serves(node, pin)
+    }
+
+    fn withdrawal(&self, node: &str) -> Option<Withdrawal> {
+        Some(Withdrawal::of_node(self, node, SystemTime::now()))
+    }
+}
+
 /// How the server reaches backends.
 pub(super) struct Transport {
     pub dialer: Arc<dyn Dialer>,
+    pub nodes: Box<dyn ServingKeys>,
     pub kubelet: Arc<ClientConfig>,
     pub unauthenticated: Arc<ClientConfig>,
 }
@@ -215,7 +238,41 @@ impl Transport {
         let stream = TlsConnector::from(config.clone())
             .connect(name, stream)
             .await?;
+        if let Some(node) = &backend.kubelet_of {
+            let shown = stream.get_ref().1.peer_certificates();
+            let leaf = shown.and_then(|chain| chain.first());
+            self.is_node(node, leaf).map_err(io::Error::other)?;
+        }
         Ok(Box::new(stream))
+    }
+
+    fn kubelet_withdrawal(&self, backend: &Backend) -> Option<Withdrawal> {
+        self.nodes.withdrawal(backend.kubelet_of.as_deref()?)
+    }
+
+    /// Whether the certificate a kubelet showed is one `node` has now: the authority and
+    /// the address say only that some node had them when it was issued.
+    fn is_node(&self, node: &str, leaf: Option<&CertificateDer<'_>>) -> Result<(), String> {
+        let leaf = leaf.ok_or("the kubelet showed no certificate")?;
+        let name = inspect(leaf)
+            .map_err(|error| error.to_string())?
+            .common_name;
+        let pin = key_pin(leaf).map_err(|error| error.to_string())?;
+        let named = name
+            .as_deref()
+            .and_then(|n| n.strip_prefix(NODE_USER_PREFIX))
+            == Some(node);
+        if named
+            && self
+                .nodes
+                .serves(node, &pin)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "what answers at the address of node {node:?} does not have the node's identity"
+        ))
     }
 
     /// Sends `request` on a connection of its own and returns the response once its
@@ -233,7 +290,8 @@ impl Transport {
         };
         let exchange = async {
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-            super::spawn_session("connection to a backend", async move {
+            let withdrawals = [self.kubelet_withdrawal(backend), None];
+            super::spawn_session("connection to a backend", withdrawals, async move {
                 let _ = connection.with_upgrades().await;
             });
             sender.send_request(request).await
@@ -389,7 +447,11 @@ impl Transport {
         *answer.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         *answer.headers_mut() = response.headers().clone();
         let backend = hyper::upgrade::on(response);
-        super::spawn_session(parts.uri.path(), async move {
+        let withdrawals = [
+            parts.extensions.get::<Withdrawal>().cloned(),
+            self.kubelet_withdrawal(&forward.backend),
+        ];
+        super::spawn_session(parts.uri.path(), withdrawals, async move {
             let _hold = hold;
             let joined = timeout(UPGRADE_TIMEOUT, async { tokio::join!(client, backend) });
             if let Ok((Ok(client), Ok(backend))) = joined.await {

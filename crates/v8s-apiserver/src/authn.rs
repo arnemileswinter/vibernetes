@@ -34,7 +34,7 @@ pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use legacy_token::TokenSecret;
 pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};
 pub use request_header::{RequestHeader, RequestHeaderConfig};
-pub(crate) use service_account::METRICS as PROJECTED_TOKEN_METRICS;
+pub(crate) use service_account::{METRICS as PROJECTED_TOKEN_METRICS, NODE_NAME_KEY};
 pub use service_account::{
     Binding, BoundKind, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,
     OPENID_CONFIGURATION_PATH, OPENID_MAX_AGE_SECONDS, ObjectRef, OpenIdMetadata,
@@ -42,7 +42,7 @@ pub use service_account::{
     Verified,
 };
 pub use webhook::{InvalidWebhook, WebhookTokenAuthenticator, WebhookTokenConfig};
-pub use x509::X509;
+pub use x509::{NodeKeys, X509};
 
 pub const ANONYMOUS_USER: &str = "system:anonymous";
 pub const UNAUTHENTICATED_GROUP: &str = "system:unauthenticated";
@@ -88,6 +88,11 @@ pub enum AuthnError {
     MultipleCertificateUids(Vec<String>),
     #[error("UID cannot be an empty string")]
     EmptyCertificateUid,
+    #[error(
+        "node {0:?}: the client certificate is over a key that is not, or no longer, the \
+         node's (`vibernetes node list` shows who is)"
+    )]
+    NotTheNode(String),
     #[error("x509: subject with cn={0} is not in the allowed list")]
     ProxyNotAllowed(String),
     /// What another server, or the configuration for its tokens, has against a token.

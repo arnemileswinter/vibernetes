@@ -11,7 +11,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::CertificateDer;
 use thiserror::Error;
-use v8s_crypto::cert::{CertError, TrustBundle, Usage, inspect};
+use v8s_crypto::cert::{CertError, TrustBundle, Usage, inspect, key_pin};
 use v8s_crypto::tls::{certified_key, server_config};
 
 use crate::pki::Identity;
@@ -43,6 +43,8 @@ pub struct PeerCertificate {
     pub uids: Vec<String>,
     /// SHA-256 of the certificate.
     pub fingerprint: [u8; 32],
+    /// SHA-384 of the public key.
+    pub key_pin: [u8; 48],
     /// Expiry in seconds since the Unix epoch; connections outlive handshakes.
     pub not_after: i64,
 }
@@ -164,6 +166,7 @@ impl Tls {
             organizations: info.organizations,
             uids: info.uids,
             fingerprint: info.fingerprint,
+            key_pin: key_pin(leaf)?,
             not_after: info.not_after,
         }))
     }

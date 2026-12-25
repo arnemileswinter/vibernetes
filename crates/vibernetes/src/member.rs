@@ -1033,6 +1033,43 @@ impl ControlSocket {
         Ok(Self { listener, owner })
     }
 
+    /// Reads one request of the next connection and sends back what `answer` makes of it.
+    pub(crate) async fn answer<F, Fut>(&self, limit: u64, answer: F)
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<String, String>>,
+    {
+        let mut stream = self.accept().await;
+        let exchange = async {
+            let mut request = String::new();
+            (&mut stream)
+                .take(limit)
+                .read_to_string(&mut request)
+                .await?;
+            let answer = match answer(request).await {
+                Ok(answer) => answer,
+                Err(error) => format!("error: {error}\n"),
+            };
+            stream.write_all(answer.as_bytes()).await
+        };
+        // Whoever asked is gone or slow; the answer was theirs to wait for.
+        let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+    }
+
+    /// Sends `request` to the control socket at `path` and returns its answer.
+    pub(crate) fn ask(path: &Path, request: &str) -> Result<String, Error> {
+        let mut stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| format!("no server to ask at {}: {e}", path.display()))?;
+        stream.write_all(request.as_bytes())?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        match answer.strip_prefix("error: ") {
+            Some(error) => Err(error.trim().into()),
+            None => Ok(answer),
+        }
+    }
+
     /// The next connection from the server's own user or root.
     pub(crate) async fn accept(&self) -> tokio::net::UnixStream {
         loop {
@@ -1058,21 +1095,10 @@ fn control(dir: &Path, node: Node, store: Store) -> Result<JoinHandle<()>, Error
         let dir = dir.clone();
         async move {
             loop {
-                let mut stream = socket.accept().await;
-                let exchange = async {
-                    let mut request = String::new();
-                    (&mut stream)
-                        .take(CONTROL_REQUEST)
-                        .read_to_string(&mut request)
-                        .await?;
-                    let answer = match answer(&node, &store, &dir, request.trim()).await {
-                        Ok(answer) => answer,
-                        Err(error) => format!("error: {error}\n"),
-                    };
-                    stream.write_all(answer.as_bytes()).await
-                };
-                // Whoever asked is gone or slow; the answer was theirs to wait for.
-                let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+                let (node, store, dir) = (&node, &store, &dir);
+                let answered =
+                    |request: String| async move { answer(node, store, dir, request.trim()).await };
+                socket.answer(CONTROL_REQUEST, answered).await;
             }
         }
     }))
@@ -1082,17 +1108,7 @@ fn control(dir: &Path, node: Node, store: Store) -> Result<JoinHandle<()>, Error
 /// servers of the control plane or to `remove <id>` one of them for good,
 /// and returns its answer for the operator to read.
 pub fn ask(dir: &Path, request: &str) -> Result<String, Error> {
-    let path = dir.join(CONTROL);
-    let mut stream = std::os::unix::net::UnixStream::connect(&path)
-        .map_err(|e| format!("no member to ask at {}: {e}", path.display()))?;
-    stream.write_all(request.as_bytes())?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer)?;
-    match answer.strip_prefix("error: ") {
-        Some(error) => Err(error.trim().into()),
-        None => Ok(answer),
-    }
+    ControlSocket::ask(&dir.join(CONTROL), request)
 }
 
 /// Ends the process when `ended` resolves, unless the member is stopping:

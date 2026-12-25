@@ -20,6 +20,7 @@ use v8s_api::status::Status;
 use v8s_crypto::digest::sha1;
 
 use super::proxy::has_token;
+use crate::registry::node_identity::Withdrawal;
 use crate::serve::{Body, empty};
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -234,7 +235,8 @@ pub(super) fn answer(
     if let Some(protocol) = protocol {
         headers.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
     }
-    super::spawn_session(parts.uri.path(), async move {
+    let withdrawals = [parts.extensions.get::<Withdrawal>().cloned(), None];
+    super::spawn_session(parts.uri.path(), withdrawals, async move {
         let _hold = hold;
         if let Ok(client) = client.await {
             serve(TokioIo::new(client), source, encoding).await;

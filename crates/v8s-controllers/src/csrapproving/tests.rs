@@ -4,7 +4,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::certificates::testing::{CLIENT_USAGES, FakePki, SERVING_USAGES, csr, node_request};
+use crate::certificates::testing::{
+    CLIENT_USAGES, FakeNodes, FakePki, SERVING_USAGES, csr, node_request,
+};
 use crate::framework::testing::Harness;
 
 const BOOTSTRAPPER: &str = "system:bootstrap:abcdef";
@@ -12,11 +14,16 @@ const BOOTSTRAPPERS: &[&str] = &["system:bootstrappers", "system:authenticated"]
 const NODES: &[&str] = &["system:nodes", "system:authenticated"];
 
 fn start() -> Harness {
+    start_with(FakeNodes::default())
+}
+
+fn start_with(identities: FakeNodes) -> Harness {
     let mut h = Harness::new();
     let reserved = vec!["kubernetes".to_owned(), "10.43.0.1".to_owned()];
     h.start(CsrApprovingController::new(
         &h.ctx,
         Arc::new(FakePki),
+        Arc::new(identities),
         reserved,
     ));
     h
@@ -684,5 +691,203 @@ async fn a_node_with_two_addresses_gets_both_into_its_serving_certificate() {
         assert_eq!(message.is_some(), *approved, "{name}: {message:?}");
     }
     assert!(asked.lock().unwrap().is_empty());
+    h.stop().await;
+}
+
+/// The one condition of a request, as its type and reason.
+async fn decision(h: &Harness, name: &str) -> Option<(String, String)> {
+    let csr: CertificateSigningRequest = h.get(&CERTIFICATE_SIGNING_REQUESTS, "", name).await;
+    let conditions = certificates::conditions(&csr);
+    assert!(conditions.len() <= 1, "{conditions:?}");
+    let condition = conditions.first()?;
+    Some((
+        condition.type_.clone(),
+        condition.reason.clone().unwrap_or_default(),
+    ))
+}
+
+fn denied(reason: &str) -> Option<(String, String)> {
+    Some(("Denied".to_owned(), reason.to_owned()))
+}
+
+fn approved() -> Option<(String, String)> {
+    Some(("Approved".to_owned(), "AutoApproved".to_owned()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_belongs_to_another_key_is_denied_and_said_so() {
+    // Neither has a Node: nothing else in the cluster shows whose the names are.
+    let h = start_with(FakeNodes {
+        refused: vec!["taken"],
+        ..FakeNodes::default()
+    });
+    grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    for node in ["taken", "free", "unreadable"] {
+        let request = csr(
+            node,
+            KUBE_APISERVER_CLIENT_KUBELET,
+            BOOTSTRAPPER,
+            BOOTSTRAPPERS,
+            &node_request(node),
+            CLIENT_USAGES,
+        );
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    assert_eq!(decision(&h, "taken").await, denied("NodeKeyMismatch"));
+    assert_eq!(decision(&h, "free").await, approved());
+    assert_eq!(decision(&h, "unreadable").await, None);
+    let events = h.events().await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "NodeKeyMismatch");
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_node_renews_nothing() {
+    let h = start_with(FakeNodes {
+        refused: vec!["n1"],
+        ..FakeNodes::default()
+    });
+    grant(&h, &[("system:node:n1", "selfnodeclient")]);
+    h.create(
+        &crate::framework::resource::NODES,
+        "",
+        &node("n1", &[("InternalIP", "10.0.0.1")]),
+    )
+    .await;
+    let network = Request {
+        common_name: "system:node-network:n1".to_owned(),
+        organizations: vec!["system:node-networks".to_owned()],
+        ..Request::default()
+    };
+    let cases = [
+        (
+            "client",
+            KUBE_APISERVER_CLIENT_KUBELET,
+            node_request("n1"),
+            CLIENT_USAGES,
+        ),
+        ("network", NODE_NETWORK_CLIENT, network, CLIENT_USAGES),
+        (
+            "serving",
+            KUBELET_SERVING,
+            serving_request("n1", &["n1"], &["10.0.0.1"]),
+            SERVING_USAGES,
+        ),
+    ];
+    for (name, signer, request, usages) in &cases {
+        let request = csr(name, signer, "system:node:n1", NODES, request, usages);
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    for (name, ..) in &cases {
+        assert_eq!(
+            decision(&h, name).await,
+            denied("NodeKeyMismatch"),
+            "{name}"
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allowed_name_is_given_to_the_next_machine_though_its_node_exists() {
+    let h = start_with(FakeNodes {
+        fitting: vec!["n1"],
+        ..FakeNodes::default()
+    });
+    grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    h.create(&crate::framework::resource::NODES, "", &node("n1", &[]))
+        .await;
+    let request = csr(
+        "again",
+        KUBE_APISERVER_CLIENT_KUBELET,
+        BOOTSTRAPPER,
+        BOOTSTRAPPERS,
+        &node_request("n1"),
+        CLIENT_USAGES,
+    );
+    h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    h.settle().await;
+    assert_eq!(decision(&h, "again").await, approved());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_for_certain_nodes_lets_no_other_in() {
+    let h = start();
+    grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    for (name, node, extra) in [
+        (
+            "own",
+            "n1",
+            json!({"vibernetes.io/node-names": ["n0", "n1"]}),
+        ),
+        (
+            "other",
+            "n2",
+            json!({"vibernetes.io/node-names": ["n0", "n1"]}),
+        ),
+        ("none", "n3", json!({"vibernetes.io/node-names": []})),
+        ("any", "n4", json!({})),
+    ] {
+        let mut request = csr(
+            name,
+            KUBE_APISERVER_CLIENT_KUBELET,
+            BOOTSTRAPPER,
+            BOOTSTRAPPERS,
+            &node_request(node),
+            CLIENT_USAGES,
+        );
+        request["spec"]["extra"] = extra;
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    assert_eq!(decision(&h, "own").await, approved());
+    assert_eq!(decision(&h, "other").await, denied("NodeNameNotAllowed"));
+    assert_eq!(decision(&h, "none").await, denied("NodeNameNotAllowed"));
+    assert_eq!(decision(&h, "any").await, approved());
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_node_serves_under_a_name_of_any_server() {
+    let h = start_with(FakeNodes {
+        servers: vec!["api.example.org".to_owned(), "10.0.0.8".to_owned()],
+        ..FakeNodes::default()
+    });
+    h.create(
+        &crate::framework::resource::NODES,
+        "",
+        &node(
+            "n1",
+            &[
+                ("InternalIP", "10.0.0.1"),
+                ("InternalIP", "10.0.0.8"),
+                ("ExternalDNS", "api.example.org"),
+            ],
+        ),
+    )
+    .await;
+    for (name, dns, ips) in [
+        ("own", &["n1"][..], &["10.0.0.1"][..]),
+        ("name", &["api.example.org"], &[]),
+        ("address", &["n1"], &["10.0.0.8"]),
+    ] {
+        let request = csr(
+            name,
+            KUBELET_SERVING,
+            "system:node:n1",
+            NODES,
+            &serving_request("n1", dns, ips),
+            SERVING_USAGES,
+        );
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    assert_eq!(decision(&h, "own").await, approved());
+    assert_eq!(decision(&h, "name").await, None);
+    assert_eq!(decision(&h, "address").await, None);
     h.stop().await;
 }

@@ -21,8 +21,10 @@ use v8s_crypto::cert::inspect;
 use v8s_crypto::tls::{certified_key, mutual_server_config, server_config};
 
 use super::location::{self, Security};
+use super::proxy::ServingKeys;
 use super::rewrite::{Rewriter, clean};
 use super::*;
+use crate::authn::LookupError;
 use crate::authz::Authorization;
 use crate::egress::{Connection, Direct};
 use crate::pki::{KUBELET_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, node_serving};
@@ -335,6 +337,19 @@ impl Authorizer for Verbs {
     }
 }
 
+/// Node `n1` serves with the key it is made with, or with any when there is none.
+struct N1(Option<[u8; 48]>);
+
+impl ServingKeys for N1 {
+    fn serves(&self, node: &str, pin: &[u8]) -> Result<bool, LookupError> {
+        Ok(node == "n1" && self.0.is_none_or(|key| key == pin))
+    }
+
+    fn withdrawal(&self, _: &str) -> Option<Withdrawal> {
+        None
+    }
+}
+
 struct Rig {
     address: SocketAddr,
     dialed: Arc<Loopback>,
@@ -342,6 +357,16 @@ struct Rig {
 
 /// The module behind a plain HTTP/1.1 listener, for a caller allowed `verbs`.
 async fn rig(pki: &Pki, objects: Fake, verbs: &'static [&'static str]) -> Rig {
+    rig_trusting(pki, objects, verbs, None).await
+}
+
+/// As [`rig`], where node `n1` serves with the key of the pin `serving`.
+async fn rig_trusting(
+    pki: &Pki,
+    objects: Fake,
+    verbs: &'static [&'static str],
+    serving: Option<[u8; 48]>,
+) -> Rig {
     let identity = pki.issue_kubelet_client(SystemTime::now()).unwrap();
     let dialed = Arc::new(Loopback::default());
     let mut unauthenticated = insecure_client_config_without_server_verification(None).unwrap();
@@ -350,6 +375,7 @@ async fn rig(pki: &Pki, objects: Fake, verbs: &'static [&'static str]) -> Rig {
         objects: Box::new(objects),
         transport: Transport {
             dialer: dialed.clone(),
+            nodes: Box::new(N1(serving)),
             kubelet: Arc::new(kubelet_client(pki.kubelet_ca().trust(), &identity).unwrap()),
             unauthenticated: Arc::new(unauthenticated),
         },
@@ -890,6 +916,7 @@ async fn the_node_of_a_proxy_request() {
         location::node_proxy(&objects, "six:9100").await.unwrap(),
         location::Backend {
             security: Security::Plain,
+            kubelet_of: None,
             host: "::ffff:192.0.2.10".to_owned(),
             port: 9100,
         }
@@ -1144,8 +1171,11 @@ async fn a_kubelet_that_cannot_prove_itself_gets_no_request() {
     let stranger = Backend::kubelet_named(&other, &pki, NODE_IP, answer).await;
     // Issued by the cluster, for another address.
     let elsewhere = Backend::kubelet_named(&pki, &pki, "192.0.2.99", answer).await;
-    for kubelet in [stranger, elsewhere] {
-        let rig = rig(&pki, cluster(kubelet.port, 80), &["get", "create"]).await;
+    // Issued by the cluster for the node and its address, over a key it no longer has.
+    let former = Backend::kubelet(&pki, answer).await;
+    for (kubelet, serving) in [(stranger, None), (elsewhere, None), (former, Some([0; 48]))] {
+        let objects = cluster(kubelet.port, 80);
+        let rig = rig_trusting(&pki, objects, &["get", "create"], serving).await;
         let reply = get(&rig, &format!("{PODS}/web/log")).await;
         assert_eq!(reply.status, "HTTP/1.1 500 Internal Server Error");
         assert!(!reply.body.contains("secret"));

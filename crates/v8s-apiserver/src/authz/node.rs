@@ -9,6 +9,8 @@ use crate::authn::UserInfo;
 
 pub const NODES_GROUP: &str = "system:nodes";
 pub const NODE_USER_PREFIX: &str = "system:node:";
+/// The user a node's service proxy and pod network are.
+pub const NODE_NETWORK_USER_PREFIX: &str = "system:node-network:";
 const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
 /// The kinds of object whose access depends on a relationship to the node.

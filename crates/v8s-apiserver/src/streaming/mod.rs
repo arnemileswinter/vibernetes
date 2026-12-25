@@ -47,6 +47,7 @@ use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::egress::Dialer;
 use crate::pki::Identity;
 use crate::query;
+use crate::registry::node_identity::{Withdrawal, withdrawn};
 use crate::registry::{ListOptions, Registry};
 use crate::request_info::RequestInfo;
 use crate::serve::{Body, BoxError, ConnectionInfo, empty};
@@ -56,8 +57,20 @@ use crate::settle::settled;
 /// a task whose panic ends only it and is counted and reported with the request's path.
 /// What the session holds, its place among the server's connections and its connection
 /// to the backend, is let go however it ends.
-fn spawn_session(path: &str, session: impl Future<Output = ()> + Send + 'static) {
+fn spawn_session(
+    path: &str,
+    withdrawals: [Option<Withdrawal>; 2],
+    session: impl Future<Output = ()> + Send + 'static,
+) {
     let path = path.to_owned();
+    let session = async move {
+        let [client, backend] = &withdrawals;
+        tokio::select! {
+            () = session => {}
+            () = withdrawn(client.as_ref()) => {}
+            () = withdrawn(backend.as_ref()) => {}
+        }
+    };
     tokio::spawn(async move {
         if let Err(error) = tokio::spawn(session).await
             && error.is_panic()
@@ -455,9 +468,10 @@ impl Streaming {
         let mut unauthenticated = insecure_client_config_without_server_verification(None)?;
         unauthenticated.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
-            objects: Box::new(registry),
+            objects: Box::new(registry.clone()),
             transport: Transport {
                 dialer,
+                nodes: Box::new(registry),
                 kubelet: Arc::new(kubelet),
                 unauthenticated: Arc::new(unauthenticated),
             },

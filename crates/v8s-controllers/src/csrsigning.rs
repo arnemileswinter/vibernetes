@@ -6,6 +6,10 @@
 //!   shape of a kubelet's request.
 //! - `kubernetes.io/legacy-unknown`: anything.
 //!
+//! A certificate that says its holder is a node, whichever signer it is asked of and
+//! whoever approved it, is issued only for a key the node name belongs to: the key is
+//! recorded as the node's first.
+//!
 //! A request that does not fit its signer is marked failed. The lifetime is what
 //! `spec.expirationSeconds` asks for, at least ten minutes and at most the signer's.
 
@@ -23,7 +27,7 @@ use v8s_api::client::{BoxFuture, Client};
 
 use crate::certificates::{
     self, FAILED, KUBE_APISERVER_CLIENT, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING,
-    LEGACY_UNKNOWN, NODE_NETWORK_CLIENT, Pki, Request,
+    LEGACY_UNKNOWN, NODE_NETWORK_CLIENT, NodeIdentities, Pki, Refusal, Request, Verdict,
 };
 use crate::framework::resource::CERTIFICATE_SIGNING_REQUESTS;
 use crate::framework::{Clock, Context, Error, Informer, Reconciler, update_status};
@@ -73,6 +77,7 @@ pub struct CsrSigningController {
     clock: Arc<dyn Clock>,
     requests: Arc<Informer>,
     pki: Arc<dyn Pki>,
+    nodes: Arc<dyn NodeIdentities>,
     longest: Duration,
     queue: WorkQueue<ObjectKey>,
 }
@@ -80,12 +85,18 @@ pub struct CsrSigningController {
 impl CsrSigningController {
     /// `longest` is the lifetime of certificates whose request names none or a longer one.
     #[must_use]
-    pub fn new(ctx: &Context, pki: Arc<dyn Pki>, longest: Duration) -> Arc<Self> {
+    pub fn new(
+        ctx: &Context,
+        pki: Arc<dyn Pki>,
+        nodes: Arc<dyn NodeIdentities>,
+        longest: Duration,
+    ) -> Arc<Self> {
         let controller = Arc::new(Self {
             client: ctx.client_for("certificate-controller"),
             clock: ctx.clock.clone(),
             requests: ctx.informers.informer(&CERTIFICATE_SIGNING_REQUESTS),
             pki,
+            nodes,
             longest,
             queue: WorkQueue::default(),
         });
@@ -98,6 +109,25 @@ impl CsrSigningController {
             }
         });
         controller
+    }
+
+    /// Makes the key of a request the node's when the request names a node; the refusal
+    /// when the name belongs to another key.
+    async fn bind(
+        &self,
+        csr: &CertificateSigningRequest,
+        request: &Request,
+        until: i64,
+    ) -> Result<Option<Refusal>, Error> {
+        let Some(key) = certificates::key_request(csr, request) else {
+            return Ok(None);
+        };
+        let verdict = self.nodes.bind(&key, until).await;
+        match verdict.map_err(|e| Error::Invalid(format!("node {:?}: {e}", key.node)))? {
+            Verdict::Fits => Ok(None),
+            Verdict::Refused(refusal) => Ok(Some(refusal)),
+            Verdict::Unknown => Err(Error::Invalid(format!("node {:?} is unknown", key.node))),
+        }
     }
 
     async fn sync_request(&self, key: &ObjectKey) -> Result<(), Error> {
@@ -123,23 +153,34 @@ impl CsrSigningController {
         let usages = certificates::usages(&csr);
         let now = self.clock.now();
         let mut status = csr.status.clone().unwrap_or_default();
+        let ttl = lifetime(csr.spec.expiration_seconds, self.longest);
 
-        match validate(signer_name, &request, usages) {
+        let refusal = match validate(signer_name, &request, usages) {
             None => return Ok(()),
-            Some(Err(message)) => {
+            Some(Err(message)) => Some(Refusal {
+                reason: "SignerValidationFailure",
+                message,
+            }),
+            Some(Ok(())) => {
+                let ttl = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+                let until = now.as_second().saturating_add(ttl);
+                self.bind(&csr, &request, until).await?
+            }
+        };
+        match refusal {
+            Some(Refusal { reason, message }) => {
                 status.conditions.get_or_insert_default().push(
                     CertificateSigningRequestCondition {
                         type_: FAILED.to_owned(),
                         status: "True".to_owned(),
-                        reason: Some("SignerValidationFailure".to_owned()),
+                        reason: Some(reason.to_owned()),
                         message: Some(message),
                         last_update_time: Some(Time(now)),
                         last_transition_time: None,
                     },
                 );
             }
-            Some(Ok(())) => {
-                let ttl = lifetime(csr.spec.expiration_seconds, self.longest);
+            None => {
                 let certificate = self
                     .pki
                     .sign(signer_name, &csr.spec.request.0, usages, ttl, now)

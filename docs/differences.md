@@ -148,6 +148,7 @@ or repeated field stops the server.
 - No load-balancer implementation: a Service of type LoadBalancer gets a node
   port and no external address.
 - No StorageClass and no volume provisioner. CSI drivers can be installed.
+- No reclaim policy `Recycle`: a PersistentVolume that asks for it is refused.
 - No ingress controller.
 - No Helm controller. A directory of manifests is applied
   ([install.md § Manifests](install.md#manifests)); the only addon that comes

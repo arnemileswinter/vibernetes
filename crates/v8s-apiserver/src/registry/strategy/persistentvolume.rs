@@ -19,7 +19,7 @@ use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 pub struct PersistentVolume;
 
 const MOUNT_OPTION_ANNOTATION: &str = "volume.beta.kubernetes.io/mount-options";
-const RECLAIM_POLICIES: [&str; 3] = ["Delete", "Recycle", "Retain"];
+const RECLAIM_POLICIES: [&str; 2] = ["Delete", "Retain"];
 const ONE_TYPE: &str = "may not specify more than 1 volume type";
 /// The sources whose plugins honour the mount option annotation.
 const MOUNT_OPTION_SOURCES: [&str; 13] = [
@@ -182,19 +182,6 @@ fn csi(source: &Value, path: &Path) -> ErrorList {
     errors
 }
 
-/// Whether an absolute path names the root once `.` and `..` are resolved.
-fn is_root(path: &str) -> bool {
-    let mut depth = 0_usize;
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => depth = depth.saturating_sub(1),
-            _ => depth += 1,
-        }
-    }
-    path.starts_with('/') && depth == 0
-}
-
 fn validate_spec(
     spec: &Value,
     name: &str,
@@ -274,14 +261,6 @@ fn validate_spec(
     }
     if count == 0 {
         errors.push(Error::required(path, "must specify a volume type"));
-    }
-    if policy == "Recycle"
-        && field(spec, "hostPath").is_some_and(|host| is_root(string(host, "path")))
-    {
-        errors.push(Error::forbidden(
-            &path.child("persistentVolumeReclaimPolicy"),
-            "may not be 'recycle' for a hostPath mount of '/'",
-        ));
     }
     let class = string(spec, "storageClassName");
     if !class.is_empty() {
@@ -473,9 +452,8 @@ impl Strategy for PersistentVolume {
                 "string",
                 "persistentVolumeReclaimPolicy defines what happens to a persistent volume when \
                  released from its claim. Valid options are Retain (default for manually created \
-                 PersistentVolumes), Delete (default for dynamically provisioned \
-                 PersistentVolumes), and Recycle (deprecated). Recycle must be supported by the \
-                 volume plugin underlying this PersistentVolume. More info: \
+                 PersistentVolumes) and Delete (default for dynamically provisioned \
+                 PersistentVolumes). More info: \
                  https://kubernetes.io/docs/concepts/storage/persistent-volumes#reclaiming",
             ),
             Column::new(
@@ -712,7 +690,7 @@ mod tests {
                 "invalid-reclaimpolicy",
                 tweaked(|s| s["persistentVolumeReclaimPolicy"] = "fakeReclaimPolicy".into()),
                 &[
-                    "spec.persistentVolumeReclaimPolicy: Unsupported value: \"fakeReclaimPolicy\": supported values: \"Delete\", \"Recycle\", \"Retain\"",
+                    "spec.persistentVolumeReclaimPolicy: Unsupported value: \"fakeReclaimPolicy\": supported values: \"Delete\", \"Retain\"",
                 ],
             ),
             (
@@ -777,24 +755,10 @@ mod tests {
                 &["spec.flexVolume.driver: Required value"],
             ),
             (
-                "host mount of / with recycle reclaim policy",
-                tweaked(|s| {
-                    s["hostPath"]["path"] = "/".into();
-                    s["persistentVolumeReclaimPolicy"] = "Recycle".into();
-                }),
+                "recycle reclaim policy",
+                tweaked(|s| s["persistentVolumeReclaimPolicy"] = "Recycle".into()),
                 &[
-                    "spec.persistentVolumeReclaimPolicy: Forbidden: may not be 'recycle' for a hostPath mount of '/'",
-                ],
-            ),
-            (
-                "host mount of / with recycle reclaim policy 2",
-                tweaked(|s| {
-                    s["hostPath"]["path"] = "/a/..".into();
-                    s["persistentVolumeReclaimPolicy"] = "Recycle".into();
-                }),
-                &[
-                    "spec.hostPath.path: Invalid value: \"/a/..\": must not contain '..'",
-                    "spec.persistentVolumeReclaimPolicy: Forbidden: may not be 'recycle' for a hostPath mount of '/'",
+                    "spec.persistentVolumeReclaimPolicy: Unsupported value: \"Recycle\": supported values: \"Delete\", \"Retain\"",
                 ],
             ),
             (
@@ -1187,10 +1151,6 @@ mod tests {
             ]
             .map(Value::from)
         );
-        assert!(
-            is_root("/") && is_root("//") && is_root("/a/..") && is_root("/./") && is_root("/..")
-        );
-        assert!(!is_root("/a") && !is_root("") && !is_root("a/..") && !is_root("/a/../b"));
     }
 
     static VOLUMES: GroupVersionResource =

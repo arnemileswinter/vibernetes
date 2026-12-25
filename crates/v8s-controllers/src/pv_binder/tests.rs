@@ -447,14 +447,6 @@ async fn run_case(case: &Case) {
     ] {
         create(&client, classes.clone(), &class(name, provisioner, mode)).await;
     }
-    let pods = ResourceScope::namespaced(PODS.clone(), "default");
-    for (name, claim, phase) in [
-        ("runningPod", "runningClaim", "Running"),
-        ("pendingPod", "pendingClaim", "Pending"),
-        ("completedPod", "completedClaim", "Succeeded"),
-    ] {
-        create(&client, pods.clone(), &pod(name, claim, phase)).await;
-    }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let claims = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS.clone(), "default");
@@ -4603,36 +4595,6 @@ fn cases() -> Vec<Case> {
             call: Call::Volume,
         },
         Case {
-            name: "6-3 - plugin not found",
-            initial_volumes: vec![v(
-                "volume6-3",
-                "1Gi",
-                "uid6-3",
-                "claim6-3",
-                "Bound",
-                "Recycle",
-                "",
-                &[],
-            )],
-            expected_volumes: with_message(
-                "No recycler plugin found for the volume!",
-                vec![v(
-                    "volume6-3",
-                    "1Gi",
-                    "uid6-3",
-                    "claim6-3",
-                    "Failed",
-                    "Recycle",
-                    "",
-                    &[],
-                )],
-            ),
-            initial_claims: vec![],
-            expected_claims: vec![],
-            events: &["Warning VolumeFailedRecycle"],
-            call: Call::Volume,
-        },
-        Case {
             name: "6-10 - unknown reclaim policy",
             initial_volumes: vec![v(
                 "volume6-10",
@@ -4660,90 +4622,6 @@ fn cases() -> Vec<Case> {
             initial_claims: vec![],
             expected_claims: vec![],
             events: &["Warning VolumeUnknownReclaimPolicy"],
-            call: Call::Volume,
-        },
-        Case {
-            name: "6-11 - used by running pod",
-            initial_volumes: vec![v(
-                "volume6-11",
-                "1Gi",
-                "uid6-11",
-                "runningClaim",
-                "Bound",
-                "Recycle",
-                "",
-                &[BOUND_BY_CONTROLLER],
-            )],
-            expected_volumes: vec![v(
-                "volume6-11",
-                "1Gi",
-                "uid6-11",
-                "runningClaim",
-                "Released",
-                "Recycle",
-                "",
-                &[BOUND_BY_CONTROLLER],
-            )],
-            initial_claims: vec![],
-            expected_claims: vec![],
-            events: &["Normal VolumeFailedRecycle"],
-            call: Call::Volume,
-        },
-        Case {
-            name: "6-12 - used by pending pod",
-            initial_volumes: vec![v(
-                "volume6-12",
-                "1Gi",
-                "uid6-12",
-                "pendingClaim",
-                "Bound",
-                "Recycle",
-                "",
-                &[BOUND_BY_CONTROLLER],
-            )],
-            expected_volumes: vec![v(
-                "volume6-12",
-                "1Gi",
-                "uid6-12",
-                "pendingClaim",
-                "Released",
-                "Recycle",
-                "",
-                &[BOUND_BY_CONTROLLER],
-            )],
-            initial_claims: vec![],
-            expected_claims: vec![],
-            events: &["Normal VolumeFailedRecycle"],
-            call: Call::Volume,
-        },
-        Case {
-            name: "6-13 - used by completed pod",
-            initial_volumes: vec![v(
-                "volume6-13",
-                "1Gi",
-                "uid6-13",
-                "completedClaim",
-                "Bound",
-                "Recycle",
-                "",
-                &[BOUND_BY_CONTROLLER],
-            )],
-            expected_volumes: with_message(
-                "No recycler plugin found for the volume!",
-                vec![v(
-                    "volume6-13",
-                    "1Gi",
-                    "uid6-13",
-                    "completedClaim",
-                    "Failed",
-                    "Recycle",
-                    "",
-                    &[BOUND_BY_CONTROLLER],
-                )],
-            ),
-            initial_claims: vec![],
-            expected_claims: vec![],
-            events: &["Warning VolumeFailedRecycle"],
             call: Call::Volume,
         },
     ]

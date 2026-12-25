@@ -8,7 +8,7 @@
 //! authoritative half.
 //!
 //! No volume plugin lives in this process: volumes are provisioned and deleted by external
-//! provisioners, and nothing recycles.
+//! provisioners.
 
 pub mod metrics;
 mod model;
@@ -763,7 +763,6 @@ impl PvBinder {
         }
         match &*volume.spec.persistent_volume_reclaim_policy {
             "Retain" => Ok(()),
-            "Recycle" => self.recycle(volume).await,
             "Delete" => self.delete(volume).await,
             _ => {
                 self.fail_volume(
@@ -774,30 +773,6 @@ impl PvBinder {
                 .await
             }
         }
-    }
-
-    async fn recycle(&self, volume: Volume) -> Result<(), Error> {
-        let Some(reference) = &volume.spec.claim_ref else {
-            return Ok(());
-        };
-        let users: Vec<String> =
-            pods_using_claim(&self.pods, &reference.namespace, &reference.name)
-                .into_iter()
-                .filter(|(object, pod)| !pod.is_terminated(object.meta.is_deleting()))
-                .map(|(object, _)| format!("{}/{}", object.meta.namespace, object.meta.name))
-                .collect();
-        let key = ObjectKey::new(&reference.namespace, &reference.name);
-        if !users.is_empty() && self.claim(&key)?.is_none() {
-            let message = format!("Volume is used by pods: {}", users.join(","));
-            self.volume_event(&volume, EventType::Normal, "VolumeFailedRecycle", &message);
-            return Ok(());
-        }
-        self.fail_volume(
-            volume,
-            "VolumeFailedRecycle",
-            "No recycler plugin found for the volume!",
-        )
-        .await
     }
 
     /// Deleting is the external provisioner's work; a volume no provisioner answers for

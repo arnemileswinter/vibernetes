@@ -83,7 +83,11 @@ async fn a_class_named_by_a_volume_or_a_claim_stays_until_it_is_let_go() {
     for (name, volume, claim) in cases {
         let harness = start().await;
         harness
-            .create(&VOLUME_ATTRIBUTES_CLASSES, "", &class(&[FINALIZER, "example.com/other"]))
+            .create(
+                &VOLUME_ATTRIBUTES_CLASSES,
+                "",
+                &class(&[FINALIZER, "example.com/other"]),
+            )
             .await;
         if let Some(volume) = &volume {
             harness.create(&PERSISTENT_VOLUMES, "", volume).await;

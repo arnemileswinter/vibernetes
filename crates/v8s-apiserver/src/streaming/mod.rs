@@ -11,9 +11,9 @@ mod proxy;
 mod rewrite;
 mod scrape;
 mod splice;
-mod websocket;
 #[cfg(test)]
 mod tests;
+mod websocket;
 
 use std::net::IpAddr;
 use std::sync::Arc;

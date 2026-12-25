@@ -1569,7 +1569,11 @@ async fn fields_of_the_served_version_select_among_converted_objects() {
         field_selector: Some("spec.v2=x".to_owned()),
         ..ListOptions::default()
     };
-    let list = f.registry.list_served(&gears("v2"), &options).await.unwrap();
+    let list = f
+        .registry
+        .list_served(&gears("v2"), &options)
+        .await
+        .unwrap();
     let names: Vec<_> = list
         .items
         .iter()

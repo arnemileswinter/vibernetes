@@ -168,8 +168,9 @@ impl Watch {
                 (true, false) => Some(WatchEvent::Deleted(restamp(&previous, event.revision))),
                 (false, false) => None,
             },
-            (Some(previous), None) => matches(&previous)
-                .then(|| WatchEvent::Deleted(restamp(&previous, event.revision))),
+            (Some(previous), None) => {
+                matches(&previous).then(|| WatchEvent::Deleted(restamp(&previous, event.revision)))
+            }
             (None, None) => None,
         }
     }

@@ -5,6 +5,7 @@
 pub(crate) mod pod;
 mod selectors;
 pub(crate) mod tracker;
+mod trigger;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -23,6 +24,7 @@ use v8s_api::status::Status;
 use self::pod::EndpointPod;
 pub use self::selectors::ServiceSelectors;
 use self::tracker::WriteTracker;
+use self::trigger::TriggerTimes;
 use crate::framework::resource::{NODES, PODS};
 use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 use crate::serviceaccount::namespace_is_terminating;
@@ -706,6 +708,7 @@ pub struct EndpointSliceController {
     selectors: Arc<ServiceSelectors>,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
+    triggers: TriggerTimes,
 }
 
 /// Changes to a Service's slices by others are picked up no sooner than this, so that a burst
@@ -742,6 +745,7 @@ impl EndpointSliceController {
             selectors,
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+            triggers: TriggerTimes::default(),
         });
         let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
             (&controller.services, Self::on_service_change),
@@ -783,6 +787,7 @@ impl EndpointSliceController {
         let Some(cached_service) = self.services.get_key(key) else {
             // The slices go with their owner.
             self.tracker.forget(key);
+            self.triggers.forget(key);
             return Ok(());
         };
         let service = ServiceView::new(cached_service.decode().map_err(internal)?);
@@ -820,7 +825,10 @@ impl EndpointSliceController {
                     .to_owned()
             })
         };
-        let plan = reconcile(
+        let changed = self
+            .triggers
+            .next(key, cached_service.meta.creation_timestamp, &pods);
+        let mut plan = reconcile(
             &service,
             &pods,
             &zone_of,
@@ -828,6 +836,9 @@ impl EndpointSliceController {
             &self.address_types,
             MAX_ENDPOINTS_PER_SLICE,
         );
+        for slice in plan.create.iter_mut().chain(&mut plan.update) {
+            trigger::annotate(slice, changed);
+        }
         let mut result = self.apply(key, &plan).await;
         if result.is_ok() && !plan.errors.is_empty() {
             result = Err(Status::internal_error(plan.errors.join(", ")));

@@ -11,7 +11,7 @@ use v8s_api::client::Object;
 
 use crate::ruleset::{Cidr, Family, Protocol};
 
-const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
+pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
 const DEFAULT_AFFINITY_TIMEOUT: u32 = 10800;
 
@@ -582,6 +582,11 @@ impl State {
             .filter_map(|object| Some((object_name(object), self.slice(object)?)))
             .collect();
         replace(&mut self.slices, items)
+    }
+
+    /// Whether `object` says something other about its slice than what is known.
+    pub fn is_new_slice(&self, object: &Object) -> bool {
+        self.slices.get(&object_name(object)) != self.slice(object).as_ref()
     }
 
     pub fn apply_slice(&mut self, object: &Object) -> bool {

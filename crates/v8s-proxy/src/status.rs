@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
+use crate::latency::Durations;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Health {
     /// False once a change has waited for the dataplane longer than the health timeout.
@@ -15,17 +17,13 @@ pub struct Health {
 
 /// Counters named after the `kubeproxy_*` metric each one feeds, so that the metrics
 /// endpoint can publish them under the names existing dashboards expect.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Metrics {
-    /// `sync_proxy_rules_duration_seconds`: count and sum.
-    pub sync_proxy_rules_count: u64,
-    pub sync_proxy_rules_duration_seconds_sum: f64,
-    /// `sync_full_proxy_rules_duration_seconds`: count and sum.
-    pub sync_full_proxy_rules_count: u64,
-    pub sync_full_proxy_rules_duration_seconds_sum: f64,
-    /// `sync_partial_proxy_rules_duration_seconds`: count and sum.
-    pub sync_partial_proxy_rules_count: u64,
-    pub sync_partial_proxy_rules_duration_seconds_sum: f64,
+    pub sync_proxy_rules_duration_seconds: Durations,
+    pub sync_full_proxy_rules_duration_seconds: Durations,
+    pub sync_partial_proxy_rules_duration_seconds: Durations,
+    /// From the change of a pod or Service to its rules, by EndpointSlice.
+    pub network_programming_duration_seconds: Durations,
     pub sync_proxy_rules_last_timestamp_seconds: f64,
     pub sync_proxy_rules_last_queued_timestamp_seconds: f64,
     pub sync_proxy_rules_service_changes_total: u64,
@@ -36,9 +34,28 @@ pub struct Metrics {
     pub sync_proxy_rules_no_local_endpoints_internal: u64,
     pub sync_proxy_rules_no_local_endpoints_external: u64,
     pub conntrack_reconciler_deleted_entries_total: u64,
-    /// `conntrack_reconciler_sync_duration_seconds`: count and sum.
-    pub conntrack_reconciler_sync_count: u64,
-    pub conntrack_reconciler_sync_duration_seconds_sum: f64,
+    pub conntrack_reconciler_sync_duration_seconds: Durations,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            sync_proxy_rules_duration_seconds: Durations::of_syncs(),
+            sync_full_proxy_rules_duration_seconds: Durations::of_syncs(),
+            sync_partial_proxy_rules_duration_seconds: Durations::of_syncs(),
+            network_programming_duration_seconds: Durations::of_network_programming(),
+            sync_proxy_rules_last_timestamp_seconds: 0.0,
+            sync_proxy_rules_last_queued_timestamp_seconds: 0.0,
+            sync_proxy_rules_service_changes_total: 0,
+            sync_proxy_rules_endpoint_changes_total: 0,
+            sync_proxy_rules_nftables_sync_failures_total: 0,
+            sync_proxy_rules_nftables_cleanup_failures_total: 0,
+            sync_proxy_rules_no_local_endpoints_internal: 0,
+            sync_proxy_rules_no_local_endpoints_external: 0,
+            conntrack_reconciler_deleted_entries_total: 0,
+            conntrack_reconciler_sync_duration_seconds: Durations::of_syncs(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +70,7 @@ struct Inner {
 #[derive(Debug, Default)]
 pub struct Status(Mutex<Inner>);
 
-fn unix_seconds() -> f64 {
+pub(crate) fn unix_seconds() -> f64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0.0, |since| since.as_secs_f64())
@@ -82,7 +99,7 @@ impl Status {
 
     #[must_use]
     pub fn metrics(&self) -> Metrics {
-        self.lock().metrics
+        self.lock().metrics.clone()
     }
 
     pub(crate) fn set_health_timeout(&self, timeout: Duration) {

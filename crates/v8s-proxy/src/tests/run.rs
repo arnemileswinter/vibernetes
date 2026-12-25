@@ -254,9 +254,9 @@ async fn follows_services_and_endpoints() {
     );
 
     let metrics = harness.status.metrics();
-    assert_eq!(metrics.sync_proxy_rules_count, 5);
-    assert_eq!(metrics.sync_full_proxy_rules_count, 1);
-    assert_eq!(metrics.sync_partial_proxy_rules_count, 4);
+    assert_eq!(metrics.sync_proxy_rules_duration_seconds.count(), 5);
+    assert_eq!(metrics.sync_full_proxy_rules_duration_seconds.count(), 1);
+    assert_eq!(metrics.sync_partial_proxy_rules_duration_seconds.count(), 4);
     assert_eq!(metrics.sync_proxy_rules_nftables_sync_failures_total, 0);
     assert_eq!(metrics.sync_proxy_rules_service_changes_total, 3);
     assert_eq!(metrics.sync_proxy_rules_endpoint_changes_total, 4);
@@ -381,6 +381,28 @@ async fn session_affinity_toggles_on_a_live_service() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_change_is_timed_once_its_rules_are_written() {
+    let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
+    settle().await;
+    let timed = || {
+        let metrics = harness.status.metrics();
+        metrics.network_programming_duration_seconds.count()
+    };
+    assert_eq!(timed(), 0);
+    let mut changed: Value =
+        serde_json::from_slice(&eps(&["10.180.0.1", "10.180.0.2"]).bytes).unwrap();
+    changed["metadata"]["annotations"] =
+        json!({ "endpoints.kubernetes.io/last-change-trigger-time": "2100-01-01T00:00:00Z" });
+    harness.kernel.lock().unwrap().failures = 1;
+    harness.update(&object(&changed)).await;
+    settle().await;
+    assert_eq!(timed(), 0, "the kernel has refused the rules");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(timed(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn failures_escalate_from_differences_to_rewrite_to_replacement() {
     let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
     settle().await;
@@ -432,7 +454,14 @@ async fn rewrites_everything_every_hour() {
     let scripts = harness.scripts();
     assert_eq!(scripts.len(), 2);
     assert!(scripts[1].starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
-    assert_eq!(harness.status.metrics().sync_full_proxy_rules_count, 2);
+    assert_eq!(
+        harness
+            .status
+            .metrics()
+            .sync_full_proxy_rules_duration_seconds
+            .count(),
+        2
+    );
     harness.stop().await;
 }
 
@@ -572,12 +601,22 @@ async fn udp_flows_to_removed_endpoints_are_deleted() {
     assert_eq!(*harness.conntrack.flows.lock().unwrap(), [kept]);
     let metrics = harness.status.metrics();
     assert_eq!(metrics.conntrack_reconciler_deleted_entries_total, 2);
-    assert_eq!(metrics.conntrack_reconciler_sync_count, 2);
+    assert_eq!(
+        metrics.conntrack_reconciler_sync_duration_seconds.count(),
+        2
+    );
 
     // A TCP-only change does not look at the connection table.
     harness.create(&svc(json!({}))).await;
     settle().await;
-    assert_eq!(harness.status.metrics().conntrack_reconciler_sync_count, 2);
+    assert_eq!(
+        harness
+            .status
+            .metrics()
+            .conntrack_reconciler_sync_duration_seconds
+            .count(),
+        2
+    );
 
     harness
         .delete(&service("kube-system", "kube-dns", json!({}), &[]))

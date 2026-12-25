@@ -79,10 +79,12 @@ async fn synced(status: &Status, before: &Metrics) -> Metrics {
         let now = status.metrics();
         let caught_up = now.sync_proxy_rules_last_timestamp_seconds
             >= now.sync_proxy_rules_last_queued_timestamp_seconds;
-        if now.sync_proxy_rules_count > 0 && caught_up && status.health().healthy {
-            let seconds = now.sync_proxy_rules_duration_seconds_sum
-                - before.sync_proxy_rules_duration_seconds_sum;
-            let syncs = now.sync_proxy_rules_count - before.sync_proxy_rules_count;
+        if now.sync_proxy_rules_duration_seconds.count() > 0 && caught_up && status.health().healthy
+        {
+            let seconds = now.sync_proxy_rules_duration_seconds.sum()
+                - before.sync_proxy_rules_duration_seconds.sum();
+            let syncs = now.sync_proxy_rules_duration_seconds.count()
+                - before.sync_proxy_rules_duration_seconds.count();
             println!("synced {syncs} {seconds:.3}");
             return now;
         }

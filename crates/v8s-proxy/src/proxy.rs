@@ -10,17 +10,18 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions};
+use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::time::MicroTime;
 
 use crate::cache::{ServiceName, State};
 use crate::conntrack::{self, Conntrack, Frontends, Netlink};
 use crate::healthcheck::HealthChecks;
+use crate::latency::Waiting;
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan};
 use crate::ruleset::{self, Cidr, Family, Name, Op, Ruleset};
-use crate::status::Status;
+use crate::status::{Status, unix_seconds};
 use crate::tables::{Owner, Stage, TableId, Tables};
 use crate::transaction::{replace, rewrite, transaction};
 
@@ -249,12 +250,21 @@ struct Proxy {
     node_name: String,
     /// Refused addresses that already have their Event.
     reported: BTreeSet<plan::Rejected>,
+    waiting: Waiting,
 }
 
 impl Proxy {
     /// Applies a watch event to the cache; true when the dataplane may have to change.
     fn observe(&mut self, source: Source, event: &ListWatchEvent) -> bool {
         let state = &mut self.state;
+        let timed: Vec<&Object> = match (source, event) {
+            (Source::Slices, ListWatchEvent::Replace(objects)) => objects
+                .iter()
+                .filter(|object| self.waiting.is_timed(object) && state.is_new_slice(object))
+                .collect(),
+            (Source::Slices, ListWatchEvent::Apply(object)) => vec![object],
+            _ => Vec::new(),
+        };
         let changed = match (source, event) {
             (Source::Services, ListWatchEvent::Replace(objects)) => state.replace_services(objects),
             (Source::Services, ListWatchEvent::Apply(object)) => state.apply_service(object),
@@ -276,6 +286,12 @@ impl Proxy {
             }
         };
         if changed {
+            for slice in timed {
+                self.waiting.changed(slice);
+            }
+            if let (Source::Slices, ListWatchEvent::Delete(slice)) = (source, event) {
+                self.waiting.deleted(slice);
+            }
             self.status.update(|metrics| match source {
                 Source::Services => metrics.sync_proxy_rules_service_changes_total += 1,
                 Source::Slices => metrics.sync_proxy_rules_endpoint_changes_total += 1,
@@ -453,15 +469,20 @@ impl Proxy {
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        let programmed = if ok {
+            self.waiting.finish(unix_seconds())
+        } else {
+            Vec::new()
+        };
         self.status.update(|m| {
-            m.sync_proxy_rules_count += 1;
-            m.sync_proxy_rules_duration_seconds_sum += elapsed;
+            m.sync_proxy_rules_duration_seconds.observe(elapsed);
             if any_full {
-                m.sync_full_proxy_rules_count += 1;
-                m.sync_full_proxy_rules_duration_seconds_sum += elapsed;
+                m.sync_full_proxy_rules_duration_seconds.observe(elapsed);
             } else {
-                m.sync_partial_proxy_rules_count += 1;
-                m.sync_partial_proxy_rules_duration_seconds_sum += elapsed;
+                m.sync_partial_proxy_rules_duration_seconds.observe(elapsed);
+            }
+            for seconds in programmed {
+                m.network_programming_duration_seconds.observe(seconds);
             }
             if ok {
                 m.sync_proxy_rules_no_local_endpoints_internal = internal;
@@ -559,8 +580,8 @@ impl Proxy {
         };
         let elapsed = start.elapsed().as_secs_f64();
         status.update(|m| {
-            m.conntrack_reconciler_sync_count += 1;
-            m.conntrack_reconciler_sync_duration_seconds_sum += elapsed;
+            m.conntrack_reconciler_sync_duration_seconds
+                .observe(elapsed);
             m.conntrack_reconciler_deleted_entries_total += deleted as u64;
         });
     }
@@ -607,6 +628,7 @@ pub(crate) async fn run_with(
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
         reported: BTreeSet::new(),
+        waiting: Waiting::new(unix_seconds()),
     };
 
     let (sender, mut events) = mpsc::channel(EVENT_BUFFER);

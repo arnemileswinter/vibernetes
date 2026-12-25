@@ -6,6 +6,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde::Deserialize;
 use v8s_api::client::Object;
 use v8s_api::meta::StringMap;
+use v8s_api::time::Time;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +54,8 @@ struct Condition {
     #[serde(rename = "type")]
     type_: String,
     status: String,
+    #[serde(default, rename = "lastTransitionTime")]
+    last_transition_time: Option<Time>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -119,6 +122,15 @@ impl EndpointPod {
             .iter()
             .flatten()
             .any(|c| c.type_ == "Ready" && c.status == "True")
+    }
+
+    pub(crate) fn readiness_changed(&self) -> Option<Time> {
+        self.status
+            .conditions
+            .iter()
+            .flatten()
+            .find(|c| c.type_ == "Ready")?
+            .last_transition_time
     }
 
     fn pod_ips(&self) -> impl Iterator<Item = &str> {

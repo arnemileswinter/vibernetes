@@ -9,6 +9,7 @@ mod cache;
 mod conntrack;
 mod endpoints;
 mod healthcheck;
+mod latency;
 mod listen;
 mod metrics;
 mod netfilter;
@@ -28,6 +29,7 @@ mod tests;
 mod trace;
 
 pub use self::conntrack::UdpFlows;
+pub use self::latency::Durations;
 pub use self::listen::listen;
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
 pub use self::ruleset::{Cidr, TABLE};

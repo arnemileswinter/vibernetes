@@ -2,13 +2,12 @@
 
 use v8s_metrics::{Collect, Encoder, Kind};
 
+use crate::latency::Durations;
 use crate::status::Status;
 
-// A duration of which only the count and the sum are kept: a histogram whose one bucket
-// is the unbounded one.
-fn duration(out: &mut Encoder, name: &str, help: &str, count: u64, sum: f64) {
+fn duration(out: &mut Encoder, name: &str, help: &str, seconds: &Durations) {
     out.family(name, help, Kind::Histogram);
-    out.histogram(&[], &[], &[count], sum);
+    out.histogram(&[], seconds.bounds(), seconds.counts(), seconds.sum());
 }
 
 fn single(out: &mut Encoder, name: &str, help: &str, kind: Kind, value: u64) {
@@ -23,22 +22,25 @@ impl Collect for Status {
             out,
             "kubeproxy_sync_proxy_rules_duration_seconds",
             "SyncProxyRules latency in seconds",
-            m.sync_proxy_rules_count,
-            m.sync_proxy_rules_duration_seconds_sum,
+            &m.sync_proxy_rules_duration_seconds,
         );
         duration(
             out,
             "kubeproxy_sync_full_proxy_rules_duration_seconds",
             "SyncProxyRules latency in seconds for full resyncs",
-            m.sync_full_proxy_rules_count,
-            m.sync_full_proxy_rules_duration_seconds_sum,
+            &m.sync_full_proxy_rules_duration_seconds,
         );
         duration(
             out,
             "kubeproxy_sync_partial_proxy_rules_duration_seconds",
             "SyncProxyRules latency in seconds for partial resyncs",
-            m.sync_partial_proxy_rules_count,
-            m.sync_partial_proxy_rules_duration_seconds_sum,
+            &m.sync_partial_proxy_rules_duration_seconds,
+        );
+        duration(
+            out,
+            "kubeproxy_network_programming_duration_seconds",
+            "In Cluster Network Programming Latency in seconds",
+            &m.network_programming_duration_seconds,
         );
         out.family(
             "kubeproxy_sync_proxy_rules_last_timestamp_seconds",
@@ -102,8 +104,7 @@ impl Collect for Status {
             out,
             "kubeproxy_conntrack_reconciler_sync_duration_seconds",
             "ReconcileConntrackFlows latency in seconds",
-            m.conntrack_reconciler_sync_count,
-            m.conntrack_reconciler_sync_duration_seconds_sum,
+            &m.conntrack_reconciler_sync_duration_seconds,
         );
         crate::tables::collect(out);
     }
@@ -119,8 +120,10 @@ mod tests {
     fn counters_are_published_under_the_upstream_names() {
         let status = Status::new();
         status.update(|metrics| {
-            metrics.sync_proxy_rules_count = 3;
-            metrics.sync_proxy_rules_duration_seconds_sum = 0.75;
+            for _ in 0..3 {
+                metrics.sync_proxy_rules_duration_seconds.observe(0.25);
+            }
+            metrics.network_programming_duration_seconds.observe(1.5);
             metrics.sync_proxy_rules_endpoint_changes_total = 7;
             metrics.sync_proxy_rules_no_local_endpoints_internal = 2;
         });
@@ -145,6 +148,27 @@ mod tests {
                 Some(("le", "+Inf"))
             ),
             Some(3.0)
+        );
+        for (bound, count) in [("0.128", 0.0), ("0.256", 3.0), ("16.384", 3.0)] {
+            assert_eq!(
+                value(
+                    "kubeproxy_sync_proxy_rules_duration_seconds_bucket",
+                    Some(("le", bound))
+                ),
+                Some(count),
+                "{bound}"
+            );
+        }
+        assert_eq!(
+            value(
+                "kubeproxy_network_programming_duration_seconds_bucket",
+                Some(("le", "0.5"))
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            value("kubeproxy_network_programming_duration_seconds_count", None),
+            Some(1.0)
         );
         assert_eq!(
             value("kubeproxy_sync_proxy_rules_endpoint_changes_total", None),

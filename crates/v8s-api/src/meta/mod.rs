@@ -17,6 +17,7 @@
 //! or rewrites an object. The store needs no knowledge of the format beyond "insert the
 //! revision here".
 
+mod list;
 pub mod validation;
 
 use std::fmt;
@@ -29,6 +30,7 @@ use std::marker::PhantomData;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+pub use self::list::{SplitList, partial_object_metadata, split_list};
 use crate::time::Time;
 use crate::value::{Map, Value, write_canonical};
 

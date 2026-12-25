@@ -15,7 +15,7 @@ vibernetes agent    node agent + service proxy, joins a server
 
 Inside `server` all components share one object cache and call each other in-process. There are no informers over HTTP and no per-component caches.
 
-A control plane is one server or an odd number of replicated servers. Replication happens in the store and nowhere else: the server that holds store leadership runs the controllers and the scheduler, so there is no separate leader election. Every server serves the API; a follower answers reads from its own state and forwards writes to the leader.
+A control plane is one server or an odd number of replicated servers. Replication happens in the store and nowhere else: the server that holds store leadership runs the controllers and the scheduler, so there is no separate leader election. Every server serves the API; a follower forwards writes to the leader and answers a read that asks for current state only after consensus confirmed that its own state is current.
 
 ```
             HTTP/2 + TLS                     in-process
@@ -94,6 +94,29 @@ its state and writes it with a digest; sealed values stay sealed, so `sealing.ke
 control plane is restored on one server with `--cluster-init --node-ip=<ip>`: that server becomes the only member of a
 new cluster with the old state and a new join token, and every other server joins it anew from an empty data directory.
 Both files carry a format version: a later version reads them, an earlier one refuses to open them.
+
+## Consensus
+
+Replicated servers agree on the store's log with Raft, implemented in `v8s-consensus` as a pure state machine (`core`) that takes
+events and returns effects, a driver (`node`) that performs the effects, and a transport (`net`) behind a trait.
+
+- The core has no clock, no I/O and no randomness of its own, so a simulator drives it through any interleaving from a seed.
+- Elections use pre-vote and check-quorum: a server that cannot reach a majority neither raises the term nor keeps leading. The
+  election timeout is randomised and grows with the slowest recent disk sync, so slow flash does not cause elections.
+- An entry is acknowledged once a majority holds it durably. One log sync per server covers every entry that arrived meanwhile;
+  the state file is written without sync and checkpointed, and a restart replays the log from the last checkpoint.
+- A read that must be current passes a read barrier: the leader confirms its leadership with a majority and the server waits until
+  it applied everything committed before. There are no leases; a server whose clock runs wrong cannot serve a stale read.
+- Membership changes one server at a time: a new server receives the state as a learner and becomes a voter once it has caught
+  up. Leadership can be handed over. Messages, snapshots chunks, queues and the in-memory log tail are bounded in bytes.
+- Servers speak to each other on a port of their own (6444) over TLS 1.3 with certificates of an authority that signs nothing but
+  control-plane servers. A certificate the API accepts does not open this port. A new server presents a join token: the secret it
+  proves and the authority it trusts, so it trusts nothing on first contact. It then receives the cluster's authorities and
+  sealing key over that connection; they never enter the log.
+- Node and cluster identifiers are random and never reused. Log and state file carry them; a server refuses a peer of another
+  cluster and a file of another server.
+
+What the tests establish is in `docs/testing.md` § Consensus.
 
 ## Type system
 

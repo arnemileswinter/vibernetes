@@ -155,6 +155,24 @@ The binaries come from `$V8S_CONFORMANCE_BIN`, by default
 195 MiB in the Nix store, plus 145 MiB of fetched archives until the next
 garbage collection.
 
+## Consensus
+
+Three layers, each with a history check; all run in `cargo nextest` with few seeds and take a count from the environment
+for long runs.
+
+- The pure core under the simulator (`v8s-consensus`, `sim::scenarios`): virtual time, message loss, duplication and
+  reordering, partitions, crashes that lose unsynced writes, slow disks, skewed clocks, compaction, leadership transfer
+  and membership changes, alone and all at once on three and five servers. Every run is checked for one leader per
+  term, identical applied logs, no acknowledged write lost, and linearizability of all client calls. A violation prints
+  the seed. `V8S_SIM_SEEDS=<n>` sets the seeds per scenario, `V8S_SIM_FIRST=<seed>` the first.
+- Driver and protocol on an in-memory network that is cut and healed (`tests/partition.rs`): a leader without a
+  majority steps down, refuses writes and confirms no read; random cuts never fork the logs or break what was promised
+  about a write. `V8S_NET_SEEDS=<n>` sets the number of random schedules.
+- The real binary, three processes, real files and TLS, through the Kubernetes API: `nix/tests/chaos` below.
+
+The log store is killed at random points and its file damaged in `tests/crash.rs`; three processes are killed in turn
+in `tests/processes.rs`.
+
 ## Chaos
 
 `nix/tests/chaos [scenario…] --binary <vibernetes>` runs three control-plane
@@ -163,5 +181,7 @@ writes and watches through all of them, and breaks one thing per scenario:
 `leader-kill`, `follower-kill`, `partition`, `rolling-restart` (an upgrade
 with `--next-binary`), `corrupt-tail`, `torn-write`, `all-down`, `restore`.
 It prints one row per scenario (result, seconds until writes resumed, writes
-acknowledged and lost) and fails if an acknowledged write is gone, the servers
-disagree, a watch missed an event or two servers lead.
+acknowledged and lost) and fails if an acknowledged write is gone or listed
+twice, the servers disagree on an object or its revision, a read does not find
+a write acknowledged before it, a watch missed an event or delivered
+revisions out of order, or two servers lead.

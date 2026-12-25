@@ -466,6 +466,41 @@ async fn host_ports_of_running_sandboxes_are_found_at_start() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn host_ports_do_not_outlive_a_sync_that_was_given_up() {
+    let f = fixture("given-up", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await);
+    let (sandbox, ip) = f.pod_with_sandbox("web", json!([])).await;
+    let ports = vec![HostPort {
+        protocol: Protocol::Tcp,
+        host_ip: None,
+        host_port: 8080,
+        container_port: 80,
+    }];
+    let patience = Duration::from_secs(1);
+
+    // The kernel took the rules, but nobody was left to hear it.
+    f.nft.hang.store(true, Ordering::Relaxed);
+    let ips = [ip];
+    let set = f.network.set_host_ports(&sandbox, &ips, ports.clone());
+    tokio::time::timeout(patience, set).await.unwrap_err();
+    assert!(f.last_script().contains("8080"));
+    f.nft.hang.store(false, Ordering::Relaxed);
+    f.network.release_sandbox(&sandbox).await.unwrap();
+    assert!(!f.last_script().contains("8080"));
+
+    // A removal that is given up before the kernel is asked is made up for by the next.
+    f.network
+        .set_host_ports(&sandbox, &[ip], ports)
+        .await
+        .unwrap();
+    f.network.dataplane.lock().await.host_ports.remove(&sandbox);
+    assert!(f.last_script().contains("8080"));
+    f.network.release_sandbox(&sandbox).await.unwrap();
+    assert!(!f.last_script().contains("8080"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn follows_the_nodes_of_the_cluster() {
     let f = fixture("run", |_| {});
     let network = f.network.clone();

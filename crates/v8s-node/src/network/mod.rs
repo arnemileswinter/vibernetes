@@ -219,6 +219,9 @@ struct Dataplane {
     loaded: Option<String>,
     /// The tables `loaded` went into, by the name nft has for them.
     written: BTreeMap<String, TableId>,
+    /// Whether the last transaction was given up or timed out, which leaves open whether
+    /// the kernel took it: `loaded` may not be what is there.
+    in_doubt: bool,
     /// The UDP host ports in the kernel, each with the pod address it leads to.
     loaded_udp: BTreeSet<(u16, SocketAddr)>,
 }
@@ -341,6 +344,7 @@ impl PodNetwork {
                 runtime_streams: None,
                 loaded: None,
                 written: BTreeMap::new(),
+                in_doubt: false,
                 loaded_udp: BTreeSet::new(),
             }),
         }
@@ -549,9 +553,9 @@ impl PodNetwork {
 
     async fn remove_host_ports(&self, sandbox_id: &str) -> Result<(), NetworkError> {
         let mut dataplane = self.dataplane.lock().await;
-        if dataplane.host_ports.remove(sandbox_id).is_none() {
-            return Ok(());
-        }
+        dataplane.host_ports.remove(sandbox_id);
+        // Also when there were none: an earlier removal may have been given up before it
+        // reached the kernel.
         self.load(&mut dataplane, false).await
     }
 
@@ -662,14 +666,17 @@ impl PodNetwork {
                 tables.push(nft::table(family));
             }
         }
-        if !repair && lost.is_empty() && dataplane.loaded.as_deref() == Some(script.as_str()) {
+        let is_known = !repair && !dataplane.in_doubt;
+        if is_known && lost.is_empty() && dataplane.loaded.as_deref() == Some(script.as_str()) {
             return Ok(());
         }
         // Before the first pass there is no table to change; the pass loads what was set.
         if dataplane.is_unloaded() {
             return Ok(());
         }
+        let was_in_doubt = dataplane.in_doubt;
         let applied = if lost.is_empty() {
+            dataplane.in_doubt = true;
             self.nft.apply(&script).await
         } else {
             if !self.owner.turn().await {
@@ -678,8 +685,10 @@ impl PodNetwork {
             // Whatever has the table's name now is not the node's.
             let mut anew: String = lost.iter().map(|table| nft::delete_table(table)).collect();
             anew.push_str(&script);
+            dataplane.in_doubt = true;
             self.nft.apply(&anew).await
         };
+        dataplane.in_doubt = nft::is_in_doubt(was_in_doubt, &applied);
         applied.map_err(NetworkError::Nft)?;
         dataplane.loaded = Some(script);
         dataplane.written = tables

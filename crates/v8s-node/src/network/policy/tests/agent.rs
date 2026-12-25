@@ -274,6 +274,36 @@ async fn a_new_pod_is_under_its_policies_before_it_is_announced_as_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_whose_start_was_given_up_leaves_nothing_in_the_kernel() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    fixture.nft.take();
+
+    // The kernel took the address, but nobody was left to hear it.
+    fixture.nft.hang.store(true, Ordering::Relaxed);
+    let web = typed(&pod_object("shop", "web", "web", "n1", None));
+    let ips: [IpAddr; 1] = ["10.42.0.7".parse().unwrap()];
+    let announced = fixture
+        .policies
+        .announce(&*fixture.nft, "sandbox-1", &web, &ips);
+    let patience = Duration::from_millis(10);
+    tokio::time::timeout(patience, announced).await.unwrap_err();
+    assert!(fixture.nft.take()[0].contains("10.42.0.7"));
+    fixture.nft.hang.store(false, Ordering::Relaxed);
+
+    fixture.policies.withdraw("sandbox-1").await;
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table"));
+    assert!(!scripts[0].contains("10.42.0.7"));
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_is_not_let_through_on_the_strength_of_a_table_that_is_gone() {
     let fixture = Fixture::new();
     fixture.namespace("shop").await;

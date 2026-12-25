@@ -36,7 +36,7 @@ use self::ruleset::{Change, Ruleset};
 pub(crate) use self::script::TABLE;
 use self::spec::Policy;
 use super::cidr::Family;
-use super::nft::Nft;
+use super::nft::{Nft, is_in_doubt};
 use crate::Clock;
 use crate::api::PODS;
 use crate::events::{EventRecorder, WARNING};
@@ -72,6 +72,9 @@ struct State {
     unread: BTreeMap<Key, Vec<String>>,
     /// What the kernel holds, when this agent put it there.
     loaded: Option<Ruleset>,
+    /// Whether the last transaction was given up or timed out, which leaves open whether
+    /// the kernel took it: `loaded` may not be what is there.
+    in_doubt: bool,
     /// The table `loaded` went into.
     written: TableId,
 }
@@ -177,7 +180,8 @@ impl Policies {
         let look = self.owner.look();
         let lost = state.is_lost(nft);
         let ruleset = ruleset::compile(&state.cluster, &self.families);
-        let applied = state.loaded.as_ref().filter(|_| !repair && !lost);
+        let applied = state.loaded.as_ref();
+        let applied = applied.filter(|_| !repair && !lost && !state.in_doubt);
         let change = ruleset.change_from(applied);
         let script = match &change {
             Change::Nothing => None,
@@ -189,7 +193,10 @@ impl Policies {
                 // No other table comes before this one, so the turn always comes.
                 let _ = self.owner.turn().await;
             }
-            nft.apply(&script).await.map_err(PolicyError::Nft)?;
+            let was_in_doubt = std::mem::replace(&mut state.in_doubt, true);
+            let applied = nft.apply(&script).await;
+            state.in_doubt = is_in_doubt(was_in_doubt, &applied);
+            applied.map_err(PolicyError::Nft)?;
         }
         if matches!(change, Change::Structure) {
             state.written = nft.table(TABLE);

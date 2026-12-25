@@ -364,6 +364,15 @@ pub(crate) trait Nft: Send + Sync {
 /// Time `nft` has for one transaction; it is killed after that.
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Whether it is open what the kernel has after a transaction, and `before` whether it was
+/// before: one that timed out may have been taken, one that was refused changed nothing.
+pub(crate) fn is_in_doubt(before: bool, applied: &io::Result<()>) -> bool {
+    match applied {
+        Ok(()) => false,
+        Err(error) => before || error.kind() == io::ErrorKind::TimedOut,
+    }
+}
+
 /// The `nft` program on the agent's search path.
 pub(crate) struct NftCommand;
 
@@ -431,6 +440,8 @@ pub(crate) mod fake {
     pub(crate) struct Recorded {
         pub scripts: Mutex<Vec<String>>,
         pub fail: AtomicBool,
+        /// Takes a transaction and never says so.
+        pub hang: AtomicBool,
         tables: Mutex<Tables>,
     }
 
@@ -451,19 +462,24 @@ pub(crate) mod fake {
                 if self.fail.load(Ordering::Relaxed) {
                     return Err(io::Error::other("refused"));
                 }
-                let mut tables = self.tables.lock().unwrap();
-                for line in script.lines() {
-                    if let Some(table) = line.strip_prefix("delete table ") {
-                        tables.numbers.remove(table);
-                    } else if let Some(table) = line.strip_prefix("add table ")
-                        && !tables.numbers.contains_key(table)
-                    {
-                        tables.last += 1;
-                        let number = tables.last;
-                        tables.numbers.insert(table.to_owned(), number);
+                {
+                    let mut tables = self.tables.lock().unwrap();
+                    for line in script.lines() {
+                        if let Some(table) = line.strip_prefix("delete table ") {
+                            tables.numbers.remove(table);
+                        } else if let Some(table) = line.strip_prefix("add table ")
+                            && !tables.numbers.contains_key(table)
+                        {
+                            tables.last += 1;
+                            let number = tables.last;
+                            tables.numbers.insert(table.to_owned(), number);
+                        }
                     }
                 }
                 self.scripts.lock().unwrap().push(script.to_owned());
+                if self.hang.load(Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
                 Ok(())
             })
         }

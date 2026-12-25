@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use v8s_api::status::Status;
 
 use crate::authn::UserInfo;
-use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat};
+use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat, Work};
 use crate::request_info::RequestInfo;
 use crate::serve::MAX_REQUEST_BODY;
 use crate::streaming::Streaming;
@@ -133,17 +133,18 @@ impl RequestLimits {
     }
 
     /// Counts a request as in flight at the priority level the stored FlowSchemas give
-    /// it, waiting for a seat where the level queues.
+    /// it, on as many seats as its `work` takes, waiting for them where the level queues.
     ///
     /// # Errors
-    /// 429 when the level has no seat for the request.
+    /// 429 when the level has no seats for the request.
     pub async fn admit(
         &self,
         configuration: &Configuration,
         info: &RequestInfo,
         user: &UserInfo,
+        work: impl FnOnce() -> Work,
     ) -> (Classification, Result<Seat, Status>) {
-        self.flow.admit(configuration, info, user).await
+        self.flow.admit(configuration, info, user, work).await
     }
 
     /// Sets memory aside for the body of a request before it is read: its declared
@@ -219,13 +220,13 @@ mod tests {
         let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
         let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
-        let held = limits.admit(&configuration, &get, &jane).await.1.unwrap();
-        let _write = limits.admit(&configuration, &post, &jane).await.1.unwrap();
-        let refused = limits.admit(&configuration, &get, &jane).await.1.unwrap_err();
+        let held = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap();
+        let _write = limits.admit(&configuration, &post, &jane, || Work::ONE).await.1.unwrap();
+        let refused = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap_err();
         assert_eq!(refused.code, 429);
         assert_eq!(refused.retry_after_seconds(), Some(1));
         drop(held);
-        assert!(limits.admit(&configuration, &post, &jane).await.1.is_ok());
+        assert!(limits.admit(&configuration, &post, &jane, || Work::ONE).await.1.is_ok());
     }
 
     #[tokio::test]
@@ -234,17 +235,17 @@ mod tests {
         let configuration = Configuration::default();
         let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let _held = limits.admit(&configuration, &get, &jane).await.1.unwrap();
-        assert!(limits.admit(&configuration, &get, &jane).await.1.is_err());
+        let _held = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap();
+        assert!(limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.is_err());
         let masters = user(&["system:masters"]);
-        assert!(limits.admit(&configuration, &get, &masters).await.1.is_ok());
+        assert!(limits.admit(&configuration, &get, &masters, || Work::ONE).await.1.is_ok());
         for path in [
             "/api/v1/namespaces/a/pods/p/exec",
             "/api/v1/namespaces/a/pods/p/log",
             "/api/v1/namespaces/a/pods/p/portforward",
         ] {
             let info = info(&Method::GET, path);
-            let (_, seat) = limits.admit(&configuration, &info, &jane).await;
+            let (_, seat) = limits.admit(&configuration, &info, &jane, || Work::ONE).await;
             assert!(seat.is_ok(), "{path}");
         }
         let watch = RequestInfo::resolve(&Method::GET, "/api/v1/pods", Some("watch=true"));
@@ -262,7 +263,7 @@ mod tests {
         ] {
             let info = info(&method, path);
             assert!(!is_long_running(&info), "{path}");
-            let (_, seat) = limits.admit(&configuration, &info, &jane).await;
+            let (_, seat) = limits.admit(&configuration, &info, &jane, || Work::ONE).await;
             assert!(seat.is_err(), "{path}");
         }
     }
@@ -275,7 +276,7 @@ mod tests {
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
         let mut held = Vec::new();
         for _ in 0..1000 {
-            held.push(limits.admit(&configuration, &get, &jane).await.1.unwrap());
+            held.push(limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap());
         }
     }
 

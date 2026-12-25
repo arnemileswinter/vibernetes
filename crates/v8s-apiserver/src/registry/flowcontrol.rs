@@ -16,8 +16,9 @@ use v8s_api::value::Value;
 use v8s_store::Range;
 
 use super::{Registry, UserInfo, WriteOptions, now, strategy, system_user};
-use crate::flowcontrol::Configuration;
 use crate::flowcontrol::config::{CATCH_ALL, EXEMPT, FlowSchema, PriorityLevel};
+use crate::flowcontrol::{Configuration, Load};
+use crate::request_info::RequestInfo;
 
 const GROUP: &str = "flowcontrol.apiserver.k8s.io";
 const PREFIX: &str = "/flowcontrol.apiserver.k8s.io/";
@@ -42,6 +43,26 @@ struct Cached {
 
 #[derive(Default)]
 pub(super) struct Flows(Mutex<Cached>);
+
+impl Load for Registry {
+    fn objects(&self, info: &RequestInfo) -> Option<u64> {
+        let resource = self.catalog().served(&info.api_group, &info.resource)?;
+        Some(self.object_count(&resource))
+    }
+
+    fn watchers(&self, info: &RequestInfo) -> usize {
+        let Some(resource) = self.catalog().served(&info.api_group, &info.resource) else {
+            return 0;
+        };
+        let namespace = (!info.namespace.is_empty()).then_some(info.namespace.as_str());
+        let changed = if info.name.is_empty() {
+            resource.prefix(namespace)
+        } else {
+            resource.key(namespace, &info.name)
+        };
+        self.store().watchers_of(&changed)
+    }
+}
 
 /// The resource and the object name of a stored key under [`PREFIX`].
 fn resource_and_name(key: &[u8]) -> Option<(&str, &str)> {

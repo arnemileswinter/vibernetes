@@ -143,7 +143,7 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | Health checks | `ping`, `log`, `etcd` (the store), and on `/readyz` `leader`, `informer-sync` and `shutdown`; none per controller or start hook |
 | Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
 | Host ports | 6443, 10250, the WireGuard port and the server-to-server port cannot be host ports of pods |
-| API Priority and Fairness | always on; every request takes one seat, whatever it lists or changes; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
+| API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
 | Logs | plain text, level by `--log-level` or `V8S_LOG` |
 
 ## Flags that do not exist

@@ -3,17 +3,18 @@
 //! are served by fair queuing, so that a flow that asks for much delays itself rather
 //! than the others.
 //!
-//! Every request takes one seat. Time is virtual: it advances with the service each
-//! active queue could have got, and a queue's next request starts where its last one
-//! ended.
+//! A request takes the seats of its [`Work`]. Time is virtual: it advances with the
+//! service each active queue could have got, and a queue's next request starts where its
+//! last one ended.
 
 use std::collections::VecDeque;
 
 use tokio::time::Instant;
 
 use super::config::Response;
+use super::estimator::Work;
 
-/// What a request is taken to cost before it has run, in seconds.
+/// How long a request is taken to run before it has run, in seconds.
 const ESTIMATED_SERVICE: f64 = 0.003;
 
 /// A seat held by a running request.
@@ -22,6 +23,8 @@ pub(super) struct Grant {
     /// The queue the request was dispatched from; none when the level does not queue.
     queue: Option<usize>,
     pub(super) started: Instant,
+    /// The work as it was fitted to the level's seats.
+    pub(super) work: Work,
 }
 
 #[derive(Debug)]
@@ -44,12 +47,16 @@ struct Waiter<T> {
     id: u64,
     /// Virtual time of arrival.
     arrival: f64,
+    work: Work,
     request: T,
 }
 
 #[derive(Debug)]
 struct Queue<T> {
     waiting: VecDeque<Waiter<T>>,
+    /// Seats the waiting requests ask for.
+    waiting_seats: usize,
+    /// Seats in use.
     executing: usize,
     /// Virtual time at which the next request of this queue starts.
     next_dispatch: f64,
@@ -59,6 +66,7 @@ impl<T> Queue<T> {
     fn new() -> Self {
         Self {
             waiting: VecDeque::new(),
+            waiting_seats: 0,
             executing: 0,
             next_dispatch: 0.0,
         }
@@ -86,9 +94,16 @@ pub(super) struct QueueSet<T> {
     synced: Instant,
     robin: usize,
     enqueues: usize,
+    /// Seats in use.
     executing: usize,
     waiting: usize,
+    waiting_seats: usize,
     next_id: u64,
+}
+
+/// What a request is taken to cost before it has run, in seat-seconds.
+fn estimated(work: &Work) -> f64 {
+    count(work.initial) * ESTIMATED_SERVICE + work.lingering()
 }
 
 /// Deals `hand` distinct queues out of `deck` from the hash of a flow.
@@ -126,6 +141,7 @@ impl<T> QueueSet<T> {
             enqueues: 0,
             executing: 0,
             waiting: 0,
+            waiting_seats: 0,
             next_id: 0,
         };
         set.grow();
@@ -175,7 +191,7 @@ impl<T> QueueSet<T> {
 
     /// The seats asked for: in use and waited for.
     pub(super) fn demand(&self) -> usize {
-        self.executing + self.waiting
+        self.executing + self.waiting_seats
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -192,16 +208,23 @@ impl<T> QueueSet<T> {
         let requested: usize = self
             .queues
             .iter()
-            .map(|queue| queue.executing + queue.waiting.len())
+            .map(|queue| queue.executing + queue.waiting_seats)
             .sum();
         let served = requested.min(self.limit);
         self.virtual_time += elapsed * count(served) / count(active);
     }
 
-    /// A level always has one seat, however little the allocation leaves it: its
-    /// requests slow down, they do not stop.
-    fn has_room(&self) -> bool {
-        self.response == Response::Exempt || self.executing < self.limit.max(1)
+    /// A request wider than the level runs when the level is empty, so that a level
+    /// always serves, however little the allocation leaves it: its requests slow down,
+    /// they do not stop.
+    fn has_room(&self, seats: usize) -> bool {
+        if self.response == Response::Exempt {
+            true
+        } else if seats > self.limit {
+            self.executing == 0
+        } else {
+            self.executing + seats <= self.limit
+        }
     }
 
     /// The queue of the flow's hand with the least waiting in it.
@@ -220,7 +243,7 @@ impl<T> QueueSet<T> {
     }
 
     /// Takes in a request of the flow with the given hash.
-    pub(super) fn start(&mut self, now: Instant, hash: u64, request: T) -> Start<T> {
+    pub(super) fn start(&mut self, now: Instant, hash: u64, work: Work, request: T) -> Start<T> {
         self.sync(now);
         let Response::Queue {
             hand_size,
@@ -228,19 +251,20 @@ impl<T> QueueSet<T> {
             ..
         } = self.response
         else {
-            if !self.has_room() {
+            if !self.has_room(work.seats()) {
                 return Start::Rejected(request);
             }
-            self.executing += 1;
+            self.executing += work.seats();
             return Start::Execute(Grant {
                 queue: None,
                 started: now,
+                work,
             });
         };
         self.grow();
         let index = self.shard(hash, hand_size);
         let full = self.queues[index].waiting.len() >= queue_length_limit;
-        if !self.has_room() && full {
+        if !self.has_room(work.seats()) && full {
             return Start::Rejected(request);
         }
         let id = self.next_id;
@@ -253,11 +277,14 @@ impl<T> QueueSet<T> {
         queue.waiting.push_back(Waiter {
             id,
             arrival,
+            work,
             request,
         });
+        queue.waiting_seats += work.seats();
         queue.bound_next_dispatch();
         let queue_length = queue.waiting.len();
         self.waiting += 1;
+        self.waiting_seats += work.seats();
         Start::Enqueued {
             id,
             queue_length,
@@ -265,38 +292,47 @@ impl<T> QueueSet<T> {
         }
     }
 
-    /// Gives seats to waiting requests while there are both.
+    /// Gives seats to waiting requests while there are both. The request whose turn it
+    /// is waits for the seats it needs; none behind it is served first.
     fn dispatch(&mut self, now: Instant) -> Vec<(T, Grant)> {
         let mut dispatched = Vec::new();
-        while self.waiting != 0 && self.has_room() {
+        while self.waiting != 0 {
             // Round robin from behind the queue served last, so that ties rotate.
             let queues = self.queues.len();
-            let mut chosen: Option<(usize, f64)> = None;
+            let mut chosen: Option<(usize, f64, usize)> = None;
             for step in 1..=queues {
                 let index = (self.robin + step) % queues;
                 let queue = &self.queues[index];
-                if queue.waiting.is_empty() {
+                let Some(oldest) = queue.waiting.front() else {
                     continue;
-                }
-                let finish = queue.next_dispatch + ESTIMATED_SERVICE;
-                if chosen.is_none_or(|(_, least)| finish < least) {
-                    chosen = Some((index, finish));
+                };
+                let finish = queue.next_dispatch + estimated(&oldest.work);
+                if chosen.is_none_or(|(_, least, _)| finish < least) {
+                    chosen = Some((index, finish, oldest.work.seats()));
                 }
             }
-            let Some((index, _)) = chosen else { break };
+            let Some((index, _, asked)) = chosen else { break };
+            if !self.has_room(asked) {
+                break;
+            }
+            let limit = self.limit;
             let queue = &mut self.queues[index];
             let Some(waiter) = queue.waiting.pop_front() else {
                 break;
             };
-            queue.executing += 1;
-            queue.next_dispatch += ESTIMATED_SERVICE;
+            let work = waiter.work.lingering_on(limit);
+            queue.waiting_seats -= asked;
+            queue.executing += work.seats();
+            queue.next_dispatch += estimated(&work);
             queue.bound_next_dispatch();
             self.robin = index;
             self.waiting -= 1;
-            self.executing += 1;
+            self.waiting_seats -= asked;
+            self.executing += work.seats();
             let grant = Grant {
                 queue: Some(index),
                 started: now,
+                work,
             };
             dispatched.push((waiter.request, grant));
         }
@@ -304,33 +340,54 @@ impl<T> QueueSet<T> {
     }
 
     /// Takes a waiting request out of its queue. `None` when it does not wait any more.
-    pub(super) fn cancel(&mut self, now: Instant, id: u64) -> Option<T> {
+    pub(super) fn cancel(&mut self, now: Instant, id: u64) -> Option<(T, Vec<(T, Grant)>)> {
         self.sync(now);
         let (queue, position) = self.queues.iter().enumerate().find_map(|(index, queue)| {
             let position = queue.waiting.iter().position(|waiter| waiter.id == id)?;
             Some((index, position))
         })?;
         let waiter = self.queues[queue].waiting.remove(position)?;
+        self.queues[queue].waiting_seats -= waiter.work.seats();
         self.queues[queue].bound_next_dispatch();
         self.waiting -= 1;
+        self.waiting_seats -= waiter.work.seats();
+        // The request may have been the one the others waited behind.
+        let dispatched = self.dispatch(now);
         self.shrink();
-        Some(waiter.request)
+        Some((waiter.request, dispatched))
     }
 
-    /// Frees the seat of a request that ended and passes it on.
-    pub(super) fn finish(&mut self, now: Instant, grant: Grant) -> Vec<(T, Grant)> {
+    /// Notes that a request ended: its queue is charged what the request took, not what
+    /// it was taken to cost. Its seats stay taken until [`Self::vacate`].
+    pub(super) fn end(&mut self, now: Instant, grant: &Grant) {
         self.sync(now);
-        self.executing = self.executing.saturating_sub(1);
         if let Some(queue) = grant.queue.and_then(|index| self.queues.get_mut(index)) {
-            queue.executing = queue.executing.saturating_sub(1);
-            // The queue is charged what the request took, not what it was taken to cost.
             let took = now.saturating_duration_since(grant.started).as_secs_f64();
-            queue.next_dispatch += took - ESTIMATED_SERVICE;
+            queue.next_dispatch += count(grant.work.initial) * (took - ESTIMATED_SERVICE);
             queue.bound_next_dispatch();
+        }
+    }
+
+    /// Frees the seats of a request and passes them on.
+    pub(super) fn vacate(&mut self, now: Instant, grant: Grant) -> Vec<(T, Grant)> {
+        self.sync(now);
+        let seats = grant.work.seats();
+        self.executing = self.executing.saturating_sub(seats);
+        if let Some(queue) = grant.queue.and_then(|index| self.queues.get_mut(index)) {
+            queue.executing = queue.executing.saturating_sub(seats);
         }
         let dispatched = self.dispatch(now);
         self.shrink();
         dispatched
+    }
+
+    /// Takes back seats that were given to a request that no longer wants them.
+    pub(super) fn forgo(&mut self, now: Instant, grant: Grant) -> Vec<(T, Grant)> {
+        if let Some(queue) = grant.queue.and_then(|index| self.queues.get_mut(index)) {
+            queue.next_dispatch -= estimated(&grant.work);
+            queue.bound_next_dispatch();
+        }
+        self.vacate(now, grant)
     }
 
     /// Changes the number of seats and seats who can now run.
@@ -376,13 +433,35 @@ mod tests {
         dispatched.iter().map(|(name, _)| *name).collect()
     }
 
-    /// Starts a request and says whether it runs at once.
+    fn wide(initial: usize) -> Work {
+        Work {
+            initial,
+            ..Work::ONE
+        }
+    }
+
+    /// Ends a request and frees its seats at once.
+    fn finish(set: &mut QueueSet<&'static str>, grant: Grant) -> Vec<(&'static str, Grant)> {
+        set.end(Instant::now(), &grant);
+        set.vacate(Instant::now(), grant)
+    }
+
+    /// Starts a request of one seat and says whether it runs at once.
     fn start(
         set: &mut QueueSet<&'static str>,
         hash: u64,
         name: &'static str,
     ) -> Option<(u64, Option<Grant>)> {
-        match set.start(Instant::now(), hash, name) {
+        start_wide(set, hash, name, Work::ONE)
+    }
+
+    fn start_wide(
+        set: &mut QueueSet<&'static str>,
+        hash: u64,
+        name: &'static str,
+        work: Work,
+    ) -> Option<(u64, Option<Grant>)> {
+        match set.start(Instant::now(), hash, work, name) {
             Start::Execute(grant) => Some((0, Some(grant))),
             Start::Enqueued { id, dispatched, .. } => {
                 let own = dispatched.iter().find(|(other, _)| *other == name);
@@ -422,7 +501,7 @@ mod tests {
         let first = start(&mut set, 0, "a").unwrap().1.unwrap();
         assert!(start(&mut set, 0, "b").is_some());
         assert!(start(&mut set, 0, "c").is_none());
-        assert_eq!(names(&set.finish(Instant::now(), first)), [""; 0]);
+        assert_eq!(names(&finish(&mut set, first)), [""; 0]);
         assert!(start(&mut set, 0, "c").is_some());
         assert_eq!(set.demand(), 2);
     }
@@ -432,7 +511,7 @@ mod tests {
         let mut set = set(Response::Reject, 0);
         let only = start(&mut set, 0, "a").unwrap().1.unwrap();
         assert!(start(&mut set, 0, "b").is_none());
-        set.finish(Instant::now(), only);
+        finish(&mut set, only);
         assert!(start(&mut set, 0, "b").is_some());
     }
 
@@ -445,11 +524,11 @@ mod tests {
         assert!(start(&mut set, 7, "d").is_none(), "the flow's queue is full");
         assert_eq!((set.executing(), set.waiting()), (1, 2));
 
-        let next = set.finish(Instant::now(), running);
+        let next = finish(&mut set, running);
         assert_eq!(names(&next), ["b"]);
-        let next = set.finish(Instant::now(), next[0].1);
+        let next = finish(&mut set, next[0].1);
         assert_eq!(names(&next), ["c"]);
-        assert_eq!(names(&set.finish(Instant::now(), next[0].1)), [""; 0]);
+        assert_eq!(names(&finish(&mut set, next[0].1)), [""; 0]);
         assert!(set.is_idle());
     }
 
@@ -473,7 +552,7 @@ mod tests {
         let mut order = Vec::new();
         for _ in 0..3 {
             tokio::time::advance(Duration::from_millis(3)).await;
-            let next = set.finish(Instant::now(), running);
+            let next = finish(&mut set, running);
             order.push(next[0].0);
             running = next[0].1;
         }
@@ -486,10 +565,11 @@ mod tests {
         let running = start(&mut set, 7, "a").unwrap().1.unwrap();
         let (waiting, _) = start(&mut set, 7, "b").unwrap();
         start(&mut set, 7, "c").unwrap();
-        assert_eq!(set.cancel(Instant::now(), waiting), Some("b"));
-        assert_eq!(set.cancel(Instant::now(), waiting), None);
+        let (gone, dispatched) = set.cancel(Instant::now(), waiting).unwrap();
+        assert_eq!((gone, names(&dispatched)), ("b", vec![]));
+        assert!(set.cancel(Instant::now(), waiting).is_none());
         assert_eq!(set.waiting(), 1);
-        assert_eq!(names(&set.finish(Instant::now(), running)), ["c"]);
+        assert_eq!(names(&finish(&mut set, running)), ["c"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -505,5 +585,73 @@ mod tests {
         assert!(start(&mut set, 7, "d").is_none());
         assert_eq!(names(&set.reconfigure(Instant::now(), Response::Exempt)), ["c"]);
         assert_eq!((set.executing(), set.waiting()), (3, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wide_request_takes_its_seats_and_none_behind_it_runs_first() {
+        let mut set = set(QUEUING, 4);
+        let first = start_wide(&mut set, 7, "a", wide(3)).unwrap().1.unwrap();
+        assert_eq!(set.executing(), 3);
+        // Three seats are not free, and the one that is stays free for who waits first.
+        let (waiting, running) = start_wide(&mut set, 7, "b", wide(3)).unwrap();
+        assert_eq!(running, None);
+        assert_eq!(start(&mut set, 7, "c").unwrap().1, None);
+        assert_eq!((set.executing(), set.waiting(), set.demand()), (3, 2, 7));
+
+        let next = finish(&mut set, first);
+        assert_eq!(names(&next), ["b", "c"]);
+        assert_eq!((set.executing(), set.waiting()), (4, 0));
+        for (_, grant) in next {
+            finish(&mut set, grant);
+        }
+        assert!(set.is_idle());
+
+        // A request that gives up lets those behind it run.
+        let first = start_wide(&mut set, 7, "a", wide(3)).unwrap().1.unwrap();
+        let (waiting_again, _) = start_wide(&mut set, 7, "b", wide(3)).unwrap();
+        assert_ne!(waiting, waiting_again);
+        start(&mut set, 7, "c").unwrap();
+        let (_, dispatched) = set.cancel(Instant::now(), waiting_again).unwrap();
+        assert_eq!(names(&dispatched), ["c"]);
+        finish(&mut set, first);
+        assert_eq!(set.executing(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_wider_than_the_level_runs_alone() {
+        let mut set = set(Response::Reject, 2);
+        let one = start(&mut set, 0, "a").unwrap().1.unwrap();
+        assert!(start_wide(&mut set, 0, "b", wide(5)).is_none());
+        finish(&mut set, one);
+        let alone = start_wide(&mut set, 0, "b", wide(5)).unwrap().1.unwrap();
+        assert_eq!(set.executing(), 5);
+        assert!(start(&mut set, 0, "c").is_none());
+        finish(&mut set, alone);
+        assert!(start(&mut set, 0, "c").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seats_held_after_a_request_are_free_only_when_given_up() {
+        let after = Work {
+            initial: 1,
+            after: 6,
+            linger: Duration::from_millis(10),
+        };
+        let mut set = set(QUEUING, 2);
+        // The work after the request is done on the seats there are, for longer.
+        let first = start_wide(&mut set, 7, "a", after).unwrap().1.unwrap();
+        assert_eq!((first.work.after, set.executing()), (2, 2));
+        assert_eq!(first.work.linger, Duration::from_millis(30));
+        assert_eq!(start_wide(&mut set, 7, "b", after).unwrap().1, None);
+
+        set.end(Instant::now(), &first);
+        assert_eq!((set.executing(), set.waiting()), (2, 1));
+        let next = set.vacate(Instant::now(), first);
+        assert_eq!(names(&next), ["b"]);
+        assert_eq!(set.executing(), 2);
+
+        // Seats nobody used are taken back whole.
+        assert_eq!(names(&set.forgo(Instant::now(), next[0].1)), [""; 0]);
+        assert!(set.is_idle());
     }
 }

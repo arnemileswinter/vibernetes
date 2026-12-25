@@ -289,9 +289,16 @@ kubectl top nodes
   of its priority level or is answered 429 with `Retry-After: 1`. Responses
   name the schema and the level in `X-Kubernetes-PF-FlowSchema-UID` and
   `X-Kubernetes-PF-PriorityLevel-UID`; `apiserver_flowcontrol_*` on `/metrics`
-  shows seats, queues and refusals per level. Long-running requests are not
-  counted, a watch only while it starts; members of `system:masters` are never
+  shows seats, queues and refusals per level. A list takes one seat per 100
+  objects it goes through, a write holds one seat per 10 watches that see its
+  change for 5 ms after it ended, both up to 10 seats; everything else takes
+  one. Long-running requests are not counted, a watch only while it starts;
+  members of `system:masters` and of `vibernetes:cluster-admins` are never
   refused.
+- The server's own controllers, scheduler and node agent call the registry
+  in-process and take no seats. Each controller runs a fixed number of
+  workers, each on one object at a time, and retries with growing delay; every
+  write of the server passes the store's one writer.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections, 128 per client address.
 - `v8s_panics_total` on `/metrics` counts panics; one in a request ends that

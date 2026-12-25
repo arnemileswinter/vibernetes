@@ -65,6 +65,13 @@ pub(super) static QUEUE_LENGTH_AFTER_ENQUEUE: HistogramVec<2> = HistogramVec::ne
     FLOWS,
     &[0.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0],
 );
+pub(super) static WORK_ESTIMATED_SEATS: HistogramVec<2> = HistogramVec::new(
+    "apiserver_flowcontrol_work_estimated_seats",
+    "Number of estimated seats (maximum of initial and final seats) associated with requests in API Priority and Fairness",
+    ["priority_level", "flow_schema"],
+    FLOWS,
+    &[1.0, 2.0, 4.0, 10.0],
+);
 pub(super) static NOMINAL_LIMIT: GaugeVec<1> = GaugeVec::new(
     "apiserver_flowcontrol_nominal_limit_seats",
     "Nominal number of execution seats configured for each priority level",
@@ -125,6 +132,7 @@ pub static METRICS: Group = Group(&[
     &WAIT_DURATION,
     &EXECUTION_DURATION,
     &QUEUE_LENGTH_AFTER_ENQUEUE,
+    &WORK_ESTIMATED_SEATS,
     &NOMINAL_LIMIT,
     &LOWER_LIMIT,
     &UPPER_LIMIT,

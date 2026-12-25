@@ -43,6 +43,7 @@ use crate::authn::{
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::compress::compressed;
 use crate::discovery::Discovery;
+use crate::flowcontrol;
 use crate::health::HealthChecks;
 use crate::limits::{self, RequestLimits};
 use crate::openapi::OpenApi;
@@ -870,7 +871,11 @@ impl Handler for Api {
         let impersonator = (user != authenticated).then_some(authenticated);
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
         let flows = self.registry.flow_configuration();
-        let (classification, seat) = self.limits.admit(&flows, &info, &user).await;
+        let work = || {
+            let query = parts.uri.query().unwrap_or_default();
+            flowcontrol::estimate(&info, query, &self.registry)
+        };
+        let (classification, seat) = self.limits.admit(&flows, &info, &user, work).await;
         let mut in_flight = match seat {
             Ok(seat) => Some(seat),
             Err(status) => {

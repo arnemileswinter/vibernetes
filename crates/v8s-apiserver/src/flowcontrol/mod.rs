@@ -2,7 +2,8 @@
 //!
 //! [`FlowControl::admit`] classifies a request by the FlowSchemas, takes a seat for it
 //! at its priority level, or makes it wait in one of the level's queues, or refuses it.
-//! The [`Seat`] it returns is held while the request runs. The seats of the server are
+//! The [`Seat`] it returns is held while the request runs; a request takes as many seats
+//! as its [`Work`] says, some of them for a while after it ended. The seats of the server are
 //! divided among the levels by their shares; a level lends what it does not use and
 //! borrows what others lend, re-divided every [`ADJUSTMENT_PERIOD`].
 //!
@@ -11,6 +12,7 @@
 
 mod allocation;
 pub mod config;
+mod estimator;
 mod metrics;
 mod queueset;
 
@@ -21,18 +23,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use v8s_api::status::Status;
 
 use self::allocation::{Class, Demand, allocate};
 pub use self::config::Configuration;
 use self::config::Response;
+use self::estimator::MAX_SEATS;
+pub use self::estimator::{Load, Work, estimate};
 pub use self::metrics::METRICS;
 use self::metrics::{
     CURRENT_LIMIT, DEMAND_HIGH_WATERMARK, DEMAND_SMOOTHED, DISPATCHED, EXECUTING,
     EXECUTING_SEATS, EXECUTION_DURATION, FAIR_FRACTION, IN_QUEUE, LOWER_LIMIT, NOMINAL_LIMIT,
-    QUEUE_LENGTH_AFTER_ENQUEUE, REJECTED, UPPER_LIMIT, WAIT_DURATION,
+    QUEUE_LENGTH_AFTER_ENQUEUE, REJECTED, UPPER_LIMIT, WAIT_DURATION, WORK_ESTIMATED_SEATS,
 };
 use self::queueset::{Grant, QueueSet, Start};
 use crate::authn::UserInfo;
@@ -101,6 +106,8 @@ struct Level {
     upper: usize,
     /// The seats the level keeps in the next division whatever the others ask for.
     floor: usize,
+    /// The most seats one request of the level takes.
+    max_seats: usize,
     demand: Demand,
     /// No stored object describes the level any more; it goes when it is idle.
     quiescing: bool,
@@ -173,11 +180,12 @@ impl Drop for Pending {
         let Some(level) = state.levels.get_mut(&self.flow.level) else {
             return;
         };
-        if level.queues.cancel(now, self.id).is_some() {
+        if let Some((_, dispatched)) = level.queues.cancel(now, self.id) {
             IN_QUEUE.with(&self.flow.labels()).dec();
+            deliver(&self.flow.level, level, dispatched, now);
         } else if let Ok(grant) = self.grant.try_recv() {
             // The seat came while the request was giving up: it goes to the next.
-            let dispatched = level.queues.finish(now, grant);
+            let dispatched = level.queues.forgo(now, grant);
             deliver(&self.flow.level, level, dispatched, now);
         }
         level.note_demand(&self.flow.level, now);
@@ -212,6 +220,18 @@ fn whole(seats: f64) -> usize {
     seats.round().max(0.0) as usize
 }
 
+/// The most seats one request of a level with `nominal` seats takes: few enough that
+/// the flows of a hand still run side by side.
+fn widest(nominal: usize, response: Response) -> usize {
+    match response {
+        Response::Queue { hand_size, .. } => (nominal * 15)
+            .div_ceil(100)
+            .min(nominal / hand_size.max(1))
+            .clamp(1, MAX_SEATS),
+        Response::Exempt | Response::Reject => MAX_SEATS,
+    }
+}
+
 /// `percent` of `of`, rounded.
 fn percent(of: usize, percent: u32) -> usize {
     (of * percent as usize + 50) / 100
@@ -238,7 +258,7 @@ fn deliver(name: &str, level: &mut Level, mut dispatched: Vec<(Waiting, Grant)>,
         IN_QUEUE.with(&[name, &*waiting.schema]).dec();
         if let Err(grant) = waiting.grant.send(grant) {
             // Nobody waits for the seat any more: it goes to the next.
-            dispatched.extend(level.queues.finish(now, grant));
+            dispatched.extend(level.queues.forgo(now, grant));
         }
     }
 }
@@ -281,8 +301,10 @@ impl State {
             LOWER_LIMIT.with(&[&**name]).set(seats(lower));
             UPPER_LIMIT.with(&[&**name]).set(seats(upper));
             let exempt = spec.response == Response::Exempt;
+            let max_seats = widest(nominal, spec.response);
             if let Some(level) = self.levels.get_mut(name) {
                 (level.nominal, level.lower, level.upper) = (nominal, lower, upper);
+                level.max_seats = max_seats;
                 level.exempt = exempt;
                 level.quiescing = false;
                 let dispatched = level.queues.reconfigure(now, spec.response);
@@ -296,6 +318,7 @@ impl State {
                     lower,
                     upper,
                     floor: lower,
+                    max_seats,
                     demand: Demand::new(now),
                     quiescing: false,
                 };
@@ -398,6 +421,7 @@ impl State {
         &mut self,
         flow: &Flow,
         hash: u64,
+        work: Work,
         grant: oneshot::Sender<Grant>,
         now: Instant,
     ) -> Started {
@@ -408,7 +432,11 @@ impl State {
             schema: flow.schema.clone(),
             grant,
         };
-        let started = match level.queues.start(now, hash, waiting) {
+        let work = work.narrowed(level.max_seats);
+        WORK_ESTIMATED_SEATS
+            .with(&flow.labels())
+            .observe(seats(work.seats()));
+        let started = match level.queues.start(now, hash, work, waiting) {
             Start::Execute(grant) => Started::Execute(grant),
             Start::Rejected(_) if matches!(level.queues.response(), Response::Queue { .. }) => {
                 Started::Rejected("queue-full")
@@ -431,6 +459,17 @@ impl State {
         started
     }
 
+    /// Frees the seats of a request that is over.
+    fn vacate(&mut self, name: &str, grant: Grant, now: Instant) {
+        if let Some(level) = self.levels.get_mut(name) {
+            let dispatched = level.queues.vacate(now, grant);
+            deliver(name, level, dispatched, now);
+            level.note_demand(name, now);
+        }
+        self.reap(name);
+        self.adjust_when_due(now);
+    }
+
     /// Forgets a level that nothing describes and nothing uses.
     fn reap(&mut self, name: &str) {
         if self
@@ -448,21 +487,35 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn release(&self, flow: &Flow, grant: Grant) {
+    /// Ends a request. Its seats are free at once, or after the time its change keeps
+    /// the watches busy.
+    fn release(self: &Arc<Self>, flow: &Flow, grant: Grant) {
         let now = Instant::now();
         EXECUTING.with(&flow.labels()).dec();
         let kind = if flow.watch { "watch" } else { "regular" };
         EXECUTION_DURATION
             .with(&[&*flow.level, &*flow.schema, kind])
             .observe(now.saturating_duration_since(grant.started).as_secs_f64());
+        let linger = if grant.work.after == 0 {
+            Duration::ZERO
+        } else {
+            grant.work.linger
+        };
         let mut state = self.lock();
         if let Some(level) = state.levels.get_mut(&flow.level) {
-            let dispatched = level.queues.finish(now, grant);
-            deliver(&flow.level, level, dispatched, now);
-            level.note_demand(&flow.level, now);
+            level.queues.end(now, &grant);
         }
-        state.reap(&flow.level);
-        state.adjust_when_due(now);
+        // Outside a runtime nothing can come back later: the seats are free at once.
+        let Some(runtime) = Handle::try_current().ok().filter(|_| !linger.is_zero()) else {
+            state.vacate(&flow.level, grant, now);
+            return;
+        };
+        drop(state);
+        let (shared, level) = (self.clone(), flow.level.clone());
+        runtime.spawn(async move {
+            sleep(linger).await;
+            shared.lock().vacate(&level, grant, Instant::now());
+        });
     }
 }
 
@@ -486,9 +539,10 @@ impl FlowControl {
         }
     }
 
-    /// Takes a seat for the request, waiting for one where its priority level queues.
-    /// Requests that stay open by design take none, except a watch, which holds one
-    /// until it is set up.
+    /// Takes the seats of the request, waiting for them where its priority level queues.
+    /// `work` is asked for what the request costs once it is known to need seats.
+    /// Requests that stay open by design take none, except a watch, which holds its
+    /// seats until it is set up.
     ///
     /// # Errors
     /// 429 when the level has neither a seat nor room to wait, or no seat came in time.
@@ -497,6 +551,7 @@ impl FlowControl {
         configuration: &Configuration,
         info: &RequestInfo,
         user: &UserInfo,
+        work: impl FnOnce() -> Work,
     ) -> (Classification, Result<Seat, Status>) {
         let shared = &self.shared;
         let watch = info.verb == "watch";
@@ -516,13 +571,14 @@ impl FlowControl {
             watch,
         };
         let hash = flow_hash(&schema.name, schema.flow(info, user));
+        let work = work();
         let (sender, receiver) = oneshot::channel();
         let arrived = Instant::now();
         let started = {
             let mut state = shared.lock();
             state.follow(configuration, shared.server_limit, arrived);
             state.adjust_when_due(arrived);
-            state.start(&flow, hash, sender, arrived)
+            state.start(&flow, hash, work, sender, arrived)
         };
         let waited = |executed: &str| {
             WAIT_DURATION

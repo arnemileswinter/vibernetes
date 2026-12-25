@@ -22,6 +22,10 @@ Needs a human: triage, minor and major updates, the nixpkgs pull request, mergin
 
 Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
+## Administrator requests under load
+
+Requests of the group `vibernetes:cluster-admins` are exempt from API Priority and Fairness (FlowSchema `vibernetes-cluster-admins`), as upstream exempts `system:masters`: an administrator is never queued or refused, and a leaked administrator credential is not slowed either.
+
 ## What a node can read
 
 To enforce NetworkPolicy a node lists the pods, namespaces and policies of the

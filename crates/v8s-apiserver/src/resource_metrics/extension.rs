@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
-use http_body_util::Empty;
+use http_body_util::{BodyExt, Empty, Limited};
 use v8s_api::client::BoxFuture;
 use v8s_api::ident::GroupResource;
 use v8s_api::status::Status;
@@ -14,7 +14,6 @@ use v8s_api::status::Status;
 use super::MAX_DOCUMENT_BYTES;
 use crate::aggregator::Aggregator;
 use crate::aggregator::proxy::{Requester, Route};
-use crate::serve::read_body;
 
 /// GETs below `/apis/<group>/<version>` of groups registered with a service, made as one
 /// user.
@@ -68,9 +67,11 @@ impl ExtensionApis {
         };
         let response = proxy.proxy(request, requester, &backend, ()).await;
         let status = response.status();
-        let body = read_body(response.into_body(), MAX_DOCUMENT_BYTES)
+        let body = Limited::new(response.into_body(), MAX_DOCUMENT_BYTES)
+            .collect()
             .await
-            .map_err(|error| Status::internal_error(format!("reading {path}: {error}")))?;
+            .map_err(|error| Status::internal_error(format!("reading {path}: {error}")))?
+            .to_bytes();
         if status.is_success() {
             return Ok(body);
         }

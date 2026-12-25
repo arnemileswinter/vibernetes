@@ -581,7 +581,8 @@ mod tests {
     }
 
     fn decide(policy: &Policy, user: &UserInfo, method: &Method, path: &str) -> Decision {
-        let request = RequestInfo::resolve(method, path, None).unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let request = RequestInfo::resolve(method, path, Some(query)).unwrap();
         policy.decide(&Attributes::new(user, &request))
     }
 
@@ -634,7 +635,7 @@ rules:
         let level = |user: &UserInfo, path: &str| decide(&policy, user, &Method::GET, path).level;
         let in_system = "/api/v1/namespaces/kube-system";
         let cases = [
-            (&proxy, "/api/v1/watch/services", Level::None),
+            (&proxy, "/api/v1/services?watch=true", Level::None),
             (&node, "/api/v1", Level::None),
             (&node, "/version", Level::None),
             (&node, "/versions", Level::None),
@@ -710,7 +711,7 @@ rules:
                 assert!(decision.records(Stage::ResponseComplete));
             }
         }
-        let watch = decide(&policy, &jane, &Method::GET, "/api/v1/watch/pods");
+        let watch = decide(&policy, &jane, &Method::GET, "/api/v1/pods?watch=true");
         assert!(watch.records(Stage::ResponseStarted) && !watch.records(Stage::ResponseComplete));
         assert!(policy.exposes().is_empty());
     }

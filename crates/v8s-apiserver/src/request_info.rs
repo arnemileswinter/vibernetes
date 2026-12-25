@@ -16,7 +16,7 @@ pub struct RequestInfo {
     /// The decoded URL path.
     pub path: String,
     /// The API verb for resource requests (`get`, `list`, `watch`, `create`,
-    /// `update`, `patch`, `delete`, `deletecollection`, `proxy`); the
+    /// `update`, `patch`, `delete`, `deletecollection`); the
     /// lowercase HTTP method otherwise.
     pub verb: String,
     pub api_prefix: String,
@@ -40,12 +40,8 @@ pub struct RequestInfo {
 pub enum RequestInfoError {
     #[error("invalid URL escape in path")]
     InvalidPath,
-    #[error("unable to determine kind and namespace from url, {0}")]
-    Incomplete(String),
 }
 
-/// Path segments that select an action instead of a resource.
-const SPECIAL_VERBS: [&str; 2] = ["proxy", "watch"];
 /// Subresources of a namespace, to tell `/namespaces/ns/status` from a
 /// resource named `status` inside the namespace.
 const NAMESPACE_SUBRESOURCES: [&str; 2] = ["status", "finalize"];
@@ -81,24 +77,15 @@ impl RequestInfo {
         info.api_version = parts[0].to_owned();
         parts = &parts[1..];
 
-        let verb_in_path = SPECIAL_VERBS.contains(&parts[0]);
-        if verb_in_path {
-            if parts.len() < 2 {
-                return Err(RequestInfoError::Incomplete(path));
-            }
-            info.verb = parts[0].to_owned();
-            parts = &parts[1..];
-        } else {
-            info.verb = match *method {
-                Method::POST => "create",
-                Method::GET | Method::HEAD => "get",
-                Method::PUT => "update",
-                Method::PATCH => "patch",
-                Method::DELETE => "delete",
-                _ => "",
-            }
-            .to_owned();
+        info.verb = match *method {
+            Method::POST => "create",
+            Method::GET | Method::HEAD => "get",
+            Method::PUT => "update",
+            Method::PATCH => "patch",
+            Method::DELETE => "delete",
+            _ => "",
         }
+        .to_owned();
 
         if parts[0] == "namespaces" && parts.len() > 1 {
             info.namespace = parts[1].to_owned();
@@ -114,10 +101,7 @@ impl RequestInfo {
         if let Some(name) = parts.get(1) {
             info.name = (*name).to_owned();
         }
-        // Everything after a root `proxy` verb's object is the proxied path.
-        if let Some(subresource) = parts.get(2)
-            && info.verb != "proxy"
-        {
+        if let Some(subresource) = parts.get(2) {
             info.subresource = (*subresource).to_owned();
         }
 
@@ -132,8 +116,7 @@ impl RequestInfo {
             info.verb = "deletecollection".to_owned();
         }
 
-        // The verb-in-path forms do not support selectors consistently.
-        if !verb_in_path && matches!(info.verb.as_str(), "list" | "watch" | "deletecollection") {
+        if matches!(info.verb.as_str(), "list" | "watch" | "deletecollection") {
             let first = |key| {
                 query::values(query, key)
                     .next()
@@ -235,13 +218,12 @@ mod tests {
             (Method::HEAD, "/api/v1/namespaces/other/pods/foo", "get", "", "v1", "other", "pods", "", "foo", &["pods", "foo"]),
             (GET, "/api/v1/pods", "list", "", "v1", "", "pods", "", "", &["pods"]),
             (Method::HEAD, "/api/v1/pods", "list", "", "v1", "", "pods", "", "", &["pods"]),
-            // special verbs
-            (GET, "/api/v1/proxy/namespaces/other/pods/foo", "proxy", "", "v1", "other", "pods", "", "foo", &["pods", "foo"]),
-            (GET, "/api/v1/proxy/namespaces/other/pods/foo/subpath/not/a/subresource", "proxy", "", "v1", "other", "pods", "", "foo", &["pods", "foo", "subpath", "not", "a", "subresource"]),
-            (GET, "/api/v1/watch/pods", "watch", "", "v1", "", "pods", "", "", &["pods"]),
+            // a verb is no part of the path
+            (GET, "/api/v1/proxy/pods", "get", "", "v1", "", "proxy", "", "pods", &["proxy", "pods"]),
+            (GET, "/api/v1/watch/pods", "get", "", "v1", "", "watch", "", "pods", &["watch", "pods"]),
+            (GET, "/api/v1/watch", "list", "", "v1", "", "watch", "", "", &["watch"]),
             (GET, "/api/v1/pods?watch=true", "watch", "", "v1", "", "pods", "", "", &["pods"]),
             (GET, "/api/v1/pods?watch=false", "list", "", "v1", "", "pods", "", "", &["pods"]),
-            (GET, "/api/v1/watch/namespaces/other/pods", "watch", "", "v1", "other", "pods", "", "", &["pods"]),
             (GET, "/api/v1/namespaces/other/pods?watch=1", "watch", "", "v1", "other", "pods", "", "", &["pods"]),
             (GET, "/api/v1/namespaces/other/pods?watch=0", "list", "", "v1", "other", "pods", "", "", &["pods"]),
             // subresource identification
@@ -411,22 +393,6 @@ mod tests {
                 "",
                 "",
             ),
-            (
-                G,
-                "/apis/group/version/watch/resource?fieldSelector=metadata.name=foo&labelSelector=foo=bar",
-                "",
-                "watch",
-                "",
-                "",
-            ),
-            (
-                G,
-                "/apis/group/version/watch/resource/name?fieldSelector=metadata.name=foo&labelSelector=foo=bar",
-                "name",
-                "watch",
-                "",
-                "",
-            ),
         ];
         for (method, url, name, verb, field_selector, label_selector) in cases {
             let info = resolve(&method, url);
@@ -501,21 +467,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    #[test]
-    fn special_verb_without_a_resource_is_an_error() {
-        for path in ["/api/v1/watch", "/apis/apps/v1/proxy"] {
-            assert_eq!(
-                RequestInfo::resolve(&Method::GET, path, None),
-                Err(RequestInfoError::Incomplete(path.to_owned())),
-            );
-        }
-        // `watch` as a resource name of a group is reached through the group's path.
-        assert_eq!(
-            resolve(&Method::GET, "/api/v1/watch/namespaces").resource,
-            "namespaces"
-        );
     }
 
     #[test]

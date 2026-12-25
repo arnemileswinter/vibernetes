@@ -655,7 +655,7 @@ async fn watch_delivers_changes_in_order() {
         second
             .send(
                 Method::GET,
-                "/api/v1/watch/namespaces/default/configmaps/a",
+                &format!("{CONFIGMAPS}?watch=true&fieldSelector=metadata.name%3Da"),
                 &[],
                 "",
             )
@@ -719,13 +719,13 @@ async fn a_watch_granted_for_one_name_shows_no_other_object() {
     let created = admin.post(&format!("{rbac}/rolebindings"), &grant).await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
 
-    let named = "/api/v1/watch/namespaces/default/secrets/hers?timeoutSeconds=1";
+    let watch = format!("{secrets}?watch=true&timeoutSeconds=1");
     for away in ["type%3DOpaque", "metadata.name%3Dtheirs"] {
-        let path = format!("{named}&fieldSelector={away}");
-        let refused = eve.get(&path).await;
-        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{away}");
+        let refused = eve.get(&format!("{watch}&fieldSelector={away}")).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{away}");
     }
-    let mut events = Events::new(eve.send(Method::GET, named, &[], "").await);
+    let named = format!("{watch}&fieldSelector=metadata.name%3Dhers");
+    let mut events = Events::new(eve.send(Method::GET, &named, &[], "").await);
     events.expect("ADDED", "hers").await;
     assert_eq!(events.next().await, None);
 }
@@ -2592,7 +2592,13 @@ async fn discovery_and_documents() {
     assert!(zipped.body.len() < 2 * 1024 * 1024);
 
     assert_eq!(client.get("/readyz").await.status, StatusCode::OK);
-    assert_eq!(client.get("/nope").await.status, StatusCode::NOT_FOUND);
+    for path in ["/nope", "/api/v1/watch/pods"] {
+        assert_eq!(
+            client.get(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
     assert_eq!(
         client
             .call(Method::GET, CONFIGMAPS, &[(ACCEPT.as_str(), "*/*")], "")

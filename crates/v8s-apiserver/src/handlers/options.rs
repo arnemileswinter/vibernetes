@@ -265,8 +265,8 @@ impl<'a> Query<'a> {
     }
 }
 
-/// Restricts a watch to the object its path names, the one the request was authorized for:
-/// a field selector may narrow it further and not lead away from it.
+/// Restricts a watch to the object the request was authorized for: a field selector may
+/// narrow it further and not lead away from it.
 pub(super) fn pin_name(options: &mut ListOptions, name: &str) -> Result<(), Status> {
     if name.is_empty() {
         return Ok(());

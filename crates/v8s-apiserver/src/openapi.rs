@@ -187,20 +187,34 @@ impl OpenApi {
     /// `Scale`.
     fn shared(&self) -> &Map<String, Value> {
         self.shared.get_or_init(|| {
-            let document = built_in(SHARED_SCHEMAS_FROM)
+            #[derive(serde::Deserialize)]
+            struct Described<'a> {
+                #[serde(borrow)]
+                components: Components<'a>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Components<'a> {
+                #[serde(borrow)]
+                schemas: BTreeMap<String, &'a RawValue>,
+            }
+            // Only the schemas that are kept become values; the rest of the document
+            // stays text.
+            let json = built_in(SHARED_SCHEMAS_FROM)
                 .map(|(_, hash, member)| Document::from_gzip(member, hash).plain())
-                .and_then(|json| serde_json::from_slice::<Value>(&json).ok());
-            let schemas = document
-                .and_then(|mut d| d.pointer_mut("/components/schemas").map(Value::take))
-                .and_then(|schemas| match schemas {
-                    Value::Object(schemas) => Some(schemas),
-                    _ => None,
-                })
                 .unwrap_or_default();
-            schemas
+            let Ok(document) = serde_json::from_slice::<Described<'_>>(&json) else {
+                return Map::new();
+            };
+            document
+                .components
+                .schemas
                 .into_iter()
                 .filter(|(name, _)| {
                     name.starts_with("io.k8s.apimachinery.") || name.contains(".autoscaling.v1.")
+                })
+                .filter_map(|(name, schema)| {
+                    let schema = serde_json::from_str(schema.get()).ok()?;
+                    Some((name, schema))
                 })
                 .collect()
         })

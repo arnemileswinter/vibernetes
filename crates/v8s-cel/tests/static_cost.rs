@@ -150,6 +150,30 @@ fn schema_cases() -> Vec<Case> {
         case(map_of("number"), "self.all(x, true)", 1_348_169, 10, 32),
         case(map_of("string"), "self.all(x, true)", 1_179_647, 3, 11),
         case(map_of("boolean"), "self.all(x, true)", 943_718, 100, 302),
+        // The table states no cost for presence tests. The test itself is free and its
+        // operand is charged, which is one step for `self`.
+        case(map_of("number"), "has(self.x)", 1, 100, 1),
+        case(map_of("string"), "has(self.x)", 1, 550, 1),
+        case(map_of("boolean"), "has(self.x)", 1, 1024, 1),
+        case(map_of("int-or-string"), "has(self.x)", 1, 5000, 1),
+        case(map_of_custom(object), "has(self.x)", 1, 9001, 1),
+        case(
+            map_of_custom(|| map(&item("number"), None)),
+            "has(self.x)",
+            1,
+            101,
+            1,
+        ),
+        case(
+            map_of_custom(|| array(&item("number"), None)),
+            "has(self.x)",
+            1,
+            40000,
+            1,
+        ),
+        case(map_of("duration"), "has(self.x)", 1, 256, 1),
+        case(map_of("date"), "has(self.x)", 1, 65536, 1),
+        case(map_of("date-time"), "has(self.x)", 1, 490, 1),
         case(strings(), "self.contains('test')", 314_574, 10, 5),
         case(strings(), "self.startsWith('test')", 2, 15, 2),
         case(strings(), "self.endsWith('test')", 2, 30, 2),
@@ -637,4 +661,24 @@ fn expressions_cost_what_the_library_and_language_tables_say() {
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Where the schema gives no type the estimate takes the smaller reading, so it is
+/// never above the one for the same data with a type.
+#[test]
+fn untyped_values_cost_no_more_than_typed_ones() {
+    let typed = array(&string(Some(8)), Some(4));
+    let untyped = array(
+        &bounded(item("int-or-string"), "maxLength", Some(8)),
+        Some(4),
+    );
+    for rule in [
+        "self.all(x, x == 'a')",
+        "self.exists(x, x in ['a', 'b'])",
+        "self.map(x, x).size() > 0",
+        "self[0] == 'a'",
+    ] {
+        let (known, unknown) = (rule_cost(&typed, rule), rule_cost(&untyped, rule));
+        assert!(unknown <= known, "{rule}: {unknown} > {known}");
+    }
 }

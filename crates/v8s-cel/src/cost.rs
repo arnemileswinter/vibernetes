@@ -144,9 +144,15 @@ fn size(value: &Value) -> u64 {
     }) as u64
 }
 
-/// `ceil(size × 0.1)`, the cost of walking a string.
+/// `ceil(size × 0.1)`, the cost of walking a string, in the floating point arithmetic
+/// of the reference: a multiple of ten can round up to one more than its tenth.
 fn traversal(size: u64) -> u64 {
-    size.div_ceil(10)
+    let cost = (size as f64 * 0.1).ceil();
+    if cost >= 18_446_744_073_709_551_616.0 {
+        u64::MAX
+    } else {
+        cost as u64
+    }
 }
 
 /// `ceil(size × 0.25)`, the cost attributed to a regular expression.
@@ -236,7 +242,7 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
         "bytes" if matches!(args.first(), Some(Value::String(_))) => traversal(arg(0)),
         "string" if matches!(args.first(), Some(Value::Bytes(_))) => traversal(arg(0)),
         "replace" | "split" | "ip.isCanonical" if !args.is_empty() => {
-            arg(0).saturating_mul(2).div_ceil(10)
+            traversal(arg(0).saturating_mul(2))
         }
         "join" => 0,
         "find" | "findAll" | "matches" if args.len() >= 2 => {
@@ -286,5 +292,5 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
 
 /// The cost of `join`, from its result.
 pub(crate) fn join(result_len: usize) -> u64 {
-    (result_len as u64).saturating_mul(2).div_ceil(10)
+    traversal((result_len as u64).saturating_mul(2))
 }

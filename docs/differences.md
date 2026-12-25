@@ -61,6 +61,10 @@ meets that is not as in a kubeadm cluster:
   functions and fields when the expression is stored. Types of values are
   checked when it runs, not before: an expression upstream rejects as ill-typed
   can be accepted here and fail at evaluation.
+- The estimated cost of a CRD validation rule is a lower bound where the schema
+  gives a value no type (int-or-string, preserved unknown fields, results of
+  functions without a declared result type): such a rule can be accepted here
+  where upstream refuses it, and the runtime cost budget is what bounds it.
 - Feature gates: none can be set.
 - Dual-stack: a cluster has one Service range and one pod range, of one
   address family. A Service with `ipFamilyPolicy: RequireDualStack` is refused.

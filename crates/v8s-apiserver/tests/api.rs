@@ -867,6 +867,22 @@ async fn a_long_list_is_whole_in_every_form() {
     assert!(decoded["metadata"]["resourceVersion"].is_string());
     assert_eq!(long(&decoded["items"]), 600);
 
+    // For a client that takes gzip the long list is compressed, a short answer is not.
+    let gzip = [("accept-encoding", "gzip")];
+    let zipped = client.call(Method::GET, CONFIGMAPS, &gzip, "").await;
+    assert_eq!(zipped.headers["content-encoding"], "gzip");
+    assert_eq!(zipped.headers["vary"], "Accept-Encoding");
+    let deflated = &zipped.body[10..zipped.body.len() - 8];
+    let inflated = miniz_oxide::inflate::decompress_to_vec(deflated).unwrap();
+    assert!(zipped.body.len() < inflated.len() / 2);
+    let unzipped: Value = serde_json::from_slice(&inflated).unwrap();
+    assert_eq!(unzipped["items"], list["items"]);
+    let short = client
+        .call(Method::GET, &format!("{CONFIGMAPS}/long-000"), &gzip, "")
+        .await;
+    assert!(short.headers.get("content-encoding").is_none());
+    assert_eq!(short.json()["metadata"]["name"], "long-000");
+
     // A limit beyond a page: the list says ahead of its items where it goes on.
     let limited = client.get(&format!("{CONFIGMAPS}?limit=550")).await.json();
     assert_eq!(limited["items"].as_array().unwrap().len(), 550);

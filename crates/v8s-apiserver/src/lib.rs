@@ -5,6 +5,7 @@ pub mod aggregator;
 pub mod audit;
 pub mod authn;
 pub mod authz;
+mod compress;
 pub mod crd;
 pub mod discovery;
 mod document;

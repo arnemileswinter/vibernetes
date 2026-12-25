@@ -41,6 +41,7 @@ use crate::authn::{
     UserInfo,
 };
 use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::compress::compressed;
 use crate::discovery::Discovery;
 use crate::health::HealthChecks;
 use crate::limits::{self, RequestLimits};
@@ -647,7 +648,8 @@ impl Api {
                         .pop()
                         .unwrap_or_default()
                 };
-                rendering.object(StatusCode::OK, object)
+                let response = rendering.object(StatusCode::OK, object)?;
+                Ok(compressed(&parts.headers, response).await)
             }
             "list" => {
                 let options = query.list()?;
@@ -679,7 +681,7 @@ impl Api {
                     rendering.long_list(resource.clone(), cursor, first).await
                 };
                 match listed.await {
-                    Ok(response) => Ok(response),
+                    Ok(response) => Ok(compressed(&parts.headers, response).await),
                     Err(status) => {
                         // An expired continue token is answered with one that still works.
                         let fresh = options

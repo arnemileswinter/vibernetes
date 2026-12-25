@@ -301,11 +301,11 @@ mod tests {
         });
         let pods = GroupVersionResource::new("", "v1", "pods");
         let admin = InProcess::new(registry.clone(), "system:test");
-        let created = admin.create(
-            &ResourceScope::namespaced(pods.clone(), "default"),
-            pod.to_string().into(),
-            &WriteOptions::default(),
+        let (scope, options) = (
+            ResourceScope::namespaced(pods, "default"),
+            WriteOptions::default(),
         );
+        let created = admin.create(&scope, pod.to_string().into(), &options);
         created.await.unwrap();
         let kept = answer(&registry, "forget n1").await.unwrap_err();
         assert!(kept.contains("still pods of node n1"), "{kept}");
@@ -313,8 +313,7 @@ mod tests {
             grace_period_seconds: Some(0),
             ..DeleteOptions::default()
         };
-        let pod = ResourceScope::namespaced(pods, "default").object("p");
-        admin.delete(&pod, &now).await.unwrap();
+        admin.delete(&scope.object("p"), &now).await.unwrap();
         assert!(answer(&registry, "forget n1").await.is_ok());
         assert_eq!(answer(&registry, "list").await.unwrap(), "");
         for unknown in ["", "revoke", "drop n1", "revoke n1 n2", "allow *"] {

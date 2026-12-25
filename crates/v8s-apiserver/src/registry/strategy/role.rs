@@ -48,7 +48,7 @@ pub(super) fn rules(object: &Value) -> Vec<PolicyRule> {
 /// Whether an update leaves the role as it was but for what the garbage collector writes
 /// to delete it in the end. Any other change is a new grant: a label alone can make the
 /// role part of an aggregated one.
-fn changes_only_what_collection_writes(object: &Value, old: &Value) -> bool {
+pub(super) fn changes_only_what_collection_writes(object: &Value, old: &Value) -> bool {
     let mut settled = object.clone();
     for key in [
         "ownerReferences",

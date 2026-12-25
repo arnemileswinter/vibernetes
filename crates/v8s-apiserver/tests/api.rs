@@ -1010,6 +1010,60 @@ async fn policy_authors_must_be_able_to_read_the_parameters() {
 }
 
 #[tokio::test]
+async fn a_binding_is_checked_on_every_change_but_the_collectors() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "devs"))).await;
+    let rbac = "/apis/rbac.authorization.k8s.io/v1";
+    let bindings = format!("{rbac}/clusterrolebindings");
+    let editor = json!({
+        "metadata": {"name": "binding-editor"},
+        "rules": [{
+            "apiGroups": ["rbac.authorization.k8s.io"],
+            "resources": ["clusterrolebindings"],
+            "verbs": ["update", "get"],
+        }],
+    });
+    let created = admin.post(&format!("{rbac}/clusterroles"), &editor).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let bind = |name: &str, role: &str, user: &str| {
+        json!({
+            "metadata": {"name": name},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": role,
+            },
+            "subjects": [{
+                "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": user,
+            }],
+        })
+    };
+    let grant = bind("eve-edits-bindings", "binding-editor", "eve");
+    let created = admin.post(&bindings, &grant).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let made = admin
+        .post(&bindings, &bind("powerful", "cluster-admin", "root"))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+
+    let mut labelled = made.json();
+    labelled["metadata"]["labels"] = json!({"team": "eve"});
+    let reply = eve.put(&format!("{bindings}/powerful"), &labelled).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", reply.body);
+    assert!(
+        reply.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("attempting to grant RBAC permissions not currently held")
+    );
+    let mut held_back = made.json();
+    held_back["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    let reply = eve.put(&format!("{bindings}/powerful"), &held_back).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
 async fn rbac_allows_and_denies() {
     let server = server().await;
     let mut admin = server.admin().await;

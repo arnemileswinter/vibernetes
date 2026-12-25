@@ -8,6 +8,7 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
+use super::role::changes_only_what_collection_writes;
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
 use crate::authz::rbac::{
     API_GROUP, RoleRef, RuleError, confirm_no_escalation, may_bind, role_rules,
@@ -231,11 +232,7 @@ impl Strategy for RoleBinding {
     }
 
     fn admit(&self, ctx: &Context<'_>, object: &Value, old: Option<&Value>) -> Result<(), Status> {
-        let unchanged = |old: &Value| {
-            old.get("roleRef") == object.get("roleRef")
-                && old.get("subjects") == object.get("subjects")
-        };
-        if old.is_some_and(unchanged) {
+        if old.is_some_and(|old| changes_only_what_collection_writes(object, old)) {
             return Ok(());
         }
         let (name, namespace) = (meta_str(object, "name"), meta_str(object, "namespace"));

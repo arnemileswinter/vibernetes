@@ -49,6 +49,9 @@ const REPORT_PERIOD: Duration = Duration::from_secs(300);
 const RUNTIME_CHECK_PERIOD: Duration = Duration::from_secs(5);
 /// A runtime that has not answered for this long is down.
 const RUNTIME_DOWN_AFTER: Duration = Duration::from_secs(30);
+/// So is a systemd that has answered no call for this long. It starts itself anew in
+/// less.
+const SYSTEMD_DOWN_AFTER: Duration = RUNTIME_DOWN_AFTER;
 const LEASE_DURATION_SECONDS: i32 = 40;
 const LEASE_NAMESPACE: &str = "kube-node-lease";
 const STATUS_UPDATE_RETRIES: usize = 5;
@@ -100,8 +103,8 @@ impl RuntimeHealth {
         }
     }
 
-    /// From now on the runtime counts as not ready while the pods in `slices` cannot be
-    /// limited.
+    /// From now on the runtime counts as not ready while systemd, which limits the pods in
+    /// `slices`, is down.
     pub(crate) fn depend_on(&self, slices: Arc<Slices>) {
         let _ = self.slices.set(slices);
     }
@@ -152,8 +155,9 @@ impl RuntimeHealth {
                     })
                 })
                 .or_else(|| {
-                    let trouble = self.slices.get()?.trouble()?;
-                    Some(format!("pods cannot be limited: {trouble}"))
+                    let (silent_for, why) = self.slices.get()?.unanswered()?;
+                    (silent_for >= SYSTEMD_DOWN_AFTER)
+                        .then(|| format!("pods cannot be limited: {why}"))
                 }),
         }
     }

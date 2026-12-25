@@ -21,8 +21,8 @@ use crate::stats::PODS_CGROUP;
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
 /// Pods that change within this time of each other are taken into account together.
 const SETTLE: Duration = Duration::from_secs(1);
-/// How long apart systemd is tried while it does not do as told.
-const SYSTEMD_RETRY: Duration = Duration::from_secs(10);
+/// How long after a failure the limits are set again.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// How long apart the runtime is asked for its cgroup driver while it cannot be reached.
 const DRIVER_RETRY: Duration = Duration::from_secs(2);
@@ -140,7 +140,7 @@ pub(crate) struct PodsCgroup {
     pids_max: Option<u64>,
     /// What systemd was last told, in the order of [`Self::wanted`].
     told: [Option<Limits>; 3],
-    /// The pods have been bounded once. From then on failures are only logged.
+    /// The pods have been bounded once.
     announced: bool,
 }
 
@@ -148,6 +148,13 @@ pub(crate) struct PodsCgroup {
 pub(crate) fn pid_capacity() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/sys/kernel/pid_max").ok()?;
     text.trim().parse().ok()
+}
+
+/// The slice as events name it, by its place below the root: `["kubepods" "burstable"]`.
+fn cgroup_name(slice: &Path) -> String {
+    let name = slice.file_stem().unwrap_or_default().to_string_lossy();
+    let parts: Vec<String> = name.split('-').map(|part| format!("{part:?}")).collect();
+    format!("[{}]", parts.join(" "))
 }
 
 impl PodsCgroup {
@@ -210,67 +217,63 @@ impl PodsCgroup {
         ]
     }
 
-    /// Brings each slice that is not as wanted to its limits, or all while there is
-    /// trouble with systemd. One that systemd refuses does not keep the others from theirs.
-    async fn enforce(&mut self) {
+    /// Brings each slice that is not as wanted to its limits, or all when systemd did not
+    /// answer lately. One that systemd refuses does not keep the others from theirs.
+    /// Returns whether all have their limits.
+    async fn enforce(&mut self) -> bool {
         let wanted = self.wanted();
-        let again = self.slices.trouble().is_some();
-        let (mut asked, mut answers, mut trouble) = (false, true, None);
+        let again = self.slices.unanswered().is_some();
+        let mut enforced = true;
         for (told, (path, limits)) in self.told.iter_mut().zip(wanted) {
             let slice = Path::new(path);
             if !again && told.as_ref() == Some(&limits) && self.slices.has(slice, &limits) {
                 continue;
             }
-            asked = true;
             let applied = self.slices.apply(slice, &limits);
             let applied = crate::metrics::cgroup_operation("update", applied).await;
-            if path == PODS_CGROUP && !self.announced {
-                let (kind, reason, message) = match &applied {
-                    Ok(()) => (
-                        NORMAL,
-                        "NodeAllocatableEnforced",
-                        "Updated Node Allocatable limit across pods".to_owned(),
-                    ),
-                    Err(error) => (
+            match applied {
+                Ok(()) => {
+                    *told = Some(limits);
+                    if path == PODS_CGROUP && !self.announced {
+                        self.announced = true;
+                        self.events.record(
+                            &self.node,
+                            NORMAL,
+                            "NodeAllocatableEnforced",
+                            "Updated Node Allocatable limit across pods",
+                        );
+                    }
+                }
+                Err(error) => {
+                    *told = None;
+                    enforced = false;
+                    tracing::warn!(slice = path, %error, "limits not applied");
+                    let name = cgroup_name(slice);
+                    self.events.record(
+                        &self.node,
                         WARNING,
                         "FailedNodeAllocatableEnforcement",
-                        format!("Failed to update Node Allocatable Limits [\"kubepods\"]: {error}"),
-                    ),
-                };
-                self.events.record(&self.node, kind, reason, message);
-                self.announced = applied.is_ok();
-            }
-            *told = match applied {
-                Ok(()) => Some(limits),
-                Err(error) => {
-                    tracing::warn!(slice = path, %error, "limits not applied");
-                    if let SliceError::Systemd(error) = error {
-                        trouble.get_or_insert_with(|| error.to_string());
-                        answers = error.is_answer();
+                        format!("Failed to update Node Allocatable Limits {name}: {error}"),
+                    );
+                    if matches!(&error, SliceError::Systemd(error) if !error.is_answer()) {
+                        break;
                     }
-                    None
                 }
-            };
-            if !answers {
-                break;
             }
         }
-        if asked {
-            self.slices.set_trouble(trouble);
-        }
+        enforced
     }
 
     pub(crate) async fn run(mut self) {
         loop {
-            self.enforce().await;
-            if self.slices.trouble().is_some() {
-                tokio::time::sleep(SYSTEMD_RETRY).await;
+            if !self.enforce().await {
+                tokio::time::sleep(RETRY).await;
                 continue;
             }
             tokio::time::sleep(SETTLE).await;
             tokio::select! {
                 () = self.pods.changed() => {}
-                () = self.slices.troubled() => {}
+                () = self.slices.fell_silent() => {}
                 () = tokio::time::sleep(PERIOD) => {}
             }
         }
@@ -381,30 +384,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn systemd_is_tried_at_ease_until_it_answers() {
-        let (root, systemd, _, cgroup) = unreserved("trouble");
+        let (root, systemd, _, cgroup) = unreserved("silence");
         let slices = cgroup.slices.clone();
         systemd.silence(true);
         let changes = async {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let why = slices.trouble().unwrap();
-            assert!(why.contains("did not answer"), "{why}");
+            let (silent_for, _) = slices.unanswered().unwrap();
+            assert!(silent_for >= Duration::from_secs(50), "{silent_for:?}");
             let tried = systemd.calls().len();
-            assert!((6..=7).contains(&tried), "{tried}");
+            assert!((12..=13).contains(&tried), "{tried}");
             systemd.silence(false);
-            tokio::time::sleep(SYSTEMD_RETRY + SETTLE).await;
-            assert_eq!(slices.trouble(), None);
+            tokio::time::sleep(RETRY + SETTLE).await;
+            assert_eq!(slices.unanswered(), None);
             assert!(root.join(BEST_EFFORT).exists());
 
-            // A refusal of the slice of all pods is trouble as well.
+            // What systemd refuses is told again as soon.
             systemd.refuse(true);
-            std::fs::write(root.join(PODS_CGROUP).join("memory.max"), "max").unwrap();
+            let memory_max = root.join(PODS_CGROUP).join("memory.max");
+            std::fs::write(&memory_max, "max").unwrap();
             tokio::time::sleep(PERIOD + 3 * SETTLE).await;
-            assert!(slices.trouble().unwrap().contains("refused"));
+            assert_eq!(slices.unanswered(), None);
+            assert_eq!(std::fs::read_to_string(&memory_max).unwrap(), "max");
             systemd.refuse(false);
-            tokio::time::sleep(SYSTEMD_RETRY + SETTLE).await;
-            assert_eq!(slices.trouble(), None);
+            tokio::time::sleep(RETRY + SETTLE).await;
+            assert_ne!(std::fs::read_to_string(&memory_max).unwrap(), "max");
 
-            // So is a pod's slice without an answer, and it is looked into at once.
+            // No answer at a pod's slice is looked into at once.
             systemd.silence(true);
             let pod = Path::new(BURSTABLE).join("kubepods-burstable-poda.slice");
             let limits = Limits {
@@ -412,10 +417,10 @@ mod tests {
                 ..Limits::default()
             };
             slices.apply(&pod, &limits).await.unwrap_err();
-            assert!(slices.trouble().is_some());
+            assert!(slices.unanswered().is_some());
             systemd.silence(false);
             tokio::time::sleep(2 * SETTLE).await;
-            assert_eq!(slices.trouble(), None);
+            assert_eq!(slices.unanswered(), None);
         };
         tokio::select! {
             () = cgroup.run() => {}
@@ -528,7 +533,7 @@ mod tests {
         cgroup.enforce().await;
         assert_eq!(read(BURSTABLE, "cpu.weight"), "10");
 
-        // The first success is told once, and the failures before it.
+        // The first success is told once, and every failure.
         drop(cgroup);
         write_events.await;
         let scope = ResourceScope::namespaced(EVENTS, "default");
@@ -540,11 +545,21 @@ mod tests {
             .map(|event| (event.reason.unwrap(), event.message.unwrap()))
             .collect();
         reasons.sort();
-        let [(failed, why), (enforced, message)] = reasons.as_slice() else {
+        let [failures @ .., (enforced, message)] = reasons.as_slice() else {
             panic!("{reasons:?}");
         };
-        assert_eq!(failed, "FailedNodeAllocatableEnforcement");
-        assert!(why.starts_with("Failed to update Node Allocatable Limits [\"kubepods\"]: "));
+        let refused = [
+            r#"["kubepods" "besteffort"]"#,
+            r#"["kubepods" "burstable"]"#,
+            r#"["kubepods"]"#,
+        ];
+        assert_eq!(failures.len(), refused.len(), "{failures:?}");
+        for ((failed, why), slice) in failures.iter().zip(refused) {
+            assert_eq!(failed, "FailedNodeAllocatableEnforcement");
+            let what =
+                format!("Failed to update Node Allocatable Limits {slice}: systemd refused: ");
+            assert!(why.starts_with(&what), "{why}");
+        }
         assert_eq!(enforced, "NodeAllocatableEnforced");
         assert_eq!(message, "Updated Node Allocatable limit across pods");
         std::fs::remove_dir_all(&root).unwrap();

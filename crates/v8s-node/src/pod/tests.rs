@@ -2006,6 +2006,38 @@ async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_systemd_that_refuses_or_is_silent_leaves_running_pods_alone() {
+    let cluster = Cluster::start();
+    let one = |name: &str| json!({"containers": [{"name": name}]});
+    let old = cluster.create_pod("old", one("a")).await;
+    cluster.wait_for("old", "ready", is_ready).await;
+    cluster.runtime.clear_calls();
+    cluster.systemd.refuse(true);
+    let new = cluster.create_pod("new", one("b")).await;
+    let failed = |why: &str| {
+        let slice = super::resources::pod_cgroup_path(&new);
+        let what = "unable to ensure pod container exists: setting the limits of";
+        format!("{what} {}: systemd {why}", slice.display())
+    };
+    cluster
+        .wait_for_event("FailedCreatePodContainer", &failed("refused: "))
+        .await;
+    cluster.systemd.silence(true);
+    cluster
+        .wait_for_event("FailedCreatePodContainer", &failed("did not answer"))
+        .await;
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    for method in ["RunPodSandbox", "StopContainer", "StopPodSandbox"] {
+        assert_eq!(cluster.calls_of(method), Vec::<String>::new());
+    }
+    assert!(is_ready(&cluster.pod("old").await.unwrap()));
+    assert!(cgroup_dir(&cluster, &old).exists());
+    cluster.systemd.silence(false);
+    cluster.systemd.refuse(false);
+    cluster.wait_for("new", "ready", is_ready).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_swap_of_a_pod_is_bounded_when_it_asks_as_a_whole() {
     let cluster = Cluster::start();
     let sized = || sized("a", ("100m", "200m"), ("64Mi", "128Mi"));

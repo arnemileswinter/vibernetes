@@ -1,5 +1,4 @@
 use std::net::IpAddr;
-use std::path::PathBuf;
 
 use k8s_openapi::api::core::v1::Event;
 use v8s_api::client::ListOptions;
@@ -10,6 +9,8 @@ use super::*;
 use crate::api::EVENTS;
 use crate::config::{Reserved, Taint as ConfigTaint};
 use crate::cri::fake::FakeRuntime;
+use crate::slices::Limits;
+use crate::systemd::fake::FakeSystemd;
 
 fn machine() -> Machine {
     Machine {
@@ -622,12 +623,54 @@ fn what_keeps_the_node_from_being_fit_for_pods_is_named() {
     assert!(health.not_ready().unwrap().contains("cgroup driver"));
     health.cgroups_checked();
     assert_eq!(health.not_ready(), None);
-    let slices = Arc::new(Slices::new(PathBuf::from("/nonexistent")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_systemd_that_stays_silent_makes_the_node_not_ready() {
+    let root = std::env::temp_dir().join(format!("v8s-node-silent-{}", std::process::id()));
+    let systemd = FakeSystemd::new(root.clone());
+    let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+    let health = RuntimeHealth::default();
     health.depend_on(slices.clone());
-    assert_eq!(health.not_ready(), None);
-    slices.set_trouble(Some("systemd is gone".to_owned()));
-    let why = "pods cannot be limited: systemd is gone";
-    assert_eq!(health.not_ready().as_deref(), Some(why));
-    slices.set_trouble(None);
-    assert_eq!(health.not_ready(), None);
+    let limits = Limits {
+        cpu_weight: Some(4),
+        ..Limits::default()
+    };
+    // What keeps the node from being ready `seconds` later, after one more call.
+    let after = async |seconds: u64| {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let _ = slices.apply(Path::new("kubepods.slice"), &limits).await;
+        let ready = ["RuntimeReady", "NetworkReady"].map(|name| v1::RuntimeCondition {
+            r#type: name.to_owned(),
+            status: true,
+            ..v1::RuntimeCondition::default()
+        });
+        health.observe(&Ok(v1::RuntimeStatus {
+            conditions: ready.into(),
+        }));
+        health.not_ready()
+    };
+    assert_eq!(after(0).await, None);
+
+    // Two short interruptions.
+    for _ in 0..2 {
+        systemd.silence(true);
+        assert_eq!(after(20).await, None);
+        assert_eq!(after(20).await, None);
+        systemd.silence(false);
+        assert_eq!(after(5).await, None);
+    }
+
+    systemd.silence(true);
+    assert_eq!(after(1).await, None);
+    let why = after(30).await.unwrap();
+    assert!(why.starts_with("pods cannot be limited: systemd did not answer"));
+
+    // A refusal is an answer, however long it goes on.
+    systemd.silence(false);
+    systemd.refuse(true);
+    for _ in 0..3 {
+        assert_eq!(after(60).await, None);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

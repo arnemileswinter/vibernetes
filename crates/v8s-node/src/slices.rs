@@ -268,9 +268,9 @@ fn remove_cgroups(dir: &Path) {
 pub(crate) struct Slices {
     root: PathBuf,
     systemd: Arc<dyn ServiceManager>,
-    /// Why no pod can be limited, if so.
-    trouble: Mutex<Option<String>>,
-    troubled: Notify,
+    /// Since when systemd has answered no call, and why.
+    unanswered: Mutex<Option<(Instant, String)>>,
+    fell_silent: Notify,
 }
 
 impl Slices {
@@ -282,33 +282,37 @@ impl Slices {
         Self {
             root,
             systemd,
-            trouble: Mutex::default(),
-            troubled: Notify::new(),
+            unanswered: Mutex::default(),
+            fell_silent: Notify::new(),
         }
     }
 
-    /// Why no pod can be limited, until [`Self::set_trouble`] takes it back.
-    pub(crate) fn trouble(&self) -> Option<String> {
-        let trouble = self.trouble.lock();
-        trouble.unwrap_or_else(PoisonError::into_inner).clone()
+    /// For how long systemd has answered no call, and why it did not answer the last one;
+    /// `None` when it did.
+    pub(crate) fn unanswered(&self) -> Option<(Duration, String)> {
+        let unanswered = self.unanswered.lock();
+        let unanswered = unanswered.unwrap_or_else(PoisonError::into_inner);
+        let (since, why) = unanswered.as_ref()?;
+        Some((since.elapsed(), why.clone()))
     }
 
-    pub(crate) fn set_trouble(&self, trouble: Option<String>) {
-        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = trouble;
+    /// Waits until systemd does not answer a call. For one waiter alone.
+    pub(crate) async fn fell_silent(&self) {
+        self.fell_silent.notified().await;
     }
 
-    /// Waits until systemd fails to answer a call. For one waiter alone.
-    pub(crate) async fn troubled(&self) {
-        self.troubled.notified().await;
-    }
-
-    /// Takes note when systemd did not answer: that concerns every slice.
+    /// Takes note of whether systemd answered; a refusal is an answer.
     fn noted(&self, called: Result<(), SystemdError>) -> Result<(), SystemdError> {
-        if let Err(error) = &called
-            && !error.is_answer()
-        {
-            self.set_trouble(Some(error.to_string()));
-            self.troubled.notify_one();
+        let unanswered = self.unanswered.lock();
+        let mut unanswered = unanswered.unwrap_or_else(PoisonError::into_inner);
+        match &called {
+            Err(error) if !error.is_answer() => {
+                let since = unanswered.as_ref().map(|(since, _)| *since);
+                let since = since.unwrap_or_else(Instant::now);
+                *unanswered = Some((since, error.to_string()));
+                self.fell_silent.notify_one();
+            }
+            _ => *unanswered = None,
         }
         called
     }
@@ -654,20 +658,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_systemd_without_answers_is_trouble_and_a_refusal_is_not() {
-        let (root, systemd, slices) = slices("trouble");
+    async fn systemd_is_silent_until_it_answers_a_call() {
+        let (root, systemd, slices) = slices("silence");
         let path = pod_path("a");
         systemd.refuse(true);
         slices.apply(&path, &some_limits()).await.unwrap_err();
-        assert_eq!(slices.trouble(), None);
+        assert_eq!(slices.unanswered(), None);
         systemd.silence(true);
         slices.apply(&path, &some_limits()).await.unwrap_err();
-        slices.troubled().await;
-        assert!(slices.trouble().unwrap().contains("did not answer"));
-        slices.set_trouble(None);
+        slices.fell_silent().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
         std::fs::create_dir_all(root.join(&path)).unwrap();
         slices.remove(&path).await.unwrap_err();
-        assert!(slices.trouble().is_some());
+        let (silent_for, why) = slices.unanswered().unwrap();
+        assert!(silent_for >= Duration::from_secs(20), "{silent_for:?}");
+        assert!(why.contains("did not answer"), "{why}");
+        systemd.silence(false);
+        slices.apply(&path, &some_limits()).await.unwrap_err();
+        assert_eq!(slices.unanswered(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

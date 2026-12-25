@@ -139,6 +139,7 @@ usage: vibernetes server [flags]
 
 /// From when on an authority's end is announced at every start and renewal.
 const AUTHORITY_WARNING: Duration = Duration::from_secs(180 * 86400);
+const AUTHORITY_OBSERVATION: Duration = Duration::from_secs(3600);
 const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
 const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 
@@ -832,6 +833,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
             "a certificate authority of the cluster expires soon; replace it"
         );
     }
+    // What an authority has left shrinks by the hour, not by the renewal.
+    let authorities = {
+        let pki = pki.clone();
+        async move {
+            let mut due = tokio::time::interval(AUTHORITY_OBSERVATION);
+            loop {
+                due.tick().await;
+                pki.observe_authorities(SystemTime::now());
+            }
+        }
+    };
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
@@ -843,6 +855,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         // Every server routes to extension API servers, so every server follows them.
         () = aggregator.run() => {}
         () = renewal => {}
+        () = authorities => {}
         ended = &mut loops => {
             ended??;
             return Err("the control loops ended while the server runs".into());

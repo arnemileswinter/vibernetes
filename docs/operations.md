@@ -165,6 +165,7 @@ logs `renewed`; open connections stay. A failed renewal is logged
 - A restart issues every certificate of the server anew.
 - An authority with less than 180 days left is logged at start and at every
   renewal: `a certificate authority of the cluster expires soon; replace it`.
+  The time left is also a metric, see [Health and metrics](#health-and-metrics).
 
 An agent that was off for longer than its client certificate lives joins again
 with a bootstrap token: give it a fresh token file.
@@ -232,6 +233,11 @@ kubectl top nodes
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.
+  `vibernetes_certificate_authority_expiration_seconds{authority="cluster"}`
+  and `{authority="front-proxy"}` are the seconds until the certificate of
+  that authority ends, 0 once it has; a server sets them at start and every
+  hour. Alert well before 0: the authorities are not renewed for you, see
+  [Certificates](#certificates).
 - Node (port 10250, client certificate, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.

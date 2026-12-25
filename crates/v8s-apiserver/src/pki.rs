@@ -718,6 +718,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_time_an_authority_has_left_follows_the_clock() {
+        let dir = TempDir::new();
+        let now = SystemTime::now();
+        let pki = Pki::load_or_create(config(&dir), now).unwrap();
+        let day = Duration::from_secs(86400);
+        let second = Duration::from_secs(1);
+
+        let (_, new) = pki.observe_authorities(now);
+        assert!(new <= 10 * 365 * day && new + second >= 10 * 365 * day, "{new:?}");
+        let (_, later) = pki.observe_authorities(now + 100 * day);
+        let passed = new - later;
+        assert!(passed <= 100 * day && passed + second >= 100 * day, "{passed:?}");
+        // An authority that has ended has nothing left, and the count does not wrap.
+        let (_, ended) = pki.observe_authorities(now + 11 * 365 * day);
+        assert_eq!(ended, Duration::ZERO);
+    }
+
+    #[test]
     fn lifetimes_are_bounded_by_the_authority() {
         let dir = TempDir::new();
         let now = SystemTime::now();

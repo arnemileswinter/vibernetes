@@ -187,10 +187,9 @@ impl PodsApi {
 
     fn list(&self) -> Result<v1alpha1::ListPodsResponse, Status> {
         self.check_ready()?;
-        let pods = self.feed.list().iter().map(shown_message);
-        Ok(v1alpha1::ListPodsResponse {
-            pods: pods.collect::<Result<_, _>>()?,
-        })
+        let shown = self.feed.list();
+        let pods = shown.iter().map(shown_message).collect::<Result<_, _>>()?;
+        Ok(v1alpha1::ListPodsResponse { pods })
     }
 
     fn get(&self, pod_uid: &str) -> Result<v1alpha1::GetPodResponse, Status> {

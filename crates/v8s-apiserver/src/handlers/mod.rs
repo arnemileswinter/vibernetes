@@ -243,8 +243,13 @@ impl Rendering<'_> {
         first: Vec<Bytes>,
     ) -> Result<Response<Body>, Status> {
         let protobuf = self.output.protobuf();
-        if protobuf && !matches!(self.output.transform, Transform::None) {
-            // A metadata list has no protobuf form that is written in pieces.
+        let version = self.output.meta_version;
+        // The items of a protobuf list are the objects, or their metadata alone.
+        let metadata = match self.output.transform {
+            Transform::PartialObjectMetadata => Some(version),
+            _ => None,
+        };
+        if protobuf && matches!(self.output.transform, Transform::Table) {
             let mut items = first;
             while let Some(page) = cursor.next_page().await? {
                 items.extend(page);
@@ -252,11 +257,15 @@ impl Rendering<'_> {
             return self.list(items, &list_meta(&cursor));
         }
         let gvk = &self.resource.gvk;
-        let kind = format!("{}List", gvk.kind);
+        let (group, list_version, kind) = match metadata {
+            Some(version) => ("meta.k8s.io", version, "PartialObjectMetadataList".to_owned()),
+            None => (&*gvk.group, &*gvk.version, format!("{}List", gvk.kind)),
+        };
+        let list_api_version = v8s_api::ident::api_version(group, list_version);
         let mut measure = if protobuf {
             let unacceptable = || Status::not_acceptable(&[JSON]);
             let schema = Tables::builtin()
-                .kind(&gvk.group, &gvk.version, &kind)
+                .kind(group, list_version, &kind)
                 .ok_or_else(unacceptable)?;
             Some(ListEncoder::new(schema).map_err(|_| unacceptable())?)
         } else {
@@ -269,7 +278,7 @@ impl Rendering<'_> {
             while let Some(items) = page {
                 if let Some(list) = &mut measure {
                     for item in &items {
-                        let body = self.encodings.body(item)?;
+                        let body = item_body(self.encodings, item, metadata)?;
                         let envelope = Envelope::parse(&body).map_err(Status::internal_error)?;
                         list.count_message(envelope.raw.len());
                         expected.add(envelope.raw.len());
@@ -282,14 +291,14 @@ impl Rendering<'_> {
         if ready.is_none() {
             cursor.rewind();
         }
-        let version = self.output.meta_version;
         let (shape, head, tail, content_type) = match (measure, self.output.transform) {
             (Some(list), _) => {
                 let list = list
-                    .finish(&gvk.api_version(), &kind, &meta)
+                    .finish(&list_api_version, &kind, &meta)
                     .map_err(Status::internal_error)?;
                 let shape = Shape::Protobuf {
                     encodings: self.encodings.clone(),
+                    metadata,
                     expected,
                     sent: Sent::default(),
                 };
@@ -1033,6 +1042,8 @@ enum Shape {
     /// The head of the list states `expected`, measured in a first reading.
     Protobuf {
         encodings: protobuf::Encodings,
+        /// The `meta.k8s.io` version of items that are the metadata of the objects.
+        metadata: Option<&'static str>,
         expected: Sent,
         sent: Sent,
     },
@@ -1054,9 +1065,13 @@ impl Shape {
             } => table::row(resource, item, *include, *version, *now)
                 .map_err(|status| status.message)?,
             Self::Protobuf {
-                encodings, sent, ..
+                encodings,
+                metadata,
+                sent,
+                ..
             } => {
-                let body = encodings.body(item).map_err(|status| status.message)?;
+                let body =
+                    item_body(encodings, item, *metadata).map_err(|status| status.message)?;
                 let envelope = Envelope::parse(&body).map_err(|error| error.to_string())?;
                 sent.add(envelope.raw.len());
                 return Ok(ListEncoder::framed(envelope.raw));
@@ -1080,6 +1095,19 @@ impl Shape {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// The protobuf body of a list item: the object, or its metadata alone in `metadata`'s
+/// version.
+fn item_body(
+    encodings: &protobuf::Encodings,
+    item: &[u8],
+    metadata: Option<&str>,
+) -> Result<Bytes, Status> {
+    match metadata {
+        Some(version) => protobuf::encode(&table::metadata(item, version)?),
+        None => encodings.body(item),
     }
 }
 

@@ -7,6 +7,7 @@ mod common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -35,7 +36,8 @@ use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;
-use v8s_store::{Config, Memory, Store};
+use v8s_apiserver::limits::{self, RequestLimits};
+use v8s_store::{Backend, BackendError, Batch, Config, Memory, Record, Store};
 
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
 const CONFIGMAPS: &str = "/api/v1/namespaces/default/configmaps";
@@ -64,6 +66,11 @@ impl Reply {
 }
 
 async fn server_with(config: Config) -> Server {
+    let limits = RequestLimits::default();
+    server_on(Box::new(Memory::new()), config, limits).await
+}
+
+async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLimits) -> Server {
     let dir = TempDir::new();
     let pki = pki(&dir);
     let now = SystemTime::now();
@@ -73,7 +80,7 @@ async fn server_with(config: Config) -> Server {
         pki.front_proxy_ca().trust(),
     )
     .unwrap();
-    let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
+    let store = Store::open(backend, Registry::store_config(config)).unwrap();
     let registry = Registry::new(store.clone());
     registry.bootstrap().await.unwrap();
     registry.set_admission(Arc::new(admission::Chain::new(vec![
@@ -110,7 +117,7 @@ async fn server_with(config: Config) -> Server {
         health: HealthChecks::default(),
         aggregator: None,
         encodings: Encodings::default(),
-        limits: v8s_apiserver::limits::RequestLimits::default(),
+        limits,
         openid: OpenIdMetadata::new(
             &issuer,
             &format!("https://{address}/openid/v1/jwks"),
@@ -628,6 +635,90 @@ impl Server {
     }
 }
 
+/// A store backend that does not come back from a write while `stall` is set.
+#[derive(Default)]
+struct Stalling {
+    inner: Memory,
+    stall: Arc<AtomicBool>,
+}
+
+impl Backend for Stalling {
+    fn load(&mut self, sink: &mut dyn FnMut(Record)) -> Result<u64, BackendError> {
+        self.inner.load(sink)
+    }
+
+    fn apply(&mut self, batch: &Batch) -> Result<(), BackendError> {
+        while self.stall.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.inner.apply(batch)
+    }
+
+    fn position(&mut self) -> Result<u64, BackendError> {
+        self.inner.position()
+    }
+
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()
+    }
+}
+
+#[tokio::test]
+async fn a_write_the_store_does_not_answer_times_out_and_frees_its_slot() {
+    let stall = Arc::new(AtomicBool::new(false));
+    let backend = Stalling {
+        stall: stall.clone(),
+        ..Stalling::default()
+    };
+    let limits = RequestLimits::new(&limits::Config {
+        max_mutating_requests_inflight: 1,
+        request_timeout: Duration::from_millis(300),
+        ..limits::Config::default()
+    });
+    let server = server_on(Box::new(backend), Config::default(), limits).await;
+    let mut client = server.admin().await;
+
+    stall.store(true, Ordering::SeqCst);
+    for name in ["stuck-1", "stuck-2"] {
+        // The one slot for writes is free again once the first is answered: the second
+        // is taken on and not refused as one too many.
+        let object = json!({"metadata": {"name": name}});
+        let mut late = client.post(CONFIGMAPS, &object).await;
+        // The slot is freed when the write learns that its client was answered, which
+        // is a moment after the client has its answer.
+        for _ in 0..100 {
+            if late.status != StatusCode::TOO_MANY_REQUESTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            late = client.post(CONFIGMAPS, &object).await;
+        }
+        assert_eq!(late.status, StatusCode::GATEWAY_TIMEOUT, "{:?}", late.body);
+        let status = late.json();
+        assert_eq!(status["reason"], "Timeout");
+        assert_eq!(
+            status["message"],
+            "Timeout: request did not complete within the allotted timeout"
+        );
+    }
+    let event = server.audited(CONFIGMAPS).await;
+    assert_eq!(event["responseStatus"]["code"], 504);
+
+    // Neither write was given up: both are there once the store answers again.
+    stall.store(false, Ordering::SeqCst);
+    for name in ["stuck-1", "stuck-2"] {
+        let mut found = StatusCode::GATEWAY_TIMEOUT;
+        for _ in 0..200 {
+            found = client.get(&format!("{CONFIGMAPS}/{name}")).await.status;
+            if found == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(found, StatusCode::OK, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_request_that_fails_authentication_is_audited() {
     let server = server().await;
@@ -866,6 +957,16 @@ async fn a_long_list_is_whole_in_every_form() {
     assert_eq!(decoded["kind"], "ConfigMapList");
     assert!(decoded["metadata"]["resourceVersion"].is_string());
     assert_eq!(long(&decoded["items"]), 600);
+
+    let partial = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+    let listed = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", partial)], "")
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
+    let decoded = proto::decode(&listed.body, Tables::builtin()).unwrap();
+    assert_eq!(decoded["kind"], "PartialObjectMetadataList");
+    assert_eq!(long(&decoded["items"]), 600);
+    assert!(decoded["items"][0].get("data").is_none());
 
     // For a client that takes gzip the long list is compressed, a short answer is not.
     let gzip = [("accept-encoding", "gzip")];

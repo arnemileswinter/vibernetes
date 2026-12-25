@@ -191,6 +191,8 @@ pub struct PodNetwork {
     status: Mutex<Status>,
     dataplane: tokio::sync::Mutex<Dataplane>,
     policies: Policies,
+    /// Reads what is not the node's own, when the node's client may not.
+    cluster: Option<Arc<dyn Client>>,
 }
 
 impl PodNetwork {
@@ -207,6 +209,7 @@ impl PodNetwork {
     fn with(config: NetworkConfig, kernel: Box<dyn Kernel>, nft: Box<dyn Nft>) -> Self {
         let families = config.cluster_cidrs.iter().map(Cidr::family).collect();
         Self {
+            cluster: None,
             policies: Policies::new(&config.node_name, families),
             config,
             nft,
@@ -660,17 +663,32 @@ impl PodNetwork {
         Ok((private, public))
     }
 
+    /// Reads the other nodes and all pods, namespaces and network policies with `client`,
+    /// the node's network identity, instead of the client given to [`PodNetwork::run`],
+    /// which then only reads the node's own pods and writes the node's own object.
+    #[must_use]
+    pub fn reading_the_cluster_with(mut self, client: Arc<dyn Client>) -> Self {
+        self.cluster = Some(client);
+        self
+    }
+
     /// Builds the pod network and keeps it in line with the cluster until the returned
     /// future is dropped. What it built stays in the kernel and serves the pods that keep
     /// running.
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
+        let cluster = self.cluster.clone().unwrap_or_else(|| client.clone());
         tokio::join!(
-            self.policies.run(client.clone(), &*self.nft),
-            self.follow_nodes(client, runtime),
+            self.policies.run(cluster.clone(), &*self.nft),
+            self.follow_nodes(client, cluster, runtime),
         );
     }
 
-    async fn follow_nodes<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
+    async fn follow_nodes<R: Runtime>(
+        &self,
+        client: Arc<dyn Client>,
+        cluster: Arc<dyn Client>,
+        runtime: Arc<R>,
+    ) {
         let keys = loop {
             match self.keys() {
                 Ok(keys) => break keys,
@@ -683,7 +701,7 @@ impl PodNetwork {
         };
         let mut nodes: BTreeMap<String, NodeInfo> = BTreeMap::new();
         let mut watch = ListWatch::new(
-            client.clone(),
+            cluster,
             ResourceScope::all(NODES),
             ListWatchOptions::default(),
         );

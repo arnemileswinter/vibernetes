@@ -10,6 +10,7 @@ use crate::framework::{Context, Reconciler, Shutdown, run_workers};
 use crate::pv_binder::PvBinder;
 use crate::pv_protection::PvProtectionController;
 use crate::pvc_protection::PvcProtectionController;
+use crate::vac_protection::VacProtectionController;
 use crate::volume_expansion::VolumeExpansionController;
 
 /// Every storage controller, reading from the informers of `ctx`. `sha256` names the
@@ -20,6 +21,7 @@ pub fn controllers(ctx: &Context, sha256: Sha256) -> Vec<Arc<dyn Reconciler>> {
         PvBinder::new(ctx),
         PvProtectionController::new(ctx),
         PvcProtectionController::new(ctx),
+        VacProtectionController::new(ctx),
         AttachDetachController::new(ctx, sha256),
         VolumeExpansionController::new(ctx),
         EphemeralVolumeController::new(ctx),

@@ -45,3 +45,5 @@ pub static RESOURCE_SLICES: GroupVersionResource =
     GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceslices");
 pub static DEVICE_TAINT_RULES: GroupVersionResource =
     GroupVersionResource::from_static("resource.k8s.io", "v1", "devicetaintrules");
+pub static VOLUME_ATTRIBUTES_CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattributesclasses");

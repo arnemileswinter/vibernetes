@@ -42,5 +42,6 @@ pub mod statefulset;
 pub mod storage;
 pub mod tainteviction;
 pub mod ttlafterfinished;
+pub mod vac_protection;
 pub mod volume_expansion;
 pub mod workloads;

@@ -5,8 +5,9 @@ use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::patch::{APPLY_PATCH_YAML, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::{Reason, Status};
-use v8s_store::{Config, Memory, Store};
+use v8s_store::{Config, Expect, Memory, Op, Store};
 
+use super::write::encode;
 use super::*;
 use crate::admission::{NamespaceLifecycle, Step};
 
@@ -592,6 +593,87 @@ async fn namespaces_terminate_through_finalize() {
         .await
         .unwrap_err();
     assert_eq!(immortal.code, 403);
+}
+
+#[tokio::test]
+async fn an_account_that_expects_enforcement_can_go_with_its_namespace() {
+    const ENFORCE: &str = "kubernetes.io/enforce-mountable-secrets";
+    let f = fixture().await;
+    let accounts = GroupVersionResource::from_static("", "v1", "serviceaccounts");
+    let all = ResourceScope::all(NAMESPACES.clone());
+    let inside = ResourceScope::namespaced(accounts, "team");
+    let (team, at) = (all.object("team"), inside.object("a"));
+    let create = async |scope: &ResourceScope, body: Value| {
+        let (body, options) = (body.to_string(), WriteOptions::default());
+        let created = f.registry.create(&f.user, scope, body.as_bytes(), &options);
+        parse(&created.await.unwrap().object)
+    };
+    create(&all, json!({"metadata": {"name": "team"}})).await;
+    let hold = json!(["example.com/hold", "example.com/more"]);
+    let held = json!({"metadata": {"name": "a", "finalizers": hold}});
+    let mut account = create(&inside, held).await;
+
+    // No write through the API stores the annotation.
+    account["metadata"]["annotations"] = json!({ENFORCE: "true"});
+    let stored = encode(&account).unwrap();
+    let put = Op::Put {
+        key: f.registry.resource(&at.gvr).unwrap().key(Some("team"), "a"),
+        value: stored.bytes.clone(),
+        revision_at: Some(stored.rv_offset),
+        expect: Expect::Any,
+        ttl: None,
+    };
+    f.registry.commit(vec![put]).await.unwrap();
+
+    let mut released = f.get(&at).unwrap();
+    released["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    let refused = f.update(&at, &released).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::Invalid);
+
+    let options = DeleteOptions::default();
+    let deleted = f.registry.delete(&f.user, &team, &options).await.unwrap();
+    let mut namespace = parse(&deleted.object);
+    f.registry
+        .delete_collection(&f.user, &inside, &ListOptions::default(), &options)
+        .await
+        .unwrap();
+    let mut going = f.get(&at).unwrap();
+    assert!(going["metadata"]["deletionTimestamp"].is_string());
+
+    let mut changed = going.clone();
+    changed["metadata"]["annotations"][ENFORCE] = "false".into();
+    let refused = f.update(&at, &changed).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::Invalid);
+
+    going["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    f.update(&at, &going).await.unwrap();
+    let release = br#"{"metadata":{"finalizers":null}}"#;
+    let write = WriteOptions::default();
+    f.registry
+        .patch(&f.user, &at, MERGE_PATCH, release, None, &write)
+        .await
+        .unwrap();
+    assert_eq!(f.get(&at).unwrap_err().code, 404);
+
+    namespace["spec"]["finalizers"] = json!([]);
+    let finalize = team.clone().subresource("finalize");
+    f.update(&finalize, &namespace).await.unwrap();
+    assert_eq!(f.get(&team).unwrap_err().code, 404);
+}
+
+#[tokio::test]
+async fn a_deleted_account_is_not_given_the_annotation() {
+    let f = fixture().await;
+    let accounts = GroupVersionResource::from_static("", "v1", "serviceaccounts");
+    let held = json!({"metadata": {"name": "a", "finalizers": ["example.com/hold"]}});
+    f.create(&accounts, held).await.unwrap();
+    let at = target(&accounts, "a");
+    let options = DeleteOptions::default();
+    f.registry.delete(&f.user, &at, &options).await.unwrap();
+    let mut account = f.get(&at).unwrap();
+    account["metadata"]["annotations"] = json!({"kubernetes.io/enforce-mountable-secrets": "true"});
+    let refused = f.update(&at, &account).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::Invalid);
 }
 
 #[tokio::test]

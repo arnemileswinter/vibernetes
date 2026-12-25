@@ -15,7 +15,7 @@ use v8s_api::value::Value;
 
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, SubresourceFuture};
 use crate::authn::{Binding, BoundKind, ObjectRef, ServiceAccountLookup, TokenSpec};
-use crate::registry::objectmeta::meta_str;
+use crate::registry::objectmeta::{is_deleting, meta_str};
 use crate::registry::{ListOptions, Registry, WriteOptions};
 use crate::remarks;
 
@@ -202,9 +202,10 @@ fn binding(
     })
 }
 
-fn expects_enforcement(account: &Value) -> bool {
-    let annotations = account.pointer("/metadata/annotations");
-    annotations.is_some_and(|all| all.get(ENFORCE_MOUNTABLE_SECRETS).is_some())
+fn enforcement(account: &Value) -> Option<&Value> {
+    account
+        .pointer("/metadata/annotations")?
+        .get(ENFORCE_MOUNTABLE_SECRETS)
 }
 
 /// Says in the log which stored accounts expect a restriction that is not enforced:
@@ -240,7 +241,7 @@ fn unenforced(registry: &Registry) -> Result<(usize, Vec<String>), Status> {
     let mut names = Vec::new();
     for stored in registry.list(&accounts, &ListOptions::default())?.items {
         let account: Value = serde_json::from_slice(&stored).map_err(Status::internal_error)?;
-        if !expects_enforcement(&account) {
+        if enforcement(&account).is_none() {
             continue;
         }
         count += 1;
@@ -254,7 +255,7 @@ fn unenforced(registry: &Registry) -> Result<(usize, Vec<String>), Status> {
 
 /// The annotation asks for a restriction, so it is not left without effect.
 fn validate_annotations(account: &Value) -> ErrorList {
-    if !expects_enforcement(account) {
+    if enforcement(account).is_none() {
         return ErrorList::new();
     }
     let path = Path::new("metadata").child("annotations");
@@ -271,6 +272,15 @@ impl Strategy for ServiceAccount {
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
         validate_annotations(object)
+    }
+
+    fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        // Its finalizers are removed by writes; refused, they would hold it and its
+        // namespace for good.
+        if is_deleting(old) && enforcement(object) == enforcement(old) {
+            return ErrorList::new();
+        }
+        self.validate(ctx, object)
     }
 
     fn columns(&self) -> &'static [Column] {

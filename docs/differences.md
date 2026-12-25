@@ -100,7 +100,7 @@ exception for objects already stored.
 | AppArmor and seccomp annotations | refused, by the node too. Pod Security still reads them |
 | `tcpSocket` in lifecycle hooks | refused, in static pods too |
 | Node `spec.configSource`, `spec.externalID`, `status.config` | refused |
-| ServiceAccount annotation `kubernetes.io/enforce-mountable-secrets` | refused; the server names stored accounts that have it in its log at each start. The list `secrets` has no effect |
+| ServiceAccount annotation `kubernetes.io/enforce-mountable-secrets` | refused, except that an account being deleted may keep it while its finalizers are removed; the server names stored accounts that have it in its log at each start. The list `secrets` has no effect |
 | IP addresses and CIDRs with leading zeros | refused, also in an update of an object that has one |
 | Signer `kubernetes.io/legacy-unknown` | refused |
 | Evictions that call themselves `policy/v1beta1` | refused |

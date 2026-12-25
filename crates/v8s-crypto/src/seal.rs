@@ -10,13 +10,45 @@
 //! is bound as associated data, so an envelope cannot be moved to another path.
 //! A [`Keyring`] seals with its active key and opens with whichever key the
 //! envelope names, which lets keys and algorithms rotate one value at a time.
+//!
+//! A [`DataKey`] is one that something else keeps wrapped, a key management service for
+//! instance. Its envelopes carry the wrapped key in place of a key id:
+//!
+//! ```text
+//! version (2) | algorithm id length (1) | algorithm id | wrapped key length (4, big endian) | wrapped key | nonce | ciphertext and tag
+//! ```
 
 use chacha20poly1305::aead::{Aead as _, Generate, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 use crate::alg::Aead;
+use crate::provider;
 
 const VERSION: u8 = 1;
+const WRAPPED_VERSION: u8 = 2;
+/// Separates the keys derived here from any other use of the secret they come from.
+const DERIVED_KEY_SALT: &[u8] = b"vibernetes sealing key";
+
+/// How a stored value is sealed, as its first byte tells. Neither first byte begins a
+/// text, so a value stored in the clear is told apart as long as it is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sealed {
+    /// By a key of a [`Keyring`].
+    Named,
+    /// By a [`DataKey`].
+    Wrapped,
+}
+
+impl Sealed {
+    #[must_use]
+    pub fn of(stored: &[u8]) -> Option<Self> {
+        match stored.first() {
+            Some(&VERSION) => Some(Self::Named),
+            Some(&WRAPPED_VERSION) => Some(Self::Wrapped),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {
@@ -112,6 +144,92 @@ impl SealingKey {
             cipher: Cipher::new(algorithm, secret)?,
         })
     }
+
+    /// A key made from `secret`, which may have any length a cipher asks for and must be
+    /// random. The same secret gives another key for every `purpose`.
+    pub fn derived(id: &str, purpose: &str, secret: &[u8]) -> Result<Self, SealError> {
+        if secret.len() < 16 {
+            return Err(SealError::KeyLength);
+        }
+        let key = provider::hkdf_sha256(secret, DERIVED_KEY_SALT, &[purpose.as_bytes()])
+            .map_err(|_| SealError::KeyLength)?;
+        Self::new(id, Aead::XChaCha20Poly1305, &key)
+    }
+}
+
+/// A key that travels, wrapped by somebody else, in every envelope it seals. Nonces are
+/// random and long enough for one key to seal any number of values.
+pub struct DataKey {
+    wrapped: Vec<u8>,
+    cipher: Cipher,
+}
+
+impl DataKey {
+    /// `wrapped` is what the 32 bytes of `secret` are recovered from later.
+    pub fn new(secret: &[u8], wrapped: Vec<u8>) -> Result<Self, SealError> {
+        if u32::try_from(wrapped.len()).is_err() {
+            return Err(SealError::TooLarge);
+        }
+        Ok(Self {
+            wrapped,
+            cipher: Cipher::new(Aead::XChaCha20Poly1305, secret)?,
+        })
+    }
+
+    pub fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        let algorithm = self.cipher.algorithm().id().as_bytes();
+        let len = 6 + algorithm.len() + self.wrapped.len() + 40 + plaintext.len();
+        let mut envelope = Vec::with_capacity(len);
+        envelope.push(WRAPPED_VERSION);
+        envelope.push(u8::try_from(algorithm.len()).map_err(|_| SealError::Algorithm)?);
+        envelope.extend_from_slice(algorithm);
+        let len = u32::try_from(self.wrapped.len()).map_err(|_| SealError::TooLarge)?;
+        envelope.extend_from_slice(&len.to_be_bytes());
+        envelope.extend_from_slice(&self.wrapped);
+        let payload = Payload {
+            msg: plaintext,
+            aad: path,
+        };
+        self.cipher.seal(payload, &mut envelope)?;
+        Ok(envelope)
+    }
+
+    /// Opens an envelope that carries this key: see [`wrapped_key`].
+    pub fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError> {
+        let (algorithm, wrapped, body) = parse_wrapped(envelope)?;
+        if algorithm != self.cipher.algorithm().id().as_bytes() {
+            return Err(SealError::Algorithm);
+        }
+        if wrapped != self.wrapped {
+            return Err(SealError::UnknownKey);
+        }
+        self.cipher.open(body, path)
+    }
+}
+
+/// The wrapped key an envelope of a [`DataKey`] carries.
+pub fn wrapped_key(envelope: &[u8]) -> Result<&[u8], SealError> {
+    parse_wrapped(envelope).map(|(_, wrapped, _)| wrapped)
+}
+
+/// The algorithm id, the wrapped key, and the nonce with what follows it.
+fn parse_wrapped(envelope: &[u8]) -> Result<(&[u8], &[u8], &[u8]), SealError> {
+    let (version, rest) = envelope.split_first().ok_or(SealError::Malformed)?;
+    if *version != WRAPPED_VERSION {
+        return Err(SealError::Version);
+    }
+    let (algorithm, rest) = field(rest)?;
+    let (len, rest) = rest.split_first_chunk::<4>().ok_or(SealError::Malformed)?;
+    let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| SealError::Malformed)?;
+    let (wrapped, body) = rest.split_at_checked(len).ok_or(SealError::Malformed)?;
+    Ok((algorithm, wrapped, body))
+}
+
+/// Splits off what one length byte announces.
+fn field(bytes: &[u8]) -> Result<(&[u8], &[u8]), SealError> {
+    let (len, rest) = bytes.split_first().ok_or(SealError::Malformed)?;
+    rest.split_at_checked(usize::from(*len))
+        .ok_or(SealError::Malformed)
 }
 
 /// One active key that seals, and older keys that can still open.
@@ -128,11 +246,6 @@ struct Envelope<'a> {
 
 impl<'a> Envelope<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self, SealError> {
-        fn field(bytes: &[u8]) -> Result<(&[u8], &[u8]), SealError> {
-            let (len, rest) = bytes.split_first().ok_or(SealError::Malformed)?;
-            rest.split_at_checked(usize::from(*len))
-                .ok_or(SealError::Malformed)
-        }
         let (version, rest) = bytes.split_first().ok_or(SealError::Malformed)?;
         if *version != VERSION {
             return Err(SealError::Version);
@@ -320,6 +433,62 @@ mod tests {
         // The same id with other key material does not open it either.
         let wrong = Keyring::new(key("2027", 3));
         assert_eq!(wrong.open(b"p", &fresh), Err(SealError::Unauthentic));
+    }
+
+    #[test]
+    fn a_derived_key_depends_on_secret_and_purpose() {
+        let derived = |purpose: &str, secret: &[u8]| {
+            Keyring::new(SealingKey::derived("k", purpose, secret).unwrap())
+        };
+        let envelope = derived("aesgcm", &[1; 16]).seal(b"p", b"value").unwrap();
+        let open = |ring: Keyring| ring.open(b"p", &envelope);
+        assert_eq!(open(derived("aesgcm", &[1; 16])).unwrap(), b"value");
+        for other in [
+            derived("aescbc", &[1; 16]),
+            derived("aesgcm", &[2; 16]),
+            derived("aesgcm", &[1; 24]),
+        ] {
+            assert_eq!(open(other), Err(SealError::Unauthentic));
+        }
+        let short = SealingKey::derived("k", "aesgcm", &[1; 15]).err();
+        assert_eq!(short, Some(SealError::KeyLength));
+    }
+
+    #[test]
+    fn a_data_key_travels_wrapped() {
+        let key = DataKey::new(&[3; 32], b"wrapped by the service".to_vec()).unwrap();
+        let envelope = key.seal(b"/secrets/a", b"hunter2").unwrap();
+        assert_eq!(Sealed::of(&envelope), Some(Sealed::Wrapped));
+        assert_eq!(wrapped_key(&envelope).unwrap(), b"wrapped by the service");
+        assert_eq!(key.open(b"/secrets/a", &envelope).unwrap(), b"hunter2");
+        assert_eq!(
+            key.open(b"/secrets/b", &envelope),
+            Err(SealError::Unauthentic)
+        );
+        let wrong = DataKey::new(&[4; 32], b"wrapped by the service".to_vec()).unwrap();
+        assert_eq!(
+            wrong.open(b"/secrets/a", &envelope),
+            Err(SealError::Unauthentic)
+        );
+        let other = DataKey::new(&[3; 32], b"another".to_vec()).unwrap();
+        assert_eq!(
+            other.open(b"/secrets/a", &envelope),
+            Err(SealError::UnknownKey)
+        );
+        for len in 0..envelope.len() {
+            assert!(key.open(b"/secrets/a", &envelope[..len]).is_err());
+        }
+        assert!(DataKey::new(&[3; 31], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn values_in_the_clear_are_told_apart() {
+        let named = Keyring::new(key("k1", 1)).seal(b"p", b"x").unwrap();
+        assert_eq!(Sealed::of(&named), Some(Sealed::Named));
+        assert_eq!(wrapped_key(&named), Err(SealError::Version));
+        for clear in [&b""[..], b"{}", b"k8s\0", b"7"] {
+            assert_eq!(Sealed::of(clear), None);
+        }
     }
 
     #[test]

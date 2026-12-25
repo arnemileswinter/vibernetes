@@ -1405,6 +1405,9 @@ async fn rig(caller: &'static str) -> Rig {
             ("apiserver", "get", "proxy"),
             ("apiserver", "create", "proxy"),
             ("apiserver", "get", "metrics"),
+            ("apiserver", "get", "log"),
+            ("apiserver", "get", "statusz"),
+            ("apiserver", "create", "checkpoint"),
         ],
         ..Reviews::default()
     });

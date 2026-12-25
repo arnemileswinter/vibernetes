@@ -622,7 +622,10 @@ fn the_kubelet_of_a_node() {
         ]}}),
     );
     let kubelet = location::kubelet(&named, "n1").unwrap();
-    assert_eq!((kubelet.host.as_str(), kubelet.port), ("n1.example", 10250));
+    assert_eq!(
+        (kubelet.host.as_str(), kubelet.port),
+        ("203.0.113.5", 10250)
+    );
     let bare = Fake::default().with("nodes", json!({"metadata": {"name": "n1"}}));
     let error = location::kubelet(&bare, "n1").unwrap_err();
     assert_eq!(error.code, 500);

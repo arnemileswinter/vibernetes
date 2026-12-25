@@ -1481,6 +1481,43 @@ async fn missed_runtime_events_are_caught_by_the_comparison() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sandboxes_that_keep_ending_are_replaced_ever_more_slowly() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("box", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("box", "ready", is_ready).await;
+    let sandboxes = || cluster.calls_of("RunPodSandbox").len();
+    for (replaced, back_off) in [0, 10, 20, 40, 80].into_iter().enumerate() {
+        assert_eq!(sandboxes(), replaced + 1);
+        let statuses = cluster.runtime.sandbox_statuses();
+        let ready = i32::from(v1::PodSandboxState::SandboxReady);
+        let running = statuses.iter().find(|s| s.state == ready).unwrap();
+        cluster.runtime.stop_pod_sandbox(&running.id).await.unwrap();
+        let ended = tokio::time::Instant::now();
+        if back_off > 0 {
+            cluster
+                .wait_for("box", "held back", |p| {
+                    waiting_reason(p, "a") == Some("CrashLoopBackOff")
+                })
+                .await;
+        }
+        cluster
+            .wait_until("a new sandbox", || sandboxes() == replaced + 2)
+            .await;
+        let took = ended.elapsed().as_secs();
+        assert!((back_off..=back_off + 15).contains(&took), "{took} s");
+        cluster
+            .wait_for("box", "ready again", |p| {
+                usize::try_from(restarts(p, "a")) == Ok(replaced + 1) && is_ready(p)
+            })
+            .await;
+    }
+    let told = "Back-off re-creating the sandbox of pod box_default(";
+    assert!(cluster.has_event("BackOff", told).await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn dead_sandbox_is_replaced() {
     let cluster = Cluster::start();
     cluster

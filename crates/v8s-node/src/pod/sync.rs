@@ -190,6 +190,11 @@ async fn remove_logs(dir: PathBuf) {
     }
 }
 
+/// The key of the pod's sandboxes among those of its containers, whose names have no space.
+fn sandbox_backoff_key(pod: &Pod) -> String {
+    format!("{} sandbox", describe(pod))
+}
+
 fn is_host_network(pod: &Pod) -> bool {
     pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
 }
@@ -1002,6 +1007,62 @@ impl<R: Runtime> Syncer<R> {
         })
     }
 
+    /// When the last sandbox of the pod ended, or now if it is only about to; `None` before
+    /// the first one.
+    fn sandbox_ended(&self, status: &RuntimePod) -> Option<Instant> {
+        if status.sandboxes.is_empty() {
+            return None;
+        }
+        let is_running = |record: &ContainerRecord| record.state == State::Running;
+        if status.has_ready_sandbox() || status.containers.iter().any(is_running) {
+            return Some(Instant::now());
+        }
+        let finished = status.containers.iter().map(|record| record.finished_at);
+        let created = status.sandboxes.iter().map(|sandbox| sandbox.created_at);
+        let last = finished.chain(created).max()?;
+        Some(self.clock.instant_at(last))
+    }
+
+    /// Holds back what `plan` starts in a new sandbox when the last one ended too recently,
+    /// per the pod's back-off. Returns how much longer that is.
+    fn hold_sandbox(
+        &self,
+        pod: &Pod,
+        ended: Instant,
+        plan: &PodActions,
+        failures: &mut HashMap<String, StartFailure>,
+    ) -> Option<Duration> {
+        let key = sandbox_backoff_key(pod);
+        if !self.backoff.is_in_backoff_since(&key, ended) {
+            return None;
+        }
+        self.events.record(
+            &pod_reference(pod, None),
+            WARNING,
+            "BackOff",
+            format!("Back-off re-creating the sandbox of pod {}", describe(pod)),
+        );
+        let delay = self.backoff.get(&key);
+        let spec = pod.spec.as_ref()?;
+        let init = spec.init_containers.as_deref().unwrap_or_default();
+        let init = plan.init_containers_to_start.iter().map(|i| init.get(*i));
+        let regular = plan.containers_to_start.iter();
+        let regular = regular.map(|i| spec.containers.get(*i));
+        for container in init.chain(regular).flatten() {
+            let failure = StartFailure {
+                reason: "CrashLoopBackOff".to_owned(),
+                message: format!(
+                    "back-off {}s re-creating the sandbox of pod={}",
+                    delay.as_secs(),
+                    describe(pod)
+                ),
+            };
+            failures.insert(container.name.clone(), failure);
+        }
+        let remaining = delay.saturating_sub(Instant::now().saturating_duration_since(ended));
+        Some(remaining.max(Duration::from_secs(1)))
+    }
+
     /// Makes sure the images of the image volumes `container` mounts are on the node.
     async fn image_volumes(
         &self,
@@ -1432,7 +1493,9 @@ impl<R: Runtime> Syncer<R> {
         } else {
             Some(self.plan_resize(pod, status, &mut plan))
         };
-        if plan.create_sandbox && !plan.sandbox_id.is_empty() {
+        let ended = self.sandbox_ended(status).filter(|_| plan.create_sandbox);
+        let held = ended.and_then(|ended| self.hold_sandbox(pod, ended, &plan, failures));
+        if plan.create_sandbox && !plan.sandbox_id.is_empty() && held.is_none() {
             self.events.record(
                 &pod_reference(pod, None),
                 NORMAL,
@@ -1520,9 +1583,15 @@ impl<R: Runtime> Syncer<R> {
         if nothing_to_start && !plan.create_sandbox {
             return Ok(retry);
         }
+        if held.is_some() {
+            return Ok(held);
+        }
         let mut sandbox = if plan.create_sandbox {
             let sandbox =
                 crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?;
+            if let Some(ended) = ended {
+                self.backoff.next(&sandbox_backoff_key(pod), ended);
+            }
             // The slice may have been removed meanwhile, as one without a pod: the runtime
             // then made it anew, without limits.
             self.keep_limits(pod).await?;

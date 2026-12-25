@@ -165,6 +165,16 @@ impl Answered {
         self.0.notified().await;
     }
 
+    /// What `work` gives, unless the client stops waiting or `limit` passes before: then
+    /// the work ends there.
+    pub async fn while_waited<F: Future>(&self, limit: Duration, work: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            done = timeout(limit, work) => done.ok(),
+            () = self.wait() => None,
+        }
+    }
+
     fn tell(&self) {
         self.0.notify_one();
     }
@@ -729,6 +739,20 @@ mod deadline_tests {
         ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
             Poll::Pending
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_ends_with_who_waits_for_it() {
+        let limit = Duration::from_secs(60);
+        let answered = Answered::default();
+        assert_eq!(answered.while_waited(limit, async { 1 }).await, Some(1));
+        let begun = tokio::time::Instant::now();
+        let endless = std::future::pending::<()>;
+        assert_eq!(answered.while_waited(limit, endless()).await, None);
+        assert_eq!(begun.elapsed().as_secs(), 60);
+        answered.tell();
+        assert_eq!(answered.while_waited(limit, endless()).await, None);
+        assert_eq!(begun.elapsed().as_secs(), 60);
     }
 
     #[tokio::test(start_paused = true)]

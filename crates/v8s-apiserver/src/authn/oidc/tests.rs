@@ -246,6 +246,27 @@ async fn signatures_that_do_not_count() {
 }
 
 #[tokio::test]
+async fn a_fetch_that_fails_fails_for_all_who_wait() {
+    let issuer = TestIssuer::start().await;
+    let authenticators = issuer.authenticators(json!({})).await;
+    issuer.documents.lock().unwrap().remove("/keys");
+    let before = issuer.fetches();
+    let foreign = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+    let foreign = sign(&foreign, &issuer.claims(json!({})));
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let (authenticators, token) = (Arc::clone(&authenticators), foreign.clone());
+        requests.spawn(async move { authenticate(&authenticators, &token).await.is_err() });
+    }
+    assert_eq!(requests.join_all().await, [true; 20]);
+    assert!(authenticate(&authenticators, &foreign).await.is_err());
+    assert_eq!(issuer.fetches() - before, 1);
+    // Who has a good token does not notice.
+    let good = issuer.token(json!({}));
+    assert!(authenticate(&authenticators, &good).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_issuer_changes_its_key() {
     let issuer = TestIssuer::start().await;
     let authenticators = issuer.authenticators(json!({})).await;

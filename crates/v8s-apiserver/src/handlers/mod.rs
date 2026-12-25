@@ -919,7 +919,14 @@ impl Api {
             now: received,
         };
         let path = parts.uri.path();
-        let authenticated = settled(|| self.authenticator.authenticate(&credentials, path)).await;
+        // Nobody unknown keeps a task here longer than the request itself.
+        let waited = parts.extensions.get::<Answered>().cloned();
+        let deciding = settled(|| self.authenticator.authenticate(&credentials, path));
+        let authenticated = waited
+            .unwrap_or_default()
+            .while_waited(self.limits.request_timeout(), deciding)
+            .await
+            .unwrap_or_else(|| Err(Status::timeout(TIMED_OUT, 0)));
         let nobody = UserInfo::default();
         let origin = Origin {
             info: &info,

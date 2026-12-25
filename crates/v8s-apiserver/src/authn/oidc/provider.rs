@@ -1,9 +1,10 @@
 //! A token issuer: where it publishes its keys, and the keys it published last.
 
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 use v8s_crypto::alg::TokenAlgorithm;
 use v8s_crypto::cert::TrustBundle;
@@ -19,6 +20,10 @@ const MAX_KEYS: usize = 256;
 /// every so long.
 const FETCH_BURST: u32 = 3;
 const FETCH_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a failed fetch is the answer to who asks for newer keys.
+const FAILURE_PAUSE: Duration = Duration::from_secs(10);
+/// Requests that may wait for the keys of one issuer.
+const MAX_WAITING: usize = 64;
 
 const WELL_KNOWN: &str = "/.well-known/openid-configuration";
 
@@ -42,10 +47,17 @@ struct Keys {
     generation: u64,
 }
 
-/// How many fetches may still be made, and since when that is known.
-struct Allowance {
+type Fetched = Result<Arc<[IssuerKey]>, String>;
+
+/// What is kept about the fetches that tokens cause.
+struct Fetches {
+    /// How many may still be made, and since when that is known.
     left: u32,
     since: Instant,
+    /// The one under way, whose outcome is that of all who wait for it.
+    round: Option<Arc<OnceCell<Fetched>>>,
+    /// Why the last fetch failed, and until when that is the answer.
+    failed: Option<(Instant, String)>,
 }
 
 pub(super) struct Provider {
@@ -53,9 +65,10 @@ pub(super) struct Provider {
     discovery_url: String,
     trust: TrustBundle,
     keys: RwLock<Keys>,
-    allowance: Mutex<Allowance>,
+    fetches: Mutex<Fetches>,
     /// Held while keys are fetched.
     fetching: tokio::sync::Mutex<()>,
+    waiting: Semaphore,
 }
 
 impl Provider {
@@ -69,11 +82,14 @@ impl Provider {
             discovery_url,
             trust,
             keys: RwLock::new(Keys::default()),
-            allowance: Mutex::new(Allowance {
+            fetches: Mutex::new(Fetches {
                 left: FETCH_BURST,
                 since: Instant::now(),
+                round: None,
+                failed: None,
             }),
             fetching: tokio::sync::Mutex::new(()),
+            waiting: Semaphore::new(MAX_WAITING),
         }
     }
 
@@ -108,12 +124,15 @@ impl Provider {
     }
 
     /// Replaces the keys by those published now. A key that is gone is no longer good.
-    pub async fn fetch(&self) -> Result<Arc<[IssuerKey]>, String> {
+    pub async fn fetch(&self) -> Fetched {
         let _fetching = self.fetching.lock().await;
-        self.fetch_now().await
+        let fetched = self.fetch_now().await;
+        let failure = fetched.as_ref().err();
+        self.fetches().failed = failure.map(|e| (Instant::now() + FAILURE_PAUSE, e.clone()));
+        fetched
     }
 
-    async fn fetch_now(&self) -> Result<Arc<[IssuerKey]>, String> {
+    async fn fetch_now(&self) -> Fetched {
         let url = self
             .keys
             .read()
@@ -140,42 +159,61 @@ impl Provider {
         Ok(known)
     }
 
-    /// Keys newer than those of `generation`. Whoever sends tokens can cause this, so it
-    /// is fetched at most as often as the allowance has it; a fetch that failed does not
-    /// count.
-    pub async fn newer(&self, generation: u64) -> Result<Arc<[IssuerKey]>, String> {
-        let _fetching = self.fetching.lock().await;
+    fn fetches(&self) -> MutexGuard<'_, Fetches> {
+        self.fetches.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keys newer than those of `generation`. Whoever sends tokens can cause this, so
+    /// what comes of it is bounded: all who ask at the same time get the outcome of one
+    /// fetch, one that failed is the answer for a while, and there are only so many
+    /// fetches and so many who wait.
+    pub async fn newer(&self, generation: u64) -> Fetched {
         if let Some((current, known)) = self.keys()
             && current > generation
         {
             return Ok(known);
         }
-        if !self.may_fetch() {
-            return Err("the keys of the issuer were fetched too often".to_owned());
-        }
-        let known = self.fetch_now().await?;
-        let mut allowance = self
-            .allowance
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        allowance.left = allowance.left.saturating_sub(1);
-        Ok(known)
+        let _waiting = self
+            .waiting
+            .try_acquire()
+            .map_err(|_| "too many requests wait for the keys of the issuer".to_owned())?;
+        let round = {
+            let mut fetches = self.fetches();
+            if let Some((until, error)) = &fetches.failed
+                && Instant::now() < *until
+            {
+                return Err(error.clone());
+            }
+            Arc::clone(fetches.round.get_or_insert_default())
+        };
+        round.get_or_init(|| self.next_round()).await.clone()
     }
 
+    async fn next_round(&self) -> Fetched {
+        // Counted before it is made: whoever asked for it may be gone before it ends.
+        let fetched = if self.may_fetch() {
+            self.fetch().await
+        } else {
+            Err("the keys of the issuer were fetched too often".to_owned())
+        };
+        self.fetches().round = None;
+        fetched
+    }
+
+    /// Whether another fetch may be made now, which then counts as made.
     fn may_fetch(&self) -> bool {
-        let mut allowance = self
-            .allowance
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut fetches = self.fetches();
         let now = Instant::now();
-        while allowance.left < FETCH_BURST && now - allowance.since >= FETCH_INTERVAL {
-            allowance.left += 1;
-            allowance.since += FETCH_INTERVAL;
+        while fetches.left < FETCH_BURST && now - fetches.since >= FETCH_INTERVAL {
+            fetches.left += 1;
+            fetches.since += FETCH_INTERVAL;
         }
-        if allowance.left == FETCH_BURST {
-            allowance.since = now;
+        if fetches.left == FETCH_BURST {
+            fetches.since = now;
         }
-        allowance.left > 0
+        let may = fetches.left > 0;
+        fetches.left = fetches.left.saturating_sub(1);
+        may
     }
 }
 
@@ -190,4 +228,21 @@ pub(super) fn is_signed(
     keys.iter()
         .filter(|key| named.is_none() || key.id() == named)
         .any(|key| key.verify(algorithm, token.signed, &token.signature))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_so_many_wait() {
+        let trust = TrustBundle::new([]).unwrap();
+        let provider = Provider::new("https://issuer.example", None, trust);
+        let all = provider.waiting.acquire_many(64).await.unwrap();
+        let refusal = provider.newer(0).await.unwrap_err();
+        assert!(refusal.contains("too many requests wait"), "{refusal}");
+        drop(all);
+        let refusal = provider.newer(0).await.unwrap_err();
+        assert!(refusal.contains("not initialized"), "{refusal}");
+    }
 }

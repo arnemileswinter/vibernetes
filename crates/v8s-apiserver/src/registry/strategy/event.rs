@@ -424,7 +424,6 @@ mod tests {
         let time = json!("2026-01-01T00:00:00.000000Z");
         assert_eq!(create(&with("series", series(2, time.clone()))), [""; 0]);
         for (key, value, error) in [
-            ("eventTime", Value::Null, "eventTime: Required value"),
             (
                 "type",
                 json!("test-type"),
@@ -475,6 +474,14 @@ mod tests {
         ] {
             assert_eq!(create(&with(key, value)), [error], "{key}");
         }
+        // Without a time the namespaces are to agree as well.
+        assert_eq!(
+            create(&with("eventTime", Value::Null)),
+            [
+                "involvedObject.namespace: Invalid value: \"\": does not match event.namespace",
+                "eventTime: Required value",
+            ]
+        );
         let unnamed = create(&with("reportingComponent", json!("my-contr@ller")));
         assert_eq!(unnamed.len(), 1);
         assert!(unnamed[0].starts_with("reportingController: Invalid value"));

@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""A real node against a replicated control plane, in the VMs of `vm up --servers 3`.
+
+Stops, cuts off, restarts and replaces servers while a workload runs on all four
+machines, and watches the agent's Node, its lease and the traffic between pods.
+Prints one row per step and exits non-zero if one failed. Leaves the cluster up
+and all servers running. See docs/testing.md.
+"""
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+VM = str(REPO / "nix/tests/vm")
+STATE = pathlib.Path(
+    os.environ.get("V8S_STATE")
+    or pathlib.Path(os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")) / "vibernetes-vm"
+)
+SERVERS = ["server", "server2", "server3"]
+NODES = SERVERS + ["agent"]
+NAMESPACE = "ha-check"
+DATA = "/var/lib/vibernetes"
+MEMBER_TOKEN = "/run/vibernetes-join/member-token"
+
+# The node lease lasts 40 s. An agent that loses one server renews within 24 s
+# at worst; above 30 s the margin to NotReady is gone.
+LEASE_GAP_BOUND = 30.0
+# A Node returns to Ready about 20 s after a majority does; the machines are slow.
+READY_AFTER_QUORUM = 60.0
+
+
+class Failed(Exception):
+    pass
+
+
+def tool(name):
+    directory = os.environ.get("V8S_CONFORMANCE_BIN", os.path.expanduser("~/.cache/vibernetes-conformance/bin"))
+    path = os.path.join(directory, name)
+    return path if os.access(path, os.X_OK) else shutil.which(name) or name
+
+
+def vm(node, command, check=True, timeout=120):
+    """Runs a shell command in a VM as root; returns its output."""
+    result = subprocess.run(
+        [VM, "ssh", node, command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout
+    )
+    if check and result.returncode != 0:
+        raise Failed(f"{node}: `{command}` exited {result.returncode}: {result.stdout.strip()[-400:]}")
+    return result.stdout
+
+
+def kubeconfig(server):
+    return STATE / f"kubeconfig-{server}"
+
+
+def kubectl(via, *args, stdin=None, check=True, timeout=30):
+    """kubectl through one server; `via` may be a list, tried in order."""
+    last = None
+    for server in [via] if isinstance(via, str) else via:
+        argv = [tool("kubectl"), f"--kubeconfig={kubeconfig(server)}", f"--request-timeout={timeout}s", *args]
+        try:
+            last = subprocess.run(
+                argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout + 10
+            )
+        except subprocess.TimeoutExpired:
+            last = subprocess.CompletedProcess(argv, 124, "", "timed out")
+        if last.returncode == 0:
+            return last.stdout
+    if check:
+        raise Failed(f"kubectl {' '.join(args)}: {last.stderr.strip()[-400:]}")
+    return None
+
+
+def wait(what, condition, patience=120.0, pause=2.0):
+    """Waits until `condition()` is truthy; returns its value and the seconds it took."""
+    start = time.monotonic()
+    error = None
+    while time.monotonic() - start < patience:
+        try:
+            value = condition()
+            if value:
+                return value, time.monotonic() - start
+        except Failed as failed:
+            error = failed
+        time.sleep(pause)
+    raise Failed(f"no {what} within {patience:.0f} s" + (f" ({error})" if error else ""))
+
+
+def stop(server, kill=False):
+    if kill:
+        # The unit restarts a killed server; the stop that follows keeps it down.
+        vm(server, "systemctl kill -s KILL vibernetes.service", check=False)
+    vm(server, "systemctl stop vibernetes.service")
+
+
+def start(server):
+    vm(server, "systemctl start vibernetes.service")
+
+
+def ready(server):
+    return kubectl(server, "get", "--raw", "/readyz", check=False, timeout=5) is not None
+
+
+def node_ready(via, node):
+    status = kubectl(
+        via, "get", "node", node, "-o", 'jsonpath={.status.conditions[?(@.type=="Ready")].status}', check=False
+    )
+    return status == "True"
+
+
+def all_ready(via):
+    return all(ready(server) for server in SERVERS) and all(node_ready(via, node) for node in NODES)
+
+
+def members(via):
+    """id -> (role, address) of every member, as a server tells it."""
+    rows = [line.split() for line in vm(via, f"vibernetes member list --data-dir={DATA}").splitlines()]
+    return {row[0]: (row[1], row[2]) for row in rows if len(row) >= 3 and len(row[0]) == 16}
+
+
+def whole(via):
+    roles = sorted(role for role, _ in members(via).values())
+    return roles == ["leader", "voter", "voter"]
+
+
+def address_of(via, node):
+    return kubectl(via, "get", "node", node, "-o", 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+
+
+def renew_time(via):
+    text = kubectl(via, "-n", "kube-node-lease", "get", "lease", "agent", "-o", "jsonpath={.spec.renewTime}", check=False)
+    if not text:
+        return None
+    return datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+
+
+class Watch:
+    """Follows the agent's lease and its Node through the servers that are left."""
+
+    def __init__(self, via):
+        self.via, self.renewals, self.unready, self.blind = via, [], 0, 0
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.done.is_set():
+            renewed = renew_time(self.via)
+            if renewed is None:
+                self.blind += 1
+            elif not self.renewals or renewed > self.renewals[-1]:
+                self.renewals.append(renewed)
+            if renewed is not None and not node_ready(self.via, "agent"):
+                self.unready += 1
+            self.done.wait(1.0)
+
+    def finish(self):
+        """The largest gap between two renewals seen, in seconds, and the notes."""
+        self.done.set()
+        self.thread.join()
+        if len(self.renewals) < 2:
+            raise Failed("the agent's lease was not renewed while watched")
+        gaps = [(b - a).total_seconds() for a, b in zip(self.renewals, self.renewals[1:])]
+        return max(gaps), self.unready, self.blind
+
+
+def judged(watch, bound=LEASE_GAP_BOUND):
+    gap, unready, blind = watch.finish()
+    note = f"largest gap between lease renewals {gap:.1f} s"
+    if blind:
+        note += f", {blind} samples unanswered"
+    if unready:
+        raise Failed(f"the Node was not Ready in {unready} samples; {note}")
+    if gap > bound:
+        raise Failed(f"{note}, above {bound:.0f} s")
+    return note
+
+
+def workload(image):
+    return f"""
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {NAMESPACE}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: echo
+  namespace: {NAMESPACE}
+spec:
+  selector:
+    matchLabels: {{app: echo}}
+  template:
+    metadata:
+      labels: {{app: echo}}
+    spec:
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: echo
+          image: {image}
+          args: [netexec, --http-port=8080]
+          readinessProbe:
+            httpGet: {{path: /hostname, port: 8080}}
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: {NAMESPACE}
+spec:
+  selector: {{app: echo}}
+  ports:
+    - port: 80
+      targetPort: 8080
+"""
+
+
+def late(image, name):
+    """A pod on the agent's node with a Service of its own."""
+    return f"""
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {name}
+  namespace: {NAMESPACE}
+  labels: {{app: {name}}}
+spec:
+  nodeSelector: {{kubernetes.io/hostname: agent}}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: echo
+      image: {image}
+      args: [netexec, --http-port=8080]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {name}
+  namespace: {NAMESPACE}
+spec:
+  selector: {{app: {name}}}
+  ports:
+    - port: 80
+      targetPort: 8080
+"""
+
+
+def echo_pods(via):
+    """node -> (pod name, pod IP, restarts) of the DaemonSet's pods."""
+    listed = json.loads(kubectl(via, "-n", NAMESPACE, "get", "pods", "-l", "app=echo", "-o", "json"))
+    pods = {}
+    for pod in listed["items"]:
+        statuses = pod["status"].get("containerStatuses", [])
+        restarts = sum(status["restartCount"] for status in statuses)
+        pods[pod["spec"]["nodeName"]] = (pod["metadata"]["name"], pod["status"].get("podIP"), restarts)
+    return pods
+
+
+def cluster_ip(via, service):
+    return kubectl(via, "-n", NAMESPACE, "get", "service", service, "-o", "jsonpath={.spec.clusterIP}")
+
+
+def connects(via, pod, target):
+    out = kubectl(
+        via, "-n", NAMESPACE, "exec", pod, "--", "/agnhost", "connect", "--timeout=3s", target, check=False, timeout=15
+    )
+    return out is not None
+
+
+def traffic(via, down=()):
+    """Every pod on a node whose agent runs reaches every pod and the Service."""
+    pods = echo_pods(via)
+    if set(pods) != set(NODES):
+        raise Failed(f"echo pods are on {sorted(pods)}, not on all four nodes")
+    targets = {f"pod on {node}": f"{ip}:8080" for node, (_, ip, _) in pods.items()}
+    targets["Service"] = f"{cluster_ip(via, 'echo')}:80"
+    broken = []
+    for node, (pod, _, _) in pods.items():
+        if node in down:
+            continue
+        for name, target in targets.items():
+            # One retry: a single lost SYN on a loaded host is not a finding.
+            if not connects(via, pod, target) and not connects(via, pod, target):
+                broken.append(f"{node} -> {name}")
+    if broken:
+        raise Failed("no connection: " + ", ".join(broken))
+    return f"{len(pods) - len(down)} pods reach {len(targets)} targets"
+
+
+def reaches_node(via, pod="late-a"):
+    """The API server reaches the agent's node: logs and exec of a pod there."""
+    kubectl(via, "-n", NAMESPACE, "logs", pod, "--tail=1")
+    if kubectl(via, "-n", NAMESPACE, "exec", pod, "--", "cat", "/etc/hostname", timeout=20).strip() != pod:
+        raise Failed(f"exec in {pod} did not answer with its host name")
+
+
+def runs_on_agent(via, image, name):
+    """A pod made now starts on the agent's node; returns the seconds it took."""
+    kubectl(via, "apply", "-f", "-", stdin=late(image, name))
+    phase = ["-n", NAMESPACE, "get", "pod", name, "-o", "jsonpath={.status.phase}"]
+    _, seconds = wait(f"running pod {name}", lambda: kubectl(via, *phase, check=False) == "Running", 180)
+    return seconds
+
+
+def agent_switches():
+    """How often the agent's journal says it changed servers."""
+    out = vm("agent", "journalctl -u vibernetes.service --no-pager | grep -c 'now using another API server'", check=False)
+    return int(out.strip() or 0) if out.strip().isdigit() else 0
+
+
+def agent_on(via):
+    """The server the agent last said it uses; the one it joined through if it never changed."""
+    out = vm("agent", "journalctl -u vibernetes.service --no-pager | grep 'now using another API server' | tail -n 1", check=False)
+    found = re.search(r'(?:to|server)="?https://([^\s":]+)', out)
+    if found:
+        for server in SERVERS:
+            if address_of(via, server) == found.group(1):
+                return server
+    return "server"
+
+
+def others(server):
+    return [s for s in SERVERS if s != server]
+
+
+def known_servers():
+    out = vm("agent", f"cat {DATA}/agent/servers 2>/dev/null", check=False)
+    return [line for line in out.split() if line.startswith("https://")]
+
+
+# The steps. Each returns a note for its row and leaves all three servers running.
+
+
+def formed(args):
+    wait("three ready servers and four Ready nodes", lambda: all_ready("server"), 600)
+    wait("control plane of a leader and two voters", lambda: whole("server"), 120)
+    learned, _ = wait("three servers in the agent's list", lambda: len(known_servers()) == 3 and known_servers(), 90)
+    return f"the agent joined through one server and knows {len(learned)}"
+
+
+def smoke(args):
+    out = STATE / "ha-check-smoke"
+    result = subprocess.run(
+        [str(REPO / "nix/tests/rung"), "smoke", f"--kubeconfig={kubeconfig('server2')}", "--out", str(out)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    summary = out / "summary.txt"
+    line = summary.read_text().strip() if summary.exists() else result.stdout.strip()[-200:]
+    if result.returncode != 0:
+        raise Failed(line)
+    return line
+
+
+def deployed(args):
+    kubectl("server", "apply", "-f", "-", stdin=workload(args.image))
+    desired = ["-n", NAMESPACE, "get", "daemonset", "echo", "-o", "jsonpath={.status.numberReady}"]
+    wait("echo pod on every node", lambda: kubectl("server", *desired, check=False) == "4", 600)
+    seconds = runs_on_agent("server", args.image, "late-a")
+    return traffic("server") + f"; a pod started on the agent in {seconds:.0f} s"
+
+
+def server_killed(args):
+    before = agent_switches()
+    gone = agent_on(SERVERS)
+    rest = others(gone)
+    watch = Watch(rest)
+    stop(gone, kill=True)
+    try:
+        time.sleep(60)
+        note = f"{gone} killed: " + judged(watch)
+        kubectl(rest, "get", "nodes")
+        seconds = runs_on_agent(rest, args.image, "late-b")
+        reaches_node(rest)
+        note += f"; a new pod started in {seconds:.0f} s; " + traffic(rest, down=[gone])
+        if agent_switches() == before:
+            raise Failed(f"the agent's journal names no change of server; {note}")
+    finally:
+        start(gone)
+    wait("all ready again", lambda: all_ready(rest[0]), 300)
+    return note
+
+
+def server_cut_off(args):
+    """The server stays up but its API port answers nobody: nothing closes the agent's connections."""
+    table = "inet ha-check"
+    rules = (
+        f"nft add table {table}"
+        f" && nft 'add chain {table} input {{ type filter hook input priority -300 ; }}'"
+        f" && nft add rule {table} input tcp dport 6443 drop"
+    )
+    gone = agent_on(SERVERS)
+    rest = others(gone)
+    watch = Watch(rest)
+    vm(gone, rules)
+    try:
+        time.sleep(75)
+        note = f"{gone} cut off: " + judged(watch)
+        reaches_node(rest)
+        note += "; " + traffic(rest, down=[gone])
+    finally:
+        vm(gone, f"nft delete table {table}", check=False)
+    wait("all ready again", lambda: all_ready(rest[0]), 300)
+    return note
+
+
+def majority_lost(args):
+    containers = "crictl ps -q | sort"
+    before = vm("agent", containers)
+    stop("server2")
+    stop("server3")
+    try:
+        time.sleep(20)
+        made = kubectl("server", "-n", NAMESPACE, "create", "configmap", "without-majority", check=False, timeout=20)
+        if made is not None:
+            raise Failed("a server without a majority acknowledged a write")
+        read = kubectl("server", "-n", NAMESPACE, "get", "configmaps", check=False, timeout=10)
+        time.sleep(40)
+        if vm("agent", containers) != before:
+            raise Failed("the agent's containers changed while the control plane had no majority")
+    finally:
+        start("server2")
+    create = ["-n", NAMESPACE, "create", "configmap", "with-majority"]
+    _, writes = wait("acknowledged write", lambda: kubectl("server", *create, check=False) is not None, 120)
+    _, back = wait("Ready agent Node", lambda: node_ready("server", "agent"), 120)
+    start("server3")
+    wait("all ready again", lambda: all_ready("server"), 300)
+    note = (
+        f"writes refused, reads {'answered' if read is not None else 'refused'} without a majority;"
+        f" writes back after {writes:.0f} s, the Node Ready {writes + back:.0f} s after a second server started"
+    )
+    if writes + back > READY_AFTER_QUORUM:
+        raise Failed(note)
+    return note + "; " + traffic("server")
+
+
+def rolling_restart(args):
+    restarts = {node: pod[2] for node, pod in echo_pods("server").items()}
+    watch = Watch(SERVERS)
+    silent, worst, stop_writing = [time.monotonic()], [0.0], threading.Event()
+
+    def write():
+        n = 0
+        while not stop_writing.is_set():
+            n += 1
+            order = SERVERS[n % 3:] + SERVERS[:n % 3]
+            create = ["-n", NAMESPACE, "create", "configmap", f"rolling-{n}"]
+            if kubectl(order, *create, check=False, timeout=5) is not None:
+                silent[0] = time.monotonic()
+            worst[0] = max(worst[0], time.monotonic() - silent[0])
+            stop_writing.wait(1.0)
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    try:
+        for server in SERVERS:
+            vm(server, "systemctl restart vibernetes.service")
+            wait(f"{server} ready after its restart", lambda: ready(server), 300)
+            wait("whole control plane", lambda: whole(others(server)[0]), 120)
+            time.sleep(10)
+    finally:
+        stop_writing.set()
+        writer.join()
+    note = judged(watch) + f"; longest time without an acknowledged write {worst[0]:.1f} s"
+    after = {node: pod[2] for node, pod in echo_pods("server").items()}
+    if after != restarts:
+        raise Failed(f"containers restarted: {restarts} -> {after}; {note}")
+    if worst[0] > 30:
+        raise Failed(note)
+    return note + "; " + traffic("server")
+
+
+def agent_restarted(args):
+    """The agent starts while the server its unit names is down."""
+    rest = ["server2", "server3"]
+    stop("server")
+    try:
+        before = renew_time(rest)
+        vm("agent", "systemctl restart vibernetes.service")
+        _, seconds = wait(
+            "renewed lease of a Ready Node",
+            lambda: (renew_time(rest) or before) > before and node_ready(rest, "agent"),
+            180,
+        )
+        # The proxy and the pod network of the node read the cluster too: a Service
+        # made after the restart must be programmed there.
+        runs_on_agent(rest, args.image, "late-c")
+        source = echo_pods(rest)["agent"][0]
+        target = f"{cluster_ip(rest, 'late-c')}:80"
+        wait("connection to a Service made after the restart", lambda: connects(rest, source, target), 90)
+        reaches_node(rest)
+    finally:
+        start("server")
+    wait("all ready again", lambda: all_ready("server2"), 300)
+    return f"Ready {seconds:.0f} s after the restart through the servers it had learned"
+
+
+def member_replaced(args):
+    address = address_of("server", "server3")
+    old = next((identity for identity, (_, at) in members("server").items() if at.startswith(address + ":")), None)
+    if old is None:
+        raise Failed(f"no member at {address}: {members('server')}")
+    stop("server3")
+    vm("server", f"vibernetes member remove {old} --data-dir={DATA}")
+    if old in members("server"):
+        raise Failed("the removed server is still a member")
+    # A replacement starts from nothing; the directory itself is the unit's.
+    vm("server3", f"find {DATA} -mindepth 1 -delete")
+    token, _ = wait(
+        "join token",
+        lambda: vm("server", f"vibernetes member token --data-dir={DATA}", check=False).strip(),
+        120,
+    )
+    encoded = base64.b64encode((token + "\n").encode()).decode()
+    vm("server3", f"install -d -m 0700 {os.path.dirname(MEMBER_TOKEN)} && (umask 077; echo {encoded} | base64 -d > {MEMBER_TOKEN})")
+    start("server3")
+
+    def replaced():
+        now = members("server")
+        return old not in now and whole("server") and any(at.startswith(address + ":") for _, at in now.values())
+
+    _, seconds = wait("replacement as a voter", replaced, 600)
+    wait("all ready again", lambda: all_ready("server"), 600)
+    wait("three servers in the agent's list", lambda: len(known_servers()) == 3, 90)
+    # Whichever server the agent is on goes, unless that is the replacement: the
+    # majority is then the replacement and one old server.
+    gone = agent_on(SERVERS)
+    if gone == "server3":
+        gone = "server"
+    rest = others(gone)
+    watch = Watch(rest)
+    stop(gone)
+    try:
+        time.sleep(60)
+        note = judged(watch)
+        kubectl("server3", "get", "nodes")
+        reaches_node(rest)
+    finally:
+        start(gone)
+    wait("all ready again", lambda: all_ready("server"), 300)
+    return f"a voter {seconds:.0f} s after its start; with {gone} stopped: {note}; " + traffic("server")
+
+
+STEPS = {
+    "formed": formed,
+    "smoke": smoke,
+    "workload": deployed,
+    "server-killed": server_killed,
+    "server-cut-off": server_cut_off,
+    "majority-lost": majority_lost,
+    "rolling-restart": rolling_restart,
+    "agent-restart": agent_restarted,
+    "member-replace": member_replaced,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("steps", nargs="*", metavar="step", help=f"default: all, in this order: {' '.join(STEPS)}")
+    parser.add_argument(
+        "--image",
+        default="registry.k8s.io/e2e-test-images/agnhost:2.53",
+        help="an agnhost image the VMs can pull",
+    )
+    parser.add_argument("--keep", action="store_true", help="leave the namespace of the workload")
+    args = parser.parse_args()
+
+    up = subprocess.run([VM, "nodes"], stdout=subprocess.PIPE, text=True).stdout.split()
+    if sorted(up) != sorted(NODES) or subprocess.run([VM, "status"], stdout=subprocess.DEVNULL).returncode != 0:
+        sys.exit("needs the cluster of `nix/tests/vm up --servers 3`")
+    for server in SERVERS:
+        subprocess.run([VM, "kubeconfig", server], check=True, stdout=subprocess.DEVNULL)
+
+    unknown = [step for step in args.steps if step not in STEPS]
+    if unknown:
+        parser.error(f"unknown step {unknown[0]!r}")
+    chosen = args.steps or list(STEPS)
+    # Every later step leans on the workload.
+    if any(step not in ("formed", "smoke") for step in chosen) and "workload" not in chosen:
+        chosen.insert(0, "workload")
+    failed = 0
+    for name in chosen:
+        began = time.monotonic()
+        try:
+            verdict, note = "ok", STEPS[name](args)
+        except Failed as failure:
+            verdict, note, failed = "FAILED", str(failure), failed + 1
+        except subprocess.TimeoutExpired as hung:
+            verdict, note, failed = "FAILED", f"no answer: {hung}", failed + 1
+        print(f"{name:16} {verdict:7} {time.monotonic() - began:5.0f} s  {note}", flush=True)
+        if verdict != "ok":
+            # Whatever a failed step left stopped runs again before the next one.
+            for server in SERVERS:
+                subprocess.run([VM, "ssh", server, "systemctl start vibernetes.service"], check=False)
+            vm("server", "nft delete table inet ha-check", check=False)
+            if name in ("formed", "workload"):
+                break
+    if not args.keep:
+        kubectl(SERVERS, "delete", "namespace", NAMESPACE, "--wait=false", check=False)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

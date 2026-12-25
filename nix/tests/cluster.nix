@@ -4,16 +4,39 @@
 # the baseline assertions. Dev loop (`dev = true`): the VMs run the binary that
 # cargo built on the host, reach the internet, and stay up for kubectl and
 # e2e.test on the host until `nix/tests/vm down`.
+#
+# `servers = 3` replicates the control plane: `server` starts it, `server2` and
+# `server3` join it, each with a token `server` makes for it, and the agent
+# joins through `server`.
 {
   module,
   dev ? false,
+  servers ? 1,
 }:
 { pkgs, lib, ... }:
 let
+  replicated = servers > 1;
+  joiners = map (n: "server${toString n}") (lib.range 2 servers);
+
+  # nix/tests/vm knows these numbers.
   hostPorts = {
-    api = 16443;
-    ssh.server = 16022;
-    ssh.agent = 16023;
+    api = {
+      server = 16443;
+      server2 = 16444;
+      server3 = 16445;
+    };
+    ssh = {
+      server = 16022;
+      agent = 16023;
+      server2 = 16024;
+      server3 = 16025;
+    };
+  };
+  apiForward = name: {
+    from = "host";
+    host.address = "127.0.0.1";
+    host.port = hostPorts.api.${name};
+    guest.port = 6443;
   };
 
   tokenText = "vmtest.0123456789abcdef";
@@ -21,6 +44,8 @@ let
   # The agent's token file also names the cluster's certificate authority, which
   # exists only once the server has run; the test script writes it.
   joinToken = "/run/vibernetes-join/token";
+  # What a server joins the control plane with; a member makes one for each.
+  memberToken = "/run/vibernetes-join/member-token";
 
   devBinDir = "/run/vibernetes-dev";
   devPackage = pkgs.runCommand "vibernetes-dev" { meta.mainProgram = "vibernetes"; } ''
@@ -73,6 +98,36 @@ let
         runtime-endpoint: unix:///run/containerd/containerd.sock
       '';
     };
+
+  joiner =
+    { config, nodes, ... }:
+    {
+      imports = [ node ];
+      services.vibernetes = {
+        role = "server";
+        nodeIp = config.networking.primaryIPAddress;
+        tlsSans = [
+          "127.0.0.1"
+          config.networking.hostName
+        ];
+        join = "${nodes.server.networking.primaryIPAddress}:6444";
+        joinTokenFile = memberToken;
+      };
+      systemd.services.vibernetes.unitConfig.ConditionPathExists = memberToken;
+      virtualisation = {
+        cores = 1;
+        memorySize = 1024;
+        forwardPorts = lib.optional dev (apiForward config.networking.hostName);
+      };
+    };
+
+  machines = lib.concatStringsSep ", " (
+    [
+      "server"
+      "agent"
+    ]
+    ++ joiners
+  );
 in
 {
   name = "vibernetes-cluster";
@@ -90,18 +145,18 @@ in
           config.networking.hostName
         ];
         tokenFile = token;
+        clusterInit = replicated;
       };
+      # Four machines share the host: a replicated server gets half of what a
+      # single one has.
       virtualisation = {
-        cores = 2;
-        memorySize = 2048;
-        forwardPorts = lib.optional dev {
-          from = "host";
-          host.address = "127.0.0.1";
-          host.port = hostPorts.api;
-          guest.port = 6443;
-        };
+        cores = if replicated then 1 else 2;
+        memorySize = if replicated then 1024 else 2048;
+        forwardPorts = lib.optional dev (apiForward "server");
       };
     };
+
+  imports = [ { nodes = lib.genAttrs joiners (_: joiner); } ];
 
   nodes.agent =
     { config, ... }:
@@ -134,7 +189,22 @@ in
             "systemctl start vibernetes.service",
         )
 
-    for m in (server, agent):
+    machines = [${machines}]
+
+    for joining in machines[2:]:
+        with subtest(f"{joining.name} joins the control plane"):
+            made = "vibernetes member token --data-dir=/var/lib/vibernetes | base64 -w0"
+            member_token = server.wait_until_succeeds(made, timeout=300).strip()
+            joining.wait_for_unit("multi-user.target")
+            joining.succeed(
+                "install -d -m 0700 ${dirOf memberToken}",
+                f"(umask 077; echo {member_token} | base64 -d > ${memberToken})",
+                "systemctl start vibernetes.service",
+            )
+            voting = "journalctl -u vibernetes.service | grep -q 'joined the cluster as a voting member'"
+            joining.wait_until_succeeds(voting, timeout=600)
+
+    for m in machines:
         m.wait_for_unit("containerd.service")
         m.wait_for_unit("multi-user.target")
 
@@ -166,7 +236,7 @@ in
   # The dev loop boots whatever cargo built, also a binary that cannot run a role yet.
   + lib.optionalString (!dev) ''
 
-    for m in (server, agent):
+    for m in machines:
         with subtest(f"{m.name}: vibernetes unit"):
             m.succeed("test $(systemctl show -P Result vibernetes.service) = success")
             m.succeed("test $(systemctl show -P ExecMainStatus vibernetes.service) = 0")
@@ -184,7 +254,7 @@ in
     import time
 
     state = pathlib.Path(os.environ["V8S_STATE"])
-    for m in (server, agent):
+    for m in machines:
         m.succeed("install -D -m 0600 /tmp/shared/authorized_keys /root/.ssh/authorized_keys")
         m.wait_for_open_port(22)
         (state / f"boot-{m.name}.txt").write_text(m.succeed("systemd-analyze; free -m"))

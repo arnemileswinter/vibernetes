@@ -1,20 +1,34 @@
 #!/bin/sh
-# Dev-loop cluster: two KVM virtual machines running the cargo-built binary.
+# Dev-loop cluster: KVM virtual machines running the cargo-built binary, a
+# server and an agent, or with `up --servers 3` three servers and an agent.
 # See docs/testing.md.
 set -eu
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 state=${V8S_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vibernetes-vm}
 target=${CARGO_TARGET_DIR:-$HOME/.cache/vibernetes-target}
-api_port=16443
+
+# The machines of the cluster that is up: `up` records how many servers it has.
+nodes() {
+  if [ "$(cat "$state/servers" 2>/dev/null)" = 3 ]; then
+    echo server server2 server3 agent
+  else
+    echo server agent
+  fi
+}
 
 usage() {
   cat >&2 <<USAGE
-usage: vm up [--release] [--keep]   boot server and agent, wait until both are ready
-       vm down                      shut both down
+usage: vm up [--release] [--keep] [--servers 3]
+                                    boot the machines, wait until all are ready;
+                                    with --servers 3 a replicated control plane of
+                                    server, server2, server3, and the agent
+       vm down                      shut all down
        vm reload [--release]        copy the current binary in and restart vibernetes
-       vm ssh <server|agent> [cmd]  run a command (or a shell) in a VM
-       vm kubeconfig                fetch the admin kubeconfig, print its host path
+       vm ssh <node> [cmd]          run a command (or a shell) in a VM
+       vm kubeconfig [server]       fetch the admin kubeconfig, print its host path;
+                                    with a server's name, one that reaches that server
+       vm nodes                     the names of the machines that are up
        vm mem                       memory of vibernetes, containerd and the VM
        vm runtime-check             pull an image and run a pod through containerd, crun and CNI
        vm network-check             pod network, policies and service proxy on both kernels
@@ -24,10 +38,21 @@ USAGE
   exit 2
 }
 
+api_port_of() {
+  case $1 in
+    server) echo 16443 ;;
+    server2) echo 16444 ;;
+    server3) echo 16445 ;;
+    *) usage ;;
+  esac
+}
+
 ssh_port() {
   case $1 in
     server) echo 16022 ;;
     agent) echo 16023 ;;
+    server2) echo 16024 ;;
+    server3) echo 16025 ;;
     *) usage ;;
   esac
 }
@@ -63,13 +88,26 @@ free_mb() {
 cmd_up() {
   release=
   keep=
-  for arg in "$@"; do
-    case $arg in
+  servers=1
+  while [ $# -gt 0 ]; do
+    case $1 in
       --release) release=--release ;;
       --keep) keep=--keep-machine-state ;;
+      --servers)
+        [ "${2:-}" = 1 ] || [ "${2:-}" = 3 ] || usage
+        servers=$2
+        shift
+        ;;
       *) usage ;;
     esac
+    shift
   done
+  attr=vm-cluster
+  need_mb=3500
+  if [ "$servers" = 3 ]; then
+    attr=vm-cluster-ha
+    need_mb=4600
+  fi
   if running; then
     echo "already up" >&2
     exit 1
@@ -79,13 +117,14 @@ cmd_up() {
     echo "less than 5 GB free under $state" >&2
     exit 1
   fi
-  if [ "$(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)" -lt 3500 ]; then
-    echo "less than 3.5 GB of memory available for 3 GB of VMs" >&2
+  if [ "$(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)" -lt "$need_mb" ]; then
+    echo "less than $need_mb MB of memory available for the VMs" >&2
     exit 1
   fi
   install_binary $release
   [ -f "$state/ssh/id" ] || ssh-keygen -q -t ed25519 -N "" -C vibernetes-vm -f "$state/ssh/id"
-  nix build "$repo#vm-cluster.driver" --out-link "$state/driver"
+  nix build "$repo#$attr.driver" --out-link "$state/driver"
+  echo "$servers" >"$state/servers"
 
   rm -f "$state/ready" "$state/stop" "$state/kubeconfig"
   mkdir -p "$state/tmp/shared-xchg"
@@ -127,32 +166,36 @@ cmd_down() {
 cmd_reload() {
   running || { echo "not running" >&2; exit 1; }
   install_binary "$@"
-  for node in server agent; do
+  for node in $(nodes); do
     vm_ssh "$node" systemctl restart vibernetes.service
   done
 }
 
 cmd_kubeconfig() {
-  vm_ssh server cat /var/lib/vibernetes/admin.kubeconfig >"$state/kubeconfig.new" || {
-    rm -f "$state/kubeconfig.new"
-    echo "the server has not written /var/lib/vibernetes/admin.kubeconfig" >&2
+  node=${1:-server}
+  file=$state/kubeconfig
+  [ $# -eq 0 ] || file=$state/kubeconfig-$node
+  port=$(api_port_of "$node")
+  vm_ssh "$node" cat /var/lib/vibernetes/admin.kubeconfig >"$file.new" || {
+    rm -f "$file.new"
+    echo "$node has not written /var/lib/vibernetes/admin.kubeconfig" >&2
     exit 1
   }
-  sed "s|^\( *server: \).*|\1https://127.0.0.1:$api_port|" "$state/kubeconfig.new" >"$state/kubeconfig"
-  rm -f "$state/kubeconfig.new"
-  chmod 600 "$state/kubeconfig"
-  echo "$state/kubeconfig"
+  sed "s|^\( *server: \).*|\1https://127.0.0.1:$port|" "$file.new" >"$file"
+  rm -f "$file.new"
+  chmod 600 "$file"
+  echo "$file"
 }
 
 cmd_mem() {
   printf '%-7s %-28s %7s %9s %9s\n' NODE PROCESS PID RSS_MIB PSS_MIB
-  for node in server agent; do
+  for node in $(nodes); do
     vm_ssh "$node" sh -s "$node" <"$repo/nix/tests/mem-probe.sh"
   done
 }
 
 cmd_runtime_check() {
-  for node in server agent; do
+  for node in $(nodes); do
     vm_ssh "$node" sh -s <"$repo/nix/tests/runtime-check.sh"
   done
 }
@@ -173,12 +216,18 @@ cmd_status() {
     echo "down"
     return 1
   fi
-  echo "up: ssh server 127.0.0.1:$(ssh_port server), agent 127.0.0.1:$(ssh_port agent)"
-  if curl -ksS -o /dev/null --max-time 3 "https://127.0.0.1:$api_port/version" 2>/dev/null; then
-    echo "api: https://127.0.0.1:$api_port answers"
-  else
-    echo "api: nothing answers on https://127.0.0.1:$api_port"
-  fi
+  for node in $(nodes); do
+    echo "up: ssh $node 127.0.0.1:$(ssh_port "$node")"
+  done
+  for node in $(nodes); do
+    [ "$node" = agent ] && continue
+    port=$(api_port_of "$node")
+    if curl -ksS -o /dev/null --max-time 3 "https://127.0.0.1:$port/version" 2>/dev/null; then
+      echo "api: $node https://127.0.0.1:$port answers"
+    else
+      echo "api: $node, nothing answers on https://127.0.0.1:$port"
+    fi
+  done
 }
 
 [ $# -ge 1 ] || usage
@@ -189,7 +238,8 @@ case $cmd in
   down) cmd_down ;;
   reload) cmd_reload "$@" ;;
   ssh) [ $# -ge 1 ] || usage; vm_ssh "$@" ;;
-  kubeconfig) cmd_kubeconfig ;;
+  kubeconfig) cmd_kubeconfig "$@" ;;
+  nodes) nodes ;;
   mem) cmd_mem ;;
   runtime-check) cmd_runtime_check ;;
   network-check) cmd_network_check "$@" ;;

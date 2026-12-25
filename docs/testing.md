@@ -47,6 +47,37 @@ nix/tests/vm down
 `up` needs 5 GB of free disk and 3.5 GB of available memory, and takes about
 45 s. Shut the cluster down when it is not in use.
 
+### Three servers
+
+`nix/tests/vm up --servers 3` boots `server`, `server2`, `server3` and `agent`:
+`server` starts the control plane, the other two join it, each with a token
+`server` makes for it, and the agent joins through `server` alone. Every
+machine has one core and 1 GB; `up` wants 4.6 GB of available memory. Neither
+that the three servers fit into 1 GB each nor how long `up` takes has been
+measured. `vm ssh`, `vm reload`, `vm mem` and `vm status` know all four;
+`vm kubeconfig server2` writes a kubeconfig that reaches that server
+(`127.0.0.1:16443`, `:16444`, `:16445`); `vm nodes` lists the machines.
+
+`nix/tests/ha-check [step…]` runs against that cluster, with kubectl and the
+smoke rung as `nix/tests/rung` finds them, and prints one row per step:
+
+| Step | What it does | Fails when |
+| --- | --- | --- |
+| `formed` | waits for three ready servers, four Ready nodes, a leader and two voters | the agent has not learned all three servers 90 s after |
+| `smoke` | the smoke rung through `server2` | a smoke test fails |
+| `workload` | a pod on every node behind a Service, a pod on the agent | a pod does not reach every other pod and the Service |
+| `server-killed` | kills the server the agent uses, for 60 s | the agent's Node leaves Ready, two lease renewals are more than 30 s apart, a new pod does not start, logs or exec fail, or the agent's journal names no change of server |
+| `server-cut-off` | drops everything sent to port 6443 of that server, for 75 s | as above, without the journal |
+| `majority-lost` | stops two servers for a minute | a write is acknowledged, the agent's containers change, or the Node is not Ready 60 s after one returned |
+| `rolling-restart` | restarts the three servers in turn while writing a ConfigMap every second | as `server-killed`, a container restarts, or no write is acknowledged for 30 s |
+| `agent-restart` | restarts the agent while the server its unit names is down | the Node is not Ready, or a Service made afterwards is not reachable from a pod there |
+| `member-replace` | removes `server3` from the control plane, empties its data directory, joins it anew, then stops another server | the replacement is no voter, or the agent's Node leaves Ready with the replacement in the majority |
+
+Without a step it runs all in this order. It starts every server again after a
+step that failed. The pods are agnhost; `--image` names another tag. It has not
+been run yet. The replacement of `member-replace` has the address of the server
+it replaces, so that the agent's list of servers changes is not shown.
+
 | Host | Guest |
 |---|---|
 | `127.0.0.1:16443` | `server:6443`, the API |

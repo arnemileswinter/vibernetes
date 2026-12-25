@@ -110,6 +110,16 @@
           dev = true;
         }
       );
+      # The same with three servers, for nix/tests/ha-check.
+      legacyPackages.x86_64-linux.vm-cluster-ha =
+        nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest
+          (
+            import ./nix/tests/cluster.nix {
+              module = ./nix/module.nix;
+              dev = true;
+              servers = 3;
+            }
+          );
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

@@ -207,7 +207,7 @@ impl StorageVersionMigrationController {
     #[must_use]
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("storage-version-migrator-controller"),
             clock: ctx.clock.clone(),
             discovery,
             migrations: ctx.informers.informer(&MIGRATIONS),
@@ -271,6 +271,25 @@ impl StorageVersionMigrationController {
         }
     }
 
+    /// Replaces the status of a definition as it was read, by a patch, which is all the
+    /// role of the migrator allows on definitions.
+    async fn write_definition(&self, definition: &Object, status: &Value) -> Result<(), Error> {
+        let target =
+            ResourceRef::cluster(DEFINITIONS, &*definition.meta.name).subresource("status");
+        let patch = json!({
+            "metadata": {"resourceVersion": &*definition.meta.resource_version},
+            "status": status,
+        });
+        self.client
+            .patch(
+                &target,
+                Patch::merge(Bytes::from(patch.to_string())),
+                &WriteOptions::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Marks the definition of a custom resource as being migrated.
     async fn start_definition(&self, object: &Object, migration: &Value) -> Result<(), Error> {
         let Some(definition) = self.definition(migration).await? else {
@@ -286,7 +305,7 @@ impl StorageVersionMigrationController {
             observed_generation: Some(definition.meta.generation),
         };
         if set_condition(&mut status, &migrating, &self.now()) {
-            update_status(&*self.client, &DEFINITIONS, &definition, &status).await?;
+            self.write_definition(&definition, &status).await?;
         }
         Ok(())
     }
@@ -334,7 +353,7 @@ impl StorageVersionMigrationController {
             status["storedVersions"] = stored;
         }
         if changed {
-            update_status(&*self.client, &DEFINITIONS, &definition, &status).await?;
+            self.write_definition(&definition, &status).await?;
         }
         Ok(())
     }

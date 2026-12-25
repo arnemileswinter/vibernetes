@@ -135,7 +135,7 @@ impl PvBinder {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("persistent-volume-binder"),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),
             volumes: ctx.informers.informer(&PERSISTENT_VOLUMES),
             classes: ctx.informers.informer(&STORAGE_CLASSES),

@@ -261,7 +261,7 @@ impl PodGcController {
     #[must_use]
     pub fn new(ctx: &Context, config: PodGcConfig) -> Arc<Self> {
         Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("pod-garbage-collector"),
             clock: ctx.clock.clone(),
             pods: ctx.informers.informer(&PODS),
             nodes: ctx.informers.informer(&NODES),

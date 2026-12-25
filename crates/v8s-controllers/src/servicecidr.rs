@@ -106,7 +106,7 @@ impl ServiceCidrController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("service-cidrs-controller"),
             clock: ctx.clock.clone(),
             events: ctx.recorder(NAME),
             service_cidrs: ctx.informers.informer(&SERVICE_CIDRS),

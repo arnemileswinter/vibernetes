@@ -30,7 +30,7 @@ impl VolumeExpansionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("expand-controller"),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),
             recorder: ctx.recorder("volume_expand"),
             queue: WorkQueue::default(),

@@ -84,13 +84,13 @@ impl StatefulSetController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("statefulset-controller"),
             clock: ctx.clock.clone(),
             sets: ctx.informers.informer(&STATEFUL_SETS),
             pods: ctx.informers.informer(&PODS),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),
             history: History::new(
-                ctx.client.clone(),
+                ctx.client_for("statefulset-controller"),
                 ctx.informers.informer(&CONTROLLER_REVISIONS),
             ),
             queue: WorkQueue::default(),

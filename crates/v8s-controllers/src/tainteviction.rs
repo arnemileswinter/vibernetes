@@ -246,7 +246,7 @@ impl TaintEvictionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("node-controller"),
             clock: ctx.clock.clone(),
             recorder: ctx.recorder(COMPONENT),
             pods: ctx.informers.informer(&PODS),

@@ -69,7 +69,7 @@ impl RootCaPublisher {
     #[must_use]
     pub fn new(ctx: &Context, root_ca: watch::Receiver<Arc<str>>) -> Arc<Self> {
         let publisher = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("root-ca-cert-publisher"),
             namespaces: ctx.informers.informer(&NAMESPACES),
             config_maps: Store::default(),
             root_ca,

@@ -418,7 +418,7 @@ impl DeviceTaintEvictionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("device-taint-eviction-controller"),
             clock: ctx.clock.clone(),
             recorder: ctx.recorder("device-taint-eviction-controller"),
             pods: ctx.informers.informer(&PODS),

@@ -328,7 +328,7 @@ impl EndpointsController {
     #[must_use]
     pub fn new(ctx: &Context, selectors: Arc<ServiceSelectors>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("endpoint-controller"),
             recorder: ctx.recorder("endpoint-controller"),
             services: ctx.informers.informer(&SERVICES),
             pods: ctx.informers.informer(&PODS),

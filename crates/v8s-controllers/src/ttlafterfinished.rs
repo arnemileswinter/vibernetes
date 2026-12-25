@@ -95,7 +95,7 @@ impl TtlAfterFinishedController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("ttl-after-finished-controller"),
             clock: ctx.clock.clone(),
             jobs: ctx.informers.informer(&JOBS),
             queue: WorkQueue::default(),

@@ -243,16 +243,16 @@ impl DaemonSetController {
     pub fn new(ctx: &Context) -> Arc<Self> {
         let revisions = ctx.informers.informer(&CONTROLLER_REVISIONS);
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("daemon-set-controller"),
             clock: ctx.clock.clone(),
             sets: ctx.informers.informer(&DAEMON_SETS),
             pods: ctx.informers.informer(&PODS),
             nodes: ctx.informers.informer(&NODES),
-            history: History::new(ctx.client.clone(), revisions.clone()),
+            history: History::new(ctx.client_for("daemon-set-controller"), revisions.clone()),
             revisions,
             queue: WorkQueue::default(),
             expectations: Expectations::new(ctx.clock.clone()),
-            pod_control: ctx.pod_control(COMPONENT),
+            pod_control: ctx.pod_control("daemon-set-controller", COMPONENT),
             events: ctx.recorder(COMPONENT),
             failed_pods: Backoff::default(),
         });

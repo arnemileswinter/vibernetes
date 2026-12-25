@@ -129,7 +129,7 @@ impl GarbageCollector {
     #[must_use]
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
         Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("generic-garbage-collector"),
             discovery,
             recorder: ctx.recorder(COMPONENT),
             state: Mutex::default(),

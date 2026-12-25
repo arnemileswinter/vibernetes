@@ -85,7 +85,7 @@ impl ClusterRoleAggregationController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("clusterrole-aggregation-controller"),
             roles: ctx.informers.informer(&CLUSTER_ROLES),
             queue: WorkQueue::default(),
         });

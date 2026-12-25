@@ -82,7 +82,7 @@ impl DeploymentController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("deployment-controller"),
             clock: ctx.clock.clone(),
             deployments: ctx.informers.informer(&DEPLOYMENTS),
             sets: ctx.informers.informer(&REPLICA_SETS),

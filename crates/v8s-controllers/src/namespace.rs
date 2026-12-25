@@ -335,7 +335,7 @@ impl NamespaceController {
     #[must_use]
     pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("namespace-controller"),
             discovery,
             clock: ctx.clock.clone(),
             queue: WorkQueue::new(RateLimit {

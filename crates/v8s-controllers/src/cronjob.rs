@@ -813,7 +813,7 @@ impl CronJobController {
 
     fn with_zones(ctx: &Context, zones: Zones) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("cronjob-controller"),
             clock: ctx.clock.clone(),
             cron_jobs: ctx.informers.informer(&CRON_JOBS),
             jobs: ctx.informers.informer(&JOBS),

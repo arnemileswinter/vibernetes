@@ -58,7 +58,7 @@ impl VacProtectionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("volumeattributesclass-protection-controller"),
             classes: ctx.informers.informer(&VOLUME_ATTRIBUTES_CLASSES),
             volumes: ctx.informers.informer(&PERSISTENT_VOLUMES),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),

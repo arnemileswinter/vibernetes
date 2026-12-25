@@ -79,7 +79,7 @@ impl PvcProtectionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("pvc-protection-controller"),
             clock: ctx.clock.clone(),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),
             pods: ctx.informers.informer(&PODS),

@@ -132,7 +132,7 @@ async fn a_reconciler_runs_from_changes_to_pods_and_events() {
         sets: h.ctx.informers.informer(&REPLICA_SETS),
         pods: h.ctx.informers.informer(&PODS),
         queue: WorkQueue::default(),
-        pod_control: h.ctx.pod_control("one-pod"),
+        pod_control: h.ctx.pod_control("one-pod", "one-pod"),
         fail_once: AtomicUsize::new(1),
     });
     let weak = Arc::downgrade(&controller);

@@ -61,9 +61,15 @@ pub enum Error {
     Invalid(String),
 }
 
+/// Makes the client a controller acts through, from the name of its service account.
+pub type Accounts = Arc<dyn Fn(&'static str) -> Arc<dyn Client> + Send + Sync>;
+
 /// What the controllers of one process share.
 pub struct Context {
+    /// The client of the process itself, which feeds the informers and writes the events.
+    /// A controller acts through [`Context::client_for`].
     pub client: Arc<dyn Client>,
+    accounts: Option<Accounts>,
     pub informers: Arc<Informers>,
     pub clock: Arc<dyn Clock>,
     events: mpsc::Sender<events::Event>,
@@ -77,9 +83,33 @@ impl Context {
         Self {
             informers: Arc::new(Informers::new(client.clone())),
             client,
+            accounts: None,
             clock,
             events,
             event_writer: Mutex::new(Some(writer)),
+        }
+    }
+
+    /// A context whose controllers each act as their own service account, so that none
+    /// can do more than the role of its account allows.
+    #[must_use]
+    pub fn with_accounts(
+        client: Arc<dyn Client>,
+        clock: Arc<dyn Clock>,
+        accounts: Accounts,
+    ) -> Self {
+        Self {
+            accounts: Some(accounts),
+            ..Self::new(client, clock)
+        }
+    }
+
+    /// The client of the controller whose service account in `kube-system` is `account`.
+    #[must_use]
+    pub fn client_for(&self, account: &'static str) -> Arc<dyn Client> {
+        match &self.accounts {
+            Some(accounts) => accounts(account),
+            None => self.client.clone(),
         }
     }
 
@@ -90,8 +120,8 @@ impl Context {
     }
 
     #[must_use]
-    pub fn pod_control(&self, component: &'static str) -> PodControl {
-        PodControl::new(self.client.clone(), self.recorder(component))
+    pub fn pod_control(&self, account: &'static str, component: &'static str) -> PodControl {
+        PodControl::new(self.client_for(account), self.recorder(component))
     }
 
     /// Feeds the informers and writes recorded events until shutdown. Runs once.

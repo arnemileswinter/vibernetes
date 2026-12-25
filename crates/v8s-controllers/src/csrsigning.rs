@@ -84,7 +84,7 @@ impl CsrSigningController {
     #[must_use]
     pub fn new(ctx: &Context, pki: Arc<dyn Pki>, longest: Duration) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("certificate-controller"),
             clock: ctx.clock.clone(),
             requests: ctx.informers.informer(&CERTIFICATE_SIGNING_REQUESTS),
             pki,

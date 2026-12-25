@@ -411,7 +411,7 @@ impl ResourceClaimController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("resource-claim-controller"),
             recorder: ctx.recorder("resource_claim"),
             pods: ctx.informers.informer(&PODS),
             claims: ctx.informers.informer(&RESOURCE_CLAIMS),

@@ -144,7 +144,7 @@ impl JobController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("job-controller"),
             clock: ctx.clock.clone(),
             jobs: ctx.informers.informer(&JOBS),
             pods: ctx.informers.informer(&PODS),
@@ -154,7 +154,7 @@ impl JobController {
             finalizer_expectations: FinalizerExpectations::default(),
             backoff: BackoffStore::default(),
             finished: Mutex::default(),
-            pod_control: ctx.pod_control("job-controller"),
+            pod_control: ctx.pod_control("job-controller", "job-controller"),
             events: ctx.recorder("job-controller"),
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);

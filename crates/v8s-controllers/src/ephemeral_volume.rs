@@ -33,7 +33,7 @@ impl EphemeralVolumeController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("ephemeral-volume-controller"),
             pods: ctx.informers.informer(&PODS),
             claims: ctx.informers.informer(&PERSISTENT_VOLUME_CLAIMS),
             recorder: ctx.recorder("ephemeral_volume"),

@@ -33,7 +33,7 @@ impl PvProtectionController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("pv-protection-controller"),
             volumes: ctx.informers.informer(&PERSISTENT_VOLUMES),
             queue: WorkQueue::default(),
         });

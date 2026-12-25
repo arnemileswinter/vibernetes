@@ -64,7 +64,7 @@ impl ServiceAccountController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("service-account-controller"),
             namespaces: ctx.informers.informer(&NAMESPACES),
             service_accounts: ctx.informers.informer(&SERVICE_ACCOUNTS),
             queue: WorkQueue::default(),

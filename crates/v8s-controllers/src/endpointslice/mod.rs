@@ -732,7 +732,7 @@ impl EndpointSliceController {
         address_types: Vec<AddressType>,
     ) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("endpointslice-controller"),
             recorder: ctx.recorder("endpoint-slice-controller"),
             services: ctx.informers.informer(&SERVICES),
             pods: ctx.informers.informer(&PODS),

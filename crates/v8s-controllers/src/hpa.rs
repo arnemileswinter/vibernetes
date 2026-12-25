@@ -258,7 +258,7 @@ impl HorizontalPodAutoscalerController {
         config: HpaConfig,
     ) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("horizontal-pod-autoscaler"),
             clock: ctx.clock.clone(),
             recorder: ctx.recorder(COMPONENT),
             discovery,

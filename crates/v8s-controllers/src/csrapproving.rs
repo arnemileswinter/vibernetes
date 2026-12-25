@@ -198,7 +198,7 @@ impl CsrApprovingController {
     #[must_use]
     pub fn new(ctx: &Context, pki: Arc<dyn Pki>, api_server_names: Vec<String>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("certificate-controller"),
             requests: ctx.informers.informer(&CERTIFICATE_SIGNING_REQUESTS),
             nodes: ctx.informers.informer(&NODES),
             pki,

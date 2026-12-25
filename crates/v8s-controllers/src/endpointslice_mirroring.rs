@@ -352,7 +352,7 @@ impl EndpointSliceMirroringController {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("endpointslicemirroring-controller"),
             recorder: ctx.recorder("endpoint-slice-mirroring-controller"),
             endpoints: ctx.informers.informer(&ENDPOINTS),
             services: ctx.informers.informer(&SERVICES),

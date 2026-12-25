@@ -45,7 +45,7 @@ impl BootstrapTokenCleaner {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("token-cleaner"),
             clock: ctx.clock.clone(),
             secrets: ctx.informers.informer(&SECRETS),
             queue: WorkQueue::default(),

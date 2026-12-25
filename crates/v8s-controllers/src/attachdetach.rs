@@ -298,7 +298,7 @@ impl AttachDetachController {
     #[must_use]
     pub fn new(ctx: &Context, sha256: Sha256) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("attachdetach-controller"),
             clock: ctx.clock.clone(),
             sha256,
             pods: ctx.informers.informer(&PODS),

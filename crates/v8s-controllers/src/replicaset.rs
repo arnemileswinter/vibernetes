@@ -259,13 +259,13 @@ impl ReplicaSetController {
     pub fn new(ctx: &Context, kind: Kind) -> Arc<Self> {
         let controller = Arc::new(Self {
             kind,
-            client: ctx.client.clone(),
+            client: ctx.client_for(kind.component()),
             clock: ctx.clock.clone(),
             sets: ctx.informers.informer(kind.resource()),
             pods: ctx.informers.informer(&PODS),
             queue: WorkQueue::default(),
             expectations: UidTrackingExpectations::new(ctx.clock.clone()),
-            pod_control: ctx.pod_control(kind.component()),
+            pod_control: ctx.pod_control(kind.component(), kind.component()),
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);
         controller.sets.on_change(move |change| {

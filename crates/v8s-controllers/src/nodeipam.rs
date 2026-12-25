@@ -280,7 +280,7 @@ impl NodeIpamController {
     /// When the node subnet size does not fit a cluster range.
     pub fn new(ctx: &Context, config: &NodeIpamConfig) -> Result<Arc<Self>, IpamError> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("node-controller"),
             nodes: ctx.informers.informer(&NODES),
             queue: WorkQueue::default(),
             recorder: ctx.recorder(COMPONENT),

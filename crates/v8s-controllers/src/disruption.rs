@@ -524,7 +524,7 @@ impl DisruptionController {
     #[must_use]
     pub fn new(ctx: &Context, targets: Arc<dyn ScaleTargets>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("disruption-controller"),
             clock: ctx.clock.clone(),
             budgets: ctx.informers.informer(&POD_DISRUPTION_BUDGETS),
             pods: ctx.informers.informer(&PODS),
@@ -867,7 +867,7 @@ impl StaleDisruptionCleaner {
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         let cleaner = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("disruption-controller"),
             clock: ctx.clock.clone(),
             pods: ctx.informers.informer(&PODS),
             queue: WorkQueue::default(),

@@ -1,7 +1,7 @@
 //! Object metadata on the write path: the fields the server owns, and validation.
 
 use v8s_api::meta::object_meta::validate_object_meta;
-use v8s_api::meta::validation::{ValidateNameFn, is_qualified_name};
+use v8s_api::meta::validation::ValidateNameFn;
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
@@ -94,12 +94,6 @@ pub(crate) fn generate_name(base: &str) -> Result<String, Status> {
         ));
     }
     Ok(name)
-}
-
-fn validate_finalizer(name: &str, path: &Path, errors: &mut ErrorList) {
-    for message in is_qualified_name(name) {
-        errors.push(Error::invalid(path, name, message));
-    }
 }
 
 /// Validates the metadata of an object that is about to be stored.

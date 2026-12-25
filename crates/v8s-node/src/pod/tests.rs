@@ -1370,6 +1370,7 @@ async fn host_network_pod_reports_the_node_address() {
         pod.status.as_ref().unwrap().pod_ip.as_deref(),
         Some("192.168.1.7")
     );
+    assert_eq!(cluster.runtime.sandbox_configs()[0].hostname, "");
     let config = cluster.runtime.container_config("a").unwrap();
     let hosts = std::fs::read_to_string(&config.mounts[0].host_path).unwrap();
     assert!(

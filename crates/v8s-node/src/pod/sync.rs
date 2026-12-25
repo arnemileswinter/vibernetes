@@ -579,8 +579,13 @@ impl<R: Runtime> Syncer<R> {
         }
         let (hostname, domain) = pod_hostname_and_domain(pod, &self.config.cluster_domain)
             .map_err(|e| SyncError(e.to_string()))?;
-        let hostname =
-            sandbox_hostname(pod, &hostname, &domain).map_err(|e| SyncError(e.to_string()))?;
+        // A sandbox in the host's network keeps the host's name: it has no UTS namespace
+        // of its own to set one in.
+        let hostname = if is_host_network(pod) {
+            String::new()
+        } else {
+            sandbox_hostname(pod, &hostname, &domain).map_err(|e| SyncError(e.to_string()))?
+        };
         generate::sandbox_config(SandboxInputs {
             pod,
             attempt,

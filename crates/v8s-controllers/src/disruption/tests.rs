@@ -5,7 +5,29 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
 use v8s_api::status::Reason;
 
 use super::*;
+use crate::framework::resource::{DAEMON_SETS, JOBS};
 use crate::framework::testing::{Harness, START};
+
+/// Some of the kinds a server has of its own.
+pub(crate) struct BuiltinScaleTargets;
+
+impl ScaleTargets for BuiltinScaleTargets {
+    fn resolve(&self, api_version: &str, kind: &str) -> Option<ScaleTarget> {
+        let (resource, scalable) = match (api_version, kind) {
+            ("apps/v1", "Deployment") => (&DEPLOYMENTS, true),
+            ("apps/v1", "ReplicaSet") => (&REPLICA_SETS, true),
+            ("apps/v1", "StatefulSet") => (&STATEFUL_SETS, true),
+            ("v1", "ReplicationController") => (&REPLICATION_CONTROLLERS, true),
+            ("apps/v1", "DaemonSet") => (&DAEMON_SETS, false),
+            ("batch/v1", "Job") => (&JOBS, false),
+            _ => return None,
+        };
+        Some(ScaleTarget {
+            resource: resource.clone(),
+            scalable,
+        })
+    }
+}
 
 fn at(seconds: i64) -> Timestamp {
     Timestamp::from_second(seconds).unwrap()
@@ -563,39 +585,6 @@ fn selectors_print_the_way_events_expect() {
         go_selector(Some(&selector)),
         "&LabelSelector{MatchLabels:map[string]string{a: b,foo: bar,},MatchExpressions:[]LabelSelectorRequirement{LabelSelectorRequirement{Key:tier,Operator:In,Values:[web api],},},}"
     );
-}
-
-#[test]
-fn builtin_owner_kinds_resolve() {
-    let targets = BuiltinScaleTargets;
-    let scalable = |api_version, kind| {
-        targets
-            .resolve(api_version, kind)
-            .map(|target| (target.resource.to_string(), target.scalable))
-    };
-    assert_eq!(
-        scalable("apps/v1", "Deployment"),
-        Some((DEPLOYMENTS.to_string(), true))
-    );
-    assert_eq!(
-        scalable("apps/v1", "ReplicaSet"),
-        Some((REPLICA_SETS.to_string(), true))
-    );
-    assert_eq!(
-        scalable("apps/v1", "StatefulSet"),
-        Some((STATEFUL_SETS.to_string(), true))
-    );
-    assert_eq!(
-        scalable("v1", "ReplicationController"),
-        Some((REPLICATION_CONTROLLERS.to_string(), true))
-    );
-    assert_eq!(
-        scalable("apps/v1", "DaemonSet"),
-        Some((DAEMON_SETS.to_string(), false))
-    );
-    assert_eq!(scalable("batch/v1", "Job"), Some((JOBS.to_string(), false)));
-    assert_eq!(scalable("apps/v1beta1", "Deployment"), None);
-    assert_eq!(scalable("apps.test.io/v1", "TestWorkload"), None);
 }
 
 #[test]

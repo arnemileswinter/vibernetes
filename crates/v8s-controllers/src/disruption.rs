@@ -26,8 +26,7 @@ use v8s_api::meta::{ObjectMeta, OwnerReference};
 use v8s_api::status::{Status, StatusCause};
 
 use crate::framework::resource::{
-    DAEMON_SETS, DEPLOYMENTS, JOBS, POD_DISRUPTION_BUDGETS, PODS, REPLICA_SETS,
-    REPLICATION_CONTROLLERS, STATEFUL_SETS,
+    DEPLOYMENTS, POD_DISRUPTION_BUDGETS, PODS, REPLICA_SETS, REPLICATION_CONTROLLERS, STATEFUL_SETS,
 };
 use crate::framework::{
     Clock, Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler, is_pod_ready,
@@ -424,31 +423,11 @@ pub struct ScaleTarget {
     pub scalable: bool,
 }
 
-/// Finds the resource behind an owner reference's `apiVersion` and `kind`. The controller
+/// Finds the resource behind an owner reference's `apiVersion` and `kind` among all that
+/// are served, custom ones and those of extension API servers included. The controller
 /// asks it for owners it does not cache, whose scale it reads through the API.
 pub trait ScaleTargets: Send + Sync {
     fn resolve(&self, api_version: &str, kind: &str) -> Option<ScaleTarget>;
-}
-
-/// The workload kinds built into the server.
-pub struct BuiltinScaleTargets;
-
-impl ScaleTargets for BuiltinScaleTargets {
-    fn resolve(&self, api_version: &str, kind: &str) -> Option<ScaleTarget> {
-        let (resource, scalable) = match (api_version, kind) {
-            ("apps/v1", "Deployment") => (&DEPLOYMENTS, true),
-            ("apps/v1", "ReplicaSet") => (&REPLICA_SETS, true),
-            ("apps/v1", "StatefulSet") => (&STATEFUL_SETS, true),
-            ("v1", "ReplicationController") => (&REPLICATION_CONTROLLERS, true),
-            ("apps/v1", "DaemonSet") => (&DAEMON_SETS, false),
-            ("batch/v1", "Job") => (&JOBS, false),
-            _ => return None,
-        };
-        Some(ScaleTarget {
-            resource: resource.clone(),
-            scalable,
-        })
-    }
 }
 
 /// A label selector the way Go prints one, for the one event message that includes it.
@@ -957,4 +936,4 @@ impl Reconciler for StaleDisruptionCleaner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

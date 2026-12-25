@@ -66,7 +66,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::disruption::BuiltinScaleTargets;
+    use crate::disruption::tests::BuiltinScaleTargets;
     use crate::framework::resource::{DEPLOYMENTS, JOBS, STATEFUL_SETS};
     use crate::framework::testing::{Harness, pod_template};
 

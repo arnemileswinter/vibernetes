@@ -17,7 +17,7 @@ use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, WatchOptions,
     WatchStream, WriteOptions,
 };
-use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope, parse_api_version};
 use v8s_api::selector::labels::Selector;
 use v8s_api::status::Status;
 use v8s_apiserver::aggregator::Aggregator;
@@ -25,14 +25,14 @@ use v8s_apiserver::aggregator::discovery::RemoteVersion;
 use v8s_apiserver::aggregator::proxy::Route;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::pki::Pki;
-use v8s_apiserver::registry::Registry;
+use v8s_apiserver::registry::{Catalog, Registry};
 use v8s_apiserver::resource_metrics::{ExtensionApis, ResourceMetrics};
 use v8s_client::{Config as ClientConfig, Credentials, HttpClient, Server, Token};
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
 use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
 use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, DiscoveryFailure, Verbs};
-use v8s_controllers::disruption::BuiltinScaleTargets;
+use v8s_controllers::disruption::{ScaleTarget, ScaleTargets};
 use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
 use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
@@ -247,6 +247,49 @@ impl Discovery for Served {
             .proxy()
             .route(&resource.group, &resource.version);
         matches!(route, Some(Route::Remote(_)))
+    }
+}
+
+/// The resource whose objects are of `kind` at `api_version`. A group-version an
+/// extension API server serves is that server's alone; while nothing is known of its
+/// resources, none is found.
+fn scale_target(
+    catalog: &Catalog,
+    remote: &[RemoteVersion],
+    api_version: &str,
+    kind: &str,
+) -> Option<ScaleTarget> {
+    let (group, version) = parse_api_version(api_version).ok()?;
+    let served = remote
+        .iter()
+        .find(|served| served.group == group && served.version == version);
+    if let Some(served) = served {
+        let resources = served.discovery.as_ref()?["resources"].as_array()?;
+        let resource = resources
+            .iter()
+            .find(|resource| resource["responseKind"]["kind"] == kind)?;
+        let subresources = resource["subresources"].as_array();
+        return Some(ScaleTarget {
+            resource: GroupVersionResource::new(group, version, resource["resource"].as_str()?),
+            scalable: subresources
+                .into_iter()
+                .flatten()
+                .any(|served| served["subresource"] == "scale"),
+        });
+    }
+    let info = catalog.iter().find(|info| {
+        *info.gvk.kind == *kind && *info.gvr.group == *group && *info.gvr.version == *version
+    })?;
+    Some(ScaleTarget {
+        resource: info.gvr.clone(),
+        scalable: info.subresources.contains(&"scale"),
+    })
+}
+
+impl ScaleTargets for Served {
+    fn resolve(&self, api_version: &str, kind: &str) -> Option<ScaleTarget> {
+        let remote = self.aggregator.remote_versions();
+        scale_target(self.registry.catalog(), &remote, api_version, kind)
     }
 }
 
@@ -675,10 +718,11 @@ fn start(
         Arc::new(SystemClock),
         accounts(settings, refusals),
     ));
-    let discovery: Arc<dyn Discovery> = Arc::new(Served {
+    let served = Arc::new(Served {
         registry: registry.clone(),
         aggregator: settings.aggregator.clone(),
     });
+    let discovery: Arc<dyn Discovery> = served.clone();
     let selectors = ServiceSelectors::new(&ctx);
     let node_ipam = NodeIpamController::new(
         &ctx,
@@ -741,10 +785,9 @@ fn start(
     let mut tasks = JoinSet::new();
     let (shared, stopped) = (ctx.clone(), stop.clone());
     spawn(&mut tasks, "workloads", async move {
-        let targets = Arc::new(BuiltinScaleTargets);
         let defaults = v8s_apiserver::registry::strategy::default_stateful_set;
         let workers = workloads::DEFAULT_WORKERS;
-        workloads::run(&shared, targets, defaults, workers, stopped).await;
+        workloads::run(&shared, served, defaults, workers, stopped).await;
     });
     let (shared, stopped) = (ctx.clone(), stop.clone());
     spawn(&mut tasks, "storage", async move {
@@ -1455,6 +1498,76 @@ mod tests {
             .map(|r| &*r.gvr.resource)
             .collect();
         assert_eq!(names, ["flunders"]);
+    }
+
+    #[test]
+    fn every_owner_kind_that_is_served_has_a_scale_target() {
+        let resolve = |catalog: &Catalog, remote: &[RemoteVersion], api_version: &str, kind| {
+            scale_target(catalog, remote, api_version, kind)
+                .map(|target| (target.resource.to_string(), target.scalable))
+        };
+        let found = |group: &str, version: &str, resource: &str, scalable: bool| {
+            let resource = GroupVersionResource::new(group, version, resource);
+            Some((resource.to_string(), scalable))
+        };
+        let catalog = Catalog::builtin();
+        for (api_version, kind, expected) in [
+            (
+                "apps/v1",
+                "Deployment",
+                found("apps", "v1", "deployments", true),
+            ),
+            (
+                "apps/v1",
+                "ReplicaSet",
+                found("apps", "v1", "replicasets", true),
+            ),
+            (
+                "apps/v1",
+                "StatefulSet",
+                found("apps", "v1", "statefulsets", true),
+            ),
+            (
+                "v1",
+                "ReplicationController",
+                found("", "v1", "replicationcontrollers", true),
+            ),
+            (
+                "apps/v1",
+                "DaemonSet",
+                found("apps", "v1", "daemonsets", false),
+            ),
+            ("batch/v1", "Job", found("batch", "v1", "jobs", false)),
+            ("v1", "Node", found("", "v1", "nodes", false)),
+            ("apps/v1beta1", "Deployment", None),
+            ("batch/v1", "Deployment", None),
+            ("a/b/c", "Deployment", None),
+            ("wardle.example.com/v1", "Flunder", None),
+        ] {
+            let target = resolve(&catalog, &[], api_version, kind);
+            assert_eq!(target, expected, "{api_version} {kind}");
+        }
+
+        let mut scaled = remote("v1", true, false);
+        if let Some(document) = &mut scaled.discovery {
+            document["resources"][0]["subresources"] =
+                json!([{"subresource": "status"}, {"subresource": "scale"}]);
+        }
+        let flunders =
+            |version, scalable| found("wardle.example.com", version, "flunders", scalable);
+        let versions = [scaled, remote("v1alpha1", true, false)];
+        for (version, scalable) in [("v1", true), ("v1alpha1", false)] {
+            let api_version = format!("wardle.example.com/{version}");
+            assert_eq!(
+                resolve(&catalog, &versions, &api_version, "Flunder"),
+                flunders(version, scalable)
+            );
+        }
+        let silent = [remote("v1", false, true)];
+        assert_eq!(
+            resolve(&catalog, &silent, "wardle.example.com/v1", "Flunder"),
+            None
+        );
     }
 
     #[tokio::test]

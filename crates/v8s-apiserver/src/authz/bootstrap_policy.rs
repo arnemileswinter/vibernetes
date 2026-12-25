@@ -228,16 +228,16 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32 + 41 + 1 + 6);
-        assert_eq!(policy.roles.len() - cluster_roles, 7 + 2 + 5);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 6);
+        assert_eq!(cluster_roles, 32 + 40 + 1 + 6);
+        assert_eq!(policy.roles.len() - cluster_roles, 6 + 2 + 5);
+        assert_eq!(policy.cluster_role_bindings.len(), 12 + 40 + 2 + 3 + 1 + 6);
         assert_eq!(
             policy
                 .role_bindings
                 .values()
                 .map(|bindings| bindings.len())
                 .sum::<usize>(),
-            7 + 2 + 5
+            6 + 2 + 5
         );
         // Every binding refers to a role of the policy.
         let bindings = policy
@@ -245,13 +245,7 @@ mod tests {
             .iter()
             .chain(policy.role_bindings.values().flat_map(|b| b.iter()));
         for binding in bindings {
-            // Nodes are authorized by the node authorizer, not by a binding.
-            assert_eq!(
-                binding.subjects.is_empty(),
-                binding.name == "system:node",
-                "{}",
-                binding.name
-            );
+            assert!(!binding.subjects.is_empty(), "{}", binding.name);
             let namespace = if binding.role_ref.kind == "Role" {
                 binding.namespace.as_str()
             } else {

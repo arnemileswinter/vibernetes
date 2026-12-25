@@ -36,10 +36,13 @@ pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
 /// upstream's roles for them lack, and the roles of the server's own parts that act under
 /// a name: the reconciler of the `kubernetes` Service (`system:apiserver`), the
 /// provisioning of the join token (`vibernetes:join-token`) and the deployment of the
-/// addons (`vibernetes:addons`). The roles the addons' objects need are here too, so that
-/// the part deploying them grants nothing: what CoreDNS reads, and the node settings every
-/// node reads.
+/// addons (`vibernetes:addons`). The right of every node to read the node settings is
+/// here too, so that the part deploying them grants nothing.
 pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.json");
+
+/// What CoreDNS reads, as a ClusterRole and its binding. Part of the policy only while
+/// the server deploys the addon: see [`crate::registry::Registry::bootstrap_cluster_dns`].
+pub const CLUSTER_DNS: &str = include_str!("bootstrap_policy/cluster-dns.json");
 
 /// Makes the holders of the administrator certificate cluster administrators
 /// through RBAC, where the grant can be seen and revoked.
@@ -215,9 +218,9 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32 + 41 + 1 + 7);
+        assert_eq!(cluster_roles, 32 + 41 + 1 + 6);
         assert_eq!(policy.roles.len() - cluster_roles, 7 + 1 + 5);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 7);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 6);
         assert_eq!(
             policy
                 .role_bindings

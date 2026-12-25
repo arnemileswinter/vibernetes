@@ -629,6 +629,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         domain: options.cluster_domain.clone(),
     };
     let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
+    registry.bootstrap_cluster_dns(image.is_some()).await?;
     let addons = InProcess::user(registry.clone(), "vibernetes:addons");
     cluster_dns::deploy(&addons, &dns, image).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);

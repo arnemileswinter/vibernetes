@@ -186,6 +186,62 @@ impl Registry {
             })
     }
 
+    /// Makes the policy follow whether this server deploys the cluster DNS addon: what
+    /// CoreDNS reads is granted while it does, and the grant is removed when it does not.
+    /// A role or binding of the same name that is not of the default policy, or that its
+    /// administrator keeps from updates, stays.
+    ///
+    /// # Errors
+    /// When an object cannot be written or removed.
+    pub async fn bootstrap_cluster_dns(&self, deployed: bool) -> Result<(), BootstrapError> {
+        let user = system_user("system:apiserver");
+        for object in items("cluster DNS", bootstrap_policy::CLUSTER_DNS)? {
+            let resource = match object.get("kind").and_then(Value::as_str) {
+                Some("ClusterRole") => "clusterroles",
+                _ => "clusterrolebindings",
+            };
+            let scope =
+                ResourceScope::all(GroupVersionResource::from_static(GROUP, "v1", resource));
+            let done = if deployed {
+                self.ensure(&user, &scope, &object).await
+            } else {
+                self.withdraw(&user, &scope, &object).await
+            };
+            done.map_err(|status| BootstrapError {
+                what: format!("cluster DNS policy, {resource}"),
+                status,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Removes the stored object of the name of `retired`, if it is of the default policy
+    /// and its administrator did not take it over.
+    async fn withdraw(
+        &self,
+        user: &UserInfo,
+        scope: &ResourceScope,
+        retired: &Value,
+    ) -> Result<(), Status> {
+        let name = retired.pointer("/metadata/name").and_then(Value::as_str);
+        let target = scope.object(name.unwrap_or_default());
+        let live: Value = match self.get(&target) {
+            Ok(live) => serde_json::from_slice(&live).map_err(Status::internal_error)?,
+            Err(status) if status.code == 404 => return Ok(()),
+            Err(status) => return Err(status),
+        };
+        let text = |pointer: &str| live.pointer(pointer).and_then(Value::as_str);
+        if text(BOOTSTRAPPING) != Some("rbac-defaults") || text(AUTOUPDATE) == Some("false") {
+            return Ok(());
+        }
+        match self.delete(user, &target, &DeleteOptions::default()).await {
+            Ok(_) => Ok(()),
+            // Another server removed it first.
+            Err(status) if status.code == 404 => Ok(()),
+            Err(status) => Err(status),
+        }
+    }
+
     /// Creates the secret the nodes key their mesh with, unless there is one. Rotating it
     /// is the operator's: the nodes follow `psk-next`.
     async fn ensure_mesh_secret(&self, user: &UserInfo) -> Result<(), Status> {

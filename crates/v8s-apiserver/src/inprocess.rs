@@ -617,6 +617,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_disabled_cluster_dns_addon_grants_nothing() {
+        let registry = registry().await;
+        let root = InProcess::new(registry.clone(), "system:test");
+        let role = ResourceRef::cluster(
+            GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles"),
+            "system:coredns",
+        );
+        let pods = GroupVersionResource::from_static("", "v1", "pods");
+        let pods = ResourceScope::all(pods);
+        let all = ListOptions::default();
+        let coredns = InProcess::service_account(registry.clone(), "kube-system", "coredns");
+        assert_eq!(code(root.get(&role).await), 404);
+        assert_eq!(code(coredns.list(&pods, &all).await), 403);
+
+        registry.bootstrap_cluster_dns(true).await.unwrap();
+        assert_eq!(code(coredns.list(&pods, &all).await), 200);
+
+        registry.bootstrap_cluster_dns(false).await.unwrap();
+        assert_eq!(code(root.get(&role).await), 404);
+        assert_eq!(code(coredns.list(&pods, &all).await), 403);
+
+        // A role of the name that is not the policy's own is the operator's and stays.
+        let own = json!({"metadata": {"name": "system:coredns"}, "rules": []});
+        let roles = ResourceScope::all(role.gvr.clone());
+        root.create(&roles, own.to_string().into(), &WriteOptions::default())
+            .await
+            .unwrap();
+        registry.bootstrap_cluster_dns(false).await.unwrap();
+        assert_eq!(code(root.get(&role).await), 200);
+    }
+
+    #[tokio::test]
     async fn a_user_without_a_role_is_refused() {
         let nobody = InProcess::user(registry().await, "nobody");
         let scope = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");

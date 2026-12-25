@@ -52,6 +52,8 @@ The control loops and the server's own parts call the API in process. Each call 
 - **Fixed names.** The server parts change only objects of fixed names. The ConfigMaps they keep state in (`vibernetes-control-ports`, `vibernetes-token-file`) are created empty at bootstrap, so none of them may create ConfigMaps. The join token part may create Secrets in `kube-system` and change none; a token Secret that already exists stays as it is.
 - **`system:masters` in process.** Only the API server's own loopback has it, as upstream: the bootstrap that writes the namespaces, the default policy and the ConfigMaps above at each start, the registration and status of APIServices, and the aggregation layer's discovery and availability requests to extension API servers.
 
+What CoreDNS reads (`system:coredns` and its binding) is part of the default policy only while the server deploys the addon; with `--disable-coredns` the server removes both at start, unless they are not the policy's own or are annotated as below.
+
 All of these roles are objects of the default policy: visible with `kubectl get clusterroles,roles -A`, restored at each start unless annotated `rbac.authorization.kubernetes.io/autoupdate: "false"`.
 
 ## Rotation

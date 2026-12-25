@@ -1,7 +1,6 @@
 //! Decides the `Available` condition of remote APIServices: the Service resolves to a
 //! ready endpoint and the extension API server answers its discovery document.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,10 +68,10 @@ pub async fn get(
     let client = backend
         .client()
         .map_err(|e| CallError::Client(e.to_owned()))?;
-    let addr: SocketAddr = resolver
+    let to = resolver
         .resolve(&backend.namespace, &backend.service, backend.port)
         .await?;
-    let url = format!("https://{addr}{path}");
+    let url = format!("https://{}{path}", to.authority);
     let mut request = Request::new(empty());
     if let Ok(uri) = path.parse() {
         *request.uri_mut() = uri;
@@ -93,7 +92,7 @@ pub async fn get(
     if let Some(etag) = etag.and_then(|e| HeaderValue::from_str(e).ok()) {
         headers.insert(IF_NONE_MATCH, etag);
     }
-    match timeout(PROBE_TIMEOUT, client.send(addr, request)).await {
+    match timeout(PROBE_TIMEOUT, client.send(to, request)).await {
         Ok(Ok(response)) => Ok((url, response)),
         Ok(Err(error)) => Err(CallError::Send(url, error)),
         Err(_) => Err(CallError::Timeout(url)),

@@ -170,12 +170,12 @@ impl Dialer for Endpoints {
                     name,
                     port,
                 } => {
-                    let address = self
+                    let to = self
                         .0
                         .resolve(namespace, name, *port)
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                    TcpStream::connect(address).await?
+                    TcpStream::connect(to.addr).await?
                 }
                 Target::Host { host, port } => TcpStream::connect((host.as_str(), *port)).await?,
             };

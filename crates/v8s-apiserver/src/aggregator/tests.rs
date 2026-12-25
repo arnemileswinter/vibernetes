@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use http::header::{CONNECTION, ETAG, IF_NONE_MATCH, UPGRADE};
+use http::header::{CONNECTION, ETAG, HOST, IF_NONE_MATCH, UPGRADE};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, Incoming};
@@ -37,7 +37,7 @@ use super::autoregister::API_SERVICES;
 use super::proxy::{Proxy, Requester, Route};
 use super::*;
 use crate::authn::RequestHeaderConfig;
-use crate::egress::{EndpointResolver, ResolveError, ServiceResolver};
+use crate::egress::{Destination, EndpointResolver, ResolveError, ServiceResolver};
 use crate::pki::{Identity, pem_encode};
 use crate::registry::{Registry, WriteOptions, system_user};
 use crate::serve::{Body, BoxError, empty, full};
@@ -297,11 +297,11 @@ impl Extension {
 }
 
 /// Resolves every Service to whatever the test currently says.
-struct Fixed(Mutex<Result<SocketAddr, ResolveError>>);
+struct Fixed(Mutex<Result<Destination, ResolveError>>);
 
 impl Fixed {
     fn new(to: Result<SocketAddr, ResolveError>) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(to)))
+        Arc::new(Self(Mutex::new(to.map(Destination::from))))
     }
 }
 
@@ -311,7 +311,7 @@ impl ServiceResolver for Fixed {
         _: &'a str,
         _: &'a str,
         _: u16,
-    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
+    ) -> BoxFuture<'a, Result<Destination, ResolveError>> {
         Box::pin(std::future::ready(self.0.lock().unwrap().clone()))
     }
 }
@@ -440,6 +440,53 @@ async fn requests_carry_the_identity_and_the_front_proxy_certificate() {
             assert_eq!(all("host"), [fixture.extension.addr.to_string()]);
         }
     }
+}
+
+#[tokio::test]
+async fn requests_are_addressed_to_the_name_a_service_stands_for() {
+    let fixture = Fixture::new(&["http/1.1"], available()).await;
+    let resolver: Arc<dyn ServiceResolver> = Arc::new(Fixed(Mutex::new(Ok(Destination {
+        addr: fixture.extension.addr,
+        authority: "api.example.org:443".to_owned(),
+    }))));
+    let identity = fixture
+        .front_proxy
+        .issue("front-proxy-client", Usage::Client, &[]);
+    let proxy = Proxy::new(resolver.clone(), identity);
+    let service: ApiService = serde_json::from_value(
+        fixture
+            .extension
+            .api_service(&json!({"status": available()})),
+    )
+    .unwrap();
+    proxy.refresh([&service].into_iter());
+    let Some(Route::Remote(backend)) = proxy.route(GROUP, VERSION) else {
+        panic!("no remote route");
+    };
+
+    let user = alice();
+    for (target, upgrade) in [("/openapi/v2", false), ("/upgrade", true)] {
+        let mut request = Request::new(empty());
+        *request.uri_mut() = target.parse().unwrap();
+        let headers = request.headers_mut();
+        headers.insert(HOST, "kubernetes.default.svc".parse().unwrap());
+        if upgrade {
+            headers.insert(CONNECTION, "Upgrade".parse().unwrap());
+            headers.insert(UPGRADE, "echo".parse().unwrap());
+        }
+        proxy
+            .proxy(request, Requester::from(&user), &backend, ())
+            .await;
+        let seen = fixture.extension.seen(target);
+        assert_eq!(seen.headers[HOST], "api.example.org:443", "{target}");
+    }
+
+    let (url, _) = availability::get(&*resolver, &backend, "/openapi/v3", "*/*", None)
+        .await
+        .unwrap();
+    assert_eq!(url, "https://api.example.org:443/openapi/v3");
+    let seen = fixture.extension.seen("/openapi/v3");
+    assert_eq!(seen.headers[HOST], "api.example.org:443");
 }
 
 /// A request body fed by the test, one chunk at a time.
@@ -746,7 +793,7 @@ async fn the_controller_registers_local_group_versions_and_checks_remote_ones() 
     assert_eq!(stale["items"][1]["versions"][0]["freshness"], "Stale");
 
     // The service appears; a change of the APIService has it checked at once.
-    *resolver.0.lock().unwrap() = Ok(extension.addr);
+    *resolver.0.lock().unwrap() = Ok(extension.addr.into());
     let mut changed = stored(&registry, NAME).unwrap();
     changed["spec"]["versionPriority"] = 201.into();
     registry
@@ -896,7 +943,10 @@ async fn services_resolve_through_their_endpoint_slices() {
     }
     assert_eq!(
         resolver.resolve("default", "api", 443).await,
-        Ok("10.42.0.7:8443".parse().unwrap())
+        Ok(Destination {
+            addr: "10.42.0.7:8443".parse().unwrap(),
+            authority: "10.42.0.7:8443".to_owned(),
+        })
     );
     assert!(matches!(
         resolver.resolve("default", "api", 80).await,
@@ -919,7 +969,10 @@ async fn services_resolve_through_their_endpoint_slices() {
     // The port is the one asked for: such a Service lists none.
     assert_eq!(
         resolver.resolve("default", "away", 8443).await,
-        Ok("192.0.2.7:8443".parse().unwrap())
+        Ok(Destination {
+            addr: "192.0.2.7:8443".parse().unwrap(),
+            authority: "192.0.2.7:8443".to_owned(),
+        })
     );
     assert_eq!(
         resolver.resolve("default", "inside", 443).await,

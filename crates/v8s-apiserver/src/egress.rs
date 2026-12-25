@@ -100,14 +100,31 @@ pub enum ResolveError {
     Lookup(String),
 }
 
-/// Picks the address a call to a Service port goes to.
+/// Where a request goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub addr: SocketAddr,
+    /// The host and port the request is addressed to.
+    pub authority: String,
+}
+
+impl From<SocketAddr> for Destination {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            authority: addr.to_string(),
+        }
+    }
+}
+
+/// Picks where a call to a Service port goes.
 pub trait ServiceResolver: Send + Sync + 'static {
     fn resolve<'a>(
         &'a self,
         namespace: &'a str,
         name: &'a str,
         port: u16,
-    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>>;
+    ) -> BoxFuture<'a, Result<Destination, ResolveError>>;
 }
 
 /// Resolves through the Service and its EndpointSlices to a ready endpoint chosen at
@@ -176,14 +193,18 @@ impl ServiceResolver for EndpointResolver {
         namespace: &'a str,
         name: &'a str,
         port: u16,
-    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
+    ) -> BoxFuture<'a, Result<Destination, ResolveError>> {
         Box::pin(async move {
             let service = self.service(namespace, name)?;
             if service["spec"]["type"] == "ExternalName" {
                 let host = service["spec"]["externalName"].as_str().unwrap_or_default();
-                return external_address(host, port).await;
+                return Ok(Destination {
+                    addr: external_address(host, port).await?,
+                    authority: format!("{host}:{port}"),
+                });
             }
             self.endpoint(&service, namespace, name, port)
+                .map(Destination::from)
         })
     }
 }
@@ -476,18 +497,17 @@ impl Client {
         self
     }
 
-    /// Names the callee `authority` in requests instead of by the address dialled.
+    /// Addresses every request to `authority`, wherever it is sent.
     #[must_use]
     pub fn with_authority(mut self, authority: String) -> Self {
         self.authority = Some(authority);
         self
     }
 
-    fn address(&self, request: &mut Request<Body>, addr: SocketAddr, version: Version) {
-        let authority = self.authority.clone();
+    fn address(&self, request: &mut Request<Body>, authority: &str, version: Version) {
         address(
             request,
-            &authority.unwrap_or_else(|| addr.to_string()),
+            self.authority.as_deref().unwrap_or(authority),
             version,
         );
     }
@@ -537,16 +557,17 @@ impl Client {
             .clear();
     }
 
-    /// Sends a request to `addr` and returns once the response head arrived; both bodies
+    /// Sends a request and returns once the response head arrived; both bodies
     /// stream. HTTP/2 connections are reused, an HTTP/1.1 connection serves one request.
     pub async fn send(
         &self,
-        addr: SocketAddr,
+        to: impl Into<Destination>,
         mut request: Request<Body>,
     ) -> Result<Response<Incoming>, EgressError> {
+        let Destination { addr, authority } = to.into();
         strip_hop_by_hop(request.headers_mut());
         if let Some(mut sender) = self.pooled(addr) {
-            self.address(&mut request, addr, Version::HTTP_2);
+            self.address(&mut request, &authority, Version::HTTP_2);
             return Ok(sender.send_request(request).await?);
         }
         let stream = self.dial(addr, &self.negotiating).await?;
@@ -555,12 +576,12 @@ impl Client {
                 http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
             tokio::spawn(connection);
             self.pool(addr, sender.clone());
-            self.address(&mut request, addr, Version::HTTP_2);
+            self.address(&mut request, &authority, Version::HTTP_2);
             Ok(sender.send_request(request).await?)
         } else {
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
             tokio::spawn(connection);
-            self.address(&mut request, addr, Version::HTTP_11);
+            self.address(&mut request, &authority, Version::HTTP_11);
             Ok(sender.send_request(request).await?)
         }
     }
@@ -569,13 +590,14 @@ impl Client {
     /// takes over with `hyper::upgrade::on` if the answer is `101`.
     pub async fn send_upgrade(
         &self,
-        addr: SocketAddr,
+        to: impl Into<Destination>,
         mut request: Request<Body>,
     ) -> Result<Response<Incoming>, EgressError> {
+        let Destination { addr, authority } = to.into();
         let stream = self.dial(addr, &self.http1_only).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection.with_upgrades());
-        self.address(&mut request, addr, Version::HTTP_11);
+        self.address(&mut request, &authority, Version::HTTP_11);
         Ok(sender.send_request(request).await?)
     }
 }

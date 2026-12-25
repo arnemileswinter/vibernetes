@@ -1,7 +1,6 @@
 //! Conversion webhooks: `ConversionReview` v1 over HTTPS to the URL or Service a
 //! definition names, trusting the authorities of its CA bundle.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ use v8s_crypto::cert::TrustBundle;
 
 use super::resource::Converter;
 use super::{Converters, types};
-use crate::egress::{Client, ServerTrust, ServiceResolver, lookup_host};
+use crate::egress::{Client, Destination, ServerTrust, ServiceResolver, lookup_host};
 use crate::registry::ConvertFuture;
 use crate::serve::{full, read_body};
 
@@ -145,9 +144,12 @@ impl Converters for WebhookConverters {
 }
 
 impl Webhook {
-    async fn address(&self) -> Result<SocketAddr, String> {
+    async fn destination(&self) -> Result<Destination, String> {
         match &self.callee {
-            Callee::Url { host, port } => lookup_host(host, *port).await.map_err(|e| e.to_string()),
+            Callee::Url { host, port } => lookup_host(host, *port)
+                .await
+                .map(Destination::from)
+                .map_err(|e| e.to_string()),
             Callee::Service {
                 namespace,
                 name,
@@ -176,10 +178,10 @@ impl Webhook {
             .header(ACCEPT, JSON)
             .body(full(body))
             .map_err(|e| e.to_string())?;
-        let address = self.address().await?;
+        let destination = self.destination().await?;
         let response = self
             .client
-            .send(address, request)
+            .send(destination, request)
             .await
             .map_err(|e| e.to_string())?;
         let status = response.status();
@@ -236,7 +238,7 @@ impl Converter for Webhook {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::net::IpAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -378,8 +380,8 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: u16,
-        ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
-            Box::pin(std::future::ready(Ok(self.0)))
+        ) -> BoxFuture<'a, Result<Destination, ResolveError>> {
+            Box::pin(std::future::ready(Ok(self.0.into())))
         }
     }
 

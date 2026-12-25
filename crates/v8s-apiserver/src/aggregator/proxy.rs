@@ -216,12 +216,12 @@ impl Proxy {
             Ok(client) => client.clone(),
             Err(message) => return plain(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        let addr = match self
+        let to = match self
             .resolver
             .resolve(&backend.namespace, &backend.service, backend.port)
             .await
         {
-            Ok(addr) => addr,
+            Ok(to) => to,
             Err(error) => {
                 tracing::error!(
                     namespace = backend.namespace,
@@ -242,9 +242,9 @@ impl Proxy {
         let inbound = upgrade.then(|| hyper::upgrade::on(&mut request));
         let request = request.map(|body| body.map_err(Into::into).boxed());
         let sent = if upgrade {
-            client.send_upgrade(addr, request).await
+            client.send_upgrade(to, request).await
         } else {
-            client.send(addr, request).await
+            client.send(to, request).await
         };
         let mut response = match sent {
             Ok(response) => response,

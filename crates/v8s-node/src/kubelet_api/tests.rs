@@ -1405,9 +1405,12 @@ async fn rig(caller: &'static str) -> Rig {
             ("apiserver", "get", "proxy"),
             ("apiserver", "create", "proxy"),
             ("apiserver", "get", "metrics"),
-            ("apiserver", "get", "log"),
-            ("apiserver", "get", "statusz"),
-            ("apiserver", "create", "checkpoint"),
+            ("operator", "get", "proxy"),
+            ("operator", "get", "log"),
+            ("operator", "get", "statusz"),
+            ("operator", "get", "configz"),
+            ("operator", "create", "configz"),
+            ("operator", "create", "checkpoint"),
         ],
         ..Reviews::default()
     });
@@ -1879,7 +1882,7 @@ async fn metrics_are_served_to_whoever_may_read_node_metrics() {
 
 #[tokio::test]
 async fn lists_the_running_pods_and_tells_what_it_is() {
-    let rig = rig("apiserver").await;
+    let rig = rig("operator").await;
     let (status, body) = fetch(&rig, "GET", "/runningpods/").await;
     assert_eq!(status, "HTTP/1.1 200 OK");
     let list: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1934,7 +1937,7 @@ async fn runs_a_command_in_a_container() {
 async fn checkpoints_a_container_into_its_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let rig = rig("apiserver").await;
+    let rig = rig("operator").await;
     let (status, body) = fetch(&rig, "POST", "/checkpoint/default/web/app?timeout=7").await;
     assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
     let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1974,7 +1977,7 @@ async fn checkpoints_a_container_into_its_directory() {
 
 #[tokio::test]
 async fn serves_the_log_directory_and_nothing_outside_it() {
-    let rig = rig("apiserver").await;
+    let rig = rig("operator").await;
     let (status, body) = fetch(&rig, "GET", "/logs/default_web_uid-1/app/1.log").await;
     assert_eq!(status, "HTTP/1.1 200 OK");
     assert_eq!(body, "2024-01-01T00:00:00Z stdout F current\n");

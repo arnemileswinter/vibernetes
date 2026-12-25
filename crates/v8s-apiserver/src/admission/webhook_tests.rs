@@ -24,7 +24,9 @@ use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Valid
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{certified_key, server_config};
 
+use super::manifests::tests::Files;
 use super::tests::{CONFIGMAPS, Fixture, PODS, pod};
+use super::webhook::{Configurations, WebhookConfiguration};
 use super::webhook_client::{
     Backend, Client, Connection, Dialer, Endpoint, Identity, Target, WebhookUsers,
 };
@@ -256,20 +258,33 @@ async fn fixture(server: &Server) -> Fixture {
 }
 
 async fn fixture_with(server: &Server, users: impl Fn() -> WebhookUsers) -> Fixture {
+    let settings = WebhookConfiguration::default();
+    fixture_from(server, &settings, users).await.unwrap()
+}
+
+async fn fixture_from(
+    server: &Server,
+    mutating: &WebhookConfiguration,
+    users: impl Fn() -> WebhookUsers,
+) -> Result<Fixture, String> {
     let client = Arc::new(Client::new(Arc::new(ToAddress(server.address))));
-    Fixture::new(vec![
+    let config = Registry::store_config(v8s_store::Config::default());
+    let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+    let kinds = Registry::new(store);
+    let validating = WebhookConfiguration::default();
+    Ok(Fixture::new(vec![
         Step::asynchronous(MutatingAdmissionWebhook::new(
             Arc::clone(&client),
             Arc::new(NoAccess),
-            users(),
+            Configurations::new(MUTATING.clone(), mutating, users(), &kinds)?,
         )),
         Step::asynchronous(ValidatingAdmissionWebhook::new(
             client,
             Arc::new(NoAccess),
-            users(),
+            Configurations::new(VALIDATING.clone(), &validating, users(), &kinds)?,
         )),
     ])
-    .await
+    .await)
 }
 
 fn patch(operations: &Value) -> Value {
@@ -1256,4 +1271,78 @@ async fn without_an_answer_the_configured_default_decides() {
             .is_err()
     );
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn webhooks_in_files_are_called_in_the_configured_order() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let files = Files::new("webhooks");
+    let manifest = |client_config: Value, resource: &str, group: &str| {
+        let mut webhook = server.webhook("file.example.com", "/");
+        webhook["clientConfig"] = client_config;
+        webhook["rules"][0]["resources"] = json!([resource]);
+        webhook["rules"][0]["apiGroups"] = json!([group]);
+        let mut object = config("m.static.k8s.io", &[webhook]);
+        object["apiVersion"] = "admissionregistration.k8s.io/v1".into();
+        object["kind"] = "MutatingWebhookConfiguration".into();
+        object.to_string()
+    };
+    let by_url = json!({
+        "url": format!("https://localhost:{}/file", server.address.port()),
+        "caBundle": server.ca_bundle,
+    });
+    let settings = |order: &str| {
+        WebhookConfiguration::from_value(json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "WebhookAdmissionConfiguration",
+            "staticManifestsDir": files.0,
+            "staticOrder": order,
+        }))
+    };
+    files.write("a.json", &manifest(by_url.clone(), "configmaps", ""));
+    for (order, expected) in [
+        ("StaticFirst", ["/file", "/a", "/z"]),
+        ("ByName", ["/a", "/file", "/z"]),
+        ("StaticLast", ["/a", "/z", "/file"]),
+    ] {
+        let settings = settings(order).unwrap();
+        let f = fixture_from(&server, &settings, WebhookUsers::default)
+            .await
+            .unwrap();
+        for name in ["z", "a"] {
+            let webhook = server.webhook("stored.example.com", &format!("/{name}"));
+            f.create(&MUTATING, None, config(name, &[webhook]))
+                .await
+                .unwrap();
+        }
+        let before = server.requests().len();
+        create_map(&f, "a").await.unwrap();
+        let requests = server.requests();
+        let paths: Vec<&str> = requests[before..].iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, expected, "{order}");
+    }
+    assert!(settings("Other").is_err());
+
+    // Unlike webhooks of the API, those in files see writes of webhook configurations.
+    let group = "admissionregistration.k8s.io";
+    let resource = "validatingwebhookconfigurations";
+    files.write("a.json", &manifest(by_url, resource, group));
+    let settings = settings("StaticFirst").unwrap();
+    let f = fixture_from(&server, &settings, WebhookUsers::default)
+        .await
+        .unwrap();
+    let before = server.requests().len();
+    f.create(&VALIDATING, None, config("v", &[])).await.unwrap();
+    assert_eq!(server.requests().len(), before + 1);
+
+    let service = json!({"service": {"namespace": "default", "name": "hook"}});
+    files.write("a.json", &manifest(service, "configmaps", ""));
+    let refused = fixture_from(&server, &settings, WebhookUsers::default)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        refused.contains("clientConfig.url is required"),
+        "{refused}"
+    );
 }

@@ -27,9 +27,9 @@ impl Authorizer for Everything {
 }
 
 async fn fixture() -> Fixture {
-    Fixture::new(vec![Step::asynchronous(MutatingAdmissionPolicy::new(
-        Arc::new(Everything),
-    ))])
+    Fixture::new(vec![Step::asynchronous(
+        MutatingAdmissionPolicy::new(Arc::new(Everything), None).unwrap(),
+    )])
     .await
 }
 

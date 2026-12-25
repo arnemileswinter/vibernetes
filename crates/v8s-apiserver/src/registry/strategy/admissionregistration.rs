@@ -21,6 +21,20 @@ const OPERATIONS: [&str; 5] = ["*", "CONNECT", "CREATE", "DELETE", "UPDATE"];
 const MUTATING_OPERATIONS: [&str; 4] = ["*", "CONNECT", "CREATE", "UPDATE"];
 const SCOPES: [&str; 3] = ["*", "Cluster", "Namespaced"];
 const MAX_MATCH_CONDITIONS: usize = 64;
+/// Names with this ending are those of objects in the operator's files.
+pub(crate) const MANIFEST_SUFFIX: &str = ".static.k8s.io";
+
+/// Refuses a name that only the operator's files may give.
+pub(super) fn validate_api_name(name: &str) -> ErrorList {
+    if !name.ends_with(MANIFEST_SUFFIX) {
+        return ErrorList::new();
+    }
+    let detail = format!(
+        "names ending with {MANIFEST_SUFFIX:?} are reserved for static manifest-based \
+         configurations and cannot be managed via the API"
+    );
+    Error::invalid(&Path::new("metadata").child("name"), name, detail).into()
+}
 
 /// What an expression in a webhook or policy is used as. This decides what the
 /// expression may refer to and what it has to evaluate to.

@@ -7,17 +7,15 @@ use v8s_api::patch::json as json_patch;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::configuration::Compiled;
 use super::equivalent::View;
-use super::matching::{Matched, is_admission_configuration};
-use super::webhook::{Failure, Hook, SharedClient, hooks};
-use super::webhook_client::WebhookUsers;
+use super::matching::Matched;
+use super::webhook::{Configurations, Failure, Hook, SharedClient};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
 use crate::settle::settled;
 
-const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
+pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
     "v1",
     "mutatingwebhookconfigurations",
@@ -45,19 +43,19 @@ impl Reinvocation {
 pub struct MutatingAdmissionWebhook {
     client: SharedClient,
     authorizer: Arc<dyn Authorizer>,
-    configurations: Compiled<Vec<Hook>>,
+    configurations: Configurations,
 }
 
 impl MutatingAdmissionWebhook {
     pub(super) fn new(
         client: SharedClient,
         authorizer: Arc<dyn Authorizer>,
-        users: WebhookUsers,
+        configurations: Configurations,
     ) -> Self {
         Self {
             client,
             authorizer,
-            configurations: Compiled::new(CONFIGURATIONS, move |c| hooks(c, &users)),
+            configurations,
         }
     }
 
@@ -67,7 +65,7 @@ impl MutatingAdmissionWebhook {
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        let configurations = self.configurations.load(request.registry)?;
+        let configurations = self.configurations.load(request)?;
         let round = usize::from(outcome.reinvocation);
         if outcome.reinvocation && outcome.webhooks.last_output.as_ref() != Some(&*object) {
             outcome.webhooks.require_previously_invoked();
@@ -223,7 +221,7 @@ impl AsyncPlugin for MutatingAdmissionWebhook {
         object: &'a mut Value,
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        if is_admission_configuration(request) {
+        if self.configurations.skip(request) {
             return Box::pin(std::future::ready(Ok(())));
         }
         Box::pin(self.dispatch(request, object, outcome))

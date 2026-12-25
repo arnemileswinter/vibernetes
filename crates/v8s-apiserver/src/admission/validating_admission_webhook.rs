@@ -7,16 +7,14 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::configuration::Compiled;
 use super::equivalent::View;
-use super::matching::{Matched, is_admission_configuration};
-use super::webhook::{Failure, Hook, SharedClient, Verdict, hooks};
-use super::webhook_client::WebhookUsers;
+use super::matching::Matched;
+use super::webhook::{Configurations, Failure, Hook, SharedClient, Verdict};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::settle::settled;
 
-const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
+pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
     "v1",
     "validatingwebhookconfigurations",
@@ -28,7 +26,7 @@ const FAILED_OPEN_PREFIX: &str = "failed-open.validating.webhook.admission.k8s.i
 pub struct ValidatingAdmissionWebhook {
     client: SharedClient,
     authorizer: Arc<dyn Authorizer>,
-    configurations: Compiled<Vec<Hook>>,
+    configurations: Configurations,
 }
 
 /// Drives every future to its end, concurrently on the calling task.
@@ -55,12 +53,12 @@ impl ValidatingAdmissionWebhook {
     pub(super) fn new(
         client: SharedClient,
         authorizer: Arc<dyn Authorizer>,
-        users: WebhookUsers,
+        configurations: Configurations,
     ) -> Self {
         Self {
             client,
             authorizer,
-            configurations: Compiled::new(CONFIGURATIONS, move |c| hooks(c, &users)),
+            configurations,
         }
     }
 
@@ -70,7 +68,7 @@ impl ValidatingAdmissionWebhook {
         object: &Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        let configurations = self.configurations.load(request.registry)?;
+        let configurations = self.configurations.load(request)?;
         // A webhook that named another form of the resource sees the object in that
         // form.
         let mut relevant: Vec<(&Hook, Option<View>)> = Vec::new();
@@ -141,7 +139,7 @@ impl AsyncPlugin for ValidatingAdmissionWebhook {
         object: &'a Value,
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        if is_admission_configuration(request) {
+        if self.configurations.skip(request) {
             return Box::pin(std::future::ready(Ok(())));
         }
         Box::pin(self.dispatch(request, object, outcome))

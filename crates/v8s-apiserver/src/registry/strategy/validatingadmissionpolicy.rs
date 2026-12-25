@@ -231,6 +231,10 @@ impl Strategy for ValidatingAdmissionPolicy {
         errors
     }
 
+    fn validate_api_name(&self, name: &str) -> ErrorList {
+        super::admissionregistration::validate_api_name(name)
+    }
+
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         match ctx.subresource {
             Some("status") => validate_status(object),

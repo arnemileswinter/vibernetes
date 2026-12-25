@@ -34,6 +34,7 @@ pub fn chain(
         .transpose()?
         .unwrap_or_default();
     Chain::standard(Dependencies {
+        registry: registry.clone(),
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),

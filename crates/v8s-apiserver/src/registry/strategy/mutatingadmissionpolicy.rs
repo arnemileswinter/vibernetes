@@ -150,6 +150,10 @@ impl Strategy for MutatingAdmissionPolicy {
         errors
     }
 
+    fn validate_api_name(&self, name: &str) -> ErrorList {
+        super::admissionregistration::validate_api_name(name)
+    }
+
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         let errors = validate(object, &policy_update_options(object, old));
         if errors.is_empty() {

@@ -9,10 +9,10 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
-use super::configuration::Compiled;
 use super::equivalent::View;
-use super::matching::{Criteria, Matched, is_admission_configuration};
-use super::policy::{Binding, Expression, Inputs, Preamble, environment};
+use super::manifests::Directory;
+use super::matching::{Criteria, Matched};
+use super::policy::{Binding, Expression, Inputs, Policies, Preamble, environment, with_bindings};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::limits;
@@ -117,17 +117,20 @@ impl Reinvocation {
 /// the order of the policies' names and then of the bindings'.
 pub struct MutatingAdmissionPolicy {
     authorizer: Arc<dyn Authorizer>,
-    policies: Compiled<Policy>,
-    bindings: Compiled<Binding>,
+    policies: Policies<Policy>,
 }
 
 impl MutatingAdmissionPolicy {
-    pub(super) fn new(authorizer: Arc<dyn Authorizer>) -> Self {
-        Self {
+    /// # Errors
+    /// With what is wrong with the manifests in `directory`.
+    pub(super) fn new(
+        authorizer: Arc<dyn Authorizer>,
+        directory: Option<Directory>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             authorizer,
-            policies: Compiled::new(POLICIES, compile),
-            bindings: Compiled::new(BINDINGS, Binding::parse),
-        }
+            policies: Policies::new(POLICIES, BINDINGS, compile, directory)?,
+        })
     }
 
     /// The object after the policy's mutations for one parameter object, or `None`
@@ -216,15 +219,14 @@ impl MutatingAdmissionPolicy {
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        let policies = self.policies.load(request.registry)?;
-        if policies.is_empty() {
+        let loaded = self.policies.load(request)?;
+        if loaded.is_empty() {
             return Ok(());
         }
-        let bindings = self.bindings.load(request.registry)?;
         if outcome.reinvocation && outcome.policies.last_output.as_ref() != Some(&*object) {
             outcome.policies.require_previously_invoked();
         }
-        for policy in &policies {
+        for (policy, bindings) in with_bindings(&loaded) {
             let matched = match &policy.criteria {
                 None => continue,
                 Some(Err(e)) => Err(e.clone()),
@@ -252,7 +254,7 @@ impl MutatingAdmissionPolicy {
             };
             match matched {
                 Matched::Requested => {
-                    self.settle(policy, &bindings, request, request, object, outcome)
+                    self.settle(policy, bindings, request, request, object, outcome)
                         .await?;
                 }
                 // A policy that named another form of the resource mutates the object
@@ -261,7 +263,7 @@ impl MutatingAdmissionPolicy {
                     let view = View::of(request, object, &version).await?;
                     let asked = view.request(request);
                     let mut seen = view.object.clone();
-                    self.settle(policy, &bindings, request, &asked, &mut seen, outcome)
+                    self.settle(policy, bindings, request, &asked, &mut seen, outcome)
                         .await?;
                     if seen != view.object {
                         *object = view.back(seen).await?;
@@ -375,7 +377,7 @@ impl AsyncPlugin for MutatingAdmissionPolicy {
         object: &'a mut Value,
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        let skipped = is_admission_configuration(request)
+        let skipped = self.policies.skip(request)
             || request.operation == Operation::Delete
             || object.is_null();
         if skipped {

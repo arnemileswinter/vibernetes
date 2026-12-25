@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use tracing::warn;
+use v8s_api::ident::GroupVersionResource;
 
-use super::webhook::WebhookConfiguration;
+use super::manifests::Directory;
+use super::policy::manifest_directory;
+use super::webhook::{Configurations, WebhookConfiguration};
 use super::webhook_client::{Client, Endpoint, Kubeconfigs, WebhookUsers};
 use super::{
     AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
@@ -19,12 +22,15 @@ use super::{
     PodTolerationRestriction, PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority,
     QuotaEvaluator, ResourceQuota, ResourceQuotaConfiguration, RuntimeClass, ServiceAccount, Step,
     StorageObjectInUseProtection, TaintNodesByCondition, ValidatingAdmissionPolicy,
-    ValidatingAdmissionWebhook,
+    ValidatingAdmissionWebhook, mutating_admission_webhook, validating_admission_webhook,
 };
 use crate::authz::Authorizer;
+use crate::registry::Registry;
 
 /// What the built-in plugins need from the rest of the server.
 pub struct Dependencies {
+    /// Completes and checks what the operator's files hold.
+    pub registry: Registry,
     pub authorizer: Arc<dyn Authorizer>,
     pub quota: Arc<dyn QuotaEvaluator>,
     /// Connects to admission webhooks.
@@ -92,6 +98,7 @@ use Unnamed::{Guards, Rests, Runs};
 
 /// What plugins are made from.
 struct Parts {
+    registry: Registry,
     authorizer: Arc<dyn Authorizer>,
     quota: Arc<dyn QuotaEvaluator>,
     webhooks: Arc<Client>,
@@ -101,17 +108,44 @@ struct Parts {
 }
 
 impl Parts {
-    /// Who the server is to the webhooks of `plugin`.
-    fn webhook_users(&mut self, plugin: &str) -> Result<WebhookUsers, ConfigurationError> {
-        let kubeconfigs = &self.kubeconfigs;
-        let users = self.configuration.take(plugin, |value| {
-            let configuration = WebhookConfiguration::from_value(value)?;
-            configuration
-                .kubeconfig()
-                .map(|path| kubeconfigs.users(path))
-                .transpose()
-        })?;
-        Ok(users.flatten().unwrap_or_default())
+    /// What the webhook plugin `plugin` calls: the webhooks of `resource`.
+    fn webhook_configurations(
+        &mut self,
+        plugin: &'static str,
+        resource: GroupVersionResource,
+    ) -> Result<Configurations, ConfigurationError> {
+        let (registry, kubeconfigs) = (&self.registry, &self.kubeconfigs);
+        let refused = invalid(plugin);
+        let settings = self
+            .configuration
+            .take(plugin, WebhookConfiguration::from_value)?
+            .unwrap_or_default();
+        let users = match settings.kubeconfig() {
+            Some(path) => kubeconfigs.users(path).map_err(&refused)?,
+            None => WebhookUsers::default(),
+        };
+        Configurations::new(resource, &settings, users, registry).map_err(&refused)
+    }
+
+    /// The directory with the manifests of the policy plugin `plugin`.
+    fn policy_manifests(
+        &mut self,
+        plugin: &'static str,
+        kind: &str,
+    ) -> Result<Option<Directory>, ConfigurationError> {
+        let registry = &self.registry;
+        let directory = self
+            .configuration
+            .take(plugin, |value| manifest_directory(value, kind, registry))?;
+        Ok(directory.flatten())
+    }
+}
+
+/// Says of a reason that it is about the configuration of `plugin`.
+fn invalid(plugin: &'static str) -> impl Fn(String) -> ConfigurationError {
+    move |reason| ConfigurationError::Plugin {
+        plugin: plugin.to_owned(),
+        reason,
     }
 }
 
@@ -271,30 +305,40 @@ static BUILTINS: [Builtin; 40] = [
         Ok(Step::sync(PodResizeValidator))
     }),
     plugin("MutatingAdmissionPolicy", Guards, |parts| {
-        Ok(Step::asynchronous(MutatingAdmissionPolicy::new(
-            parts.authorizer.clone(),
-        )))
+        const NAME: &str = "MutatingAdmissionPolicy";
+        let manifests = parts.policy_manifests(NAME, "MutatingAdmissionPolicyConfiguration")?;
+        MutatingAdmissionPolicy::new(parts.authorizer.clone(), manifests)
+            .map(Step::asynchronous)
+            .map_err(invalid(NAME))
     }),
     plugin("MutatingAdmissionWebhook", Guards, |parts| {
-        let users = parts.webhook_users("MutatingAdmissionWebhook")?;
+        let configurations = parts.webhook_configurations(
+            "MutatingAdmissionWebhook",
+            mutating_admission_webhook::CONFIGURATIONS,
+        )?;
         Ok(Step::asynchronous(MutatingAdmissionWebhook::new(
             parts.webhooks.clone(),
             parts.authorizer.clone(),
-            users,
+            configurations,
         )))
     }),
     plugin("ValidatingAdmissionPolicy", Guards, |parts| {
-        Ok(Step::asynchronous(ValidatingAdmissionPolicy::new(
-            parts.authorizer.clone(),
-        )))
+        const NAME: &str = "ValidatingAdmissionPolicy";
+        let manifests = parts.policy_manifests(NAME, "ValidatingAdmissionPolicyConfiguration")?;
+        ValidatingAdmissionPolicy::new(parts.authorizer.clone(), manifests)
+            .map(Step::asynchronous)
+            .map_err(invalid(NAME))
     }),
     idle("AuthorizationConditionsEnforcer", Runs),
     plugin("ValidatingAdmissionWebhook", Guards, |parts| {
-        let users = parts.webhook_users("ValidatingAdmissionWebhook")?;
+        let configurations = parts.webhook_configurations(
+            "ValidatingAdmissionWebhook",
+            validating_admission_webhook::CONFIGURATIONS,
+        )?;
         Ok(Step::asynchronous(ValidatingAdmissionWebhook::new(
             parts.webhooks.clone(),
             parts.authorizer.clone(),
-            users,
+            configurations,
         )))
     }),
     plugin("ResourceQuota", Guards, |parts| {
@@ -319,6 +363,7 @@ impl Chain {
     /// cannot be made from what the configuration holds for it.
     pub fn standard(dependencies: Dependencies) -> Result<Self, ConfigurationError> {
         let Dependencies {
+            registry,
             authorizer,
             quota,
             dialer,
@@ -329,6 +374,7 @@ impl Chain {
         } = dependencies;
         selection.check()?;
         let mut parts = Parts {
+            registry,
             authorizer,
             quota,
             webhooks: Arc::new(Client::new(dialer)),

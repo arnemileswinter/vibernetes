@@ -1475,7 +1475,9 @@ impl Kubeconfigs for NoFiles {
 }
 
 fn standard(selection: PluginSelection) -> Result<Chain, ConfigurationError> {
+    let config = Registry::store_config(Config::default());
     Chain::standard(Dependencies {
+        registry: Registry::new(Store::open(Box::new(Memory::new()), config).unwrap()),
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
         dialer: Arc::new(NoNetwork),

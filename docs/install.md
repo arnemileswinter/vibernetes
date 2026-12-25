@@ -389,7 +389,7 @@ both lists, stops the server. The optional ones are `AlwaysPullImages`,
 `--admission-control-config-file` names an `AdmissionConfiguration`, as for
 kube-apiserver. A plugin's configuration stands in it, or in a file named by
 `path`, looked for from the directory of the first file. Give every server of a
-replicated control plane the same. The files are read at start only.
+replicated control plane the same. Files are read at start only unless said otherwise.
 
 `PodSecurity` takes the levels of namespaces without `pod-security.kubernetes.io`
 labels, and who is exempt:
@@ -490,8 +490,28 @@ server. Certificates and tokens in files are read again every minute.
     kubeConfigFile: /etc/vibernetes/webhooks.kubeconfig
 ```
 
-Such a kubeconfig may not use credential plugins, basic authentication or
+Kubeconfigs of admission plugins may not use credential plugins, basic authentication or
 impersonation.
+
+The two webhook plugins, and `ValidatingAdmissionPolicy` and
+`MutatingAdmissionPolicy` with the kinds `ValidatingAdmissionPolicyConfiguration` and
+`MutatingAdmissionPolicyConfiguration`, take `staticManifestsDir`: a directory with
+webhook configurations, or policies and their bindings, that hold from the first
+request on and that nobody can change through the API. They also see writes of
+webhook configurations and policies. Each plugin needs a directory of its own.
+Their names end in `.static.k8s.io`, which the API then refuses; webhooks are
+reached by `url`, and policies take no parameters. A file with a mistake stops the
+server when it starts; later changes are taken over within seconds, and one with a
+mistake is logged and left out. `staticOrder` places the mutating webhooks among
+those of the API: `StaticFirst` (default), `StaticLast` or `ByName`.
+
+```yaml
+- name: ValidatingAdmissionPolicy
+  configuration:
+    apiVersion: apiserver.config.k8s.io/v1
+    kind: ValidatingAdmissionPolicyConfiguration
+    staticManifestsDir: /etc/vibernetes/validating-policies
+```
 
 ### IPv4 and IPv6
 

@@ -20,7 +20,7 @@ use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
 use super::{
     FieldValidation, Registry, UserInfo, convert, not_served, now, parse_resource_version,
-    parse_stored, store_error,
+    parse_stored, store_error, system_user,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 use crate::authz::{Attributes, Authorizer, forbidden_message};
@@ -339,6 +339,35 @@ impl Registry {
         served(&*info.strategy, written).await
     }
 
+    /// The object the operator wrote in a file, completed and checked as one that is
+    /// created. It is not stored.
+    pub(crate) fn complete_manifest(
+        &self,
+        resource: &GroupVersionResource,
+        body: &[u8],
+    ) -> Result<Value, Status> {
+        let info = self.resource(resource)?;
+        let Decoded { mut object, .. } = decode(&info, body, FieldValidation::Strict)?;
+        let strategy = &*info.strategy;
+        let ctx = Context {
+            registry: self,
+            info: &info,
+            user: &system_user("manifests"),
+            verb: "create",
+            subresource: None,
+            now: now(),
+        };
+        strategy.prepare_for_create(&ctx, &mut object);
+        let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
+        errors.append(strategy.validate(&ctx, &object));
+        if !errors.is_empty() {
+            let name = meta_str(&object, "name");
+            return Err(Status::invalid(&info.group_kind(), name, &errors));
+        }
+        strategy.canonicalize(&mut object);
+        Ok(object)
+    }
+
     async fn create_decoded(
         &self,
         info: &ResourceInfo,
@@ -436,6 +465,7 @@ impl Registry {
 
         let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
         errors.append(settled(|| strategy.validate(&ctx, &object)).await?);
+        errors.append(strategy.validate_api_name(meta_str(&object, "name")));
         if !errors.is_empty() {
             let name = if generate {
                 ""

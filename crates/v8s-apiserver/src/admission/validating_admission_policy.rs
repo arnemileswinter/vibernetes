@@ -7,11 +7,12 @@ use v8s_api::status::{Reason, Status, StatusCause};
 use v8s_api::value::Value;
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
-use super::configuration::Compiled;
 use super::equivalent::View;
-use super::matching::{Criteria, is_admission_configuration};
+use super::manifests::Directory;
+use super::matching::Criteria;
 use super::policy::{
-    Binding, Expression, Failure, Inputs, Preamble, environment, equivalent_versions,
+    Bound, Expression, Failure, Inputs, Policies, Preamble, environment, equivalent_versions,
+    with_bindings,
 };
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
@@ -124,8 +125,7 @@ struct Denial {
 /// it will be stored.
 pub struct ValidatingAdmissionPolicy {
     authorizer: Arc<dyn Authorizer>,
-    policies: Compiled<Policy>,
-    bindings: Compiled<Binding>,
+    policies: Policies<Policy>,
 }
 
 /// What the request's policies decided so far.
@@ -147,12 +147,16 @@ pub(super) fn denial_answer(reason: &str) -> (Reason, u16) {
 }
 
 impl ValidatingAdmissionPolicy {
-    pub(super) fn new(authorizer: Arc<dyn Authorizer>) -> Self {
-        Self {
+    /// # Errors
+    /// With what is wrong with the manifests in `directory`.
+    pub(super) fn new(
+        authorizer: Arc<dyn Authorizer>,
+        directory: Option<Directory>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             authorizer,
-            policies: Compiled::new(POLICIES, compile),
-            bindings: Compiled::new(BINDINGS, Binding::parse),
-        }
+            policies: Policies::new(POLICIES, BINDINGS, compile, directory)?,
+        })
     }
 
     /// The outcome of one policy for one parameter object: the validations that did
@@ -260,14 +264,12 @@ impl ValidatingAdmissionPolicy {
         object: &Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        let policies = self.policies.load(request.registry)?;
-        if policies.is_empty() {
+        let loaded = self.policies.load(request)?;
+        if loaded.is_empty() {
             return Ok(());
         }
-        let bindings = self.bindings.load(request.registry)?;
-        let loaded = (policies.as_slice(), bindings.as_slice());
         let mut state = (Verdict::default(), std::mem::take(outcome));
-        let gathered = self.gather(request, object, loaded, &mut state).await;
+        let gathered = self.gather(request, object, &loaded, &mut state).await;
         let verdict;
         (verdict, *outcome) = state;
         gathered?;
@@ -279,7 +281,7 @@ impl ValidatingAdmissionPolicy {
         &self,
         request: &Request<'_>,
         object: &Value,
-        loaded: (&[Arc<Policy>], &[Arc<Binding>]),
+        loaded: &[Arc<Bound<Policy>>],
         state: &mut (Verdict, Outcome),
     ) -> Result<(), Status> {
         let collected = settled_with(state, |(verdict, outcome)| {
@@ -288,8 +290,8 @@ impl ValidatingAdmissionPolicy {
         });
         collected.await??;
         let selecting = loaded
-            .0
             .iter()
+            .flat_map(|bound| &bound.policies)
             .filter_map(|policy| policy.criteria.as_ref()?.as_ref().ok());
         for version in equivalent_versions(selecting, request) {
             let view = View::of(request, object, &version).await?;
@@ -311,13 +313,13 @@ impl ValidatingAdmissionPolicy {
         selected: (&Request<'_>, Option<&Arc<ResourceInfo>>),
         request: &Request<'_>,
         object: &Value,
-        (policies, bindings): (&[Arc<Policy>], &[Arc<Binding>]),
+        loaded: &[Arc<Bound<Policy>>],
         verdict: &mut Verdict,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
         let (original, version) = selected;
         let mut inputs = None;
-        for policy in policies {
+        for (policy, bindings) in with_bindings(loaded) {
             let configuration_error = |verdict: &mut Verdict, binding: Option<&str>, e: String| {
                 if !policy.fail_open {
                     let what = if binding.is_some() {
@@ -486,7 +488,7 @@ impl AsyncPlugin for ValidatingAdmissionPolicy {
         object: &'a Value,
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        if is_admission_configuration(request) {
+        if self.policies.skip(request) {
             return Box::pin(std::future::ready(Ok(())));
         }
         Box::pin(self.dispatch(request, object, outcome))

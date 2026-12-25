@@ -1,8 +1,10 @@
 //! What the validating and the mutating admission policy plugin share: compiled
 //! expressions, the variables they see, bindings and their parameters.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use v8s_api::ident::{GroupVersionResource, parse_api_version};
 use v8s_api::selector::LabelSelector;
 use v8s_api::status::Status;
@@ -12,11 +14,14 @@ use v8s_cel::{
 };
 
 use super::Request;
-use super::matching::{Criteria, Matched};
+use super::configuration::Compiled;
+use super::manifests::{Directory, Manifests, name};
+use super::matching::{Criteria, Matched, is_admission_configuration};
+use super::plugin_configuration::decode;
 use super::webhook::admission_request;
 use crate::authz::{Attributes, Authorizer};
 use crate::limits;
-use crate::registry::{ResourceInfo, UserInfo};
+use crate::registry::{Registry, ResourceInfo, UserInfo};
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
@@ -332,6 +337,144 @@ pub(super) fn equivalent_versions<'a>(
         }
     }
     versions
+}
+
+/// The configuration of one of the policy plugins.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PolicyConfiguration {
+    #[serde(default)]
+    static_manifests_dir: PathBuf,
+}
+
+/// The directory that the configuration of a policy plugin, a `kind`, names.
+///
+/// # Errors
+/// When the value is of another kind or does not name a directory.
+pub(super) fn manifest_directory(
+    value: Value,
+    kind: &str,
+    registry: &Registry,
+) -> Result<Option<Directory>, String> {
+    let kinds = [("apiserver.config.k8s.io/v1", kind)];
+    let configuration: PolicyConfiguration = decode(value, &kinds)?;
+    Directory::open(&configuration.static_manifests_dir, registry)
+}
+
+/// Policies and the bindings that can bind them.
+pub(super) struct Bound<P> {
+    pub(super) policies: Vec<Arc<P>>,
+    pub(super) bindings: Vec<Arc<Binding>>,
+}
+
+/// Each policy with the bindings that can bind it.
+pub(super) fn with_bindings<P>(loaded: &[Arc<Bound<P>>]) -> Vec<(&P, &[Arc<Binding>])> {
+    loaded
+        .iter()
+        .flat_map(|bound| {
+            let bindings = bound.bindings.as_slice();
+            bound
+                .policies
+                .iter()
+                .map(move |policy| (&**policy, bindings))
+        })
+        .collect()
+}
+
+/// The policies of one kind: those in the operator's files, then those of the API.
+/// Neither's bindings bind the other's policies.
+pub(super) struct Policies<P> {
+    manifests: Option<Manifests<Bound<P>>>,
+    policies: Compiled<P>,
+    bindings: Compiled<Binding>,
+}
+
+/// Checks what only manifests are held to: they use no parameters, and their bindings
+/// are for policies among them.
+fn check_manifests(policies: &[Value], bindings: &[Value]) -> Result<(), String> {
+    let has = |object: &Value, pointer: &str| {
+        object
+            .pointer(pointer)
+            .is_some_and(|field| !field.is_null())
+    };
+    for policy in policies {
+        if has(policy, "/spec/paramKind") {
+            return Err(format!(
+                "policy {:?}: spec.paramKind is not supported for static manifests",
+                name(policy)
+            ));
+        }
+    }
+    for binding in bindings {
+        let policy = text(binding.get("spec").unwrap_or(&Value::Null), "policyName");
+        if has(binding, "/spec/paramRef") {
+            return Err(format!(
+                "binding {:?}: spec.paramRef is not supported for static manifests",
+                name(binding)
+            ));
+        }
+        if !policies.iter().any(|known| name(known) == policy) {
+            return Err(format!(
+                "binding {:?} references policy {policy:?} which does not exist in the manifest \
+                 directory",
+                name(binding)
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl<P: Send + Sync + 'static> Policies<P> {
+    /// # Errors
+    /// With what is wrong with the manifests in `directory`.
+    pub(super) fn new(
+        policies: GroupVersionResource,
+        bindings: GroupVersionResource,
+        compile: fn(&Value) -> P,
+        directory: Option<Directory>,
+    ) -> Result<Self, String> {
+        let load = |directory| {
+            let resources = vec![policies.clone(), bindings.clone()];
+            Manifests::load(directory, resources, move |objects| {
+                let [policies, bindings] = objects else {
+                    return Err("expected policies and bindings".to_owned());
+                };
+                check_manifests(policies, bindings)?;
+                Ok(Bound {
+                    policies: policies.iter().map(|p| Arc::new(compile(p))).collect(),
+                    bindings: bindings
+                        .iter()
+                        .map(|b| Arc::new(Binding::parse(b)))
+                        .collect(),
+                })
+            })
+        };
+        Ok(Self {
+            manifests: directory.map(load).transpose()?,
+            policies: Compiled::new(policies, compile),
+            bindings: Compiled::new(bindings, Binding::parse),
+        })
+    }
+
+    /// Whether no policy may see the request: those of the API do not see writes of
+    /// policies and webhook configurations.
+    pub(super) fn skip(&self, request: &Request<'_>) -> bool {
+        self.manifests.is_none() && is_admission_configuration(request)
+    }
+
+    /// The policies that may see the request.
+    pub(super) fn load(&self, request: &Request<'_>) -> Result<Vec<Arc<Bound<P>>>, Status> {
+        let mut found: Vec<_> = self.manifests.iter().map(Manifests::current).collect();
+        if !is_admission_configuration(request) {
+            let policies = self.policies.load(request.registry)?;
+            if !policies.is_empty() {
+                let bindings = self.bindings.load(request.registry)?;
+                found.push(Arc::new(Bound { policies, bindings }));
+            }
+        }
+        found.retain(|bound| !bound.policies.is_empty());
+        Ok(found)
+    }
 }
 
 /// A policy binding: which policy, narrowed to which requests, with which parameters.

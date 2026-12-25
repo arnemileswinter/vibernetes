@@ -23,6 +23,7 @@ mod extended_resource_toleration;
 mod image_policy_webhook;
 mod limit_pod_hard_anti_affinity_topology;
 mod limit_ranger;
+mod manifests;
 mod matching;
 mod mutating_admission_policy;
 #[cfg(test)]

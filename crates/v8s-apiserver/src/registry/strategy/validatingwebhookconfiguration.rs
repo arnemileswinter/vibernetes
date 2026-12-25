@@ -27,6 +27,10 @@ impl Strategy for ValidatingWebhookConfiguration {
         validate(object, &Rules::for_create(false))
     }
 
+    fn validate_api_name(&self, name: &str) -> ErrorList {
+        super::admissionregistration::validate_api_name(name)
+    }
+
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         validate(object, &Rules::for_update(false, object, old))
     }

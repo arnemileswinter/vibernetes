@@ -14,13 +14,15 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 use v8s_cel::{Env, Type};
 
-use super::matching::{Criteria, Matched};
+use super::configuration::Compiled;
+use super::manifests::{self, Directory, Manifests};
+use super::matching::{Criteria, Matched, is_admission_configuration};
 use super::plugin_configuration::decode;
 use super::policy::{Conditions, Inputs};
 use super::webhook_client::{Client, Endpoint, WebhookUsers};
 use super::{Operation, Options, Request};
 use crate::authz::Authorizer;
-use crate::registry::new_uid;
+use crate::registry::{Registry, new_uid};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
 const MAX_TIMEOUT_SECONDS: u64 = 30;
@@ -37,6 +39,20 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
 pub(super) struct WebhookConfiguration {
     #[serde(default)]
     kube_config_file: PathBuf,
+    #[serde(default)]
+    static_manifests_dir: PathBuf,
+    #[serde(default)]
+    static_order: StaticOrder,
+}
+
+/// Where the webhooks of manifests are called relative to those of the API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+enum StaticOrder {
+    #[default]
+    StaticFirst,
+    StaticLast,
+    /// By the names of the configurations.
+    ByName,
 }
 
 impl WebhookConfiguration {
@@ -53,6 +69,14 @@ impl WebhookConfiguration {
             return Err(format!(
                 "kubeConfigFile: Invalid value: {file:?}: must be an absolute file path"
             ));
+        }
+        if configuration.static_order != StaticOrder::StaticFirst
+            && configuration.static_manifests_dir.as_os_str().is_empty()
+        {
+            return Err(
+                "staticOrder: Invalid value: may only be set when staticManifestsDir is set"
+                    .to_owned(),
+            );
         }
         Ok(configuration)
     }
@@ -79,8 +103,104 @@ pub(super) struct Hook {
     accepts_v1: bool,
 }
 
+/// The webhook configurations of one kind: those in the operator's files and those of
+/// the API.
+pub(super) struct Configurations {
+    manifests: Option<Manifests<Vec<Arc<Vec<Hook>>>>>,
+    order: StaticOrder,
+    stored: Compiled<Vec<Hook>>,
+}
+
+/// Webhooks in manifests are reached by URL, which works before the cluster has Services.
+fn check_manifest(configuration: &Value) -> Result<(), String> {
+    let webhooks = configuration.get("webhooks").and_then(Value::as_array);
+    for webhook in webhooks.into_iter().flatten() {
+        let client_config = webhook.get("clientConfig").unwrap_or(&Value::Null);
+        if text(client_config, "url").is_empty() {
+            return Err(format!(
+                "webhook {:?} in {:?}: clientConfig.url is required for static manifests",
+                text(webhook, "name"),
+                manifests::name(configuration)
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Configurations {
+    /// The configurations of `resource`, whose webhooks the server is one of `users` to.
+    ///
+    /// # Errors
+    /// With what is wrong with the manifests.
+    pub(super) fn new(
+        resource: GroupVersionResource,
+        settings: &WebhookConfiguration,
+        users: WebhookUsers,
+        registry: &Registry,
+    ) -> Result<Self, String> {
+        if settings.static_order != StaticOrder::StaticFirst
+            && resource.resource == "validatingwebhookconfigurations"
+        {
+            return Err(
+                "staticOrder: Invalid value: only \"StaticFirst\" is supported by \
+                 ValidatingAdmissionWebhook"
+                    .to_owned(),
+            );
+        }
+        let users = Arc::new(users);
+        let manifests = Directory::open(&settings.static_manifests_dir, registry)?
+            .map(|directory| {
+                let users = Arc::clone(&users);
+                Manifests::load(directory, vec![resource.clone()], move |objects| {
+                    let configurations = objects.iter().flatten();
+                    configurations
+                        .map(|configuration| {
+                            check_manifest(configuration)?;
+                            Ok(Arc::new(hooks(configuration, &users)))
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            manifests,
+            order: settings.static_order,
+            stored: Compiled::new(resource, move |configuration| hooks(configuration, &users)),
+        })
+    }
+
+    /// Whether no webhook may see the request: those of the API do not see writes of
+    /// policies and webhook configurations.
+    pub(super) fn skip(&self, request: &Request<'_>) -> bool {
+        self.manifests.is_none() && is_admission_configuration(request)
+    }
+
+    /// The webhooks that may see the request, by configuration, in the order they are
+    /// called.
+    pub(super) fn load(&self, request: &Request<'_>) -> Result<Vec<Arc<Vec<Hook>>>, Status> {
+        let mut found = match &self.manifests {
+            Some(manifests) => manifests.current().to_vec(),
+            None => Vec::new(),
+        };
+        if is_admission_configuration(request) {
+            return Ok(found);
+        }
+        let mut stored = self.stored.load(request.registry)?;
+        if self.order == StaticOrder::StaticLast {
+            stored.append(&mut found);
+            return Ok(stored);
+        }
+        found.append(&mut stored);
+        if self.order == StaticOrder::ByName {
+            let name = |hooks: &Arc<Vec<Hook>>| hooks.first().map(|h| h.configuration.clone());
+            found.sort_by_cached_key(name);
+        }
+        Ok(found)
+    }
+}
+
 /// The webhooks of one configuration, in the order they are written.
-pub(super) fn hooks(configuration: &Value, users: &WebhookUsers) -> Vec<Hook> {
+fn hooks(configuration: &Value, users: &WebhookUsers) -> Vec<Hook> {
     let configuration_name = configuration
         .pointer("/metadata/name")
         .and_then(Value::as_str)

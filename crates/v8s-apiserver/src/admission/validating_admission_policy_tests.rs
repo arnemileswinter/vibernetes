@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 
+use super::manifests::tests::Files;
 use super::tests::{CONFIGMAPS, Fixture, PODS};
 use super::*;
 use crate::authz::{Attributes, Authorization, Authorizer};
@@ -33,9 +34,9 @@ impl Authorizer for SecretsReader {
 }
 
 async fn fixture() -> Fixture {
-    Fixture::new(vec![Step::asynchronous(ValidatingAdmissionPolicy::new(
-        Arc::new(SecretsReader),
-    ))])
+    Fixture::new(vec![Step::asynchronous(
+        ValidatingAdmissionPolicy::new(Arc::new(SecretsReader), None).unwrap(),
+    )])
     .await
 }
 
@@ -523,4 +524,81 @@ fn a_denial_is_answered_by_its_reason() {
     ));
     assert!(matches!(denial_answer("Invalid"), (Reason::Invalid, 422)));
     assert!(matches!(denial_answer(""), (Reason::Invalid, 422)));
+}
+
+#[tokio::test]
+async fn policies_in_files_protect_those_of_the_api() {
+    let files = Files::new("policies");
+    let object = |kind: &str, name: &str, spec: Value| {
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": kind,
+            "metadata": {"name": name},
+            "spec": spec,
+        })
+    };
+    let guard = object(
+        "ValidatingAdmissionPolicy",
+        "guard.static.k8s.io",
+        json!({
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CREATE"],
+                "apiGroups": ["admissionregistration.k8s.io"],
+                "apiVersions": ["v1"],
+                "resources": ["validatingadmissionpolicies"],
+            }]},
+            "validations": [{"expression": "object.metadata.name != 'bad'"}],
+        }),
+    );
+    let bind = |spec: Value| {
+        let spec = binding(spec)["spec"].clone();
+        object("ValidatingAdmissionPolicyBinding", "b.static.k8s.io", spec)
+    };
+    let write = |objects: &[&Value]| {
+        let list = json!({"apiVersion": "v1", "kind": "List", "items": objects});
+        files.write("a.json", &list.to_string());
+    };
+    let make = || ValidatingAdmissionPolicy::new(Arc::new(SecretsReader), Some(files.open()));
+
+    let mut bound = bind(json!({}));
+    bound["spec"]["policyName"] = "guard.static.k8s.io".into();
+    write(&[&guard, &bound]);
+    let f = Fixture::new(vec![Step::asynchronous(make().unwrap())]).await;
+    let spec = json!({"validations": [{"expression": "true"}]});
+    f.create(&POLICIES, None, policy(spec.clone()))
+        .await
+        .unwrap();
+    let named = |name: &str| {
+        let mut policy = policy(spec.clone());
+        policy["metadata"]["name"] = name.into();
+        policy
+    };
+    let refused = f.create(&POLICIES, None, named("bad")).await.unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("'guard.static.k8s.io' with binding 'b.static.k8s.io' denied request"),
+        "{refused:?}"
+    );
+    let refused = f
+        .create(&POLICIES, None, named("other.static.k8s.io"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 422);
+    assert!(
+        refused.message.contains("are reserved for static"),
+        "{refused:?}"
+    );
+
+    let refused = |objects: &[&Value]| {
+        write(objects);
+        make().err().unwrap()
+    };
+    assert!(refused(&[&bound]).contains("does not exist in the manifest directory"));
+    let mut with_params = bound.clone();
+    with_params["spec"]["paramRef"] = json!({"name": "x", "parameterNotFoundAction": "Deny"});
+    assert!(refused(&[&guard, &with_params]).contains("spec.paramRef is not supported"));
+    let mut with_params = guard.clone();
+    with_params["spec"]["paramKind"] = json!({"apiVersion": "v1", "kind": "ConfigMap"});
+    assert!(refused(&[&with_params]).contains("spec.paramKind is not supported"));
 }

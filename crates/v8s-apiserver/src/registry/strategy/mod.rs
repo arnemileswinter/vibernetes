@@ -347,6 +347,11 @@ pub trait Strategy: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Refuses names that cannot be given to an object created through the API.
+    fn validate_api_name(&self, _name: &str) -> ErrorList {
+        ErrorList::new()
+    }
+
     /// A check that fails the write with its own status instead of a validation error,
     /// run after validation. `old` is `None` for a create.
     fn admit(

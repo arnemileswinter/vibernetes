@@ -635,14 +635,16 @@ async fn udp_flows_of_host_ports_that_are_gone_are_ended() {
 
 #[tokio::test]
 async fn host_ports_of_the_node_itself_are_refused() {
-    let f = fixture("reserved-hostports", |_| {});
+    let f = fixture("reserved-hostports", |config| {
+        config.reserved_host_ports.push(10248);
+    });
     let port = |host_port: u16, host_ip: Option<&str>| HostPort {
         protocol: Protocol::Tcp,
         host_ip: host_ip.map(|ip| ip.parse().unwrap()),
         host_port,
         container_port: 80,
     };
-    for reserved in [6443, 6444, 10250, 51820] {
+    for reserved in [6443, 6444, 10248, 10250, 51820] {
         assert_eq!(
             f.network
                 .reserved_host_port(&[port(8080, None), port(reserved, Some("127.0.0.1"))]),

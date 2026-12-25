@@ -201,9 +201,9 @@ measured.
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
-A pod cannot take the API, consensus, kubelet or WireGuard port of its node as a
-host port, whatever numbers the flags give them: such a pod is not started and
-its sandbox fails with the port named.
+A pod cannot take the API, consensus, kubelet, WireGuard or `/healthz` port of
+its node as a host port, whatever numbers the flags give them: such a pod runs
+without its host ports and gets the event `FailedHostPorts` with the port named.
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
@@ -705,9 +705,9 @@ Every node also keeps pods away from its own services, in the table
 - a packet from a pod's link whose source address is not routed to that link is dropped;
 - pods get no answer on the server-to-server port and the WireGuard port of a
   node; 6443 and 10250 stay reachable and authenticate;
-- a pod that asks for host port 6443, 10250, the WireGuard port or the
-  server-to-server port runs without its host ports and gets the event
-  `FailedHostPorts`.
+- a pod that asks for host port 6443, 10250, the WireGuard port, the
+  server-to-server port or the port of `--kubelet-healthz-port` runs without its
+  host ports and gets the event `FailedHostPorts`.
 
 Traffic between pods on different nodes travels the WireGuard mesh `v8s-wg` and
 is always encrypted. There is no flag to turn the built-in pod network off or

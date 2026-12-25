@@ -353,6 +353,9 @@ pub async fn run(
     // No pod takes a port of the node's own services as a host port, wherever they were put.
     network.reserved_host_ports = vec![options.api_port, KUBELET_PORT];
     network.reserved_host_ports.extend(options.cluster_port);
+    network
+        .reserved_host_ports
+        .extend(options.kubelet_healthz_port);
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }

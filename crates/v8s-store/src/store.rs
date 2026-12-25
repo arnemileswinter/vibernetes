@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -31,8 +31,10 @@ pub struct Config {
     /// Bounds of the event ring that watches replay from.
     pub ring_max_events: usize,
     pub ring_max_bytes: usize,
-    /// Events a watcher may have pending before it is closed as slow.
+    /// Events a watcher may have pending before it is closed as slow, and their
+    /// summed size. One event larger than that is still delivered.
     pub watch_queue: usize,
+    pub watch_queue_bytes: usize,
     pub max_watchers: usize,
     /// Revisions that paginated reads can be pinned at concurrently; the
     /// oldest pin is dropped for a new one.
@@ -60,6 +62,7 @@ impl Default for Config {
             ring_max_events: 8192,
             ring_max_bytes: 16 << 20,
             watch_queue: 1024,
+            watch_queue_bytes: 16 << 20,
             max_watchers: 4096,
             max_snapshots: 16,
             snapshot_ttl: Duration::from_secs(300),
@@ -187,6 +190,7 @@ impl Store {
                 ring_max_bytes: config.ring_max_bytes,
                 max_snapshots: config.max_snapshots,
                 snapshot_ttl: config.snapshot_ttl,
+                watch_queue_bytes: config.watch_queue_bytes,
             },
             volatile_max_bytes: config.volatile_max_bytes,
             commit_queue: config.commit_queue.max(1),
@@ -498,17 +502,20 @@ impl Store {
         let replay = state.replay(&prefix, revision).into_iter();
         let (queue, live) = mpsc::channel(self.shared.watch_queue);
         let lagged = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicUsize::new(0));
         if !state.closed {
             state.watchers.push(Watcher {
                 prefix,
                 queue,
                 lagged: Arc::clone(&lagged),
+                pending: Arc::clone(&pending),
             });
         }
         Ok(Watch {
             replay,
             live,
             lagged,
+            pending,
             shared: Arc::clone(&self.shared),
         })
     }

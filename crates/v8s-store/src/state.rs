@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::iter::Peekable;
 use std::ops::Bound;
-use std::sync::atomic::{self, AtomicBool};
+use std::sync::atomic::{self, AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ pub(crate) struct Limits {
     pub ring_max_bytes: usize,
     pub max_snapshots: usize,
     pub snapshot_ttl: Duration,
+    pub watch_queue_bytes: usize,
 }
 
 /// Everything readers see. Mutated only by the writer thread, apart from
@@ -46,6 +47,8 @@ pub(crate) struct Watcher {
     pub prefix: Bytes,
     pub queue: mpsc::Sender<Arc<Event>>,
     pub lagged: Arc<AtomicBool>,
+    /// The size of the events in the queue; the receiver takes off what it receives.
+    pub pending: Arc<AtomicUsize>,
 }
 
 pub(crate) enum ReadAt {
@@ -89,20 +92,27 @@ impl State {
                     .entry(event.key.clone())
                     .or_insert_with(|| event.previous.clone());
             }
-            self.ring_bytes += cost(event);
+            let size = cost(event);
+            self.ring_bytes += size;
             self.ring.push_back(Arc::clone(event));
             self.watchers.retain(|w| {
                 if !event.key.starts_with(&w.prefix) {
                     return true;
                 }
-                match w.queue.try_send(Arc::clone(event)) {
-                    Ok(()) => true,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        w.lagged.store(true, atomic::Ordering::Release);
-                        false
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                // An event larger than the bound still goes to a watcher that has
+                // nothing pending, or it could never be watched.
+                let pending = w.pending.fetch_add(size, atomic::Ordering::AcqRel);
+                let fits = pending == 0 || pending.saturating_add(size) <= limits.watch_queue_bytes;
+                let sent = fits
+                    && match w.queue.try_send(Arc::clone(event)) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => false,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                    };
+                if !sent {
+                    w.lagged.store(true, atomic::Ordering::Release);
                 }
+                sent
             });
         }
         self.revision = revision;
@@ -224,7 +234,7 @@ impl State {
     }
 }
 
-fn cost(event: &Event) -> usize {
+pub(crate) fn cost(event: &Event) -> usize {
     let len = |v: &Option<Value>| v.as_ref().map_or(0, |v| v.bytes.len());
     let last = event.last.as_ref().map_or(0, Bytes::len);
     size_of::<Event>() + event.key.len() + len(&event.current) + len(&event.previous) + last

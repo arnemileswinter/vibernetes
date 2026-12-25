@@ -500,6 +500,35 @@ async fn ring_is_bounded_by_bytes() {
 }
 
 #[tokio::test]
+async fn a_watcher_behind_by_too_many_bytes_is_closed() {
+    let store = open(Config {
+        watch_queue_bytes: 64 * 1024,
+        ..Config::default()
+    });
+    let start = store.revision();
+    let mut slow = store.watch(Bytes::new(), start).unwrap();
+    let mut reading = store.watch(Bytes::new(), start).unwrap();
+    let large = "x".repeat(40 * 1024);
+    // One event beyond the bound is delivered to a watcher with nothing pending.
+    let huge = "y".repeat(100 * 1024);
+    store.commit(vec![put("k/huge", &huge)]).await.unwrap();
+    assert_eq!(reading.recv().await.unwrap().key, b("k/huge"));
+    assert_eq!(slow.recv().await.unwrap().key, b("k/huge"));
+    for i in 0..4 {
+        store
+            .commit(vec![put(&format!("k/{i}"), &large)])
+            .await
+            .unwrap();
+        // A watcher that keeps up is never behind by more than one event.
+        assert_eq!(reading.recv().await.unwrap().key, b(&format!("k/{i}")));
+    }
+    assert_eq!(reading.progress(), Some(store.revision()));
+    // The slow one held one event of 40 KiB when the second would have made 80.
+    assert_eq!(slow.recv().await.unwrap().key, b("k/0"));
+    assert_eq!(slow.recv().await.unwrap_err(), WatchClosed::Lagged);
+}
+
+#[tokio::test]
 async fn slow_watcher_is_closed_without_blocking_writes() {
     let store = open(Config {
         watch_queue: 3,

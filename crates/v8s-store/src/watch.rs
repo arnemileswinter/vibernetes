@@ -1,8 +1,9 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use tokio::sync::mpsc;
 
+use crate::state::cost;
 use crate::store::Shared;
 use crate::{Event, Revision};
 
@@ -12,6 +13,7 @@ pub struct Watch {
     pub(crate) replay: std::vec::IntoIter<Arc<Event>>,
     pub(crate) live: mpsc::Receiver<Arc<Event>>,
     pub(crate) lagged: Arc<AtomicBool>,
+    pub(crate) pending: Arc<AtomicUsize>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -32,7 +34,8 @@ pub enum WatchError {
 /// Why a watch ended. Events received before it are valid; events after are missing.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WatchClosed {
-    /// The watcher's queue filled up, or the state was replaced by a dump.
+    /// The watcher's queue filled up, by count or by size, or the state was replaced
+    /// by a dump.
     #[error("watcher missed events")]
     Lagged,
     #[error("store is closed")]
@@ -45,7 +48,10 @@ impl Watch {
             return Ok(event);
         }
         match self.live.recv().await {
-            Some(event) => Ok(event),
+            Some(event) => {
+                self.pending.fetch_sub(cost(&event), Ordering::AcqRel);
+                Ok(event)
+            }
             None if self.lagged.load(Ordering::Acquire) => Err(WatchClosed::Lagged),
             None => Err(WatchClosed::StoreClosed),
         }

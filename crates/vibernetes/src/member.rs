@@ -43,7 +43,8 @@ use v8s_consensus::core::{Config as CoreConfig, Rejected};
 use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
 use v8s_consensus::{
-    ChangeError, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Redb, cluster,
+    ChangeError, Identity, KeyPin, LogStore, MachineError, Membership, Node, NodeId, Options, Redb,
+    cluster,
 };
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -52,6 +53,7 @@ use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 
 use crate::erase::erase;
 use crate::panics::critical;
+use crate::replica::Continuity;
 use crate::supervise;
 use crate::{forward, renewal, replica};
 
@@ -63,6 +65,7 @@ use standing::Standing;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const LOG: &str = "consensus.redb";
+const STORE: &str = "store.redb";
 const PEER_CA: &str = "peer/ca.crt";
 const PEER_CA_KEY: &str = "peer/ca.key";
 const SEALING_KEY: &str = "sealing.key";
@@ -753,6 +756,17 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
              not hold a whole state; reset another server or restore a snapshot"
                 .into(),
         );
+    }
+    {
+        let mut store = v8s_store::Redb::open(&dir.join(STORE))?;
+        let revision = store.load(&mut |_| ())?;
+        let position = store.position()?;
+        let mut state = Continuity::new(position, revision);
+        v8s_consensus::check(&mut log, &recovered, position, &mut |index, command| {
+            let batch = replica::decode_batch(command.clone()).map_err(MachineError::new)?;
+            state.follow(index, &batch).map_err(MachineError::new)
+        })
+        .map_err(|error| format!("{error}; reset another server or restore a snapshot"))?;
     }
     let members = recovered
         .memberships
@@ -1613,7 +1627,7 @@ mod tests {
             "/abs",
             "pki/",
             "pki/.hidden",
-            "store.redb",
+            STORE,
             "peer/server.key",
         ] {
             let evil = encode_welcome(9, &members, &[(name.to_owned(), vec![0])]);

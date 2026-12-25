@@ -106,6 +106,10 @@ new cluster with the old state, and every other server joins it anew from an emp
 A single server started with `--cluster-init` founds a cluster on the state it has: the log begins after the index the store
 stands at, never at zero, so that a server that joins is sent the state and not only the log. The state gets a new revision
 in the same write that gives the store its index, and the log gets its identity last, so an interrupted start is repeated.
+A server that joins is sent an image of the state in any case, also when the log still has its first entry, and votes only
+once it holds that. A batch in the log begins at most one revision above the state before it; a server that finds one
+further on, at start in the log it has or later when it applies it, lacks state: it stops, and its next start ends before
+it takes part in anything.
 The log file and the snapshot file carry a format version, and a server opens only the version it writes: data of another
 version is refused with a message that says so, and is carried over by a snapshot taken and restored with one version.
 

@@ -31,6 +31,7 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
                 total.changes += stats.changes;
                 total.transfers += stats.transfers;
                 total.loads += stats.loads;
+                total.gone += stats.gone;
             }
             Err(violation) => {
                 panic!("{violation}\nrerun with V8S_SIM_FIRST={seed} V8S_SIM_SEEDS=1")
@@ -60,6 +61,8 @@ fn base(seed: u64) -> Options {
         seed,
         voters: 3,
         spares: 0,
+        hollow: 0,
+        hollow_has_log: false,
         clients: 4,
         chaos_ms: 20_000,
         faults: Faults::default(),
@@ -152,6 +155,43 @@ fn membership_changes_under_faults() {
         ..base(seed)
     });
     assert!(stats.changes > 0 && stats.installs > 0, "{stats:?}");
+}
+
+/// Voters that lack the state from before the log, as a server had that was
+/// only sent the log. Each of them ends, at start or as soon as it is to
+/// apply something, and never serves as leader; the others lose nothing.
+#[test]
+fn a_voter_without_the_state_ends_and_never_leads() {
+    for hollow_has_log in [true, false] {
+        let count = seeds(100);
+        let stats = sweep(count, |seed| {
+            let hollow = 1 + seed as usize % 2;
+            Options {
+                voters: 2 * hollow + 1,
+                hollow,
+                hollow_has_log,
+                faults: ALL,
+                ..base(seed)
+            }
+        });
+        assert!(stats.gone >= count && stats.writes > 0, "{stats:?}");
+    }
+}
+
+/// The control plane one server founded on its state, and two that joined
+/// it without: those two do not make a majority against the first.
+#[test]
+fn a_majority_without_the_state_brings_nothing_about() {
+    for seed in first_seed()..first_seed() + seeds(50) {
+        let options = Options {
+            hollow: 2,
+            hollow_has_log: true,
+            faults: ALL,
+            ..base(seed)
+        };
+        let run = World::new(options).run_without_quorum();
+        assert_eq!(run.unwrap().gone, 2, "seed {seed}");
+    }
 }
 
 /// A voter that restarts with more log waiting to be applied than it may

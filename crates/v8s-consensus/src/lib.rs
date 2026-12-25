@@ -22,7 +22,7 @@ pub use entry::{Entry, Index, KeyPin, Member, Membership, NodeId, Payload, Snaps
 pub use machine::{InstallError, MachineError, SnapshotSink, SnapshotSource, StateMachine};
 pub use message::Message;
 pub use node::{
-    ChangeError, Export, Failure, Node, Options, Part, ProposeError, ReadError, StartError,
+    ChangeError, Export, Failure, Node, Options, Part, ProposeError, ReadError, StartError, check,
 };
 pub use storage::{Identity, LogStore, Memory, Redb, StorageError};
 pub use transport::{Reply, Transport, TransportError};

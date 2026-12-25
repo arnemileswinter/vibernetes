@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bytes::Bytes;
 
 use self::history::{Call, Op, linearizable};
-use crate::core::{Change, Config, Effect, Load, Raft, Role, Save};
+use crate::core::{Change, Config, Effect, HardState, Load, Raft, Role, Save};
 use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::machine::MachineError;
 use crate::message::Message;
 use crate::storage::{LogStore, Memory};
 
@@ -40,6 +41,11 @@ pub struct Options {
     pub seed: u64,
     pub voters: usize,
     pub spares: usize,
+    /// How many of the voters, the last ones, lack the state from before the
+    /// first entry of the log.
+    pub hollow: usize,
+    /// Whether those have the log itself, and so can tell at start.
+    pub hollow_has_log: bool,
     pub clients: usize,
     pub chaos_ms: u64,
     pub faults: Faults,
@@ -59,12 +65,16 @@ pub struct Stats {
     pub changes: u64,
     pub transfers: u64,
     pub loads: u64,
+    /// Servers that found that they lack state, and ended for good.
+    pub gone: u64,
 }
 
 const KEYS: u64 = 3;
 /// A register and its value that the servers of the first configuration hold
 /// before the first entry of the log, and that is in no entry.
 const FOUNDING: (u64, u64) = (u64::MAX, u64::MAX);
+/// What the log of an older control plane holds, in a register no client uses.
+const EARLIER: (u64, u64) = (KEYS, u64::MAX - 1);
 const TICK_MS: u64 = 10;
 const OP_TIMEOUT_MS: u64 = 4000;
 const SETTLE_MS: u64 = 20_000;
@@ -175,6 +185,10 @@ fn command(key: u64, value: u64, padding: usize) -> Bytes {
     out.into()
 }
 
+fn first_write() -> Payload {
+    Payload::Command(command(EARLIER.0, EARLIER.1, 0))
+}
+
 fn parse(data: &[u8]) -> (u64, u64) {
     let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
     (word(0), word(8))
@@ -218,6 +232,10 @@ struct Node {
     read_ids: BTreeMap<u64, usize>,
     read_waits: Vec<(Index, usize)>,
     was_leader: bool,
+    /// Lacks the state from before the log.
+    hollow: bool,
+    /// Ended for that reason; whoever starts it again gets nowhere.
+    gone: bool,
 }
 
 enum Ev {
@@ -336,9 +354,26 @@ impl World {
                 } else {
                     SnapshotMeta::default()
                 };
-                let disk = Memory::new(floor);
+                let hollow = n < opt.voters && n >= opt.voters - opt.hollow;
+                let mut disk = Memory::new(floor);
+                if opt.hollow > 0 && n < opt.voters && (!hollow || opt.hollow_has_log) {
+                    let entry = |index, payload| Entry {
+                        index,
+                        term: 1,
+                        payload,
+                    };
+                    disk.save(&Save {
+                        hard: Some(HardState {
+                            term: 1,
+                            vote: None,
+                        }),
+                        entries: vec![entry(1, Payload::Noop), entry(2, first_write())],
+                        ..Save::default()
+                    })
+                    .unwrap();
+                }
                 let mut machine = Machine::default();
-                if n < opt.voters {
+                if n < opt.voters && !hollow {
                     machine.kv.insert(FOUNDING.0, FOUNDING.1);
                 }
                 Node {
@@ -363,6 +398,8 @@ impl World {
                     read_ids: BTreeMap::new(),
                     read_waits: Vec::new(),
                     was_leader: false,
+                    hollow,
+                    gone: false,
                 }
             })
             .collect();
@@ -488,6 +525,9 @@ impl World {
     fn observe(&mut self, n: usize, raft: &Raft) {
         let status = raft.status();
         let leads = status.role == Role::Leader;
+        if self.nodes[n].hollow && raft.leadership().is_leader {
+            self.fail(format!("node {} serves as leader without the state", n + 1));
+        }
         if leads && !self.nodes[n].was_leader {
             self.stats.terms += 1;
             if let Some(other) = self.leaders.insert(status.term, status.id) {
@@ -878,6 +918,13 @@ impl World {
             return;
         };
         for entry in entries {
+            if self.nodes[n].hollow {
+                if matches!(entry.payload, Payload::Command(_)) {
+                    return self.give_up(n);
+                }
+                self.nodes[n].machine.applied = entry.index;
+                continue;
+            }
             let machine = &mut self.nodes[n].machine;
             if entry.index != machine.applied + 1 {
                 let applied = machine.applied;
@@ -960,6 +1007,7 @@ impl World {
             return self.fail(format!("snapshot install moves node {} backwards", n + 1));
         }
         self.stats.installs += 1;
+        self.nodes[n].hollow = false;
         self.nodes[n].durable = machine.clone();
         self.nodes[n].machine = machine;
         // What became of proposals the snapshot covers is not visible here.
@@ -1060,9 +1108,33 @@ impl World {
         }
     }
 
+    /// The state machine of `n` cannot apply a command: its state lacks what
+    /// that one goes on from. It lets go of everything at once, and ends.
+    fn give_up(&mut self, n: usize) {
+        self.with_raft(n, Raft::storage_failed);
+        let status = self.nodes[n].raft.as_ref().map(Raft::status);
+        if status.is_some_and(|status| status.role != Role::Follower) {
+            self.fail(format!("node {} stays in office without the state", n + 1));
+        }
+        self.crash(n);
+        self.nodes[n].gone = true;
+        self.stats.gone += 1;
+    }
+
     fn restart(&mut self, n: usize) {
-        if self.nodes[n].raft.is_some() {
+        if self.nodes[n].raft.is_some() || self.nodes[n].gone {
             return;
+        }
+        if self.nodes[n].hollow {
+            let mut disk = self.nodes[n].disk.fork();
+            let recovered = disk.load().unwrap();
+            let applied = self.nodes[n].machine.applied;
+            let lacks = || MachineError::new("the state is not there");
+            if crate::check(&mut disk, &recovered, applied, &mut |_, _| Err(lacks())).is_err() {
+                self.nodes[n].gone = true;
+                self.stats.gone += 1;
+                return;
+            }
         }
         let recovered = self.nodes[n].disk.load().unwrap();
         let applied = self.nodes[n].machine.applied;
@@ -1108,7 +1180,9 @@ impl World {
             3 | 4 => self.blocked.clear(),
             5 | 6 if faults.crashes => self.crash(n),
             7 | 8 => {
-                if let Some(dead) = (0..count).find(|n| self.nodes[*n].raft.is_none()) {
+                if let Some(dead) =
+                    (0..count).find(|n| self.nodes[*n].raft.is_none() && !self.nodes[*n].gone)
+                {
                     self.restart(dead);
                 }
             }
@@ -1210,6 +1284,18 @@ impl World {
         true
     }
 
+    /// Runs a cluster whose majority lacks the state: nothing may come of it.
+    pub fn run_without_quorum(mut self) -> Result<Stats, String> {
+        self.run_for(self.opt.chaos_ms);
+        if self.violation.is_none() && (self.stats.terms > 0 || !self.committed.is_empty()) {
+            self.fail("a cluster goes on whose majority lacks the state");
+        }
+        match self.violation {
+            Some(violation) => Err(violation),
+            None => Ok(self.stats),
+        }
+    }
+
     /// Runs the chaos, then lets the cluster settle, power-cycles it, and
     /// checks that it converged on a state that explains what clients saw.
     pub fn run(mut self) -> Result<Stats, String> {
@@ -1287,6 +1373,12 @@ impl World {
         let digest = self.nodes[leader].machine.digest();
         for id in status.membership.members.keys() {
             let node = &self.nodes[*id as usize - 1];
+            if node.hollow {
+                if !node.gone {
+                    return self.fail(format!("member {id} goes on without the state"));
+                }
+                continue;
+            }
             if node.machine.applied != total || node.machine.digest() != digest {
                 let applied = node.machine.applied;
                 return self.fail(format!(
@@ -1301,7 +1393,7 @@ impl World {
             }
         }
         // Every acknowledged write is in the state every member converged on.
-        let mut model = BTreeMap::from([(FOUNDING.1, FOUNDING.0)]);
+        let mut model = BTreeMap::from([(FOUNDING.1, FOUNDING.0), (EARLIER.1, EARLIER.0)]);
         for record in &self.records {
             if let (Some(value), Outcome::Done) = (record.write, record.outcome)
                 && !self.committed_values.contains(&value)

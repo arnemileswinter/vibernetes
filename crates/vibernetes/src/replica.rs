@@ -20,7 +20,7 @@ use v8s_consensus::{
     StateMachine,
 };
 use v8s_store::{
-    Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Store, TxnError, Volatile,
+    Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Revision, Store, TxnError, Volatile,
 };
 
 const BATCH: u8 = 1;
@@ -322,11 +322,66 @@ impl Hold {
     }
 }
 
+/// This server's state lacks what the log goes on from. Neither the log nor
+/// time brings it back, so the server is of no use as a member and harms the
+/// others as a leader.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this server does not hold the state that its log goes on from: entry {index} begins with \
+     revision {first}, and the state ends at {revision}. It takes no part in the control plane any \
+     more. On another server, `vibernetes member list` shows its id and `vibernetes member remove \
+     <id>` removes it; then join it again with an empty data directory. If no server serves any \
+     more, `vibernetes member reset` on the one that holds the state makes that one a control plane \
+     of its own"
+)]
+pub struct Incomplete {
+    index: Index,
+    first: Revision,
+    revision: Revision,
+}
+
+/// Follows the revisions through a log, from a state that stands at `position`.
+///
+/// Whoever originates a batch has applied what is before it in the log, so a
+/// batch begins at most one above the state there. One that begins lower was
+/// overtaken by another leader's and is void on every server.
+pub struct Continuity {
+    position: Index,
+    revision: Revision,
+}
+
+impl Continuity {
+    pub fn new(position: Index, revision: Revision) -> Self {
+        Self { position, revision }
+    }
+
+    pub fn follow(&mut self, index: Index, batch: &LogBatch) -> Result<(), Incomplete> {
+        let (Some(first), Some(last)) = (batch.changes.first(), batch.changes.last()) else {
+            return Ok(());
+        };
+        let next = self.revision.saturating_add(1);
+        let ahead = index > self.position;
+        if first.revision > next || (first.revision == next && !ahead) {
+            return Err(Incomplete {
+                index,
+                first: first.revision,
+                revision: self.revision,
+            });
+        }
+        if first.revision == next {
+            self.revision = last.revision;
+        }
+        Ok(())
+    }
+}
+
 /// The store as consensus sees it.
 pub struct Replica {
     store: Store,
     /// Without one a missing key is an error like any other.
     hold: Option<Hold>,
+    /// Where the log was followed to at start.
+    followed: Option<Continuity>,
     applied: Index,
     voided: Arc<AtomicU64>,
     /// Where an image from a leader waits until it is whole.
@@ -381,18 +436,42 @@ impl StateMachine for Replica {
         Ok(self.store.durable_position())
     }
 
+    fn check(&mut self, index: Index, command: &Bytes) -> Result<(), MachineError> {
+        let batch = decode_batch(command.clone()).map_err(MachineError::new)?;
+        self.followed
+            .get_or_insert_with(|| {
+                Continuity::new(self.store.durable_position(), self.store.revision())
+            })
+            .follow(index, &batch)
+            .map_err(MachineError::new)
+    }
+
     async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
         self.applied = index;
         let Some(command) = command else {
             return Ok(());
         };
         let batch = decode_batch(command).map_err(MachineError::new)?;
+        let first = batch.changes.first().map(|change| change.revision);
         match self.replay(&batch, index).await {
             Ok(()) => Ok(()),
+            Err(TxnError::OutOfOrder { current })
+                if first.is_some_and(|first| first > current.saturating_add(1)) =>
+            {
+                Err(MachineError::new(Incomplete {
+                    index,
+                    first: first.unwrap_or_default(),
+                    revision: current,
+                }))
+            }
             // The same on every replica, since they hold the same state: the
             // batch is void everywhere, and its origin is told so.
             Err(TxnError::OutOfOrder { current }) => {
-                tracing::error!(index, current, "batch does not continue the state; ignored");
+                tracing::warn!(
+                    index,
+                    current,
+                    "a batch was overtaken by another; it is void"
+                );
                 self.voided.store(index, Ordering::Release);
                 Ok(())
             }
@@ -477,6 +556,7 @@ pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
     discard_staged(staging);
     (
         Replica {
+            followed: None,
             store: store.clone(),
             hold: None,
             applied,
@@ -604,6 +684,57 @@ pub async fn hand_over(node: Node, hold: Hold) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch(revisions: &[Revision]) -> LogBatch {
+        let change = |revision: &Revision| Change {
+            revision: *revision,
+            key: Bytes::from(format!("things/{revision}")),
+            value: Some(Bytes::from_static(b"{}")),
+            last: None,
+            ttl: None,
+        };
+        LogBatch {
+            changes: revisions.iter().map(change).collect(),
+        }
+    }
+
+    #[test]
+    fn a_log_is_followed_from_the_state_it_goes_on_from() {
+        // At entry 5 with revision 10; what is before is in the state.
+        let mut state = Continuity::new(5, 10);
+        state.follow(3, &batch(&[8, 9])).unwrap();
+        state.follow(5, &batch(&[10])).unwrap();
+        state.follow(6, &batch(&[11, 12])).unwrap();
+        // Overtaken by the one before.
+        state.follow(7, &batch(&[11, 12, 13])).unwrap();
+        state.follow(8, &batch(&[])).unwrap();
+        state.follow(9, &batch(&[13])).unwrap();
+        assert!(state.follow(10, &batch(&[15])).is_err());
+
+        // Joined with nothing, and led since then: the log shows it.
+        let mut state = Continuity::new(300, 286);
+        assert!(state.follow(2, &batch(&[4101])).is_err());
+        let mut state = Continuity::new(5, 10);
+        assert!(state.follow(5, &batch(&[11])).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_gap_ends_the_replica_and_an_overtaken_batch_does_not() {
+        let (sink, _proposals) = sink();
+        let config = v8s_store::Config {
+            log: Some(sink),
+            ..v8s_store::Config::default()
+        };
+        let store = Store::open(Box::new(v8s_store::Memory::default()), config).unwrap();
+        let (mut machine, driver) = replica(store.clone(), &std::env::temp_dir());
+        let command = |revisions: &[Revision]| Some(encode_batch(&batch(revisions)));
+        machine.apply(1, command(&[1])).await.unwrap();
+        machine.apply(2, command(&[1])).await.unwrap();
+        assert_eq!(driver.voided.load(Ordering::Acquire), 2);
+        let gap = machine.apply(3, command(&[3])).await.unwrap_err();
+        assert!(gap.to_string().contains("member remove"), "{gap}");
+        assert_eq!(store.revision(), 1);
+    }
 
     #[test]
     fn the_lead_goes_round_among_the_others() {

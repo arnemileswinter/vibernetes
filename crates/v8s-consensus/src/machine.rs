@@ -18,6 +18,14 @@ pub trait StateMachine: Send + 'static {
     /// The index the durable state corresponds to. Called once, first.
     fn durable(&mut self) -> impl Future<Output = Result<Index, MachineError>> + Send;
 
+    /// Looks at a command the log holds. Called at start for each of them,
+    /// in order, those the durable state reflects included, before the
+    /// member votes, leads or answers anything. An error means that the log
+    /// does not go on from this state, and the member does not start.
+    fn check(&mut self, _index: Index, _command: &Bytes) -> Result<(), MachineError> {
+        Ok(())
+    }
+
     /// Applies the entry at `index`, which follows the last applied one.
     /// `command` is `None` for entries consensus wrote for itself; the index
     /// advances all the same.

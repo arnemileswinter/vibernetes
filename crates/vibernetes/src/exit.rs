@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 
 use vibernetes::member::JoinFailure;
+use vibernetes::replica::{self, Incomplete};
 
 use crate::Error;
 use crate::flags::FlagError;
@@ -51,6 +52,14 @@ pub fn with_usage(error: Error, usage: &str) -> Error {
 pub fn code(error: &Error) -> u8 {
     if error.is::<FlagError>() || error.is::<Unusable>() {
         return UNUSABLE;
+    }
+    // Starting again changes nothing about it, and nobody waits for this server.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+    while let Some(this) = cause {
+        if this.is::<Incomplete>() {
+            return UNUSABLE;
+        }
+        cause = this.source();
     }
     match error.downcast_ref::<JoinFailure>() {
         Some(
@@ -101,6 +110,19 @@ mod tests {
             reason: "no".to_owned(),
         };
         assert_eq!(code(&turned_away.into()), 3);
+        let change = v8s_store::Change {
+            revision: 7,
+            key: "things/a".into(),
+            value: None,
+            last: None,
+            ttl: None,
+        };
+        let batch = v8s_store::LogBatch {
+            changes: vec![change],
+        };
+        let lacking = replica::Continuity::new(0, 0).follow(1, &batch);
+        let lacking = v8s_consensus::MachineError::new(lacking.unwrap_err());
+        assert_eq!(code(&v8s_consensus::StartError::from(lacking).into()), 2);
         // What is no mistake on the command line gets no usage.
         assert_eq!(with_usage("failed".into(), "usage").to_string(), "failed");
     }

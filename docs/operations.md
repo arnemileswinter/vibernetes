@@ -60,6 +60,17 @@ What a restart does:
   Node is `Ready=False` and the condition's message carries the reason the read
   failed; it tries again every 5 s.
 
+## A server that does not hold the state
+
+A control-plane server whose state lacks what its log goes on from ends, and ends again at every start, with an error
+that begins `this server does not hold the state that its log goes on from` and exit code 2, so that systemd leaves it
+stopped. It votes for nobody, never leads and serves nothing.
+
+- While the others serve: `vibernetes member list` on one of them shows its id, `vibernetes member remove <id>` removes
+  it, and it joins again from an empty data directory.
+- When too few are left to agree on anything: make the server that holds the state a control plane of its own, as in the
+  next section. `member reset` refuses on a server that lacks it.
+
 ## Most servers lost
 
 A replicated control plane agrees on nothing while fewer than a majority of its servers run: of three, two must. When the
@@ -72,7 +83,8 @@ it holds.
    reports the highest log entry.
 3. `vibernetes member reset --data-dir=<dir>` prints the servers that stop being members and what is lost, and changes
    nothing. `vibernetes member reset --confirm --data-dir=<dir>` does it. It refuses while the server runs, and on a
-   server that was removed, had not caught up, or was in the middle of taking over the leader's state.
+   server that was removed, had not caught up, was in the middle of taking over the leader's state, or does not hold the
+   state its log goes on from.
 4. Start the server. It is the only member; it serves, and nodes and clients go on with the certificates they have.
 5. Empty the data directory of every other server, also of survivors, and join each anew with a token of its own
    ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).

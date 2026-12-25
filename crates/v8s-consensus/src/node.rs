@@ -288,6 +288,36 @@ pub struct Failure {
     pub why: String,
 }
 
+/// Shows `judge` every command `log` holds, in order, until it objects.
+/// `applied` is the index the state stands at.
+pub fn check(
+    log: &mut dyn LogStore,
+    recovered: &Recovered,
+    applied: Index,
+    judge: &mut dyn FnMut(Index, &Bytes) -> Result<(), MachineError>,
+) -> Result<(), StartError> {
+    const PIECE: usize = 1 << 20;
+    // An image took the place of the state, and of the whole log with it.
+    if (recovered.intent.as_ref()).is_some_and(|image| image.index == applied) {
+        return Ok(());
+    }
+    let last = recovered.floor.index + recovered.entries.len() as u64;
+    let mut next = recovered.floor.index + 1;
+    while next <= last {
+        let entries = log.read(next, last, PIECE)?;
+        let Some(end) = entries.last().map(|entry| entry.index) else {
+            return Err(StorageError::Engine("the log ends early".into()).into());
+        };
+        for entry in &entries {
+            if let Payload::Command(command) = &entry.payload {
+                judge(entry.index, command)?;
+            }
+        }
+        next = end + 1;
+    }
+    Ok(())
+}
+
 /// A running consensus member. Clones share it.
 #[derive(Clone)]
 pub struct Node {
@@ -310,7 +340,19 @@ impl Node {
     ) -> Result<Self, StartError> {
         let (done_tx, done_rx) = mpsc::channel(64);
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<LogJob>(options.worker_queue.max(1));
-        let (loaded_tx, loaded_rx) = oneshot::channel();
+        let applied = machine.durable().await?;
+        let opened = tokio::task::spawn_blocking(move || {
+            let recovered = log.load()?;
+            check(log.as_mut(), &recovered, applied, &mut |index, command| {
+                machine.check(index, command)
+            })?;
+            Ok::<_, StartError>((log, machine, recovered))
+        });
+        let (log, machine, recovered) = opened
+            .await
+            .map_err(|_| StorageError::Engine("log storage stopped".into()))??;
+        let id = options.core.id;
+        let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;
         let log_done = done_tx.clone();
         let (log_alive, log_ended) = oneshot::channel::<()>();
         std::thread::Builder::new()
@@ -318,16 +360,9 @@ impl Node {
             .spawn(move || {
                 // Dropped when the thread ends, however it ends.
                 let _alive = log_alive;
-                let _ = loaded_tx.send(log.load());
                 log_thread(log, &log_rx, &log_done);
             })
             .map_err(StartError::Thread)?;
-        let recovered: Recovered = loaded_rx
-            .await
-            .map_err(|_| StorageError::Engine("log storage stopped".into()))??;
-        let applied = machine.durable().await?;
-        let id = options.core.id;
-        let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;
         let (machine_tx, machine_rx) = mpsc::channel(options.worker_queue.max(1));
         let applying = tokio::spawn(machine_task(machine, machine_rx, done_tx));
         let (input_tx, input_rx) = mpsc::channel(options.queue);

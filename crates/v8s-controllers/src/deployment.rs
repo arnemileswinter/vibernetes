@@ -465,7 +465,9 @@ impl Sync<'_> {
                     self.d.status.collision_count =
                         Some(self.d.status.collision_count.unwrap_or(0) + 1);
                     // The next pass computes a new hash; the conflict is the error either way.
-                    let _ = self.write_status().await;
+                    if let Err(error) = self.write_status().await {
+                        tracing::warn!(%error, "the collision count was not recorded; the next pass meets the same collision");
+                    }
                     return Err(status.into());
                 }
             }
@@ -480,7 +482,9 @@ impl Sync<'_> {
                         new_condition(PROGRESSING, "False", FAILED_RS_CREATE, message.clone(), now),
                     );
                     // The create failure is what the caller must see.
-                    let _ = self.write_status().await;
+                    if let Err(error) = self.write_status().await {
+                        tracing::warn!(%error, "the failed create was not recorded in the Deployment's conditions");
+                    }
                 }
                 self.event(EventType::Warning, FAILED_RS_CREATE, message);
                 return Err(status.into());

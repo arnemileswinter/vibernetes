@@ -238,11 +238,11 @@ impl Registry {
             watch.alias = Some(alias);
             return Ok(watch);
         }
-        let info = self.resource(&scope.gvr)?;
+        let info = self.resource_in(scope)?;
         validate(options, true)?;
         let mut selection = Selection::parse(&info, options)?;
         selection.defer_converted_fields();
-        let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
+        let namespace = scope.namespace.as_deref();
         let version = match options.resource_version.as_deref() {
             None | Some("" | "0") => None,
             Some(version) => Some(parse_resource_version(version)?),

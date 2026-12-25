@@ -20,6 +20,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -214,22 +215,24 @@ async fn server() -> Server {
 }
 
 impl Server {
+    fn identity(&self, name: &str, group: &str) -> Identity {
+        let spec = LeafSpec {
+            common_name: name,
+            organization: Some(group),
+            usage: Usage::Client,
+            dns_names: &[],
+            ip_addresses: &[],
+        };
+        let authority = self.pki.client_ca();
+        let lifetime = Duration::from_secs(3600);
+        authority
+            .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
+            .unwrap()
+    }
+
     /// A connection authenticated as `user` in `group`; anonymous without a user.
     async fn client(&self, user: Option<(&str, &str)>) -> Client {
-        let identity = user.map(|(name, group)| {
-            let spec = LeafSpec {
-                common_name: name,
-                organization: Some(group),
-                usage: Usage::Client,
-                dns_names: &[],
-                ip_addresses: &[],
-            };
-            let authority = self.pki.client_ca();
-            let lifetime = Duration::from_secs(3600);
-            authority
-                .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
-                .unwrap()
-        });
+        let identity = user.map(|(name, group)| self.identity(name, group));
         if let (Some((name, _)), Some(identity)) = (user, &identity)
             && let Some(node) = name.strip_prefix("system:node:")
         {
@@ -323,6 +326,22 @@ impl Client {
 
     async fn delete(&mut self, path: &str) -> Reply {
         self.call(Method::DELETE, path, &[], "").await
+    }
+
+    /// Gives the user jane every right, but in the namespace foo only.
+    async fn let_jane_rule_foo(&mut self) {
+        let binding = json!({
+            "metadata": {"name": "jane"},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "cluster-admin",
+            },
+            "subjects": [{"kind": "User", "name": "jane"}],
+        });
+        let bindings = "/apis/rbac.authorization.k8s.io/v1/namespaces/foo/rolebindings";
+        let bound = self.post(bindings, &binding).await;
+        assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
     }
 
     async fn create_configmap(&mut self, name: &str, labels: &Value) -> Value {
@@ -2410,18 +2429,19 @@ async fn rbac_allows_and_denies() {
     );
 }
 
-/// Serves a namespaced custom resource that is called `namespaces` too.
-fn serve_other_namespaces(registry: &Registry) {
+/// Serves a custom resource of the group `example.com`, in place of the one that had its
+/// name.
+fn serve_custom(registry: &Registry, plural: &str, kind: &str, namespaced: bool) {
     use v8s_api::ident::{GroupVersionKind, GroupVersionResource};
     use v8s_api::schema::OwnedSchema;
     use v8s_apiserver::registry::{ResourceInfo, strategy};
 
-    let gvr = GroupVersionResource::new("example.com", "v1", "namespaces");
+    let gvr = GroupVersionResource::new("example.com", "v1", plural);
     let resource = gvr.group_resource();
     let info = ResourceInfo::dynamic(
         gvr,
-        GroupVersionKind::new("example.com", "v1", "Namespace"),
-        true,
+        GroupVersionKind::new("example.com", "v1", kind),
+        namespaced,
         Arc::new(OwnedSchema::from_openapi(&json!({"type": "object"})).unwrap()),
         Arc::new(strategy::Plain),
         &[],
@@ -2429,6 +2449,56 @@ fn serve_other_namespaces(registry: &Registry) {
     );
     let versions = vec![Arc::new(info)];
     assert!(registry.catalog().set_dynamic(&resource, versions));
+}
+
+#[tokio::test]
+async fn rights_in_a_namespace_end_when_the_resource_leaves_it() {
+    let server = server().await;
+    serve_custom(&server.registry, "widgets", "Widget", true);
+    let mut admin = server.admin().await;
+    let foo = json!({"metadata": {"name": "foo"}});
+    let made = admin.post("/api/v1/namespaces", &foo).await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    admin.let_jane_rule_foo().await;
+    let widget = |owner: &str| {
+        json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {"name": "w", "labels": {"owner": owner}},
+        })
+    };
+
+    let identity = server.identity("jane", "devs");
+    let config = client_config(&server.pki, Some(&identity), &["http/1.1"]);
+    let mut stream = connect(server.address, config).await.unwrap();
+    let body = widget("jane").to_string();
+    let head = format!(
+        "PUT /apis/example.com/v1/namespaces/foo/widgets/w HTTP/1.1\r\nhost: localhost\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\
+         expect: 100-continue\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // The server asks for the body when it reads it: the request is authorized by then.
+    let mut go_on = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+    let read = timeout(Duration::from_secs(10), stream.read_exact(&mut go_on));
+    read.await.unwrap().unwrap();
+    assert!(go_on.starts_with(b"HTTP/1.1 100"));
+
+    serve_custom(&server.registry, "widgets", "Widget", false);
+    let path = "/apis/example.com/v1/widgets";
+    let made = admin.post(path, &widget("admin")).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let read = timeout(Duration::from_secs(10), stream.read_to_end(&mut answer));
+    read.await.unwrap().unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    let listed = admin.get(path).await.json();
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["metadata"]["labels"]["owner"], "admin");
 }
 
 #[tokio::test]
@@ -2445,7 +2515,7 @@ async fn rights_in_a_namespace_end_with_it() {
     ];
 
     let server = server().await;
-    serve_other_namespaces(&server.registry);
+    serve_custom(&server.registry, "namespaces", "Namespace", true);
     let mut admin = server.admin().await;
     let mut jane = server.client(Some(("jane", "devs"))).await;
     let others = "/apis/example.com/v1/namespaces";
@@ -2462,18 +2532,7 @@ async fn rights_in_a_namespace_end_with_it() {
         let made = admin.post(&path, &body).await;
         assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
     }
-    let binding = json!({
-        "metadata": {"name": "jane"},
-        "roleRef": {
-            "apiGroup": "rbac.authorization.k8s.io",
-            "kind": "ClusterRole",
-            "name": "cluster-admin",
-        },
-        "subjects": [{"kind": "User", "name": "jane"}],
-    });
-    let bindings = "/apis/rbac.authorization.k8s.io/v1/namespaces/foo/rolebindings";
-    let bound = admin.post(bindings, &binding).await;
-    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+    admin.let_jane_rule_foo().await;
 
     for resource in server.registry.catalog().iter() {
         let gvr = &resource.gvr;

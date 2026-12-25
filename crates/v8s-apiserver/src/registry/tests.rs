@@ -596,6 +596,78 @@ async fn namespaces_terminate_through_finalize() {
 }
 
 #[tokio::test]
+async fn a_namespace_that_does_not_fit_the_resource_is_refused() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let nowhere = ResourceScope::all(CONFIGMAPS.clone());
+    let (options, delete) = (WriteOptions::default(), DeleteOptions::default());
+    let everything = ListOptions::default();
+    let revision = f.registry.revision();
+
+    let missing = nowhere.object("a");
+    let empty = ResourceScope::namespaced(CONFIGMAPS.clone(), "").object("a");
+    let superfluous = target(&NAMESPACES, "default");
+    for at in [&missing, &empty, &superfluous] {
+        let body = json!({"metadata": {"name": &*at.name, "labels": {"b": "c"}}}).to_string();
+        let body = body.as_bytes();
+        let finalize = at.clone().subresource("finalize");
+        let refusals = [
+            f.registry.get(at).err(),
+            f.registry.update(&f.user, at, body, &options).await.err(),
+            f.registry
+                .patch(&f.user, at, MERGE_PATCH, body, None, &options)
+                .await
+                .err(),
+            f.registry
+                .patch(&f.user, at, APPLY_PATCH_YAML, body, None, &options)
+                .await
+                .err(),
+            f.registry
+                .create_subresource(&f.user, &finalize, body, &options)
+                .await
+                .err(),
+            f.registry.delete(&f.user, at, &delete).await.err(),
+            f.registry.delete_unreadable(at, false).await.err(),
+        ];
+        for (i, refused) in refusals.into_iter().enumerate() {
+            assert_eq!(refused, Some(not_served()), "{at:?} {i}");
+        }
+    }
+
+    let inside = scope(&NAMESPACES);
+    let body = json!({"metadata": {"name": "b"}}).to_string();
+    let body = body.as_bytes();
+    let refusals = [
+        f.registry.list(&inside, &everything).err(),
+        f.registry.list_served(&inside, &everything).await.err(),
+        f.registry.cursor(&inside, &everything).err(),
+        f.registry.watch(&inside, &everything).err(),
+        f.registry
+            .create(&f.user, &inside, body, &options)
+            .await
+            .err(),
+        f.registry
+            .delete_collection(&f.user, &inside, &everything, &delete)
+            .await
+            .err(),
+    ];
+    for (i, refused) in refusals.into_iter().enumerate() {
+        assert_eq!(refused, Some(not_served()), "{i}");
+    }
+    let created = f.registry.create(&f.user, &nowhere, body, &options).await;
+    assert_eq!(created.err().map(|status| status.code), Some(400));
+
+    assert_eq!(f.registry.revision(), revision);
+    assert!(
+        !f.registry
+            .list(&nowhere, &everything)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn an_account_that_expects_enforcement_can_go_with_its_namespace() {
     const ENFORCE: &str = "kubernetes.io/enforce-mountable-secrets";
     let f = fixture().await;

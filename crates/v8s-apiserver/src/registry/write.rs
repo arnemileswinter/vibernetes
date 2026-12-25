@@ -338,7 +338,7 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&scope.gvr)?;
+        let info = self.resource_in(scope)?;
         if let Some(alias) = self.aliased(&scope.gvr) {
             let options = options.through(&scope.gvr);
             let (scope, body) = (alias.scope(scope), alias.inward(body, &info.gvk)?);
@@ -450,7 +450,7 @@ impl Registry {
             kind: &info.gvk,
             requested: (&addressed.gvk, &addressed.gvr),
             subresource: "",
-            namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
+            namespace: namespace.unwrap_or_default(),
             name: &requested_name,
             old_object: None,
             options: options.admission(),
@@ -604,7 +604,7 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         if let Some(alias) = self.aliased(&target.gvr) {
             let options = options.through(&target.gvr);
             let (target, body) = (alias.target(target), alias.inward(body, &info.gvk)?);
@@ -646,7 +646,7 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let subresource = target
             .subresource
             .as_deref()
@@ -689,7 +689,7 @@ impl Registry {
                 kind: form.kind,
                 requested: (form.kind, &info.gvr),
                 subresource,
-                namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
+                namespace: namespace.unwrap_or_default(),
                 name: &target.name,
                 old_object: None,
                 options: options.admission(),
@@ -728,7 +728,7 @@ impl Registry {
         transform: Transform<'_>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let written = self
             .write(&info, user, target, Source::Transform(transform), options)
             .await?;
@@ -745,7 +745,7 @@ impl Registry {
         amendment: Amendment<'_>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let written = self
             .write(&info, user, target, Source::Amend(amendment), options)
             .await?;
@@ -980,7 +980,7 @@ impl Registry {
                     (&addressed.gvk, &addressed.gvr)
                 },
                 subresource: subresource.unwrap_or_default(),
-                namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
+                namespace: namespace.unwrap_or_default(),
                 name,
                 old_object: Some(old_view.as_ref().unwrap_or(&old)),
                 options: options.admission(),

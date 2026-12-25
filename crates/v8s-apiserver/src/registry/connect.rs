@@ -26,7 +26,7 @@ impl Registry {
         let Some(chain) = self.admission() else {
             return Ok(options);
         };
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let kind = GroupVersionKind::new("", "v1", kind);
         let request = Request {
             registry: self,

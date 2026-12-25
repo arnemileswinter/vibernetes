@@ -54,7 +54,8 @@ impl Load for Registry {
         let Some(resource) = self.catalog().served(&info.api_group, &info.resource) else {
             return 0;
         };
-        let namespace = (!info.namespace.is_empty()).then_some(info.namespace.as_str());
+        // A Namespace is not in the namespace its request is authorized in.
+        let namespace = info.in_namespace.then_some(info.namespace.as_str());
         let changed = if info.name.is_empty() {
             resource.prefix(namespace)
         } else {

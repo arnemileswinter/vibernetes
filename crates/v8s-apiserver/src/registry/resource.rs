@@ -216,7 +216,8 @@ impl ResourceInfo {
         self.subresource_verbs.contains(&(subresource, verb))
     }
 
-    /// The store key of an object. `namespace` is ignored for cluster-scoped resources.
+    /// The store key of an object. `namespace` is None exactly for cluster-scoped
+    /// resources.
     #[must_use]
     pub fn key(&self, namespace: Option<&str>, name: &str) -> Bytes {
         let mut key = self.collection(namespace);
@@ -233,7 +234,7 @@ impl ResourceInfo {
     fn collection(&self, namespace: Option<&str>) -> String {
         let mut key = String::with_capacity(self.prefix.len() + 80);
         key.push_str(&self.prefix);
-        if let (true, Some(namespace)) = (self.namespaced, namespace) {
+        if let Some(namespace) = namespace {
             key.push_str(namespace);
             key.push('/');
         }

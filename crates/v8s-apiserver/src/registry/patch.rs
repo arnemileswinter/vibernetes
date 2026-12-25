@@ -28,7 +28,7 @@ impl Registry {
         force: Option<bool>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         // Custom resources have no patch strategy: upstream refuses the type for them.
         let schema = info.schema().filter(|_| !info.is_custom());
         let patch = patcher(content_type, schema.is_some())?;

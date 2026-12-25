@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use v8s_api::ident::{GroupVersionResource, ResourceRef};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
@@ -167,6 +167,27 @@ impl Registry {
         self.inner.catalog.get(gvr).ok_or_else(not_served)
     }
 
+    /// The resource of a collection. A namespace of a resource that is in none is no
+    /// detail to pass over: rights in it may be all that the caller was allowed by.
+    fn resource_in(&self, scope: &ResourceScope) -> Result<Arc<ResourceInfo>, Status> {
+        let info = self.resource(&scope.gvr)?;
+        if scope.namespace.is_some() && !info.namespaced {
+            return Err(not_served());
+        }
+        Ok(info)
+    }
+
+    /// The resource of an object, which has a namespace exactly if the resource is
+    /// namespaced.
+    fn resource_of(&self, target: &ResourceRef) -> Result<Arc<ResourceInfo>, Status> {
+        let info = self.resource(&target.gvr)?;
+        let fits = match target.namespace.as_deref() {
+            Some(namespace) => info.namespaced && !namespace.is_empty(),
+            None => !info.namespaced,
+        };
+        fits.then_some(info).ok_or_else(not_served)
+    }
+
     /// Sets how tokens are checked and issued; the first call wins.
     pub fn set_tokens(&self, tokens: Tokens) {
         let _ = self.inner.tokens.set(tokens);
@@ -196,7 +217,7 @@ impl Registry {
         if let Some(alias) = self.aliased(&target.gvr) {
             return Ok(alias.outward(&self.get(&alias.target(target))?));
         }
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         if let Some(subresource) = &target.subresource
             && !info.subresources.contains(&subresource.as_str())
         {

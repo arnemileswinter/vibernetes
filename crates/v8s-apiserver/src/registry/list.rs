@@ -591,7 +591,7 @@ impl Registry {
         if let Some(alias) = self.aliased(&scope.gvr) {
             return Ok(alias.list(self.list(&alias.scope(scope), options)?));
         }
-        let info = self.resource(&scope.gvr)?;
+        let info = self.resource_in(scope)?;
         validate(options, false)?;
         let selection = Selection::parse(&info, options)?;
         let mut list = self.select(&info, scope.namespace.as_deref(), &selection, options)?;
@@ -614,7 +614,7 @@ impl Registry {
             let list = Box::pin(self.list_served(&alias.scope(scope), options)).await?;
             return Ok(alias.list(list));
         }
-        let info = self.resource(&scope.gvr)?;
+        let info = self.resource_in(scope)?;
         validate(options, false)?;
         let mut selection = Selection::parse(&info, options)?;
         selection.defer_converted_fields();
@@ -649,13 +649,13 @@ impl Registry {
         let alias = self.aliased(&scope.gvr);
         let target = alias.map(|alias| alias.scope(scope));
         let scope = target.as_ref().unwrap_or(scope);
-        let info = self.resource(&scope.gvr)?;
+        let info = self.resource_in(scope)?;
         validate(options, false)?;
         let mut selection = Selection::parse(&info, options)?;
         if alias.is_none() {
             selection.defer_converted_fields();
         }
-        let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
+        let namespace = scope.namespace.as_deref();
         let prefix = info.prefix(namespace);
         let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
         let (after, pinned) = self.start(&info, &prefix, options, limit)?;
@@ -760,7 +760,6 @@ impl Registry {
         selection: &'s Selection,
         options: &ListOptions,
     ) -> Result<Reading<'s>, Status> {
-        let namespace = namespace.filter(|_| info.namespaced);
         let prefix = info.prefix(namespace);
         let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
         let revision = self.store().revision();

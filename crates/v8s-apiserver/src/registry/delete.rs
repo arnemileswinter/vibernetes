@@ -72,15 +72,15 @@ impl Registry {
         options: &DeleteOptions,
     ) -> Result<Deleted, Status> {
         if let Some(alias) = self.aliased(&target.gvr) {
-            let addressed = self.resource(&target.gvr)?;
+            let addressed = self.resource_of(target)?;
             let target = alias.target(target);
-            let info = self.resource(&target.gvr)?;
+            let info = self.resource_of(&target)?;
             let deleted = self
                 .delete_stored(&info, &addressed, user, &target, options)
                 .await?;
             return Ok(alias.deleted(deleted));
         }
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let mut deleted = self
             .delete_stored(&info, &info, user, target, options)
             .await?;
@@ -168,11 +168,7 @@ impl Registry {
                     kind: &info.gvk,
                     requested: (&addressed.gvk, &addressed.gvr),
                     subresource: "",
-                    namespace: target
-                        .namespace
-                        .as_deref()
-                        .filter(|_| info.namespaced)
-                        .unwrap_or_default(),
+                    namespace: target.namespace.as_deref().unwrap_or_default(),
                     name,
                     old_object: Some(&object),
                     options: Options::Delete(options),
@@ -305,13 +301,13 @@ impl Registry {
             let deleted = Box::pin(self.delete_unreadable(&target, dry_run)).await?;
             return Ok(alias.deleted(deleted));
         }
-        let info = self.resource(&target.gvr)?;
+        let info = self.resource_of(target)?;
         let resource = info.group_resource();
         let name = target.name.as_str();
         if !info.has_verb("delete") || target.subresource.is_some() {
             return Err(Status::method_not_supported(&resource, "delete"));
         }
-        let namespace = target.namespace.as_deref().filter(|_| info.namespaced);
+        let namespace = target.namespace.as_deref();
         let key = info.key(namespace, name);
         // What watchers and the response get in place of the object.
         let mut stand_in = json!({
@@ -378,7 +374,7 @@ impl Registry {
     ) -> Result<Vec<Bytes>, Status> {
         let stored = self.aliased(&scope.gvr).map(|alias| alias.scope(scope));
         let stored = stored.as_ref().unwrap_or(scope);
-        let info = self.resource(&stored.gvr)?;
+        let info = self.resource_in(stored)?;
         if !info.has_verb("deletecollection") {
             return Err(Status::method_not_supported(
                 &info.group_resource(),

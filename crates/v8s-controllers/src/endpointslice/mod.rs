@@ -2,6 +2,7 @@
 //! type, at most [`MAX_ENDPOINTS_PER_SLICE`] endpoints each, grouped by the ports the pods
 //! resolve the Service's ports to.
 
+mod hints;
 pub(crate) mod pod;
 mod selectors;
 pub(crate) mod tracker;
@@ -21,6 +22,7 @@ use v8s_api::client::{BoxFuture, Client, DeleteOptions, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
+use self::hints::{HintEvent, TopologyCache, node_differs};
 use self::pod::EndpointPod;
 pub use self::selectors::ServiceSelectors;
 use self::tracker::WriteTracker;
@@ -82,6 +84,10 @@ impl ServiceView {
             deleting: service.metadata.deletion_timestamp.is_some(),
             service,
         }
+    }
+
+    fn key(&self) -> ObjectKey {
+        ObjectKey::new(&self.namespace, &self.name)
     }
 
     pub(crate) fn publishes_not_ready(&self) -> bool {
@@ -358,6 +364,7 @@ pub(crate) struct Plan {
     pub(crate) delete: Vec<EndpointSlice>,
     /// Pods that could not be represented.
     pub(crate) errors: Vec<String>,
+    events: Vec<HintEvent>,
 }
 
 /// Distributes the desired endpoints of one port set over the existing slices with that port
@@ -493,6 +500,7 @@ fn reconcile_address_type(
     service: &ServiceView,
     pods: &[EndpointPod],
     zone_of: &dyn Fn(&str) -> Option<String>,
+    topology: &TopologyCache,
     existing: &[&EndpointSlice],
     address_type: AddressType,
     max: usize,
@@ -567,6 +575,7 @@ fn reconcile_address_type(
             plan.create.push(placeholder);
         }
     }
+    hints::assign(topology, service, address_type, existing, &mut plan);
 
     // Reuse the names of slices that would be deleted for slices that would be created.
     let mut index = 0;
@@ -589,10 +598,11 @@ fn reconcile_address_type(
 
 /// The plan for all slices of a Service. `existing` are the slices labelled as belonging to
 /// it and managed by this controller.
-pub(crate) fn reconcile(
+fn reconcile(
     service: &ServiceView,
     pods: &[EndpointPod],
     zone_of: &dyn Fn(&str) -> Option<String>,
+    topology: &TopologyCache,
     existing: &[EndpointSlice],
     cluster_address_types: &[AddressType],
     max: usize,
@@ -604,13 +614,28 @@ pub(crate) fn reconcile(
             .iter()
             .filter(|s| s.address_type == address_type.as_str())
             .collect();
-        let part = reconcile_address_type(service, pods, zone_of, &slices, *address_type, max);
+        let part = reconcile_address_type(
+            service,
+            pods,
+            zone_of,
+            topology,
+            &slices,
+            *address_type,
+            max,
+        );
         plan.create.extend(part.create);
         plan.update.extend(part.update);
         plan.delete.extend(part.delete);
         plan.errors.extend(part.errors);
+        plan.events.extend(part.events);
     }
     // Slices of an address type the Service no longer has.
+    for gone in [AddressType::IPv4, AddressType::IPv6] {
+        let has_slices = existing.iter().any(|s| s.address_type == gone.as_str());
+        if has_slices && !wanted.contains(&gone) {
+            topology.remove(&service.key(), gone);
+        }
+    }
     plan.delete.extend(
         existing
             .iter()
@@ -718,6 +743,7 @@ pub struct EndpointSliceController {
     slices: Arc<Informer>,
     address_types: Vec<AddressType>,
     selectors: Arc<ServiceSelectors>,
+    topology: TopologyCache,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
     triggers: TriggerTimes,
@@ -755,13 +781,15 @@ impl EndpointSliceController {
             slices: ctx.informers.informer(&ENDPOINT_SLICES),
             address_types,
             selectors,
+            topology: TopologyCache::default(),
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
             triggers: TriggerTimes::default(),
         });
-        let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
+        let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 4] = [
             (&controller.services, Self::on_service_change),
             (&controller.pods, Self::on_pod_change),
+            (&controller.nodes, Self::on_node_change),
             (&controller.slices, Self::on_slice_change),
         ];
         for (informer, handler) in handlers {
@@ -785,6 +813,15 @@ impl EndpointSliceController {
         }
     }
 
+    fn on_node_change(&self, change: &Change<ObjectKey>) {
+        let (old, new) = old_and_new(change);
+        if node_differs(old, new)
+            && let Some(service) = self.topology.nodes_changed()
+        {
+            self.queue.add(service);
+        }
+    }
+
     fn on_slice_change(&self, change: &Change<ObjectKey>) {
         let (old, new) = old_and_new(change);
         for service in owners_to_sync(&self.tracker, CONTROLLER_NAME, old, new) {
@@ -796,8 +833,12 @@ impl EndpointSliceController {
     /// cache is behind this controller's writes, a pod cannot be represented, or a write
     /// fails; all are worth retrying.
     async fn sync_service(&self, key: &ObjectKey) -> Result<(), Status> {
+        for service in self.topology.follow(&self.nodes) {
+            self.queue.add(service);
+        }
         let Some(cached_service) = self.services.get_key(key) else {
             // The slices go with their owner.
+            self.topology.forget(key);
             self.tracker.forget(key);
             self.triggers.forget(key);
             return Ok(());
@@ -844,6 +885,7 @@ impl EndpointSliceController {
             &service,
             &pods,
             &zone_of,
+            &self.topology,
             &existing,
             &self.address_types,
             MAX_ENDPOINTS_PER_SLICE,
@@ -862,6 +904,17 @@ impl EndpointSliceController {
                 "FailedToUpdateEndpointSlices",
                 format!("Error updating Endpoint Slices for Service {key}: {error}"),
             );
+        }
+        for event in plan.events {
+            self.recorder.event(
+                &service_owner(&cached_service.meta),
+                event.event_type,
+                event.reason,
+                event.message,
+            );
+        }
+        if self.topology.is_behind(key) {
+            self.queue.add(key.clone());
         }
         result
     }

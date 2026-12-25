@@ -200,7 +200,15 @@ fn zone(_: &str) -> Option<String> {
 }
 
 fn plan(service: &ServiceView, pods: &[EndpointPod], existing: &[EndpointSlice]) -> Plan {
-    reconcile(service, pods, &zone, existing, &[AddressType::IPv4], 100)
+    reconcile(
+        service,
+        pods,
+        &zone,
+        &TopologyCache::default(),
+        existing,
+        &[AddressType::IPv4],
+        100,
+    )
 }
 
 /// Gives the planned slices the names and the shape the server would.
@@ -530,7 +538,15 @@ fn slices_of_an_address_type_the_service_lost_are_deleted() {
     both["status"]["podIPs"] = json!([{"ip": "10.1.0.1"}, {"ip": "fd00::1"}]);
     let pods = [endpoint_pod(&both)];
     let cluster = [AddressType::IPv4, AddressType::IPv6];
-    let first = reconcile(&dual, &pods, &zone, &[], &cluster, 100);
+    let first = reconcile(
+        &dual,
+        &pods,
+        &zone,
+        &TopologyCache::default(),
+        &[],
+        &cluster,
+        100,
+    );
     let mut families: Vec<(String, Vec<String>)> = first
         .create
         .iter()
@@ -546,7 +562,15 @@ fn slices_of_an_address_type_the_service_lost_are_deleted() {
     );
     let slices = applied(first, &[]);
     // A cluster that runs IPv4 only has no use for the IPv6 slice.
-    let next = reconcile(&dual, &pods, &zone, &slices, &[AddressType::IPv4], 100);
+    let next = reconcile(
+        &dual,
+        &pods,
+        &zone,
+        &TopologyCache::default(),
+        &slices,
+        &[AddressType::IPv4],
+        100,
+    );
     assert!(next.create.is_empty() && next.update.is_empty());
     assert_eq!(next.delete.len(), 1);
     assert_eq!(next.delete[0].address_type, "IPv6");
@@ -560,6 +584,7 @@ fn a_pod_on_an_unknown_node_is_left_out_and_reported() {
         &web_service(),
         &pods,
         &no_node,
+        &TopologyCache::default(),
         &[],
         &[AddressType::IPv4],
         100,
@@ -779,6 +804,55 @@ async fn foreign_changes_to_a_slice_are_put_right() {
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
     controller.sync_service(&key).await.unwrap();
     assert_eq!(cluster.slices_of("web").await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn topology_hints_follow_the_nodes() {
+    let cluster = Cluster::new();
+    let mut web = service(
+        "web",
+        json!({"selector": {"app": "web"}, "ports": [{"port": 80}]}),
+    );
+    web["metadata"]["annotations"] = json!({"service.kubernetes.io/topology-mode": "Auto"});
+    cluster.create(SERVICES.clone(), web).await;
+    for (name, zone, ip) in [("a", "zone-a", "10.1.0.1"), ("b", "zone-b", "10.1.0.2")] {
+        let node = json!({
+            "metadata": {"name": name, "labels": {LABEL_ZONE: zone}},
+            "status": {
+                "allocatable": {"cpu": "1"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        });
+        cluster.create(NODES.clone(), node).await;
+        let mut pod = pod(name, ip, true);
+        pod["spec"]["nodeName"] = json!(name);
+        cluster.create(PODS.clone(), pod).await;
+    }
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    let key = ObjectKey::new("ns", "web");
+    let hints = |slices: Vec<EndpointSlice>| -> Vec<Option<String>> {
+        let zone = |e: &Endpoint| Some(e.hints.as_ref()?.for_zones.as_ref()?[0].name.clone());
+        let mut hints: Vec<_> = endpoints_of(&slices[0]).iter().map(zone).collect();
+        hints.sort();
+        hints
+    };
+
+    controller.sync_service(&key).await.unwrap();
+    assert_eq!(
+        hints(cluster.slices_of("web").await),
+        [Some("zone-a".to_owned()), Some("zone-b".to_owned())]
+    );
+    cluster.refresh_all().await;
+    drain(controller.queue()).await;
+
+    // Without this node there is a single zone to share the endpoints out to.
+    let label = json!({"metadata": {"labels": {"node-role.kubernetes.io/control-plane": ""}}});
+    cluster.patch(NODES.clone(), "", "b", label).await;
+    cluster.refresh(NODES.clone()).await;
+    assert_eq!(drain(controller.queue()).await, ["ns/web"]);
+    controller.sync_service(&key).await.unwrap();
+    assert_eq!(hints(cluster.slices_of("web").await), [None, None]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -2,248 +2,22 @@
 //! files, and bearer tokens. Credential plugins (`exec`, `auth-provider`) and basic
 //! authentication are not supported, and neither is switching server verification off.
 //!
-//! The file is YAML in the block style every tool writes, or JSON. The reader below covers
-//! that subset: mappings, sequences, plain and quoted scalars, comments.
+//! The file is YAML, of which JSON is a part.
 
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use v8s_crypto::cert::TrustBundle;
 
 use crate::config::{
     Config, Credentials, Error, Server, Token, certificates_from_pem, private_key_from_pem, read,
 };
 
-struct Line<'a> {
-    number: usize,
-    indent: usize,
-    text: &'a str,
-}
-
-struct Yaml<'a> {
-    lines: Vec<Line<'a>>,
-    at: usize,
-}
-
-fn syntax(number: usize, reason: &str) -> Error {
-    Error::Kubeconfig(format!("line {number}: {reason}"))
-}
-
-/// The end of a plain scalar: a `#` after whitespace starts a comment.
-fn strip_comment(text: &str) -> &str {
-    let mut previous = b' ';
-    for (i, byte) in text.bytes().enumerate() {
-        if byte == b'#' && previous.is_ascii_whitespace() {
-            return text[..i].trim_end();
-        }
-        previous = byte;
-    }
-    text.trim_end()
-}
-
-/// Reads a quoted scalar at the start of `text`; returns it and what follows.
-fn quoted(text: &str, number: usize) -> Result<(String, &str), Error> {
-    if text.starts_with('"') {
-        let mut stream = serde_json::Deserializer::from_str(text).into_iter::<String>();
-        let value = stream
-            .next()
-            .and_then(Result::ok)
-            .ok_or_else(|| syntax(number, "malformed double-quoted string"))?;
-        return Ok((value, &text[stream.byte_offset()..]));
-    }
-    let mut value = String::new();
-    let mut rest = &text[1..];
-    loop {
-        let end = rest
-            .find('\'')
-            .ok_or_else(|| syntax(number, "unterminated single-quoted string"))?;
-        value.push_str(&rest[..end]);
-        rest = &rest[end + 1..];
-        match rest.strip_prefix('\'') {
-            Some(after) => {
-                value.push('\'');
-                rest = after;
-            }
-            None => return Ok((value, rest)),
-        }
-    }
-}
-
-fn is_quote(text: &str) -> bool {
-    text.starts_with(['"', '\''])
-}
-
-/// Splits `key: value`; `None` when the text is not a mapping entry.
-fn entry(text: &str, number: usize) -> Result<Option<(String, &str)>, Error> {
-    if is_quote(text) {
-        let (key, rest) = quoted(text, number)?;
-        return Ok(rest
-            .trim_start()
-            .strip_prefix(':')
-            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
-            .map(|rest| (key, rest.trim_start())));
-    }
-    if let Some((key, rest)) = text.split_once(": ") {
-        return Ok(Some((key.trim_end().to_owned(), rest.trim_start())));
-    }
-    Ok(strip_comment(text)
-        .strip_suffix(':')
-        .map(|key| (key.to_owned(), "")))
-}
-
-fn scalar(text: &str, number: usize) -> Result<Value, Error> {
-    if is_quote(text) {
-        let (value, rest) = quoted(text, number)?;
-        if !strip_comment(rest).trim().is_empty() {
-            return Err(syntax(number, "unexpected text after a quoted string"));
-        }
-        return Ok(Value::String(value));
-    }
-    let plain = strip_comment(text);
-    match plain.as_bytes().first() {
-        Some(b'{' | b'[') => {
-            serde_json::from_str(plain).map_err(|_| syntax(number, "unsupported flow collection"))
-        }
-        Some(b'|' | b'>' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`') => {
-            Err(syntax(number, "unsupported YAML construct"))
-        }
-        _ => Ok(match plain {
-            "" | "~" | "null" => Value::Null,
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            other => Value::String(other.to_owned()),
-        }),
-    }
-}
-
-fn dash(text: &str) -> Option<&str> {
-    match text.strip_prefix('-') {
-        Some(rest) if rest.is_empty() || rest.starts_with(' ') => Some(rest),
-        _ => None,
-    }
-}
-
-impl<'a> Yaml<'a> {
-    fn new(text: &'a str) -> Result<Self, Error> {
-        let mut lines = Vec::new();
-        for (index, raw) in text.lines().enumerate() {
-            let content = raw.trim_start_matches(' ');
-            if content.starts_with('\t') {
-                return Err(syntax(index + 1, "tab in indentation"));
-            }
-            let content = content.trim_end();
-            if content.is_empty() || content.starts_with('#') || content == "---" {
-                continue;
-            }
-            lines.push(Line {
-                number: index + 1,
-                indent: raw.len() - raw.trim_start_matches(' ').len(),
-                text: content,
-            });
-        }
-        Ok(Self { lines, at: 0 })
-    }
-
-    fn peek(&self) -> Option<(usize, usize, &'a str)> {
-        self.lines
-            .get(self.at)
-            .map(|l| (l.number, l.indent, l.text))
-    }
-
-    /// The node made of the lines at exactly `indent`, starting at the current line.
-    fn node(&mut self, indent: usize) -> Result<Value, Error> {
-        let Some((number, _, text)) = self.peek() else {
-            return Ok(Value::Null);
-        };
-        if dash(text).is_some() {
-            return self.sequence(indent);
-        }
-        if entry(text, number)?.is_some() {
-            return self.mapping(indent);
-        }
-        self.at += 1;
-        scalar(text, number)
-    }
-
-    fn sequence(&mut self, indent: usize) -> Result<Value, Error> {
-        let mut items = Vec::new();
-        while let Some((number, at, text)) = self.peek() {
-            let Some(rest) = dash(text).filter(|_| at == indent) else {
-                if at > indent {
-                    return Err(syntax(number, "unexpected indentation"));
-                }
-                break;
-            };
-            let content = rest.trim_start();
-            if content.is_empty() {
-                self.at += 1;
-                items.push(self.nested(indent, false)?);
-            } else {
-                // The rest of the line is a node of its own, indented to where it starts.
-                let inner = indent + text.len() - content.len();
-                self.lines[self.at].indent = inner;
-                self.lines[self.at].text = content;
-                items.push(self.node(inner)?);
-            }
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn mapping(&mut self, indent: usize) -> Result<Value, Error> {
-        let mut map = Map::new();
-        while let Some((number, at, text)) = self.peek() {
-            if at < indent {
-                break;
-            }
-            if at > indent {
-                return Err(syntax(number, "unexpected indentation"));
-            }
-            let Some((key, rest)) = entry(text, number)? else {
-                if dash(text).is_some() {
-                    break;
-                }
-                return Err(syntax(number, "expected `key: value`"));
-            };
-            self.at += 1;
-            let value = if rest.is_empty() || rest.starts_with('#') {
-                self.nested(indent, true)?
-            } else {
-                scalar(rest, number)?
-            };
-            if map.insert(key, value).is_some() {
-                return Err(syntax(number, "duplicate key"));
-            }
-        }
-        Ok(Value::Object(map))
-    }
-
-    /// The value on the lines below a key or a dash: deeper lines, or for a key also a
-    /// sequence at the key's own indentation.
-    fn nested(&mut self, indent: usize, under_key: bool) -> Result<Value, Error> {
-        match self.peek() {
-            Some((_, at, _)) if at > indent => self.node(at),
-            Some((_, at, text)) if under_key && at == indent && dash(text).is_some() => {
-                self.sequence(indent)
-            }
-            _ => Ok(Value::Null),
-        }
-    }
-}
-
 fn parse_document(text: &str) -> Result<Value, Error> {
-    if text.trim_start().starts_with('{') {
-        return serde_json::from_str(text).map_err(|e| Error::Kubeconfig(e.to_string()));
-    }
-    let mut yaml = Yaml::new(text)?;
-    let indent = yaml.peek().map_or(0, |(_, indent, _)| indent);
-    let document = yaml.node(indent)?;
-    match yaml.peek() {
-        Some((number, ..)) => Err(syntax(number, "unexpected content")),
-        None => Ok(document),
-    }
+    v8s_api::patch::yaml::to_value(text.as_bytes()).map_err(|e| Error::Kubeconfig(e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -469,7 +243,7 @@ preferences: {}
 current-context: default
 empty:
 flag: true
-"quoted key": value with: colon
+"quoted key": "value with: colon"
 "#;
         assert_eq!(
             parse_document(text).unwrap(),
@@ -495,7 +269,7 @@ flag: true
     fn scalars_in_sequences_and_json_documents() {
         assert_eq!(
             parse_document("a:\n  - x\n  - 'y'\n  -\n    k: v\nb: 1\n").unwrap(),
-            json!({"a": ["x", "y", {"k": "v"}], "b": "1"})
+            json!({"a": ["x", "y", {"k": "v"}], "b": 1})
         );
         assert_eq!(
             parse_document(r#" {"current-context": "c"} "#).unwrap(),
@@ -504,18 +278,12 @@ flag: true
     }
 
     #[test]
-    fn what_the_reader_does_not_cover_is_an_error() {
-        for text in [
-            "a: |\n  block\n",
-            "a: &anchor x\n",
-            "a: 1\n   b: 2\n",
-            "a: 1\na: 2\n",
-            "\ta: 1\n",
-            "a: \"open\n",
-            "a: 'open\n",
-            "a: {b: c}\n",
-            "- a\nb: c\n",
-        ] {
+    fn all_of_yaml_is_read_and_what_is_not_yaml_is_an_error() {
+        assert_eq!(
+            parse_document("a: |\n  block\nb: {c: d}\n").unwrap(),
+            json!({"a": "block\n", "b": {"c": "d"}})
+        );
+        for text in ["a: \"open\n", "- a\nb: c\n", "a: [1, 2\n"] {
             assert!(parse_document(text).is_err(), "{text:?}");
         }
     }

@@ -18,12 +18,13 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{ObjectReference, Pod};
 use tokio::sync::{Mutex, Notify, watch};
 use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
@@ -35,7 +36,9 @@ pub(crate) use self::script::TABLE;
 use self::spec::Policy;
 use super::cidr::Family;
 use super::nft::Nft;
+use crate::Clock;
 use crate::api::PODS;
+use crate::events::{EventRecorder, WARNING};
 
 pub(super) const NAMESPACES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "namespaces");
@@ -64,6 +67,8 @@ struct State {
     listed_pods: bool,
     listed_namespaces: bool,
     listed_policies: bool,
+    /// What cannot be read of a policy, as last told in an event.
+    unread: BTreeMap<Key, Vec<String>>,
     /// What the kernel holds, when this agent put it there.
     loaded: Option<Ruleset>,
     /// The table `loaded` went into.
@@ -95,6 +100,50 @@ pub(crate) struct Policies {
 
 fn key(object: &Object) -> Key {
     (object.meta.namespace.clone(), object.meta.name.clone())
+}
+
+/// Tells the owner of a policy what of it this node cannot read, once per trouble.
+fn report(
+    object: &Object,
+    trouble: &[String],
+    unread: &mut BTreeMap<Key, Vec<String>>,
+    events: &EventRecorder,
+) {
+    let policy = key(object);
+    let Some(first) = trouble.first() else {
+        unread.remove(&policy);
+        return;
+    };
+    if unread.get(&policy).is_some_and(|told| told == trouble) {
+        return;
+    }
+    let more = match trouble.len() - 1 {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    tracing::warn!(
+        namespace = &*object.meta.namespace,
+        name = &*object.meta.name,
+        trouble = first,
+        "part of a network policy cannot be read and allows nothing"
+    );
+    let reference = ObjectReference {
+        api_version: Some("networking.k8s.io/v1".to_owned()),
+        kind: Some("NetworkPolicy".to_owned()),
+        namespace: Some(object.meta.namespace.to_string()),
+        name: Some(object.meta.name.to_string()),
+        uid: Some(object.meta.uid.to_string()),
+        ..ObjectReference::default()
+    };
+    events.record(
+        &reference,
+        WARNING,
+        "UnreadableNetworkPolicy",
+        format!(
+            "this node cannot read a part of the policy, which allows nothing here: {first}{more}"
+        ),
+    );
+    unread.insert(policy, trouble.to_vec());
 }
 
 impl Policies {
@@ -206,34 +255,34 @@ impl Policies {
         }
     }
 
-    async fn on_policy(&self, event: ListWatchEvent) {
-        let policy = |object: &Object| match Policy::from_json(&object.bytes) {
-            Ok(policy) => Some(policy),
-            Err(error) => {
-                tracing::warn!(
-                    namespace = &*object.meta.namespace, name = &*object.meta.name, %error,
-                    "network policy cannot be read and is not enforced"
-                );
-                None
-            }
-        };
+    async fn on_policy(&self, event: ListWatchEvent, events: &EventRecorder) {
         let mut state = self.state.lock().await;
         let state = &mut *state;
+        let unread = &mut state.unread;
+        let mut read = |object: &Object| {
+            let (policy, trouble) = Policy::read(&object.bytes);
+            report(object, &trouble, unread, events);
+            policy
+        };
         let policies = &mut state.cluster.policies;
         let changed = match event {
             ListWatchEvent::Replace(objects) => {
                 *policies = objects
                     .iter()
-                    .filter_map(|object| Some((key(object), policy(object)?)))
+                    .map(|object| (key(object), read(object)))
                     .collect();
+                unread.retain(|policy, _| policies.contains_key(policy));
                 state.listed_policies = true;
                 true
             }
-            ListWatchEvent::Apply(object) => match policy(&object) {
-                Some(policy) => policies.insert(key(&object), policy.clone()) != Some(policy),
-                None => policies.remove(&key(&object)).is_some(),
-            },
-            ListWatchEvent::Delete(object) => policies.remove(&key(&object)).is_some(),
+            ListWatchEvent::Apply(object) => {
+                let policy = read(&object);
+                policies.insert(key(&object), policy.clone()) != Some(policy)
+            }
+            ListWatchEvent::Delete(object) => {
+                unread.remove(&key(&object));
+                policies.remove(&key(&object)).is_some()
+            }
         };
         if changed {
             self.changed.notify_one();
@@ -306,10 +355,15 @@ impl Policies {
     /// Enforces the cluster's policies on this node until the returned future is dropped.
     /// What is in the kernel then stays and keeps the pods under the policies as they were.
     pub(crate) async fn run(&self, client: Arc<dyn Client>, nft: &dyn Nft) {
+        let (events, write_events) =
+            EventRecorder::new(client.clone(), Clock::system(), &self.node_name);
         tokio::join!(
+            write_events,
             Self::follow(&client, PODS, |event| self.on_pod(event)),
             Self::follow(&client, NAMESPACES, |event| self.on_namespace(event)),
-            Self::follow(&client, NETWORK_POLICIES, |event| self.on_policy(event)),
+            Self::follow(&client, NETWORK_POLICIES, |event| {
+                self.on_policy(event, &events)
+            }),
             self.keep_loaded(nft),
         );
     }

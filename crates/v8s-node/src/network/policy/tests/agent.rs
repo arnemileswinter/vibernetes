@@ -3,10 +3,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Event, Pod};
 use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
-use v8s_api::client::{Client, DeleteOptions, WriteOptions};
+use v8s_api::client::{Client, DeleteOptions, ListOptions, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_proxy::{Stage, Tables};
 
@@ -294,6 +294,68 @@ async fn a_pod_is_not_let_through_on_the_strength_of_a_table_that_is_gone() {
     assert_eq!(scripts.len(), 1);
     assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table"));
     assert!(scripts[0].contains("add element inet v8s-policy set-0-v4 { 10.42.0.7 }\n"));
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_policy_isolates_its_pods_and_is_reported_once() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    for (name, app, ip) in [("web", "web", "10.42.0.7"), ("db", "db", "10.42.0.8")] {
+        fixture
+            .create(&PODS, &pod_object("shop", name, app, "n1", Some(ip)))
+            .await;
+    }
+    let mut later = allow_from("client");
+    later["ingress"][0]["schedule"] = json!("nightly");
+    fixture.policy("shop", "web", &later).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].contains("add element inet v8s-policy set-0-v4 { 10.42.0.7 }\n"));
+    assert!(!scripts[0].contains("add rule inet v8s-policy ingress-0 "));
+
+    let policy = ResourceRef::namespaced(NETWORK_POLICIES, "shop".to_owned(), "web".to_owned());
+    let events = async || {
+        let scope = ResourceScope::namespaced(crate::api::EVENTS, "shop");
+        let list = fixture.client.list(&scope, &ListOptions::default()).await;
+        let events: Vec<Event> = list
+            .unwrap()
+            .items
+            .iter()
+            .map(|event| event.decode().unwrap())
+            .collect();
+        events
+    };
+    // A change elsewhere in the policy is no news.
+    fixture
+        .client
+        .patch(
+            &policy,
+            v8s_api::client::Patch::merge(r#"{"metadata":{"labels":{"a":"b"}}}"#),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fixture.settle().await;
+    let told = events().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].reason.as_deref(), Some("UnreadableNetworkPolicy"));
+    assert_eq!(told[0].count, Some(1));
+    let about = &told[0].involved_object;
+    assert_eq!(
+        (about.kind.as_deref(), about.name.as_deref()),
+        (Some("NetworkPolicy"), Some("web"))
+    );
+    assert!(
+        told[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .ends_with("spec.ingress[0].schedule: unknown field"),
+        "{told:?}"
+    );
     running.abort();
 }
 

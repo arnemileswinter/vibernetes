@@ -1,6 +1,12 @@
 //! A NetworkPolicy as the dataplane needs it: who it applies to and what it allows.
+//!
+//! A policy the API server accepted can still be news to this node, when the server is of a
+//! later version. What cannot be read closes: a rule or a peer allows nobody, and where it
+//! is open whom or which direction the policy means, it means all of them.
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use v8s_api::selector::{LabelSelector, Selector};
 
 use super::super::cidr::Cidr;
@@ -14,17 +20,17 @@ pub(crate) struct Labels {
 }
 
 impl Labels {
-    /// A selector the API server would have refused selects nothing.
-    fn of(selector: &LabelSelector) -> Self {
-        match selector.as_selector() {
-            Ok(selector) => Self {
-                key: selector.to_string(),
-                selector,
-            },
-            Err(_) => Self {
-                key: "\0".to_owned(),
-                selector: Selector::nothing(),
-            },
+    fn of(selector: Selector) -> Self {
+        Self {
+            key: selector.to_string(),
+            selector,
+        }
+    }
+
+    fn nothing() -> Self {
+        Self {
+            key: "\0".to_owned(),
+            selector: Selector::nothing(),
         }
     }
 }
@@ -79,7 +85,7 @@ pub(crate) struct Policy {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawBlock {
     #[serde(default)]
     cidr: String,
@@ -88,7 +94,7 @@ struct RawBlock {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPeer {
     #[serde(default)]
     pod_selector: Option<LabelSelector>,
@@ -106,7 +112,7 @@ enum IntOrString {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPort {
     #[serde(default)]
     protocol: Option<String>,
@@ -116,129 +122,236 @@ struct RawPort {
     end_port: Option<i64>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawRule {
-    #[serde(default)]
-    from: Option<Vec<RawPeer>>,
-    #[serde(default)]
-    to: Option<Vec<RawPeer>>,
-    #[serde(default)]
-    ports: Option<Vec<RawPort>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawSpec {
-    #[serde(default)]
-    pod_selector: Option<LabelSelector>,
-    #[serde(default)]
-    policy_types: Option<Vec<String>>,
-    #[serde(default)]
-    ingress: Option<Vec<RawRule>>,
-    #[serde(default)]
-    egress: Option<Vec<RawRule>>,
-}
-
 #[derive(Deserialize)]
 struct RawPolicy {
     #[serde(default)]
-    spec: Option<RawSpec>,
+    spec: Option<Map<String, Value>>,
 }
 
-fn peer(raw: RawPeer) -> Peer {
-    match raw {
-        RawPeer {
-            ip_block: Some(block),
-            pod_selector: None,
-            namespace_selector: None,
-        } => {
-            let Ok(cidr) = block.cidr.parse::<Cidr>() else {
-                return Peer::Nobody;
-            };
-            // An exception that cannot be read would widen the block if it were skipped.
-            let except: Option<Vec<Cidr>> = block
-                .except
-                .unwrap_or_default()
-                .iter()
-                .map(|text| text.parse().ok())
-                .collect();
-            except.map_or(Peer::Nobody, |except| Peer::Block { cidr, except })
+/// What is wrong with the parts of a policy that cannot be read.
+#[derive(Default)]
+struct Unread(Vec<String>);
+
+/// The part of a policy that was asked for is there and cannot be read.
+struct Unreadable;
+
+impl Unread {
+    fn note(&mut self, path: &str, error: impl std::fmt::Display) {
+        self.0.push(format!("{path}: {error}"));
+    }
+
+    fn decode<T: DeserializeOwned>(&mut self, path: &str, value: Value) -> Result<T, Unreadable> {
+        serde_json::from_value(value).map_err(|error| {
+            self.note(path, error);
+            Unreadable
+        })
+    }
+
+    /// Takes a field out of an object; `None` when it is absent or null.
+    fn field<T: DeserializeOwned>(
+        &mut self,
+        object: &mut Map<String, Value>,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<T>, Unreadable> {
+        match object.remove(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => self.decode(&format!("{path}.{name}"), value).map(Some),
         }
-        RawPeer {
-            ip_block: None,
-            pod_selector,
-            namespace_selector,
-        } if pod_selector.is_some() || namespace_selector.is_some() => Peer::Pods {
-            namespaces: namespace_selector.as_ref().map(Labels::of),
-            pods: pod_selector.as_ref().map(Labels::of),
-        },
-        _ => Peer::Nobody,
+    }
+
+    fn unknown_fields(&mut self, object: &Map<String, Value>, path: &str) -> bool {
+        for name in object.keys() {
+            self.note(&format!("{path}.{name}"), "unknown field");
+        }
+        !object.is_empty()
+    }
+
+    fn peer_labels(&mut self, path: &str, selector: &LabelSelector) -> Labels {
+        match selector.as_selector() {
+            Ok(selector) => Labels::of(selector),
+            Err(error) => {
+                self.note(path, error);
+                Labels::nothing()
+            }
+        }
+    }
+
+    fn peer(&mut self, path: &str, value: Value) -> Peer {
+        let Ok(raw) = self.decode::<RawPeer>(path, value) else {
+            return Peer::Nobody;
+        };
+        match raw {
+            RawPeer {
+                ip_block: Some(block),
+                pod_selector: None,
+                namespace_selector: None,
+            } => self.block(path, &block).unwrap_or(Peer::Nobody),
+            RawPeer {
+                ip_block: None,
+                pod_selector,
+                namespace_selector,
+            } if pod_selector.is_some() || namespace_selector.is_some() => Peer::Pods {
+                namespaces: namespace_selector.map(|selector| self.peer_labels(path, &selector)),
+                pods: pod_selector.map(|selector| self.peer_labels(path, &selector)),
+            },
+            _ => {
+                self.note(path, "neither an address block nor a selector of pods");
+                Peer::Nobody
+            }
+        }
+    }
+
+    // An exception that cannot be read would widen the block if it were skipped.
+    fn block(&mut self, path: &str, raw: &RawBlock) -> Option<Peer> {
+        let mut cidr = |text: &str| -> Option<Cidr> {
+            text.parse::<Cidr>()
+                .map_err(|_| self.note(path, format_args!("{text:?} is no address range")))
+                .ok()
+        };
+        Some(Peer::Block {
+            cidr: cidr(&raw.cidr)?,
+            except: raw
+                .except
+                .iter()
+                .flatten()
+                .map(|text| cidr(text))
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn port(&mut self, path: &str, value: Value) -> Port {
+        const NOTHING: Port = Port {
+            protocol: Protocol::Tcp,
+            port: PortRef::Nothing,
+        };
+        let Ok(raw) = self.decode::<RawPort>(path, value) else {
+            return NOTHING;
+        };
+        let protocol = match raw.protocol.as_deref() {
+            None | Some("TCP") => Protocol::Tcp,
+            Some("UDP") => Protocol::Udp,
+            Some("SCTP") => Protocol::Sctp,
+            Some(other) => {
+                self.note(path, format_args!("unknown protocol {other:?}"));
+                return NOTHING;
+            }
+        };
+        let number = |n: i64| u16::try_from(n).ok().filter(|n| *n != 0);
+        let port = match (raw.port, raw.end_port) {
+            (None, None) => PortRef::All,
+            (Some(IntOrString::String(name)), None) => PortRef::Named(name),
+            (Some(IntOrString::Int(first)), end) => {
+                match (number(first), end.map_or(number(first), number)) {
+                    (Some(first), Some(last)) if first <= last => PortRef::Range(first, last),
+                    _ => PortRef::Nothing,
+                }
+            }
+            _ => PortRef::Nothing,
+        };
+        if port == PortRef::Nothing {
+            self.note(path, "no port or range of ports");
+        }
+        Port { protocol, port }
+    }
+
+    /// One rule, whose peers are in the field `peers`.
+    fn rule(&mut self, path: &str, peers: &str, value: Value) -> Result<Rule, Unreadable> {
+        let mut raw: Map<String, Value> = self.decode(path, value)?;
+        let from: Option<Vec<Value>> = self.field(&mut raw, path, peers)?;
+        let ports: Option<Vec<Value>> = self.field(&mut raw, path, "ports")?;
+        if self.unknown_fields(&raw, path) {
+            return Err(Unreadable);
+        }
+        Ok(Rule {
+            peers: from.filter(|peers| !peers.is_empty()).map(|list| {
+                let list = list.into_iter().enumerate();
+                list.map(|(i, peer)| self.peer(&format!("{path}.{peers}[{i}]"), peer))
+                    .collect()
+            }),
+            ports: ports.filter(|ports| !ports.is_empty()).map(|list| {
+                let list = list.into_iter().enumerate();
+                list.map(|(i, port)| self.port(&format!("{path}.ports[{i}]"), port))
+                    .collect()
+            }),
+        })
+    }
+
+    /// The rules of one direction that can be read. Without one the direction is closed.
+    fn rules(&mut self, path: &str, peers: &str, list: Vec<Value>) -> Vec<Rule> {
+        list.into_iter()
+            .enumerate()
+            .filter_map(|(i, rule)| self.rule(&format!("{path}[{i}]"), peers, rule).ok())
+            .collect()
     }
 }
 
-fn port(raw: RawPort) -> Port {
-    let protocol = match raw.protocol.as_deref() {
-        None | Some("TCP") => Protocol::Tcp,
-        Some("UDP") => Protocol::Udp,
-        Some("SCTP") => Protocol::Sctp,
-        Some(_) => {
-            return Port {
-                protocol: Protocol::Tcp,
-                port: PortRef::Nothing,
-            };
-        }
-    };
-    let number = |n: i64| u16::try_from(n).ok().filter(|n| *n != 0);
-    let port = match (raw.port, raw.end_port) {
-        (None, None) => PortRef::All,
-        (Some(IntOrString::String(name)), None) => PortRef::Named(name),
-        (Some(IntOrString::Int(first)), end) => {
-            match (number(first), end.map_or(number(first), number)) {
-                (Some(first), Some(last)) if first <= last => PortRef::Range(first, last),
-                _ => PortRef::Nothing,
-            }
-        }
-        _ => PortRef::Nothing,
-    };
-    Port { protocol, port }
-}
-
-fn rules(raw: Vec<RawRule>, peers_of: impl Fn(&mut RawRule) -> Option<Vec<RawPeer>>) -> Vec<Rule> {
-    raw.into_iter()
-        .map(|mut rule| Rule {
-            peers: peers_of(&mut rule)
-                .filter(|peers| !peers.is_empty())
-                .map(|peers| peers.into_iter().map(peer).collect()),
-            ports: rule
-                .ports
-                .filter(|ports| !ports.is_empty())
-                .map(|ports| ports.into_iter().map(port).collect()),
-        })
-        .collect()
-}
-
 impl Policy {
-    /// # Errors
-    /// When the bytes are not a NetworkPolicy.
-    pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let spec = serde_json::from_slice::<RawPolicy>(bytes)?
-            .spec
-            .unwrap_or_default();
-        let ingress = rules(spec.ingress.unwrap_or_default(), |rule| rule.from.take());
-        let egress = rules(spec.egress.unwrap_or_default(), |rule| rule.to.take());
-        let (has_ingress, has_egress) = match &spec.policy_types {
-            Some(types) => (
-                types.iter().any(|t| t == "Ingress"),
-                types.iter().any(|t| t == "Egress"),
-            ),
-            None => (true, !egress.is_empty()),
+    /// The policy as far as `bytes` can be read, and what is wrong with the rest.
+    pub(crate) fn read(bytes: &[u8]) -> (Self, Vec<String>) {
+        let mut unread = Unread::default();
+        let policy = match serde_json::from_slice::<RawPolicy>(bytes) {
+            Ok(raw) => Self::of_spec(raw.spec.unwrap_or_default(), &mut unread),
+            Err(error) => {
+                unread.note("spec", error);
+                Self {
+                    subject: Labels::of(Selector::everything()),
+                    ingress: Some(Vec::new()),
+                    egress: Some(Vec::new()),
+                }
+            }
         };
-        Ok(Self {
-            subject: Labels::of(&spec.pod_selector.unwrap_or_default()),
-            ingress: has_ingress.then_some(ingress),
-            egress: has_egress.then_some(egress),
-        })
+        (policy, unread.0)
+    }
+
+    fn of_spec(mut spec: Map<String, Value>, unread: &mut Unread) -> Self {
+        let subject = unread
+            .field::<LabelSelector>(&mut spec, "spec", "podSelector")
+            .ok()
+            .and_then(|selector| {
+                let selector = selector.unwrap_or_default().as_selector();
+                selector
+                    .map_err(|error| unread.note("spec.podSelector", error))
+                    .ok()
+            })
+            .unwrap_or_else(Selector::everything);
+        let types = unread.field::<Vec<String>>(&mut spec, "spec", "policyTypes");
+        let ingress = unread.field::<Vec<Value>>(&mut spec, "spec", "ingress");
+        let egress = unread.field::<Vec<Value>>(&mut spec, "spec", "egress");
+        let (has_ingress, has_egress) = match types {
+            Ok(types) => {
+                let types = types.unwrap_or_default();
+                let unknown = types.iter().find(|t| *t != "Ingress" && *t != "Egress");
+                if let Some(unknown) = unknown {
+                    unread.note("spec.policyTypes", format_args!("unknown type {unknown:?}"));
+                    (true, true)
+                } else if types.is_empty() {
+                    let rules = egress.as_ref().map_or(true, |rules| {
+                        rules.as_ref().is_some_and(|rules| !rules.is_empty())
+                    });
+                    (true, rules)
+                } else {
+                    let has = |name: &str| types.iter().any(|t| t == name);
+                    (has("Ingress"), has("Egress"))
+                }
+            }
+            Err(Unreadable) => (true, true),
+        };
+        // What a field nobody here knows takes back from the rules cannot be told.
+        let closed = unread.unknown_fields(&spec, "spec");
+        let mut rules = |stated: bool,
+                         name: &str,
+                         peers: &str,
+                         list: Result<Option<Vec<Value>>, Unreadable>| {
+            let list = list.ok().flatten().unwrap_or_default();
+            let rules = unread.rules(&format!("spec.{name}"), peers, list);
+            stated.then_some(if closed { Vec::new() } else { rules })
+        };
+        Self {
+            subject: Labels::of(subject),
+            ingress: rules(has_ingress, "ingress", "from", ingress),
+            egress: rules(has_egress, "egress", "to", egress),
+        }
     }
 }
 
@@ -249,7 +362,13 @@ mod tests {
     use super::*;
 
     fn policy(spec: &serde_json::Value) -> Policy {
-        Policy::from_json(json!({ "spec": spec }).to_string().as_bytes()).unwrap()
+        let (policy, unread) = read(spec);
+        assert!(unread.is_empty(), "{unread:?}");
+        policy
+    }
+
+    fn read(spec: &serde_json::Value) -> (Policy, Vec<String>) {
+        Policy::read(json!({ "spec": spec }).to_string().as_bytes())
     }
 
     #[test]
@@ -327,7 +446,7 @@ mod tests {
 
     #[test]
     fn ports_default_to_tcp_and_ranges_need_a_number() {
-        let parsed = policy(&json!({
+        let (parsed, unread) = read(&json!({
             "podSelector": {},
             "policyTypes": ["Egress"],
             "egress": [{"ports": [
@@ -361,25 +480,134 @@ mod tests {
                 (Protocol::Tcp, PortRef::Nothing),
             ]
         );
+        assert_eq!(
+            unread,
+            [
+                "spec.egress[0].ports[4]: no port or range of ports",
+                "spec.egress[0].ports[5]: no port or range of ports",
+                "spec.egress[0].ports[6]: no port or range of ports",
+                "spec.egress[0].ports[7]: unknown protocol \"ICMP\"",
+            ]
+        );
     }
 
     #[test]
     fn what_cannot_be_read_allows_nobody() {
-        let parsed = policy(&json!({
-            "podSelector": {"matchExpressions": [{"key": "a", "operator": "Near", "values": ["b"]}]},
+        let (parsed, unread) = read(&json!({
+            "podSelector": {"matchLabels": {"app": "web"}},
             "ingress": [{"from": [
                 {},
                 {"ipBlock": {"cidr": "10.0.0.0/8"}, "podSelector": {}},
                 {"ipBlock": {"cidr": "ten"}},
                 {"ipBlock": {"cidr": "10.0.0.0/8", "except": ["x"]}},
+                {"podSelector": {}, "serviceSelector": {}},
+                {"podSelector": "web"},
             ]}],
         }));
-        assert_eq!(parsed.subject.selector, Selector::nothing());
-        assert_ne!(parsed.subject.key, "");
+        assert_eq!(parsed.subject.key, "app=web");
         assert_eq!(
             parsed.ingress.unwrap()[0].peers,
-            Some(vec![Peer::Nobody; 4])
+            Some(vec![Peer::Nobody; 6])
         );
-        assert!(Policy::from_json(b"{").is_err());
+        assert_eq!(unread.len(), 6, "{unread:?}");
+        assert_eq!(
+            unread[2],
+            "spec.ingress[0].from[2]: \"ten\" is no address range"
+        );
+        assert!(unread[4].contains("serviceSelector"), "{}", unread[4]);
+
+        let near = json!({"matchExpressions": [{"key": "a", "operator": "Near", "values": ["b"]}]});
+        let (parsed, unread) = read(&json!({
+            "podSelector": {},
+            "ingress": [{"from": [{"podSelector": near}]}],
+        }));
+        let peers = parsed.ingress.unwrap()[0].peers.clone().unwrap();
+        let Peer::Pods { pods, .. } = &peers[0] else {
+            panic!("{peers:?}");
+        };
+        assert_eq!(pods.as_ref().unwrap().selector, Selector::nothing());
+        assert_eq!(unread.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_rule_opens_nothing_and_leaves_the_others() {
+        let (parsed, unread) = read(&json!({
+            "podSelector": {},
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {"ports": [{"port": 80}]},
+                {"ports": [{"port": 81}], "action": "Deny"},
+                {"to": [{"podSelector": {}}]},
+                {"from": "everyone"},
+                "all",
+            ],
+        }));
+        assert_eq!(
+            parsed.ingress,
+            Some(vec![Rule {
+                peers: None,
+                ports: Some(vec![Port {
+                    protocol: Protocol::Tcp,
+                    port: PortRef::Range(80, 80)
+                }]),
+            }])
+        );
+        assert_eq!(parsed.egress, None);
+        assert_eq!(unread.len(), 4, "{unread:?}");
+    }
+
+    #[test]
+    fn a_policy_of_unclear_reach_isolates_all_it_can_mean() {
+        let near = json!({"matchExpressions": [{"key": "a", "operator": "Near"}]});
+        for (spec, everyone, ingress, egress) in [
+            (json!({"podSelector": near}), true, true, false),
+            (json!({"podSelector": ["web"]}), true, true, false),
+            (
+                json!({"podSelector": {"matchLabels": {"a": "b"}}, "policyTypes": ["Forward"]}),
+                false,
+                true,
+                true,
+            ),
+            (
+                json!({"podSelector": {}, "policyTypes": 1}),
+                true,
+                true,
+                true,
+            ),
+            (json!({"podSelector": {}, "egress": 1}), true, true, true),
+            (
+                json!({"podSelector": {}, "policyTypes": ["Ingress"], "ingress": 1}),
+                true,
+                true,
+                false,
+            ),
+            (
+                json!({"podSelector": {}, "ingress": [{}], "unless": "x"}),
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let (parsed, unread) = read(&spec);
+            assert_eq!(unread.len(), 1, "{spec}: {unread:?}");
+            assert_eq!(parsed.subject.key.is_empty(), everyone, "{spec}");
+            assert_eq!(parsed.ingress, ingress.then(Vec::new), "{spec}");
+            assert_eq!(parsed.egress, egress.then(Vec::new), "{spec}");
+        }
+
+        for bytes in [&b"{"[..], br#"{"spec": []}"#] {
+            let (parsed, unread) = Policy::read(bytes);
+            assert_eq!(parsed.subject.key, "");
+            assert_eq!(parsed.ingress, Some(vec![]));
+            assert_eq!(parsed.egress, Some(vec![]));
+            assert_eq!(unread.len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_empty_list_of_types_is_an_absent_one() {
+        let parsed = policy(&json!({"podSelector": {}, "policyTypes": [], "egress": [{}]}));
+        assert_eq!(parsed.ingress, Some(vec![]));
+        assert_eq!(parsed.egress.unwrap().len(), 1);
     }
 }

@@ -111,7 +111,8 @@ impl World {
     }
 
     fn policy(&mut self, namespace: &str, name: &str, spec: &Value) {
-        let policy = Policy::from_json(json!({ "spec": spec }).to_string().as_bytes()).unwrap();
+        let (policy, unread) = Policy::read(json!({ "spec": spec }).to_string().as_bytes());
+        assert!(unread.is_empty(), "{unread:?}");
         self.cluster.policies.insert(key(namespace, name), policy);
     }
 

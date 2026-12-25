@@ -508,6 +508,10 @@ the pod resources API is served at
 table `v8s-policy`; nothing is installed or enabled. Traffic that another node
 forwards to a pod through a node port arrives from that node's mesh address and
 matches no pod or namespace selector; only an `ipBlock` rule admits it.
+What a node cannot read of a policy, such as a field of a later API server,
+allows nothing: the policy still isolates the pods it selects, or all of its
+namespace when the selector is what cannot be read, and gets the event
+`UnreadableNetworkPolicy`.
 
 Every node also keeps pods away from its own services, in the table
 `v8s-node`, whatever the policies say:

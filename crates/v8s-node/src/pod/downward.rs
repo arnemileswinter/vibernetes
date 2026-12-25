@@ -132,12 +132,39 @@ fn divide(value: i64, divisor: i64) -> String {
     ((value as f64 / divisor as f64).ceil() as i64).to_string()
 }
 
-/// The value of a `resourceFieldRef` for `container`. Limits the container does not set
-/// default to what the node offers.
+/// What stands for the limits a container of the pod does not set in its environment:
+/// the pod's own, else what the node offers.
+pub(crate) fn default_limits(
+    pod: &Pod,
+    allocatable: &Allocatable,
+) -> Result<Allocatable, DownwardError> {
+    let own = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.resources.as_ref()?.limits.as_ref());
+    let limit = |name: &str, amount: fn(&Quantity) -> i64, offered: u64| {
+        let set = own.and_then(|own| own.get(name)).map(parse).transpose()?;
+        let set = set.filter(|limit| !limit.is_zero());
+        Ok::<_, DownwardError>(set.map_or(offered, |limit| amount(&limit).unsigned_abs()))
+    };
+    Ok(Allocatable {
+        cpu_millis: limit("cpu", Quantity::milli_value, allocatable.cpu_millis)?,
+        memory_bytes: limit("memory", Quantity::value, allocatable.memory_bytes)?,
+        ephemeral_storage_bytes: limit(
+            "ephemeral-storage",
+            Quantity::value,
+            allocatable.ephemeral_storage_bytes,
+        )?,
+        pods: allocatable.pods,
+    })
+}
+
+/// The value of a `resourceFieldRef` for `container`. `defaults` stand for limits the
+/// container does not set or sets to zero.
 pub(crate) fn resource_value(
     selector: &ResourceFieldSelector,
     container: &Container,
-    allocatable: &Allocatable,
+    defaults: &Allocatable,
 ) -> Result<String, DownwardError> {
     let unsupported = || DownwardError::UnsupportedResource(selector.resource.clone());
     let (kind, name) = selector.resource.split_once('.').ok_or_else(unsupported)?;
@@ -155,15 +182,16 @@ pub(crate) fn resource_value(
         None => Quantity::default(),
     };
     let set = list.and_then(|l| l.get(name)).map(parse).transpose()?;
+    let set = set.filter(|amount| !amount.is_zero());
     let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let (value, milli) = match (set, kind, name) {
         (Some(q), _, _) => (q.value(), q.milli_value()),
         (None, "limits", "cpu") => {
-            let millis = signed(allocatable.cpu_millis);
+            let millis = signed(defaults.cpu_millis);
             (millis / 1000, millis)
         }
-        (None, "limits", "memory") => (signed(allocatable.memory_bytes), 0),
-        (None, "limits", "ephemeral-storage") => (signed(allocatable.ephemeral_storage_bytes), 0),
+        (None, "limits", "memory") => (signed(defaults.memory_bytes), 0),
+        (None, "limits", "ephemeral-storage") => (signed(defaults.ephemeral_storage_bytes), 0),
         (None, _, _) => (0, 0),
     };
     Ok(if name == "cpu" {
@@ -305,5 +333,45 @@ mod tests {
             "1073741824"
         );
         assert!(resource_value(&selector("limits.gpu"), &bare, &allocatable).is_err());
+
+        // Zero is no limit, and no request.
+        let zeros = Container {
+            resources: Some(ResourceRequirements {
+                limits: list(&[("cpu", "0"), ("hugepages-2Mi", "0")]),
+                requests: list(&[("cpu", "0")]),
+                ..ResourceRequirements::default()
+            }),
+            ..Container::default()
+        };
+        for (resource, want) in [
+            ("limits.cpu", "4"),
+            ("limits.memory", "1073741824"),
+            ("requests.cpu", "0"),
+            ("limits.hugepages-2Mi", "0"),
+        ] {
+            let value = resource_value(&selector(resource), &zeros, &allocatable);
+            assert_eq!(value.unwrap(), want, "{resource}");
+        }
+    }
+
+    #[test]
+    fn limits_of_the_pod_go_before_what_the_node_offers() {
+        let node = Allocatable {
+            cpu_millis: 3500,
+            memory_bytes: 1 << 30,
+            ephemeral_storage_bytes: 10 << 30,
+            pods: 110,
+        };
+        assert_eq!(default_limits(&pod(), &node), Ok(node));
+        let limited: Pod = serde_json::from_value(serde_json::json!({"spec": {
+            "containers": [],
+            "resources": {"limits": {"cpu": "1500m", "memory": "0"}},
+        }}))
+        .unwrap();
+        let expected = Allocatable {
+            cpu_millis: 1500,
+            ..node
+        };
+        assert_eq!(default_limits(&limited, &node), Ok(expected));
     }
 }

@@ -203,6 +203,21 @@ async fn references_and_expansion() {
 }
 
 #[tokio::test]
+async fn resource_references_know_the_limits_of_the_pod() {
+    let client = cluster().await;
+    let mut limited = pod(Some(false));
+    limited.spec.as_mut().unwrap().resources =
+        Some(serde_json::from_value(json!({"limits": {"memory": "256Mi"}})).unwrap());
+    let container = json!({"name": "c", "env": [
+        {"name": "MEMORY", "valueFrom": {"resourceFieldRef": {"resource": "limits.memory"}}},
+        {"name": "CPU", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu"}}},
+    ]});
+    let env = run(&client, &limited, container).await.unwrap();
+    assert_eq!(env["MEMORY"], "268435456");
+    assert_eq!(env["CPU"], "2");
+}
+
+#[tokio::test]
 async fn missing_sources_fail_the_container() {
     let client = cluster().await;
     let p = pod(Some(false));

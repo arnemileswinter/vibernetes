@@ -11,7 +11,7 @@ use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
 
 use self::file::EnvFileError;
-use super::downward::{DownwardError, FieldContext, field_value, resource_value};
+use super::downward::{DownwardError, FieldContext, default_limits, field_value, resource_value};
 use super::expansion::expand;
 use super::runtime_pod::namespace;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICES};
@@ -269,6 +269,7 @@ pub(crate) async fn resolve(
         pod_ips: context.pod_ips,
         host_ips: context.host_ips,
     };
+    let defaults = default_limits(pod, context.allocatable)?;
     for var in container.env.iter().flatten() {
         let mut value = var.value.clone().unwrap_or_default();
         if !value.is_empty() {
@@ -285,7 +286,7 @@ pub(crate) async fn resolve(
             if let Some(field) = &from.field_ref {
                 value = field_value(&field.field_path, &fields)?;
             } else if let Some(resource) = &from.resource_field_ref {
-                value = resource_value(resource, container, context.allocatable)?;
+                value = resource_value(resource, container, &defaults)?;
             } else if let Some(reference) = &from.config_map_key_ref {
                 let optional = reference.optional == Some(true);
                 let Some(data) = sources.config_map(&reference.name, optional).await? else {

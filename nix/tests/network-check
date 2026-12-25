@@ -268,7 +268,8 @@ echo "SCTP from the other node ok"
 echo "UDP from a pod on the other node ok"
 
 step "a UDP flow ends with its host port"
-flow() { on server "echo x | timeout 4 $socat -t1 - UDP:$ip_agent:18053,sourceport=5555 2>/dev/null || true"; }
+# socat sends an empty datagram at the end of its input, and the pod answers that one too.
+flow() { on server "echo x | timeout 4 $socat -t1 - UDP:$ip_agent:18053,sourceport=5555 2>/dev/null || true" | head -n 1; }
 mesh agent "V8S_VM_HOST_PORTS='$pod_agent,$pod_ip_agent,udp,,18053,5353'" V8S_VM_RELEASE_AFTER=4 >"$state/tmp/release.txt" 2>&1 &
 release_pid=$!
 i=0

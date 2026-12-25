@@ -40,7 +40,6 @@ pub(super) fn cells(object: &Value) -> Vec<Value> {
 pub(super) struct Rules<'a> {
     pub mutating: bool,
     pub require_no_side_effects: bool,
-    pub require_recognized_review_version: bool,
     pub require_unique_names: bool,
     pub allow_invalid_label_values: bool,
     pub options: Options<'a>,
@@ -53,16 +52,11 @@ fn selectors_are_valid(webhook: &Value) -> bool {
     })
 }
 
-fn has_recognized_version(webhook: &Value) -> bool {
-    strings(webhook, "admissionReviewVersions").any(|version| version == REVIEW_VERSION)
-}
-
 impl<'a> Rules<'a> {
     pub(super) fn for_create(mutating: bool) -> Self {
         Self {
             mutating,
             require_no_side_effects: true,
-            require_recognized_review_version: true,
             require_unique_names: true,
             allow_invalid_label_values: false,
             options: Options {
@@ -86,9 +80,6 @@ impl<'a> Rules<'a> {
             require_no_side_effects: old_hooks
                 .iter()
                 .all(|hook| NO_SIDE_EFFECTS.contains(&string(hook, "sideEffects"))),
-            require_recognized_review_version: old_hooks.iter().all(|hook| {
-                has_recognized_version(hook) || list(hook, "admissionReviewVersions").is_empty()
-            }),
             require_unique_names: old_hooks
                 .iter()
                 .all(|hook| names.insert(string(hook, "name"))),
@@ -228,7 +219,7 @@ fn validate_service(service: &Value, path: &Path) -> ErrorList {
     errors
 }
 
-fn validate_review_versions(webhook: &Value, require_recognized: bool, path: &Path) -> ErrorList {
+fn validate_review_versions(webhook: &Value, path: &Path) -> ErrorList {
     let versions: Vec<&str> = strings(webhook, "admissionReviewVersions").collect();
     if versions.is_empty() {
         return Error::required(path, REVIEW_VERSION_REQUIRED).into();
@@ -248,7 +239,7 @@ fn validate_review_versions(webhook: &Value, require_recognized: bool, path: &Pa
             errors.push(Error::invalid(&path.index(i), *version, message));
         }
     }
-    if require_recognized && !has_recognized_version(webhook) {
+    if !versions.contains(&REVIEW_VERSION) {
         let shown = BadValue::Json(Value::Array(
             list(webhook, "admissionReviewVersions").to_vec(),
         ));
@@ -340,12 +331,7 @@ pub(super) fn validate(object: &Value, rules: &Rules<'_>) -> ErrorList {
         let path = Path::new("webhooks").index(i);
         errors.append(validate_webhook(webhook, rules, &path));
         let versions_path = path.child("admissionReviewVersions");
-        let recognized = rules.require_recognized_review_version;
-        errors.append(validate_review_versions(
-            webhook,
-            recognized,
-            &versions_path,
-        ));
+        errors.append(validate_review_versions(webhook, &versions_path));
         let name = string(webhook, "name");
         if rules.require_unique_names && !name.is_empty() && !names.insert(name) {
             errors.push(Error::duplicate(&path.child("name"), name));
@@ -814,12 +800,14 @@ mod tests {
     fn update_keeps_accepting_what_is_stored() {
         let mut legacy = hook();
         legacy["sideEffects"] = "Unknown".into();
-        legacy["admissionReviewVersions"] = json!(["invalid-v1"]);
         let stored = configuration(vec![legacy.clone(), legacy]);
-        assert_eq!(create(&stored).len(), 5);
+        assert_eq!(create(&stored).len(), 3);
         assert_eq!(update(&stored, &stored), [""; 0]);
         let fresh = configuration(vec![hook()]);
-        assert_eq!(update(&stored, &fresh).len(), 5);
+        assert_eq!(update(&stored, &fresh).len(), 3);
+
+        let old = with("admissionReviewVersions", json!(["v1beta1"]));
+        assert_eq!(update(&old, &old).len(), 1);
     }
 
     fn refuse_all(site: &ExpressionSite<'_>, expression: &str) -> Result<(), ExpressionError> {

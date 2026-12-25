@@ -106,7 +106,6 @@ fn over_budget(what: &str, cost: u64, limit: u64) -> String {
 struct Options<'a> {
     rules: Option<&'a dyn RuleChecker>,
     allow_invalid_ca_bundle: bool,
-    require_review_version: bool,
     /// Versions whose schema an update leaves as it was: their rules are not held to
     /// the limit for one rule again.
     unchanged: Vec<&'a str>,
@@ -153,7 +152,6 @@ pub fn validate_create(
     let options = Options {
         rules,
         allow_invalid_ca_bundle: true,
-        require_review_version: true,
         unchanged: Vec::new(),
     };
     let mut errors = validate_name(crd);
@@ -178,7 +176,6 @@ pub fn validate_update(
     let options = Options {
         rules,
         allow_invalid_ca_bundle: allow_invalid_ca_bundle(old),
-        require_review_version: !lacks_review_version(old),
         unchanged: unchanged.map(|version| version.name.as_str()).collect(),
     };
     let spec = Path::new("spec");
@@ -888,19 +885,6 @@ fn allow_invalid_ca_bundle(old: &Definition) -> bool {
     !old.condition_is_true("Established") || has_invalid_ca_bundle(old)
 }
 
-/// Whether the webhook of a stored definition accepts only versions that are not spoken.
-fn lacks_review_version(old: &Definition) -> bool {
-    let conversion = old.spec.conversion.as_ref();
-    conversion
-        .and_then(|c| c.webhook.as_ref())
-        .map(|w| &w.conversion_review_versions)
-        .is_some_and(|versions| !versions.is_empty() && !has_review_version(versions))
-}
-
-fn has_review_version(versions: &[String]) -> bool {
-    versions.iter().any(|version| version == REVIEW_VERSION)
-}
-
 struct Url<'a> {
     scheme: &'a str,
     host: &'a str,
@@ -1110,7 +1094,7 @@ fn validate_conversion(
             errors.push(Error::invalid(&path, version.as_str(), problem));
         }
     }
-    if options.require_review_version && !has_review_version(versions) {
+    if !versions.iter().any(|version| version == REVIEW_VERSION) {
         errors.push(Error::invalid(
             &versions_path,
             BadValue::Json(serde_json::json!(versions)),

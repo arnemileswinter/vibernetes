@@ -243,6 +243,7 @@ mod tests {
             info: &info,
             user: &user,
             verb: "update",
+            alias: None,
             subresource: None,
             now: v8s_api::time::Time::from_unix(0),
         };

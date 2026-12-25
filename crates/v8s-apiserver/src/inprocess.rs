@@ -180,6 +180,7 @@ impl InProcess {
             field_manager: options.field_manager.clone(),
             field_validation: FieldValidation::Ignore,
             client: Some(name.strip_prefix("system:").unwrap_or(name).to_owned()),
+            alias: None,
         }
     }
 }

@@ -129,6 +129,7 @@ impl<'a> Query<'a> {
             field_manager,
             field_validation,
             client: None,
+            alias: None,
         })
     }
 

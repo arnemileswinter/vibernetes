@@ -4,8 +4,8 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{field, string};
-use super::apimachinery::qualified_name;
+use super::access::{field, int, string};
+use super::apimachinery::{immutable, qualified_name};
 use super::{Alias, Context, Generation, Strategy, field_at};
 use crate::registry::resource::StorageClass;
 
@@ -89,8 +89,9 @@ fn too_long(key: &str, limit: usize) -> Error {
 }
 
 /// What holds for an event whichever group it was written through. Events of
-/// `events.k8s.io` arrive here in the core shape, so errors name the core fields.
-fn validate(object: &Value) -> ErrorList {
+/// `events.k8s.io` arrive here in the core shape, so errors name the core fields, except
+/// for `controller`, the name of the reporting controller's field.
+fn validate(object: &Value, controller: &str) -> ErrorList {
     let mut errors = ErrorList::new();
     let namespace = field_at(object, "metadata.namespace");
     let involved = object.get("involvedObject").unwrap_or(&Value::Null);
@@ -113,7 +114,7 @@ fn validate(object: &Value) -> ErrorList {
         return errors;
     }
 
-    let controller_path = Path::new("reportingComponent");
+    let controller_path = Path::new(controller);
     let controller = string(object, "reportingComponent");
     if controller.is_empty() {
         errors.push(Error::required(&controller_path, ""));
@@ -134,13 +135,121 @@ fn validate(object: &Value) -> ErrorList {
     errors
 }
 
+fn validate_series(object: &Value) -> ErrorList {
+    let mut errors = ErrorList::new();
+    let Some(series) = field(object, "series") else {
+        return errors;
+    };
+    if int(series, "count").unwrap_or(0) < 2 {
+        let path = Path::new("series.count");
+        errors.push(Error::invalid(&path, "", "should be at least 2"));
+    }
+    if field(series, "lastObservedTime").is_none() {
+        let path = Path::new("series.lastObservedTime");
+        errors.push(Error::required(&path, ""));
+    }
+    errors
+}
+
+/// What `events.k8s.io` asks of a new event besides [`validate`]: a time, a known type,
+/// and none of the fields only the core group fills in.
+fn validate_new(object: &Value) -> ErrorList {
+    let mut errors = validate_series(object);
+    if field(object, "eventTime").is_none() {
+        errors.push(Error::required(&Path::new("eventTime"), ""));
+    }
+    let kind = string(object, "type");
+    if !["Normal", "Warning"].contains(&kind) {
+        errors.push(Error::invalid(
+            &Path::new("type"),
+            "",
+            format!("has invalid value: {kind}"),
+        ));
+    }
+    for key in ["firstTimestamp", "lastTimestamp", "count", "source"] {
+        if !is_empty(object.get(key)) {
+            errors.push(Error::invalid(&Path::new(key), "", "needs to be unset"));
+        }
+    }
+    errors
+}
+
+/// Whether a field says nothing: a zero or empty value is the same as none.
+fn is_empty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => !value,
+        Some(Value::Number(number)) => number.as_f64() == Some(0.0),
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::Object(fields)) => fields.values().all(|field| is_empty(Some(field))),
+    }
+}
+
+/// Whether two values of a field say the same, up to fields that say nothing.
+fn same(new: Option<&Value>, old: Option<&Value>) -> bool {
+    match (new, old) {
+        (Some(Value::Object(new)), Some(Value::Object(old))) => new
+            .keys()
+            .chain(old.keys())
+            .all(|key| same(new.get(key), old.get(key))),
+        _ => new == old || (is_empty(new) && is_empty(old)),
+    }
+}
+
+/// `events.k8s.io` lets an update change the series and nothing else.
+fn validate_unchanged(object: &Value, old: &Value, controller: &str) -> ErrorList {
+    let mut errors = ErrorList::new();
+    if !same(object.get("series"), old.get("series")) {
+        errors.append(validate_series(object));
+    }
+    for (key, shown) in [
+        ("involvedObject", "involvedObject"),
+        ("reason", "reason"),
+        ("message", "message"),
+        ("source", "source"),
+        ("firstTimestamp", "firstTimestamp"),
+        ("lastTimestamp", "lastTimestamp"),
+        ("count", "count"),
+        ("type", "type"),
+        ("eventTime", "eventTime"),
+        ("action", "action"),
+        ("related", "related"),
+        ("reportingComponent", controller),
+        ("reportingInstance", "reportingInstance"),
+    ] {
+        let (new, old) = (object.get(key), old.get(key));
+        if !same(new, old) {
+            errors.append(immutable(new, old, &Path::new(shown)));
+        }
+    }
+    errors
+}
+
+const CORE_CONTROLLER: &str = "reportingComponent";
+const GROUP_CONTROLLER: &str = "reportingController";
+
 impl Strategy for Event {
     fn generation(&self) -> Generation {
         Generation::Untracked
     }
 
-    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
-        validate(object)
+    fn validate(&self, ctx: &Context<'_>, object: &Value) -> ErrorList {
+        if ctx.alias.is_none() {
+            return validate(object, CORE_CONTROLLER);
+        }
+        let mut errors = validate(object, GROUP_CONTROLLER);
+        errors.append(validate_new(object));
+        errors
+    }
+
+    fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        if ctx.alias.is_none() {
+            return validate(object, CORE_CONTROLLER);
+        }
+        let mut errors = validate(object, GROUP_CONTROLLER);
+        errors.append(validate_unchanged(object, old, GROUP_CONTROLLER));
+        errors
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -216,8 +325,12 @@ mod tests {
 
     use super::*;
 
+    fn texts(errors: &ErrorList) -> Vec<String> {
+        errors.iter().map(ToString::to_string).collect()
+    }
+
     fn messages(object: &Value) -> Vec<String> {
-        validate(object).iter().map(ToString::to_string).collect()
+        texts(&validate(object, CORE_CONTROLLER))
     }
 
     #[test]
@@ -276,5 +389,137 @@ mod tests {
                 "reason: Required value",
             ]
         );
+    }
+
+    /// A valid event of `events.k8s.io`, in the core shape.
+    fn grouped() -> Value {
+        json!({
+            "metadata": {"name": "test", "namespace": "kube-system"},
+            "involvedObject": {"apiVersion": "v2", "kind": "Node", "name": "test-node", "uid": "1"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingComponent": "k8s.io/my-controller",
+            "reportingInstance": "node-xyz",
+            "action": "Do",
+            "reason": "Because",
+            "type": "Normal",
+        })
+    }
+
+    fn with(key: &str, value: Value) -> Value {
+        let mut event = grouped();
+        event[key] = value;
+        event
+    }
+
+    fn create(event: &Value) -> Vec<String> {
+        let mut errors = validate(event, GROUP_CONTROLLER);
+        errors.append(validate_new(event));
+        texts(&errors)
+    }
+
+    #[test]
+    fn a_new_event_of_the_events_group_is_complete_and_has_no_core_fields() {
+        assert_eq!(create(&grouped()), [""; 0]);
+        let series = |count: i64, time: Value| json!({"count": count, "lastObservedTime": time});
+        let time = json!("2026-01-01T00:00:00.000000Z");
+        assert_eq!(create(&with("series", series(2, time.clone()))), [""; 0]);
+        for (key, value, error) in [
+            ("eventTime", Value::Null, "eventTime: Required value"),
+            (
+                "type",
+                json!("test-type"),
+                "type: Invalid value: \"\": has invalid value: test-type",
+            ),
+            (
+                "firstTimestamp",
+                json!("2026-01-01T00:00:00Z"),
+                "firstTimestamp: Invalid value: \"\": needs to be unset",
+            ),
+            (
+                "lastTimestamp",
+                json!("2026-01-01T00:00:00Z"),
+                "lastTimestamp: Invalid value: \"\": needs to be unset",
+            ),
+            (
+                "count",
+                json!(1),
+                "count: Invalid value: \"\": needs to be unset",
+            ),
+            (
+                "source",
+                json!({"host": "test-host"}),
+                "source: Invalid value: \"\": needs to be unset",
+            ),
+            (
+                "series",
+                series(0, time),
+                "series.count: Invalid value: \"\": should be at least 2",
+            ),
+            (
+                "series",
+                series(2, Value::Null),
+                "series.lastObservedTime: Required value",
+            ),
+            (
+                "reportingInstance",
+                Value::Null,
+                "reportingInstance: Required value",
+            ),
+            ("reason", Value::Null, "reason: Required value"),
+            ("action", Value::Null, "action: Required value"),
+            (
+                "message",
+                json!("a".repeat(1025)),
+                "message: Invalid value: \"\": can have at most 1024 characters",
+            ),
+        ] {
+            assert_eq!(create(&with(key, value)), [error], "{key}");
+        }
+        let unnamed = create(&with("reportingComponent", json!("my-contr@ller")));
+        assert_eq!(unnamed.len(), 1);
+        assert!(unnamed[0].starts_with("reportingController: Invalid value"));
+        assert_eq!(create(&with("source", json!({"host": ""}))), [""; 0]);
+    }
+
+    #[test]
+    fn an_update_of_the_events_group_changes_only_the_series() {
+        let update = |new: &Value| texts(&validate_unchanged(new, &grouped(), GROUP_CONTROLLER));
+        assert_eq!(update(&grouped()), [""; 0]);
+        let time = "2026-01-01T00:00:05.000000Z";
+        let series = json!({"count": 2, "lastObservedTime": time});
+        assert_eq!(update(&with("series", series)), [""; 0]);
+        assert_eq!(
+            update(&with(
+                "series",
+                json!({"count": 1, "lastObservedTime": time})
+            )),
+            ["series.count: Invalid value: \"\": should be at least 2"]
+        );
+        for (key, value) in [
+            ("involvedObject", json!({"kind": "Pod"})),
+            ("reason", json!("other")),
+            ("message", json!("new")),
+            ("source", json!({"component": "c"})),
+            ("firstTimestamp", json!("2026-01-01T00:00:00Z")),
+            ("lastTimestamp", json!("2026-01-01T00:00:00Z")),
+            ("count", json!(2)),
+            ("type", json!("Warning")),
+            ("eventTime", json!(time)),
+            ("action", json!("Undo")),
+            ("related", json!({"kind": "Pod", "name": "p"})),
+            ("reportingInstance", json!("node-abc")),
+        ] {
+            let errors = update(&with(key, value));
+            assert_eq!(errors.len(), 1, "{key}");
+            assert!(errors[0].starts_with(&format!("{key}: Invalid value: ")));
+            assert!(errors[0].ends_with(": field is immutable"), "{key}");
+        }
+        for (key, value) in [
+            ("message", json!("")),
+            ("count", json!(0)),
+            ("source", json!({})),
+        ] {
+            assert_eq!(update(&with(key, value)), [""; 0], "{key}");
+        }
     }
 }

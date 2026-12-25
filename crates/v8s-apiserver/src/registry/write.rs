@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use v8s_api::apply::{FieldManager, PathElement, Set, builtin_zero_object};
 use v8s_api::ident::{
-    GroupResource, GroupVersionKind, ResourceRef, ResourceScope, parse_api_version,
+    GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
+    parse_api_version,
 };
 use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
@@ -41,9 +42,18 @@ pub struct WriteOptions {
     pub field_validation: FieldValidation,
     /// The client's name, from its user agent: the field manager when none is given.
     pub client: Option<String>,
+    /// The resource the request names, when its objects are those of the one written.
+    pub alias: Option<GroupVersionResource>,
 }
 
 impl WriteOptions {
+    pub(super) fn through(&self, alias: &GroupVersionResource) -> Self {
+        Self {
+            alias: Some(alias.clone()),
+            ..self.clone()
+        }
+    }
+
     fn manager(&self) -> &str {
         let given = self
             .field_manager
@@ -302,8 +312,9 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         if let Some(alias) = self.aliased(&scope.gvr) {
+            let options = options.through(&scope.gvr);
             let (scope, body) = (alias.scope(scope), alias.inward(body));
-            let written = Box::pin(self.create(user, &scope, &body, options)).await?;
+            let written = Box::pin(self.create(user, &scope, &body, &options)).await?;
             return Ok(alias.written(written));
         }
         let info = self.resource(&scope.gvr)?;
@@ -347,6 +358,7 @@ impl Registry {
             info,
             user,
             verb: "create",
+            alias: options.alias.as_ref(),
             subresource: None,
             now: now(),
         };
@@ -525,8 +537,9 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         if let Some(alias) = self.aliased(&target.gvr) {
+            let options = options.through(&target.gvr);
             let (target, body) = (alias.target(target), alias.inward(body));
-            let written = Box::pin(self.update(user, &target, &body, options)).await?;
+            let written = Box::pin(self.update(user, &target, &body, &options)).await?;
             return Ok(alias.written(written));
         }
         let info = self.resource(&target.gvr)?;
@@ -565,6 +578,7 @@ impl Registry {
             info: &info,
             user,
             verb: "create",
+            alias: options.alias.as_ref(),
             subresource: target.subresource.as_deref(),
             now: now(),
         };
@@ -645,7 +659,7 @@ impl Registry {
     /// and needs the right to create as well.
     fn may_create(
         &self,
-        info: &ResourceInfo,
+        gvr: &GroupVersionResource,
         user: &UserInfo,
         namespace: Option<&str>,
         name: &str,
@@ -656,9 +670,9 @@ impl Registry {
             is_resource_request: true,
             path: "",
             namespace: namespace.unwrap_or_default(),
-            api_group: info.gvr.group.as_str(),
-            api_version: info.gvr.version.as_str(),
-            resource: info.gvr.resource.as_str(),
+            api_group: gvr.group.as_str(),
+            api_version: gvr.version.as_str(),
+            resource: gvr.resource.as_str(),
             subresource: "",
             name,
             field_selector: "",
@@ -669,7 +683,7 @@ impl Registry {
             return Ok(());
         }
         let message = forbidden_message(&attributes, &authorization.reason);
-        Err(Status::forbidden(&info.group_resource(), name, message))
+        Err(Status::forbidden(&gvr.group_resource(), name, message))
     }
 
     async fn write(
@@ -687,6 +701,7 @@ impl Registry {
         let amend = matches!(source, Source::Amend(_));
         let subresource = target.subresource.as_deref().filter(|_| !amend);
         let key = info.key(namespace, name);
+        let named = options.alias.as_ref().unwrap_or(&info.gvr);
         let ctx = Context {
             registry: self,
             info,
@@ -696,6 +711,7 @@ impl Registry {
             } else {
                 "update"
             },
+            alias: options.alias.as_ref(),
             subresource,
             now: now(),
         };
@@ -709,7 +725,7 @@ impl Registry {
                         if meta_str(&object, "name") != name {
                             return Err(name_mismatch(&object, name));
                         }
-                        self.may_create(info, user, namespace, name)?;
+                        self.may_create(named, user, namespace, name)?;
                         let decoded = Decoded {
                             object,
                             warnings: Vec::new(),
@@ -721,7 +737,7 @@ impl Registry {
                     }
                     // A patch that makes an object out of nothing is an apply.
                     Source::Transform(transform) if subresource.is_none() => {
-                        self.may_create(info, user, namespace, name)?;
+                        self.may_create(named, user, namespace, name)?;
                         let created = transform(None)?;
                         if meta_str(&created.object, "name") != name {
                             return Err(name_mismatch(&created.object, name));

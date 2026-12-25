@@ -123,6 +123,8 @@ pub struct Context<'a> {
     pub user: &'a UserInfo,
     /// The verb of the request: `create`, `update`, `patch` or `delete`.
     pub verb: &'a str,
+    /// The resource the request names, when its objects are those of `info`'s resource.
+    pub alias: Option<&'a GroupVersionResource>,
     /// The subresource an update goes through, if any.
     pub subresource: Option<&'a str>,
     pub now: Time,

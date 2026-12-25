@@ -1546,16 +1546,29 @@ async fn bootstrap_makes_its_own_policy_objects_exact_and_removes_the_retired() 
     assert_eq!(f.registry.revision(), revision);
 }
 
+fn grouped_event(name: &str, controller: &str) -> Value {
+    json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {"name": name},
+        "eventTime": "2026-01-01T00:00:00.000000Z",
+        "note": "said",
+        "reportingController": controller,
+        "reportingInstance": "ctl-0",
+        "action": "Testing",
+        "reason": "Tested",
+        "type": "Normal",
+        "regarding": {"kind": "Pod", "name": "p"},
+    })
+}
+
 #[tokio::test]
 async fn event_selectors_span_the_names_of_both_groups() {
     let f = fixture().await;
     let events = GroupVersionResource::from_static("events.k8s.io", "v1", "events");
-    let new = json!({
-        "metadata": {"name": "new"},
-        "reportingController": "ctl",
-        "regarding": {"kind": "Pod"},
-    });
-    f.create(&events, new).await.unwrap();
+    f.create(&events, grouped_event("new", "ctl"))
+        .await
+        .unwrap();
     for selector in [
         "source=ctl",
         "reportingComponent=ctl",
@@ -1579,15 +1592,11 @@ async fn events_of_both_groups_are_the_same_objects() {
         .registry
         .watch(&scope(&grouped), &ListOptions::default())
         .unwrap();
-    let new = json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {"name": "e"},
-        "note": "said",
-        "reportingController": "ctl",
-        "regarding": {"kind": "Pod", "name": "p"},
-        "deprecatedCount": 2,
-    });
+    let mut dated = grouped_event("e", "ctl");
+    dated["deprecatedCount"] = 2.into();
+    let refused = f.create(&grouped, dated).await.unwrap_err();
+    assert_eq!(refused.code, 422);
+    let new = grouped_event("e", "ctl");
     let created = f.create(&grouped, new).await.unwrap();
     assert_eq!(created["apiVersion"], "events.k8s.io/v1");
     assert_eq!(created["note"], "said");
@@ -1598,7 +1607,6 @@ async fn events_of_both_groups_are_the_same_objects() {
     assert_eq!(seen["message"], "said");
     assert_eq!(seen["involvedObject"], json!({"kind": "Pod", "name": "p"}));
     assert_eq!(seen["reportingComponent"], "ctl");
-    assert_eq!(seen["count"], 2);
     assert!(seen.get("note").is_none());
     assert_eq!(seen["metadata"]["uid"], created["metadata"]["uid"]);
 
@@ -1609,7 +1617,7 @@ async fn events_of_both_groups_are_the_same_objects() {
             &f.user,
             &target(&core, "e"),
             MERGE_PATCH,
-            br#"{"message":"core"}"#,
+            br#"{"message":"core","count":2}"#,
             None,
             &options,
         )
@@ -1622,21 +1630,35 @@ async fn events_of_both_groups_are_the_same_objects() {
             &f.user,
             &target(&grouped, "e"),
             MERGE_PATCH,
-            br#"{"note":"grouped"}"#,
+            br#"{"series":{"count":2,"lastObservedTime":"2026-01-01T00:00:05.000000Z"}}"#,
             None,
             &options,
         )
         .await
         .unwrap();
-    assert_eq!(parse(&patched.object)["note"], "grouped");
+    assert_eq!(parse(&patched.object)["series"]["count"], 2);
+    let refused = f
+        .registry
+        .patch(
+            &f.user,
+            &target(&grouped, "e"),
+            MERGE_PATCH,
+            br#"{"note":"grouped"}"#,
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 422);
     let listed = f
         .registry
         .list(&scope(&grouped), &ListOptions::default())
         .unwrap();
-    assert_eq!(parse(&listed.items[0])["note"], "grouped");
+    assert_eq!(parse(&listed.items[0])["note"], "core");
+    assert_eq!(parse(&listed.items[0])["deprecatedCount"], 2);
     assert_eq!(
-        parse(&f.registry.get(&target(&core, "e")).unwrap())["message"],
-        "grouped"
+        parse(&f.registry.get(&target(&core, "e")).unwrap())["series"]["count"],
+        2
     );
 
     let WatchEvent::Added(added) = watch.next().await.unwrap() else {

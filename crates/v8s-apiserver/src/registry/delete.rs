@@ -112,6 +112,7 @@ impl Registry {
             info,
             user,
             verb: "delete",
+            alias: None,
             subresource: None,
             now: now(),
         };

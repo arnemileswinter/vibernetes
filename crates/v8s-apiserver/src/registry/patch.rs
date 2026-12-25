@@ -89,7 +89,9 @@ impl Registry {
         };
         let stored = alias.map(|alias| alias.target(target));
         let at = stored.as_ref().unwrap_or(target);
-        let mut written = self.transform(user, at, &apply, options).await?;
+        let through = alias.map(|_| options.through(&target.gvr));
+        let write_options = through.as_ref().unwrap_or(options);
+        let mut written = self.transform(user, at, &apply, write_options).await?;
         if let Some(alias) = alias {
             written = alias.written(written);
         }

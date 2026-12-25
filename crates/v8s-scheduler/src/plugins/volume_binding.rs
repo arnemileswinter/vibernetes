@@ -344,6 +344,7 @@ pub fn filter(
     Err(Rejection {
         plugin: Plugin::VolumeBinding,
         unresolvable: true,
+        failed: false,
         reasons: order
             .into_iter()
             .filter(|reason| reasons.contains(reason))

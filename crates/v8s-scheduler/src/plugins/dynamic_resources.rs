@@ -481,12 +481,13 @@ impl State {
         match allocator.allocate(node, &claims) {
             Ok(Some(allocations)) => Ok(allocations),
             Ok(None) => Err(unresolvable("cannot allocate all claims")),
-            Err(AllocateError::TimedOut) => Err(unresolvable(format!(
-                "node {}: timed out trying to allocate devices",
-                node.info.name()
-            ))),
-            Err(AllocateError::Failed(reason) | AllocateError::FailedOnNode(reason)) => {
-                Err(unresolvable(reason))
+            Err(AllocateError::FailedOnNode(reason)) => Err(unresolvable(reason)),
+            Err(AllocateError::Failed(reason)) => {
+                Err(Rejection::failed(Plugin::DynamicResources, reason))
+            }
+            Err(error @ AllocateError::TimedOut) => {
+                let reason = format!("node {}: {error}", node.info.name());
+                Err(Rejection::failed(Plugin::DynamicResources, reason))
             }
         }
     }
@@ -613,6 +614,7 @@ impl State {
         Err(Rejection {
             plugin: Plugin::DynamicResources,
             unresolvable: lacking.iter().any(|(_, unresolvable)| *unresolvable),
+            failed: false,
             reasons: lacking
                 .into_iter()
                 .map(|(reason, _)| reason.into())

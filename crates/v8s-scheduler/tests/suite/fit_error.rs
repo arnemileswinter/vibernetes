@@ -9,6 +9,7 @@ fn rejection(reason: &'static str) -> Rejection {
     Rejection {
         plugin: Plugin::NodeResourcesFit,
         unresolvable: false,
+        failed: false,
         reasons: vec![reason.into()],
     }
 }

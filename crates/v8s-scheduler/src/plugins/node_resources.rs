@@ -134,6 +134,7 @@ fn verdict(lacking: Vec<Insufficient>) -> Result<(), Rejection> {
     Err(Rejection {
         plugin: Plugin::NodeResourcesFit,
         unresolvable: lacking.iter().any(|l| l.unresolvable),
+        failed: false,
         reasons: lacking.into_iter().map(|l| l.reason).collect(),
     })
 }

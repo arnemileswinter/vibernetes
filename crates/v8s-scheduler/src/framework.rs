@@ -191,6 +191,13 @@ pub struct FitError {
 }
 
 impl FitError {
+    /// What kept a plugin from judging, if that is what ended the attempt.
+    #[must_use]
+    pub fn failure(&self) -> Option<&Rejection> {
+        let mut rejections = self.pre_filter.iter().chain(self.rejections.values());
+        rejections.find(|rejection| rejection.failed)
+    }
+
     /// The plugins that turned the pod down; a change in what they look at may let it in.
     #[must_use]
     pub fn plugins(&self) -> BTreeSet<Plugin> {
@@ -267,7 +274,11 @@ pub fn feasible_nodes<'a>(cycle: &Cycle<'a>) -> Result<Vec<&'a NodeInfo>, FitErr
         match cycle.filter_with_nominated(node) {
             Ok(()) => feasible.push(&**node),
             Err(rejection) => {
+                let failed = rejection.failed;
                 error.rejections.insert(node.name().into(), rejection);
+                if failed {
+                    return Err(error);
+                }
             }
         }
     }

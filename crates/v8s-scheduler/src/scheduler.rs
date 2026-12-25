@@ -875,6 +875,17 @@ impl Scheduler<'_> {
             }
             Decision::Unschedulable(no_fit) => {
                 let NoFit { mut error, cycle } = *no_fit;
+                if let Some(failure) = error.failure() {
+                    let message = format!(
+                        "running {:?} filter plugin: {}",
+                        failure.plugin.to_string(),
+                        failure.message()
+                    );
+                    drop(cycle);
+                    metrics::failed();
+                    self.failed(pod.meta(), &message).await;
+                    return Ok(());
+                }
                 let mut nomination = Nomination::Keep;
                 let mut preempted = None;
                 if error.nodes > 0 {

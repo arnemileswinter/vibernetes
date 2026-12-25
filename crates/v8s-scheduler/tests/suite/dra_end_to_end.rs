@@ -345,6 +345,26 @@ async fn extended_resources_are_served_by_devices() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_claim_that_cannot_be_judged_ends_the_attempt_and_is_tried_again() {
+    let cluster = Cluster::start(1, json!({})).await;
+    let object = json!({
+        "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim", "metadata": {"name": "c"},
+        "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {
+            "deviceClassName": "gpu",
+            "selectors": [{"cel": {"expression": "device.attributes[\"none\"].size == 1"}}],
+        }}]}},
+    });
+    cluster.create(CLAIMS, Some(NS), object).await;
+    cluster.pod("p", "c").await;
+    let why = cluster.not_scheduled("p", "SchedulerError").await;
+    assert!(
+        why.starts_with("running \"DynamicResources\" filter plugin: "),
+        "{why}"
+    );
+    assert!(why.contains("CEL runtime error"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_devices_take_of_the_node_is_written_and_counted() {
     let device =
         json!({"nodeAllocatableResources": {"cpu": {"mapping": {"deviceMultiplier": "2"}}}});

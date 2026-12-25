@@ -55,6 +55,8 @@ pub struct Rejection {
     pub plugin: Plugin,
     /// Removing pods from the node would not help.
     pub unresolvable: bool,
+    /// The plugin could not tell; the attempt ends and another one follows.
+    pub failed: bool,
     pub reasons: Vec<Cow<'static, str>>,
 }
 
@@ -63,6 +65,7 @@ impl Rejection {
         Self {
             plugin,
             unresolvable: false,
+            failed: false,
             reasons: vec![reason.into()],
         }
     }
@@ -71,7 +74,15 @@ impl Rejection {
         Self {
             plugin,
             unresolvable: true,
+            failed: false,
             reasons: vec![reason.into()],
+        }
+    }
+
+    pub(crate) fn failed(plugin: Plugin, reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            failed: true,
+            ..Self::unresolvable(plugin, reason)
         }
     }
 

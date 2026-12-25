@@ -761,7 +761,7 @@ def grow_from_one(c, w):
     took = serve("--cluster-init")
     w.include(1)
     time.sleep(3)
-    c.join(2, 3)
+    c.join(*c.ids[1:])
     w.include(2)
     w.include(3)
     time.sleep(3)

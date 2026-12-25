@@ -151,7 +151,8 @@ pub(crate) fn mount_with_helper(
     if !options.is_empty() {
         command.arg("-o").arg(options.join(","));
     }
-    let output = command.arg(source).arg(target).output()?;
+    // Past `--` a source that starts with a dash is a source and no option.
+    let output = command.arg("--").arg(source).arg(target).output()?;
     if output.status.success() {
         return Ok(());
     }

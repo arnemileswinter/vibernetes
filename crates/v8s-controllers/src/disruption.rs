@@ -608,7 +608,7 @@ impl DisruptionController {
             ("StatefulSet", "apps") => {
                 find(&self.stateful_sets, reference).map_or(Ok(None), scale_of)
             }
-            ("ReplicaSet", "apps" | "extensions") => {
+            ("ReplicaSet", "apps") => {
                 let Some(replica_set) = find(&self.replica_sets, reference) else {
                     return Ok(None);
                 };
@@ -618,7 +618,7 @@ impl DisruptionController {
                 if &*owner.kind != "Deployment" {
                     return scale_of(replica_set);
                 }
-                if !matches!(group_of(owner)?, "apps" | "extensions") {
+                if group_of(owner)? != "apps" {
                     return Ok(None);
                 }
                 find(&self.deployments, owner).map_or(Ok(None), scale_of)

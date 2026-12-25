@@ -908,7 +908,7 @@ impl<R: Runtime> Syncer<R> {
                     .map_err(|e| e.to_string())?;
             managed_hosts(pod_ips, &hostname, &domain, aliases)
         };
-        let dir = pod_dir(&self.config.root_dir, uid(pod));
+        let dir = pod_dir(&self.config.root_dir, uid(pod)).map_err(|e| e.to_string())?;
         let path = dir.join("etc-hosts");
         std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&path, content))
@@ -920,6 +920,7 @@ impl<R: Runtime> Syncer<R> {
     /// Creates the file the container writes its termination message to.
     fn create_termination_log(&self, pod: &Pod, container: &Container) -> Result<PathBuf, String> {
         let dir = pod_dir(&self.config.root_dir, uid(pod))
+            .map_err(|e| e.to_string())?
             .join("containers")
             .join(&container.name);
         #[expect(

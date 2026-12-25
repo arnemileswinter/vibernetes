@@ -351,6 +351,15 @@ pub(crate) fn uid(pod: &Pod) -> &str {
     pod.metadata.uid.as_deref().unwrap_or_default()
 }
 
+const LONGEST_UID: usize = 63;
+
+/// Whether `uid` may name directories and slices: whatever else a manifest gives as one
+/// could lead out of where those of pods belong.
+pub(crate) fn is_pod_uid(uid: &str) -> bool {
+    (1..=LONGEST_UID).contains(&uid.len())
+        && uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub(crate) fn name(pod: &Pod) -> &str {
     pod.metadata.name.as_deref().unwrap_or_default()
 }

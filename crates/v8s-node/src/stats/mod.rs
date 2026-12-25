@@ -586,9 +586,10 @@ impl<R: Runtime> StatsProvider<R> {
             return disk;
         }
         let logs = pod_log_dir(&self.pod_logs_dir, pod);
-        let volumes = pod_dir(&self.root_dir, &pod_uid)
-            .join("volumes")
-            .join(EMPTY_DIR_PLUGIN);
+        let Ok(dir) = pod_dir(&self.root_dir, &pod_uid) else {
+            return Arc::default();
+        };
+        let volumes = dir.join("volumes").join(EMPTY_DIR_PLUGIN);
         let on_disk: Vec<String> = pod
             .spec
             .iter()

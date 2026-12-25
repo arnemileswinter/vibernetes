@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -201,6 +201,8 @@ fn write(file: &Path, value: &str) -> io::Result<()> {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SliceError {
+    #[error("{} is not the path of a slice of pods", .0.display())]
+    NotOfPods(PathBuf),
     #[error(transparent)]
     Systemd(#[from] SystemdError),
     #[error("the limits did not take effect: {0}")]
@@ -229,10 +231,34 @@ pub(crate) fn spelled(part: &str) -> String {
     part.replace('-', "_")
 }
 
-fn unit_of(path: &Path) -> &str {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(ROOT_SLICE)
+fn is_slice_part(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The unit of the slice at `path`: `kubepods.slice`, or one below it whose name continues
+/// the name of the one above. Nothing else is limited or removed here.
+fn unit_of(path: &Path) -> Result<&str, SliceError> {
+    let mut unit = None;
+    let mut above: Option<&str> = None;
+    for component in path.components() {
+        let name = match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        };
+        let stem = name.and_then(|name| name.strip_suffix(SLICE));
+        let continues = stem.is_some_and(|stem| match above {
+            None => stem == PODS_CGROUP.trim_end_matches(SLICE),
+            Some(above) => stem
+                .strip_prefix(above)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(is_slice_part),
+        });
+        if !continues {
+            return Err(SliceError::NotOfPods(path.to_path_buf()));
+        }
+        (unit, above) = (name, stem);
+    }
+    unit.ok_or_else(|| SliceError::NotOfPods(path.to_path_buf()))
 }
 
 /// Polls ever more slowly until `done` returns something or the time is up.
@@ -319,7 +345,9 @@ impl Slices {
 
     pub(crate) fn has(&self, path: &Path, limits: &Limits) -> bool {
         let dir = self.root.join(path);
-        limits.missing_in(&dir).is_none() && self.has_huge_pages(&dir, limits)
+        unit_of(path).is_ok()
+            && limits.missing_in(&dir).is_none()
+            && self.has_huge_pages(&dir, limits)
     }
 
     /// Whether the kernel can limit huge pages by cgroup.
@@ -380,8 +408,11 @@ impl Slices {
 
     /// Makes sure the slice exists with these limits. Returns once they are in force.
     pub(crate) async fn apply(&self, path: &Path, limits: &Limits) -> Result<(), SliceError> {
-        let unit = unit_of(path);
-        let parent = path.parent().map_or(ROOT_SLICE, unit_of);
+        let unit = unit_of(path)?;
+        let parent = match path.parent() {
+            Some(parent) if parent != Path::new("") => unit_of(parent)?,
+            _ => ROOT_SLICE,
+        };
         let limiting = limits.properties();
         let parents = [parent];
         let mut properties = vec![
@@ -413,6 +444,7 @@ impl Slices {
 
     /// Kills what is left in the slice, stops it and returns once its cgroup is gone.
     pub(crate) async fn remove(&self, path: &Path) -> Result<(), SliceError> {
+        let unit = unit_of(path)?;
         let dir = self.root.join(path);
         if !dir.is_dir() {
             return Ok(());
@@ -425,7 +457,7 @@ impl Slices {
                 .await
                 .ok_or(SliceError::Populated)?;
         }
-        match self.noted(self.systemd.stop_unit(unit_of(path)).await) {
+        match self.noted(self.systemd.stop_unit(unit).await) {
             Err(error) if !error.is_no_such_unit() => return Err(error.into()),
             _ => {}
         }
@@ -442,17 +474,17 @@ impl Slices {
         let mut slices = Vec::new();
         for class in [PODS_CGROUP, BURSTABLE, BEST_EFFORT] {
             let class = Path::new(class);
-            let of_class = unit_of(class).trim_end_matches(SLICE);
+            let of_class = class.file_stem().and_then(|stem| stem.to_str());
             let entries = std::fs::read_dir(self.root.join(class));
             for entry in entries.into_iter().flatten().flatten() {
                 let name = entry.file_name();
                 let uid = name.to_str().and_then(|name| {
-                    name.strip_prefix(of_class)?
+                    name.strip_prefix(of_class?)?
                         .strip_prefix('-')?
                         .strip_prefix(POD)?
                         .strip_suffix(SLICE)
                 });
-                if let Some(uid) = uid.filter(|uid| !uid.is_empty()) {
+                if let Some(uid) = uid.filter(|uid| is_slice_part(uid)) {
                     slices.push(PodSlice {
                         uid: uid.to_owned(),
                         path: class.join(&name),
@@ -581,6 +613,31 @@ mod tests {
                 format!("SetUnitProperties {unit}"),
             ]
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_slices_of_pods_are_touched() {
+        let (root, systemd, slices) = slices("others");
+        for path in [
+            "",
+            "system.slice",
+            "kubepods.slice/system.slice",
+            "kubepods.slice/kubepods-podx/system.slice",
+            "kubepods.slice/kubepods-pod...slice",
+            "kubepods.slice/kubepods-pod.slice/../../system.slice",
+            "kubepods.slice/kubepods--a.slice",
+            "/kubepods.slice",
+        ] {
+            let path = Path::new(path);
+            std::fs::create_dir_all(root.join("system.slice")).unwrap();
+            let applied = slices.apply(path, &some_limits()).await;
+            assert!(matches!(applied, Err(SliceError::NotOfPods(_))), "{path:?}");
+            let removed = slices.remove(path).await;
+            assert!(matches!(removed, Err(SliceError::NotOfPods(_))), "{path:?}");
+            assert!(!slices.has(path, &Limits::default()));
+        }
+        assert!(systemd.calls().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -315,7 +315,9 @@ impl San {
         };
         self.wait_attached(&name).await?;
 
-        let volumes = pod_dir(&self.root, pod_uid).join("volumes");
+        let volumes = pod_dir(&self.root, pod_uid)
+            .map_err(io_error("placing the volume"))?
+            .join("volumes");
         let target = volumes
             .join(format!("kubernetes.io~{}", record.disk.plugin()))
             .join(wanted.volume);
@@ -356,6 +358,7 @@ impl San {
             let record = Record::load(&dir)?;
             let guard = self.disks.lock(&record.name).await;
             let mounts = pod_dir(&self.root, pod_uid)
+                .map_err(io_error("finding the volumes"))?
                 .join("volumes")
                 .join(format!("kubernetes.io~{}", record.disk.plugin()));
             let slot = self.slot(dir);

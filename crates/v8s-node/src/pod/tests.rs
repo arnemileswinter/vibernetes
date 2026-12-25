@@ -1864,7 +1864,9 @@ async fn running_pods_get_new_tokens_within_seconds_of_a_new_node_identity() {
             )
             .await;
         cluster.wait_for(name, "ready", is_ready).await;
-        let volumes = pod_dir(&cluster.config.root_dir, &pod.metadata.uid.unwrap()).join("volumes");
+        let volumes = pod_dir(&cluster.config.root_dir, &pod.metadata.uid.unwrap())
+            .unwrap()
+            .join("volumes");
         let file = volumes.join("kubernetes.io~projected/access/token");
         let first = std::fs::read_to_string(&file).unwrap();
         tokens.push((file, first));

@@ -872,9 +872,10 @@ impl VolumeManager {
             return Vec::new();
         }
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
-        let dir = pod_dir(&self.root_dir, uid)
-            .join("volumes")
-            .join("kubernetes.io~empty-dir");
+        let Ok(dir) = pod_dir(&self.root_dir, uid) else {
+            return Vec::new();
+        };
+        let dir = dir.join("volumes").join("kubernetes.io~empty-dir");
         let mut resizes = Vec::new();
         for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
             let Some(source) = volume
@@ -1026,7 +1027,9 @@ impl VolumeManager {
             .and_then(|s| s.security_context.as_ref())
             .and_then(|c| c.fs_group)
             .and_then(|g| u32::try_from(g).ok());
-        let volumes_dir = pod_dir(&self.root_dir, uid).join("volumes");
+        let volumes_dir = pod_dir(&self.root_dir, uid)
+            .map_err(io_error("placing the volume"))?
+            .join("volumes");
 
         if volume.image.is_some() {
             // The runtime mounts the image; nothing of it is on the node's side.
@@ -1250,6 +1253,7 @@ impl VolumeManager {
                 volume.path.clone()
             } else {
                 let target = pod_dir(&self.root_dir, uid)
+                    .map_err(io_error("placing the sub path"))?
                     .join("volume-subpaths")
                     .join(&mount.name)
                     .join(&container.name)
@@ -1317,7 +1321,9 @@ impl VolumeManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(pod_uid);
-        let sub_paths = pod_dir(&self.root_dir, pod_uid).join("volume-subpaths");
+        let sub_paths = pod_dir(&self.root_dir, pod_uid)
+            .map_err(io_error("finding sub paths"))?
+            .join("volume-subpaths");
         if sub_paths.exists() {
             sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;
         }
@@ -1335,7 +1341,8 @@ impl VolumeManager {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|key, _| key.0 != pod_uid);
         self.pod_certificates.forget(pod_uid);
-        let dir = pod_dir(&self.root_dir, pod_uid);
+        let dir =
+            pod_dir(&self.root_dir, pod_uid).map_err(io_error("finding the pod's directory"))?;
         if !dir.exists() {
             return Ok(());
         }

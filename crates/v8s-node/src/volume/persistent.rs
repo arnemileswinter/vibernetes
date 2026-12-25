@@ -14,7 +14,8 @@ use super::csi::Growth;
 use super::san::SanError;
 use super::usage::Meter;
 use super::{
-    MountedVolume, Notice, PodVolumes, VolumeError, VolumeManager, check_host_path, local, nfs,
+    MountedVolume, Notice, PodVolumes, VolumeError, VolumeManager, check_host_path, io_error,
+    local, nfs,
 };
 use crate::api::{NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES};
 use crate::events::WARNING;
@@ -332,6 +333,7 @@ impl VolumeManager {
         }
         if let Some(source) = &spec.nfs {
             let target = pod_dir(&self.root_dir, uid)
+                .map_err(io_error("placing the volume"))?
                 .join("volumes")
                 .join(nfs::PLUGIN_DIR)
                 .join(&name);

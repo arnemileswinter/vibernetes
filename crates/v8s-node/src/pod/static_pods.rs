@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use v8s_api::schema::{Tables, prune, prune_nulls};
 
-use super::runtime_pod::{name, namespace, uid};
+use super::runtime_pod::{is_pod_uid, name, namespace, uid};
 use crate::Clock;
 use crate::events::{EventRecorder, WARNING, pod_reference};
 
@@ -253,6 +253,10 @@ fn static_pod(
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
+    } else if !is_pod_uid(&pod_uid) {
+        return Err(format!(
+            "invalid pod: metadata.uid: {pod_uid:?} is not 1 to 63 letters, digits and hyphens"
+        ));
     }
     let metadata = &mut object["metadata"];
     metadata["name"] = json!(format!("{given}-{node_name}"));
@@ -777,6 +781,22 @@ spec:
         assert_ne!(uid(&other_file[0].pod), uid(&pod));
         let given = MANIFEST.replace("name: web\n", "name: web\n  uid: fixed\n");
         assert_eq!(uid(&one(&given).unwrap()), "fixed");
+    }
+
+    #[test]
+    fn a_uid_that_could_lead_elsewhere_is_refused() {
+        for uid in [
+            "x/system",
+            "..",
+            "../../etc",
+            "a_b",
+            "a b",
+            "a".repeat(64).as_str(),
+        ] {
+            let line = format!("name: web\n  uid: {uid:?}\n");
+            let error = one(&MANIFEST.replace("name: web\n", &line)).unwrap_err();
+            assert!(error.starts_with("invalid pod: metadata.uid: "), "{error}");
+        }
     }
 
     #[test]

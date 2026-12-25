@@ -1,6 +1,7 @@
 //! The CRI configuration of a pod's sandbox and containers.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec};
@@ -11,7 +12,7 @@ use super::resources::{container_resources, pod_cgroup_parent, sandbox_resources
 use super::runtime_pod::{
     CONTAINER_NAME_LABEL, HASH_ANNOTATION, POD_NAME_LABEL, POD_NAMESPACE_LABEL, POD_UID_LABEL,
     RESTART_COUNT_ANNOTATION, TERMINATION_GRACE_ANNOTATION, TERMINATION_MESSAGE_PATH_ANNOTATION,
-    TERMINATION_MESSAGE_POLICY_ANNOTATION, container_hash, name, namespace, uid,
+    TERMINATION_MESSAGE_POLICY_ANNOTATION, container_hash, is_pod_uid, name, namespace, uid,
 };
 use super::security::{
     SecurityError, container_security_context, sandbox_security_context, sandbox_sysctls,
@@ -36,9 +37,13 @@ pub(crate) fn pod_log_dir(logs: &Path, pod: &Pod) -> PathBuf {
     logs.join(format!("{}_{}_{}", namespace(pod), name(pod), uid(pod)))
 }
 
-/// The agent's directory for the pod `uid`.
-pub(crate) fn pod_dir(root: &Path, uid: &str) -> PathBuf {
-    root.join("pods").join(uid)
+/// The agent's directory for the pod `uid`; none for what is no uid.
+pub(crate) fn pod_dir(root: &Path, uid: &str) -> io::Result<PathBuf> {
+    if !is_pod_uid(uid) {
+        let error = format!("{uid:?} is not the uid of a pod");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    Ok(root.join("pods").join(uid))
 }
 
 fn protocol(name: Option<&str>) -> v1::Protocol {
@@ -334,4 +339,36 @@ pub(crate) fn container_config(
             .collect(),
         ..v1::ContainerConfig::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pod_has_its_directory_among_those_of_pods_or_none() {
+        let root = Path::new("/state");
+        let longest = "a".repeat(63);
+        for uid in [
+            "6c1a4e95-6bb6-11e6-bc26-28d2444e470d",
+            "A1",
+            longest.as_str(),
+        ] {
+            assert_eq!(pod_dir(root, uid).unwrap(), root.join("pods").join(uid));
+        }
+        let too_long = "a".repeat(64);
+        for uid in [
+            "",
+            ".",
+            "..",
+            "x/system",
+            "/etc",
+            "a_b",
+            "a.b",
+            "é",
+            too_long.as_str(),
+        ] {
+            pod_dir(root, uid).unwrap_err();
+        }
+    }
 }

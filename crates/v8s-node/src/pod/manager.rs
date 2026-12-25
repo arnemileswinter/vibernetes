@@ -28,7 +28,7 @@ use super::preemption;
 use super::publish;
 use super::resize::{self, feasibility};
 use super::resources::{QosClass, qos_class};
-use super::runtime_pod::{self, POD_UID_LABEL, describe, name, namespace, uid};
+use super::runtime_pod::{self, POD_UID_LABEL, describe, is_pod_uid, name, namespace, uid};
 use super::security::wants_strict_groups;
 use super::static_pods::{self, Manifests, StaticPod};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
@@ -992,7 +992,8 @@ impl<R: Runtime> PodManager<R> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok());
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_pod_uid(name));
         for uid in on_disk {
             seen.entry(uid).or_default();
         }

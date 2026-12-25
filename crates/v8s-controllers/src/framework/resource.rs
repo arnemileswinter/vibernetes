@@ -7,6 +7,8 @@ pub static NODES: GroupVersionResource = GroupVersionResource::from_static("", "
 pub static EVENTS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "events");
 pub static PERSISTENT_VOLUME_CLAIMS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "persistentvolumeclaims");
+pub static PERSISTENT_VOLUMES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "persistentvolumes");
 pub static REPLICATION_CONTROLLERS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "replicationcontrollers");
 pub static REPLICA_SETS: GroupVersionResource =
@@ -24,3 +26,5 @@ pub static CRON_JOBS: GroupVersionResource =
     GroupVersionResource::from_static("batch", "v1", "cronjobs");
 pub static POD_DISRUPTION_BUDGETS: GroupVersionResource =
     GroupVersionResource::from_static("policy", "v1", "poddisruptionbudgets");
+pub static STORAGE_CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");

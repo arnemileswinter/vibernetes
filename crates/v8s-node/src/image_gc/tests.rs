@@ -1,15 +1,19 @@
 use std::net::IpAddr;
 
-use v8s_api::client::Client;
+use k8s_openapi::api::core::v1::Event;
 use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{Client, ListOptions};
+use v8s_api::ident::ResourceScope;
 
 use super::*;
 use crate::Clock;
+use crate::api::EVENTS;
 use crate::cri::fake::FakeRuntime;
 use crate::node::Machine;
 
 struct Fixture {
     runtime: Arc<FakeRuntime>,
+    client: Arc<FakeClient>,
     gc: ImageGc<FakeRuntime>,
 }
 
@@ -32,8 +36,8 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
         hugepages: Vec::new(),
         swap_bytes: 0,
     };
-    let client: Arc<dyn Client> = Arc::new(FakeClient::new());
-    let (events, task) = EventRecorder::new(client, clock, "n1");
+    let client = Arc::new(FakeClient::new());
+    let (events, task) = EventRecorder::new(client.clone(), clock, "n1");
     tokio::spawn(task);
     let stats = Arc::new(StatsProvider::new(
         runtime.clone(),
@@ -42,7 +46,11 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
         &machine,
     ));
     let gc = ImageGc::new(runtime.clone(), stats, events, &config);
-    Fixture { runtime, gc }
+    Fixture {
+        runtime,
+        client,
+        gc,
+    }
 }
 
 impl Fixture {
@@ -229,4 +237,29 @@ async fn images_found_at_the_first_look_count_as_old() {
     f.image("leftover", 1024, false);
     f.gc.delete_unused().await.unwrap();
     assert!(f.images().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_failures_of_the_collection_are_told() {
+    for (high_percent, expected) in [(85, vec![Some(1)]), (100, vec![])] {
+        // The fake runtime knows no image filesystem, so every collection fails.
+        let f = fixture(|c| c.image_gc_high_percent = high_percent);
+        let gc = tokio::spawn(Arc::new(f.gc).run());
+        let client = f.client;
+        let told = async || {
+            tokio::time::sleep(PERIOD).await;
+            let scope = ResourceScope::all(EVENTS);
+            let events = client.list(&scope, &ListOptions::default()).await;
+            let events = events.unwrap().items;
+            let events = events.iter().map(|event| event.decode::<Event>().unwrap());
+            events
+                .filter(|event| event.reason.as_deref() == Some("ImageGCFailed"))
+                .map(|event| event.count)
+                .collect::<Vec<_>>()
+        };
+        tokio::time::sleep(PERIOD / 2).await;
+        assert!(told().await.is_empty());
+        assert_eq!(told().await, expected);
+        gc.abort();
+    }
 }

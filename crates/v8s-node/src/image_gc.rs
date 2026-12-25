@@ -298,11 +298,32 @@ impl<R: Runtime> ImageGc<R> {
         if let Err(error) = self.detect(Instant::now()).await {
             tracing::warn!(%error, "listing images failed");
         }
+        // Without a threshold and a maximum age nothing goes on its own; only what uses
+        // the images is kept up to date, for when the eviction manager asks.
+        let enabled = self.high_percent < 100 || self.max_age.is_some();
+        let mut failed_before = false;
         loop {
             tokio::time::sleep(PERIOD).await;
-            if let Err(error) = self.collect().await {
-                tracing::warn!(%error, "image garbage collection failed");
+            let passed = if enabled {
+                self.collect().await
+            } else {
+                self.detect(Instant::now()).await.map(drop)
+            };
+            let Err(error) = passed else {
+                failed_before = false;
+                continue;
+            };
+            tracing::warn!(%error, "image garbage collection failed");
+            // The first pass may come before the filesystem's numbers do.
+            if enabled && failed_before {
+                self.events.record(
+                    &node_reference(&self.node_name),
+                    WARNING,
+                    "ImageGCFailed",
+                    error.to_string(),
+                );
             }
+            failed_before = true;
         }
     }
 }

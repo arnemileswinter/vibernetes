@@ -569,8 +569,14 @@ kubectl top nodes
   of the server process, that of the machine or its cgroup limit. A write waits
   for memory for up to 15 s and is then answered 429 with `Retry-After: 1`; one
   that needs more than there is runs without another large one beside it.
-  Writes that need less than 4 MiB have an eighth of it to themselves, at least
-  64 MiB, and one user has at most half.
+  A quarter of that is for the priority levels `exempt`, `system`, `node-high` and
+  `leader-election` alone. Of either part, writes that need less than 4 MiB have
+  an eighth to themselves, at least 64 MiB, and one user, or the service accounts
+  of one namespace, at most half. A large write that waits for a webhook which
+  itself makes a large write fails after the webhook's timeout.
+- The bodies of requests are divided in the same way and count as they arrive. A
+  client has 5 s to send one and a second more for every 32 KiB, at most 60 s, and
+  is then answered 504.
 - Requests in flight are bounded by the sum of `--max-requests-inflight` (400)
   and `--max-mutating-requests-inflight` (200). The FlowSchemas and
   PriorityLevelConfigurations divide these seats: a request waits in a queue

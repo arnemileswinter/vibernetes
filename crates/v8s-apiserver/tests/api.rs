@@ -1122,6 +1122,51 @@ async fn a_write_the_store_does_not_answer_times_out_and_frees_its_slot() {
     }
 }
 
+#[tokio::test]
+async fn a_node_renews_its_lease_while_others_never_finish_their_bodies() {
+    // The least memory for bodies there is: 16 of these requests take that for small ones.
+    let limits = RequestLimits::new(&limits::Config {
+        max_buffered_body_bytes: 0,
+        ..limits::Config::default()
+    });
+    let server = server_on(Box::new(Memory::new()), Config::default(), limits).await;
+    let namespace = json!({"metadata": {"name": "kube-node-lease"}});
+    let mut admin = server.admin().await;
+    let made = admin.post("/api/v1/namespaces", &namespace).await.status;
+    assert!([StatusCode::CREATED, StatusCode::CONFLICT].contains(&made));
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+
+    let mut stalled = Vec::new();
+    for user in ["jane", "joe"] {
+        let identity = server.identity(user, "devs");
+        for _ in 0..10 {
+            let config = client_config(&server.pki, Some(&identity), &["http/1.1"]);
+            let mut stream = connect(server.address, config).await.unwrap();
+            let head = "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1\r\n\
+                        host: localhost\r\ncontent-type: application/json\r\n\
+                        content-length: 65535\r\nexpect: 100-continue\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // The server asks for the body when it starts to read it.
+            let mut go_on = [0; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+            stream.read_exact(&mut go_on).await.unwrap();
+            assert!(go_on.starts_with(b"HTTP/1.1 100"));
+            stream.write_all(&[b' '; 65_534]).await.unwrap();
+            stream.flush().await.unwrap();
+            stalled.push(stream);
+        }
+    }
+
+    let leases = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
+    let lease = json!({
+        "metadata": {"name": "n1"},
+        "spec": {"holderIdentity": "n1", "leaseDurationSeconds": 40},
+    });
+    let renewed = node.post(leases, &lease).await;
+    assert_eq!(renewed.status, StatusCode::CREATED, "{:?}", renewed.body);
+}
+
 /// A server whose audit policy has these rules.
 async fn server_with_audit_rules(rules: &str) -> Server {
     let text = format!("apiVersion: audit.k8s.io/v1\nkind: Policy\n{rules}");

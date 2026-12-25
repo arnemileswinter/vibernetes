@@ -31,7 +31,7 @@ use v8s_api::status::Status;
 
 use self::allocation::{Class, Demand, allocate};
 pub use self::config::Configuration;
-use self::config::Response;
+use self::config::{EXEMPT, PriorityLevel, Response};
 use self::estimator::MAX_SEATS;
 pub use self::estimator::{Load, Work, estimate};
 pub use self::metrics::METRICS;
@@ -51,6 +51,10 @@ const ADJUSTMENT_PERIOD: Duration = Duration::from_secs(10);
 const MAX_QUEUE_WAIT: Duration = Duration::from_secs(15);
 const RETRY_AFTER_SECONDS: i32 = 1;
 
+/// The levels of what a cluster runs on: its administrators, its nodes and the election
+/// of its control loops.
+const VITAL: [&str; 4] = [EXEMPT, "system", "node-high", "leader-election"];
+
 static FLOW_SCHEMA_UID: HeaderName = HeaderName::from_static("x-kubernetes-pf-flowschema-uid");
 static PRIORITY_LEVEL_UID: HeaderName =
     HeaderName::from_static("x-kubernetes-pf-prioritylevel-uid");
@@ -60,9 +64,16 @@ static PRIORITY_LEVEL_UID: HeaderName =
 pub struct Classification {
     flow_schema_uid: Option<Arc<str>>,
     priority_level_uid: Option<Arc<str>>,
+    vital: bool,
 }
 
 impl Classification {
+    /// Whether the cluster stops working when requests like this one do not get through.
+    #[must_use]
+    pub fn is_vital(&self) -> bool {
+        self.vital
+    }
+
     /// Names the FlowSchema and the PriorityLevelConfiguration in the response headers.
     pub fn stamp(&self, headers: &mut HeaderMap) {
         for (name, uid) in [
@@ -599,15 +610,25 @@ impl FlowControl {
     ) -> (Classification, Result<Seat, Status>) {
         let shared = &self.shared;
         let watch = info.verb == "watch";
-        if shared.server_limit == 0 || (is_long_running(info) && !watch) {
+        if is_long_running(info) && !watch {
             return (Classification::default(), Ok(Seat { held: None }));
         }
-        let Some((schema, level)) = configuration.classify(info, user) else {
+        let classified = configuration.classify(info, user);
+        let vital = |level: &PriorityLevel| VITAL.contains(&&*level.name);
+        if shared.server_limit == 0 {
+            let classification = Classification {
+                vital: classified.is_some_and(|(_, level)| vital(level)),
+                ..Classification::default()
+            };
+            return (classification, Ok(Seat { held: None }));
+        }
+        let Some((schema, level)) = classified else {
             return (Classification::default(), Err(too_busy()));
         };
         let classification = Classification {
             flow_schema_uid: Some(schema.uid.clone()),
             priority_level_uid: Some(level.uid.clone()),
+            vital: vital(level),
         };
         let flow = Flow {
             level: level.name.clone(),

@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod aggregator;
+mod arrival;
 pub mod audit;
 pub mod authn;
 pub mod authz;

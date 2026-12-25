@@ -3,24 +3,27 @@
 //! decoded. Which of the requests in flight run and which wait is the dispatcher's, see
 //! [`crate::flowcontrol`].
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::ready;
 use std::time::{Duration, Instant};
 
-use http::Method;
+use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, HeaderMap};
+use hyper::body::Body;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Semaphore;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use v8s_api::status::Status;
 
+use crate::arrival::{self, Arrived};
 use crate::authn::UserInfo;
-use crate::budget::{Budget, Reserved};
+use crate::budget::Budgets;
 use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat, Work};
 use crate::request_info::RequestInfo;
-use crate::serve::MAX_REQUEST_BODY;
+use crate::serve::{BoxError, MAX_REQUEST_BODY};
 use crate::streaming::Streaming;
 
 const RETRY_AFTER_SECONDS: i32 = 1;
@@ -107,8 +110,8 @@ impl Default for Config {
 pub struct RequestLimits {
     request_timeout: Duration,
     flow: FlowControl,
-    bodies: Budget,
-    decoded: Budget,
+    bodies: Budgets,
+    decoded: Budgets,
     /// Polls of heavy work that may run at a time.
     turns: Arc<Semaphore>,
 }
@@ -118,6 +121,7 @@ const LARGE_BODY: usize = 64 * 1024;
 /// Objects that take as much memory are large, and there is always this much for them.
 const LARGE_DECODED: usize = 4 * MIB;
 const LEAST_FOR_LARGE: usize = 128 * MIB;
+const LEAST_FOR_LARGE_AND_VITAL: usize = 32 * MIB;
 /// Work on objects that take as much memory takes a worker for long.
 const HEAVY: usize = MIB;
 /// A request waits for memory for one part in so many of its time, and is then told to come
@@ -138,7 +142,7 @@ pub fn is_long_running(info: &RequestInfo) -> bool {
     info.is_resource_request && (info.verb == "watch" || Streaming::serves(info))
 }
 
-fn too_busy() -> Status {
+pub(crate) fn too_busy() -> Status {
     Status::too_many_requests(
         "Too many requests, please try again later.",
         RETRY_AFTER_SECONDS,
@@ -157,8 +161,18 @@ impl RequestLimits {
                     .saturating_add(config.max_mutating_requests_inflight),
                 config.request_timeout,
             ),
-            bodies: Budget::new(config.max_buffered_body_bytes, LARGE_BODY, MAX_REQUEST_BODY),
-            decoded: Budget::new(config.max_decoded_bytes, LARGE_DECODED, LEAST_FOR_LARGE),
+            bodies: Budgets::new(
+                config.max_buffered_body_bytes,
+                LARGE_BODY,
+                MAX_REQUEST_BODY,
+                MAX_REQUEST_BODY,
+            ),
+            decoded: Budgets::new(
+                config.max_decoded_bytes,
+                LARGE_DECODED,
+                LEAST_FOR_LARGE_AND_VITAL,
+                LEAST_FOR_LARGE,
+            ),
             turns: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
         }
     }
@@ -189,48 +203,18 @@ impl RequestLimits {
         self.flow.dump(path, details)
     }
 
-    /// Sets memory aside for the body of a request before it is read: its declared
-    /// length, or the largest body allowed when none is declared.
-    ///
-    /// # Errors
-    /// 429 when there is no room for it for long.
-    pub async fn reserve_body(
-        &self,
-        user: &UserInfo,
-        method: &Method,
-        headers: &HeaderMap,
-    ) -> Result<Option<Reserved>, Status> {
-        match body_bytes(method, headers) {
-            0 => Ok(None),
-            bytes => self.reserve(&self.bodies, user, bytes).await.map(Some),
+    /// What the memory of a request of `user` is counted on.
+    #[must_use]
+    pub fn account<'a>(
+        &'a self,
+        user: &'a UserInfo,
+        classification: &Classification,
+    ) -> Account<'a> {
+        Account {
+            limits: self,
+            vital: classification.is_vital(),
+            holder: holder(&user.name),
         }
-    }
-
-    /// Does the work of a write whose objects take `bytes` once they are decoded, when
-    /// there is memory for them.
-    ///
-    /// # Errors
-    /// Those of the work, or 429 when there is no memory for it for long.
-    pub async fn with_memory<T>(
-        &self,
-        user: &UserInfo,
-        bytes: usize,
-        work: impl Future<Output = Result<T, Status>>,
-    ) -> Result<T, Status> {
-        let _memory = self.reserve(&self.decoded, user, bytes).await?;
-        self.apart(bytes >= HEAVY, std::pin::pin!(work)).await
-    }
-
-    async fn reserve(
-        &self,
-        budget: &Budget,
-        user: &UserInfo,
-        bytes: usize,
-    ) -> Result<Reserved, Status> {
-        budget
-            .reserve(&user.name, bytes, self.request_timeout / PATIENCE)
-            .await
-            .ok_or_else(too_busy)
     }
 
     /// Runs the work of one request to its end. If it is `heavy`, the other tasks of the
@@ -257,26 +241,78 @@ impl RequestLimits {
     }
 }
 
-/// The memory to set aside for the body of a request.
-fn body_bytes(method: &Method, headers: &HeaderMap) -> usize {
-    let declared = headers
-        .get(CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok())
-        .and_then(|length| length.parse::<usize>().ok());
-    match declared {
-        Some(length) => length.min(MAX_REQUEST_BODY),
-        None if method == Method::GET || method == Method::HEAD => 0,
-        None => MAX_REQUEST_BODY,
+/// Whose memory a request takes, and which.
+#[derive(Debug)]
+pub struct Account<'a> {
+    limits: &'a RequestLimits,
+    vital: bool,
+    holder: Cow<'a, str>,
+}
+
+impl Account<'_> {
+    /// Reads the body of a request, which counts for as long as the result is held.
+    ///
+    /// # Errors
+    /// 413, 504 and 429, see [`arrival::read`].
+    pub async fn read<B>(&self, headers: &HeaderMap, body: B) -> Result<Arrived, Status>
+    where
+        B: Body<Data = Bytes>,
+        B::Error: Into<BoxError>,
+    {
+        let declared = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok())
+            .and_then(|length| length.parse().ok());
+        let budget = self.limits.bodies.of(self.vital);
+        arrival::read(budget, &self.holder, declared, body, self.patience()).await
     }
+
+    /// Does the work of a write whose objects take `bytes` once they are decoded, when
+    /// there is memory for them.
+    ///
+    /// # Errors
+    /// Those of the work, or 429 when there is no memory for it for long.
+    pub async fn with_memory<T>(
+        &self,
+        bytes: usize,
+        work: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let budget = self.limits.decoded.of(self.vital);
+        let reserved = budget.reserve(&self.holder, bytes, self.patience());
+        let _memory = reserved.await.ok_or_else(too_busy)?;
+        self.apart(bytes >= HEAVY, std::pin::pin!(work)).await
+    }
+
+    /// See [`RequestLimits::apart`].
+    pub async fn apart<F: Future>(&self, heavy: bool, work: Pin<&mut F>) -> F::Output {
+        self.limits.apart(heavy, work).await
+    }
+
+    fn patience(&self) -> Duration {
+        self.limits.request_timeout / PATIENCE
+    }
+}
+
+/// Who the memory of the user `name` is shared with: whoever may create one service account
+/// of a namespace may create many.
+fn holder(name: &str) -> Cow<'_, str> {
+    name.strip_prefix("system:serviceaccount:")
+        .and_then(|account| account.split_once(':'))
+        .map_or(Cow::Borrowed(name), |(namespace, _)| {
+            Cow::Owned(format!("system:serviceaccounts:{namespace}"))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use http::HeaderValue;
+    use http::{HeaderValue, Method};
+    use http_body_util::Full;
+    use tokio::task::JoinSet;
 
     use super::*;
+    use crate::arrival::testing::Sent;
 
     fn info(method: &Method, path: &str) -> RequestInfo {
         RequestInfo::resolve(method, path, None).unwrap()
@@ -414,17 +450,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_memory_for_a_body_follows_its_declared_length() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(body_bytes(&Method::GET, &headers), 0);
-        assert_eq!(body_bytes(&Method::POST, &headers), MAX_REQUEST_BODY);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("10"));
-        assert_eq!(body_bytes(&Method::POST, &headers), 10);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("99999999999"));
-        assert_eq!(body_bytes(&Method::PUT, &headers), MAX_REQUEST_BODY);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        assert_eq!(body_bytes(&Method::DELETE, &headers), 0);
+    fn account<'a>(limits: &'a RequestLimits, name: &'a str, vital: bool) -> Account<'a> {
+        Account {
+            limits,
+            vital,
+            holder: holder(name),
+        }
+    }
+
+    fn length(bytes: usize) -> HeaderMap {
+        HeaderMap::from_iter([(CONTENT_LENGTH, HeaderValue::from(bytes))])
+    }
+
+    const TENANTS: [&str; 2] = ["system:serviceaccount:a:x", "system:serviceaccount:b:x"];
+
+    /// The bodies of 128 requests of two tenants, each of which declares 65535 bytes, sends
+    /// `sent` and then nothing any more.
+    async fn attack(limits: &Arc<RequestLimits>, sent: usize) -> JoinSet<()> {
+        let mut attackers = JoinSet::new();
+        for index in 0..128 {
+            let limits = Arc::clone(limits);
+            attackers.spawn(async move {
+                let tenant = account(&limits, TENANTS[index % 2], false);
+                let _ = tenant.read(&length(65_535), Sent::stalled(sent)).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attackers
+    }
+
+    /// Whether `name` gets a small body read within a second.
+    async fn gets_through(limits: &RequestLimits, name: &str, vital: bool) -> bool {
+        let account = account(limits, name, vital);
+        let read = account.read(&length(300), Full::new(Bytes::from(vec![b' '; 300])));
+        let read = timeout(Duration::from_secs(1), read).await;
+        read.is_ok_and(|read| read.is_ok())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bodies_that_are_declared_and_not_sent_hold_up_nobody() {
+        let limits = Arc::new(RequestLimits::default());
+        let _attackers = attack(&limits, 0).await;
+        assert!(gets_through(&limits, "system:node:n1", true).await);
+        assert!(gets_through(&limits, "jane", false).await);
+        assert!(gets_through(&limits, TENANTS[0], false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_is_renewed_while_the_memory_of_others_is_full() {
+        let limits = Arc::new(RequestLimits::default());
+        let _attackers = attack(&limits, 65_534).await;
+        assert!(!gets_through(&limits, "jane", false).await);
+        assert!(gets_through(&limits, "system:node:n1", true).await);
+        // What does not come to its end is given up before long.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(gets_through(&limits, "jane", false).await);
+
+        let others = account(&limits, "jane", false);
+        let node = account(&limits, "system:node:n1", true);
+        let giant = others.with_memory(usize::MAX, async {
+            node.with_memory(8 * MIB, async { Ok(1) }).await
+        });
+        assert_eq!(giant.await.unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_service_accounts_of_a_namespace_share_what_one_user_has() {
+        let limits = RequestLimits::default();
+        let first = account(&limits, "system:serviceaccount:a:x", false);
+        let whole = || Full::new(Bytes::from(vec![b' '; 60_000]));
+        let mut held = Vec::new();
+        while let Ok(arrived) = first.read(&length(60_000), whole()).await {
+            held.push(arrived);
+        }
+        assert!(!held.is_empty());
+        let second = account(&limits, "system:serviceaccount:a:y", false);
+        let refused = second.read(&length(60_000), whole()).await;
+        assert_eq!(refused.unwrap_err().code, 429);
+        let elsewhere = account(&limits, "system:serviceaccount:b:x", false);
+        assert!(elsewhere.read(&length(60_000), whole()).await.is_ok());
+
+        assert_eq!(holder("system:node:n1"), "system:node:n1");
+        assert_eq!(holder("system:serviceaccount:"), "system:serviceaccount:");
     }
 
     /// With one worker, what waits for another task of it can only go on if that task
@@ -483,10 +590,13 @@ mod tests {
     #[tokio::test]
     async fn work_waits_for_memory_and_is_then_refused() {
         let limits = limits(0, 0);
-        let (jane, joe) = (user(&[]), UserInfo::default());
-        let small = async || limits.with_memory(&joe, 1000, async { Ok(1) }).await;
-        let large = async || limits.with_memory(&joe, 8 * MIB, async { Ok(1) }).await;
-        let giant = limits.with_memory(&jane, usize::MAX, async {
+        let (jane, joe) = (
+            account(&limits, "jane", false),
+            account(&limits, "joe", false),
+        );
+        let small = async || joe.with_memory(1000, async { Ok(1) }).await;
+        let large = async || joe.with_memory(8 * MIB, async { Ok(1) }).await;
+        let giant = jane.with_memory(usize::MAX, async {
             // A lease is renewed while a giant is written, another large object waits.
             assert_eq!(small().await.unwrap(), 1);
             let refused = large().await.unwrap_err();
@@ -502,13 +612,15 @@ mod tests {
     async fn bodies_beyond_the_budget_wait_and_are_then_refused() {
         // The budget is never smaller than one body of the largest size.
         let limits = limits(0, 0);
-        let headers = HeaderMap::new();
-        let jane = user(&[]);
-        let reserve = async |method: Method| limits.reserve_body(&jane, &method, &headers).await;
-        let first = reserve(Method::POST).await.unwrap();
-        assert_eq!(reserve(Method::POST).await.unwrap_err().code, 429);
-        assert!(reserve(Method::GET).await.unwrap().is_none());
+        let jane = account(&limits, "jane", false);
+        let read = async |bytes: usize| {
+            let body = Full::new(Bytes::from(vec![b' '; bytes]));
+            jane.read(&HeaderMap::new(), body).await
+        };
+        let first = read(LARGE_BODY).await.unwrap();
+        assert_eq!(read(LARGE_BODY).await.unwrap_err().code, 429);
+        assert!(read(0).await.unwrap().is_empty());
         drop(first);
-        assert!(reserve(Method::POST).await.is_ok());
+        assert!(read(LARGE_BODY).await.is_ok());
     }
 }

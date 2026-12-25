@@ -79,6 +79,48 @@ fn limit_of(flow: &FlowControl, level: &str) -> usize {
     flow.shared.lock().levels[level].queues.limit()
 }
 
+#[tokio::test]
+async fn nodes_electors_and_administrators_are_vital() {
+    let store = v8s_store::Store::open(
+        Box::new(v8s_store::Memory::new()),
+        crate::registry::Registry::store_config(v8s_store::Config::default()),
+    )
+    .unwrap();
+    let registry = crate::registry::Registry::new(store);
+    registry.bootstrap().await.unwrap();
+    let configuration = registry.flow_configuration();
+    let lease = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/n1";
+    let status = "/api/v1/namespaces/default/pods/p/status";
+    let review = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+    let account = "system:serviceaccounts";
+    for (name, group, method, path, vital) in [
+        ("system:node:n1", "system:nodes", Method::PUT, lease, true),
+        ("system:node:n1", "system:nodes", Method::PUT, status, true),
+        ("system:kube-scheduler", "a", Method::PUT, lease, true),
+        ("admin", "system:masters", Method::PUT, status, true),
+        ("jane", "devs", Method::PUT, lease, false),
+        (
+            "system:serviceaccount:a:b",
+            account,
+            Method::POST,
+            review,
+            false,
+        ),
+    ] {
+        let user = user(name, &[group, "system:authenticated"]);
+        // Without a bound on what runs too.
+        for seats in [0, 100] {
+            let (classification, seat) = FlowControl::new(seats, TIMEOUT)
+                .admit(&configuration, &info(&method, path, None), &user, || {
+                    Work::ONE
+                })
+                .await;
+            assert!(seat.is_ok());
+            assert_eq!(classification.is_vital(), vital, "{name} {path}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_is_named_by_schema_and_level_and_holds_a_seat_while_it_runs() {
     let flow = FlowControl::new(2, TIMEOUT);

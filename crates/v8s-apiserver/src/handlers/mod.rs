@@ -40,6 +40,7 @@ pub(crate) use self::protobuf::to_json as protobuf_to_json;
 use self::table::{IncludeObject, ListMeta};
 use crate::aggregator::Aggregator;
 use crate::aggregator::proxy::{Backend, Requester, Route};
+use crate::arrival::Arrived;
 use crate::audit::{self, AuditLog, Audited, Origin};
 use crate::authn::{
     Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, JoinAttempts, OPENID_CONFIGURATION_PATH,
@@ -51,7 +52,7 @@ use crate::deprecation;
 use crate::discovery::Discovery;
 use crate::flowcontrol;
 use crate::health::HealthChecks;
-use crate::limits::{self, RequestLimits};
+use crate::limits::{self, Account, RequestLimits};
 use crate::openapi::OpenApi;
 use crate::query;
 use crate::registry::node_identity::Withdrawal;
@@ -62,9 +63,7 @@ use crate::registry::{
 use crate::remarks;
 use crate::request_info::{Operation, RequestInfo};
 use crate::resource_metrics::ResourceMetrics;
-use crate::serve::{
-    Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
-};
+use crate::serve::{Answered, Body, BoxError, ConnectionInfo, Handler, full};
 use crate::settle::settled;
 use crate::streaming::Streaming;
 use crate::version;
@@ -77,8 +76,6 @@ const WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 /// No watch lasts longer, whatever `timeoutSeconds` asks for: clients re-watch anyway,
 /// and a deadline has to stay representable.
 const MAX_WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-/// Time a client has to send a request body.
-const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 static WARNING: HeaderName = HeaderName::from_static("warning");
 
 pub struct Api {
@@ -494,27 +491,17 @@ fn wants_pretty(parts: &Parts, query: Query<'_>) -> bool {
         })
 }
 
-async fn read(body: Incoming) -> Result<Bytes, Status> {
-    tokio::time::timeout(BODY_READ_TIMEOUT, read_body(body, MAX_REQUEST_BODY))
-        .await
-        .map_err(|_| Status::timeout("the request body did not arrive in time", 0))?
-        .map_err(|e| match e {
-            BodyError::TooLarge(limit) => {
-                Status::request_entity_too_large(&format!("limit is {limit}"))
-            }
-            BodyError::Read(error) => {
-                Status::bad_request(format!("reading the request body: {error}"))
-            }
-        })
-}
-
 /// The request body in one of the forms objects have.
-async fn read_object(parts: &Parts, body: Incoming) -> Result<Bytes, Status> {
+async fn read_object(
+    account: &Account<'_>,
+    parts: &Parts,
+    body: Incoming,
+) -> Result<Arrived, Status> {
     let content_type = negotiate::content_type(&parts.headers);
     if !negotiate::BODIES.contains(&content_type) {
         return Err(Status::unsupported_media_type(&negotiate::BODIES));
     }
-    read(body).await
+    account.read(&parts.headers, body).await
 }
 
 /// The object of a request as JSON. `default` is the type, as `apiVersion` and `kind`, of a
@@ -657,6 +644,7 @@ impl Api {
         body: Incoming,
         info: &RequestInfo,
         user: &UserInfo,
+        account: &Account<'_>,
         connection: &Arc<ConnectionInfo>,
     ) -> Result<Response<Body>, Status> {
         if let Some(metrics) = &self.resource_metrics
@@ -688,7 +676,6 @@ impl Api {
             name: info.name.as_str().into(),
             subresource: (!info.subresource.is_empty()).then(|| info.subresource.as_str().into()),
         };
-        let limits = &self.limits;
         let stored = || registry.stored_bytes(&target());
         let verb = info.verb.as_str();
         if resource.has_verb(verb) {
@@ -813,8 +800,8 @@ impl Api {
             }
             Operation::Create => {
                 let options = write_options(parts, query, "CreateOptions")?;
-                let body = read_object(parts, body).await?;
-                with_memory(limits, user, parts, &body, &[], async {
+                let body = read_object(account, parts, body).await?;
+                with_memory(account, parts, &body, &[], async {
                     let body = json_object(parts, &body, kind)?;
                     rendering.written(registry.create(user, &scope, &body, &options).await?)
                 })
@@ -822,8 +809,8 @@ impl Api {
             }
             Operation::CreateSubresource => {
                 let options = write_options(parts, query, "CreateOptions")?;
-                let body = read_object(parts, body).await?;
-                with_memory(limits, user, parts, &body, &stored(), async {
+                let body = read_object(account, parts, body).await?;
+                with_memory(account, parts, &body, &stored(), async {
                     let body = json_object(parts, &body, kind)?;
                     let written = registry
                         .create_subresource(user, &target(), &body, &options)
@@ -834,8 +821,8 @@ impl Api {
             }
             Operation::Update => {
                 let options = write_options(parts, query, "UpdateOptions")?;
-                let body = read_object(parts, body).await?;
-                with_memory(limits, user, parts, &body, &stored(), async {
+                let body = read_object(account, parts, body).await?;
+                with_memory(account, parts, &body, &stored(), async {
                     let body = json_object(parts, &body, kind)?;
                     rendering.written(registry.update(user, &target(), &body, &options).await?)
                 })
@@ -845,9 +832,9 @@ impl Api {
                 let options = write_options(parts, query, "PatchOptions")?;
                 let content_type = negotiate::content_type(&parts.headers);
                 let force = query.flag("force");
-                let body = read(body).await?;
+                let body = account.read(&parts.headers, body).await?;
                 audit::request_patch(&parts.extensions, &body);
-                with_memory(limits, user, parts, &body, &stored(), async {
+                with_memory(account, parts, &body, &stored(), async {
                     let written = registry
                         .patch(user, &target(), content_type, &body, force, &options)
                         .await?;
@@ -856,8 +843,8 @@ impl Api {
                 .await
             }
             Operation::Delete => {
-                let body = read_object(parts, body).await?;
-                with_memory(limits, user, parts, &body, &stored(), async {
+                let body = read_object(account, parts, body).await?;
+                with_memory(account, parts, &body, &stored(), async {
                     let body = json_object(parts, &body, delete_options)?;
                     let options = query.delete(&body)?;
                     let deleted = if query.ignores_read_errors(&body)? {
@@ -874,8 +861,8 @@ impl Api {
             Operation::DeleteCollection => {
                 let selection = query.list()?;
                 let shard = selection.shard()?;
-                let body = read_object(parts, body).await?;
-                with_memory(limits, user, parts, &body, &[], async {
+                let body = read_object(account, parts, body).await?;
+                with_memory(account, parts, &body, &[], async {
                     let body = json_object(parts, &body, delete_options)?;
                     let options = query.delete_collection(&body)?;
                     let items = registry
@@ -1099,16 +1086,15 @@ impl Api {
             if audited.captures_response() {
                 parts.headers.remove(ACCEPT_ENCODING);
             }
+            let account = self.limits.account(&user, &classification);
             // What stays open by design reads no body into memory and has no deadline.
             if limits::is_long_running(&info) {
-                self.local(&parts, body, &info, &user, &connection).await
+                self.local(&parts, body, &info, &user, &account, &connection)
+                    .await
             } else {
                 let work = async {
-                    let _memory = self
-                        .limits
-                        .reserve_body(&user, &parts.method, &parts.headers)
-                        .await?;
-                    self.local(&parts, body, &info, &user, &connection).await
+                    self.local(&parts, body, &info, &user, &account, &connection)
+                        .await
                 };
                 if is_read(&parts) {
                     limits::within(self.limits.request_timeout(), work)
@@ -1452,6 +1438,7 @@ impl Api {
         body: Incoming,
         info: &RequestInfo,
         user: &UserInfo,
+        account: &Account<'_>,
         connection: &Arc<ConnectionInfo>,
     ) -> Result<Response<Body>, Status> {
         if !info.is_resource_request {
@@ -1475,7 +1462,10 @@ impl Api {
             }
             // The object is not what its log or a session in it was asked for.
             None if Streaming::serves(info) => Err(not_served()),
-            _ => self.resource(parts, body, info, user, connection).await,
+            _ => {
+                self.resource(parts, body, info, user, account, connection)
+                    .await
+            }
         }
     }
 }

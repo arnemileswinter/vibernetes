@@ -7,8 +7,7 @@ use v8s_api::status::Status;
 use v8s_api::{proto, weight};
 
 use super::negotiate::{self, PROTOBUF, YAML};
-use crate::authn::UserInfo;
-use crate::limits::RequestLimits;
+use crate::limits::Account;
 use crate::registry::MAX_COPY_BYTES;
 
 /// The objects a write holds for each it decodes: of a patch, the stored one, the patch,
@@ -22,8 +21,7 @@ const LONG: usize = 256 * 1024;
 /// Does the `work` of a write with `body` on an object that is `stored`, if there is one,
 /// once there is memory for both.
 pub(super) async fn with_memory<T>(
-    limits: &RequestLimits,
-    user: &UserInfo,
+    account: &Account<'_>,
     parts: &Parts,
     body: &[u8],
     stored: &[u8],
@@ -32,8 +30,8 @@ pub(super) async fn with_memory<T>(
     let content_type = negotiate::content_type(&parts.headers);
     let weighing = async { needed(content_type, body, weight::of_json(stored)) };
     let long = body.len() + stored.len() >= LONG;
-    let bytes = limits.apart(long, std::pin::pin!(weighing)).await;
-    limits.with_memory(user, bytes, work).await
+    let bytes = account.apart(long, std::pin::pin!(weighing)).await;
+    account.with_memory(bytes, work).await
 }
 
 fn needed(content_type: &str, body: &[u8], stored: usize) -> usize {

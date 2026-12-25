@@ -26,8 +26,13 @@ const SERVICE: &str = "v2.KeyManagementService";
 const WRITE_TTL: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_secs(20);
 const POLL_UNHEALTHY: Duration = Duration::from_secs(3);
-/// How long opening a value waits for a plugin that does not answer.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long opening a value waits for a plugin that does not answer. The store does nothing
+/// else meanwhile; whoever can wait longer tries again.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// A plugin that fails to unwrap a key without saying that the key is wrong, and yet calls
+/// itself healthy, may only not have noticed yet that its service is gone. After this long it
+/// is taken at its word.
+const UNCLEAR_FOR: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_millis(500);
 const MAX_KEY_ID: usize = 1 << 10;
 const MAX_WRAPPED_KEY: usize = 1 << 10;
@@ -115,29 +120,76 @@ pub(super) enum KmsError {
     Unhealthy { provider: String, reason: String },
     #[error("the KMS plugin of provider {provider} does not unwrap the data key: {reason}")]
     Unwrap { provider: String, reason: String },
+    #[error("the KMS plugin of provider {provider} cannot unwrap the data key now: {reason}")]
+    Away { provider: String, reason: String },
     #[error(transparent)]
     Seal(#[from] SealError),
 }
 
-/// Why a call to the plugin failed, and whether asking again may help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// The plugin or its service does not answer.
+    Away,
+    /// The plugin does not say whether it is the service or what it was asked.
+    Unclear,
+    /// Asking again gives the same.
+    Lasting,
+}
+
+impl Cause {
+    fn of(code: Code) -> Self {
+        match code {
+            Code::Unavailable | Code::DeadlineExceeded => Self::Away,
+            Code::Unknown
+            | Code::Internal
+            | Code::Cancelled
+            | Code::Aborted
+            | Code::ResourceExhausted => Self::Unclear,
+            _ => Self::Lasting,
+        }
+    }
+}
+
+/// Why a call to the plugin failed.
 #[derive(Debug)]
 struct Failure {
     reason: String,
-    transient: bool,
+    cause: Cause,
 }
 
 impl Failure {
     fn lasting(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            transient: false,
+            cause: Cause::Lasting,
         }
     }
 
-    fn transient(reason: impl Into<String>) -> Self {
+    fn away(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            transient: true,
+            cause: Cause::Away,
+        }
+    }
+}
+
+/// Since when a plugin that calls itself healthy unwraps nothing.
+#[derive(Default)]
+struct Unclear(Option<Instant>);
+
+impl Unclear {
+    /// Whether a failure at `now` counts as an outage.
+    fn is_away(&mut self, cause: Cause, now: Instant) -> bool {
+        match cause {
+            Cause::Away => {
+                self.0 = None;
+                true
+            }
+            Cause::Unclear => {
+                let since = *self.0.get_or_insert(now);
+                now.saturating_duration_since(since) < UNCLEAR_FOR
+            }
+            Cause::Lasting => false,
         }
     }
 }
@@ -170,6 +222,7 @@ pub(super) struct Plugin {
     calls: mpsc::Sender<Call>,
     state: Arc<Mutex<State>>,
     opened: Mutex<HashMap<Vec<u8>, Arc<DataKey>>>,
+    unclear: Mutex<Unclear>,
 }
 
 impl Plugin {
@@ -204,6 +257,7 @@ impl Plugin {
             calls,
             state,
             opened: Mutex::default(),
+            unclear: Mutex::default(),
         }))
     }
 
@@ -314,21 +368,27 @@ impl Plugin {
             let outcome = match self.calls.try_send(call) {
                 Ok(()) => answer
                     .recv_timeout(self.answer_time())
-                    .unwrap_or_else(|_| Err(Failure::transient("no answer in time"))),
-                Err(_) => Err(Failure::transient("too many calls are waiting")),
+                    .unwrap_or_else(|_| Err(Failure::away("no answer in time"))),
+                Err(_) => Err(Failure::away("too many calls are waiting")),
             };
-            match outcome {
-                Ok(secret) => return Ok(secret),
-                Err(failure) if failure.transient && started.elapsed() < PATIENCE => {
-                    std::thread::sleep(RETRY);
+            let failure = match outcome {
+                Ok(secret) => {
+                    *lock(&self.unclear) = Unclear::default();
+                    return Ok(secret);
                 }
-                Err(failure) => {
-                    return Err(KmsError::Unwrap {
-                        provider: self.settings.name.clone(),
-                        reason: failure.reason,
-                    });
-                }
+                Err(failure) => failure,
+            };
+            let away = lock(&self.unclear).is_away(failure.cause, Instant::now());
+            if away && started.elapsed() < PATIENCE {
+                std::thread::sleep(RETRY);
+                continue;
             }
+            let (provider, reason) = (self.settings.name.clone(), failure.reason);
+            return Err(if away {
+                KmsError::Away { provider, reason }
+            } else {
+                KmsError::Unwrap { provider, reason }
+            });
         }
     }
 }
@@ -379,8 +439,7 @@ impl Connection {
 
     /// Makes a data key for the key the service has in use now, if it is another than before.
     async fn refresh(&self) -> Result<(), Failure> {
-        let status: proto::StatusResponse = self.call("Status", proto::StatusRequest {}).await?;
-        check_status(&status).map_err(Failure::lasting)?;
+        let status = self.status().await?;
         {
             let mut state = lock(&self.state);
             if let Some(current) = &mut state.current
@@ -426,8 +485,23 @@ impl Connection {
             key_id: wrapped.key_id,
             annotations: wrapped.annotations.into_iter().collect(),
         };
-        let response: proto::DecryptResponse = self.call("Decrypt", request).await?;
-        Ok(response.plaintext)
+        let answer: Result<proto::DecryptResponse, Failure> = self.call("Decrypt", request).await;
+        match answer {
+            Ok(response) => Ok(response.plaintext),
+            Err(failure) if failure.cause == Cause::Unclear => Err(match self.status().await {
+                Ok(_) => failure,
+                Err(unhealthy) => {
+                    Failure::away(format!("{}; {}", failure.reason, unhealthy.reason))
+                }
+            }),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    async fn status(&self) -> Result<proto::StatusResponse, Failure> {
+        let status = self.call("Status", proto::StatusRequest {}).await?;
+        check_status(&status).map_err(Failure::lasting)?;
+        Ok(status)
     }
 
     async fn call<M, R>(&self, name: &str, message: M) -> Result<R, Failure>
@@ -452,9 +526,9 @@ impl Connection {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => Err(Failure {
                 reason: format!("{name}: {}", status.message()),
-                transient: matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded),
+                cause: Cause::of(status.code()),
             }),
-            Err(_) => Err(Failure::transient(format!(
+            Err(_) => Err(Failure::away(format!(
                 "{name}: no answer within {timeout:?}"
             ))),
         }
@@ -544,8 +618,26 @@ pub(super) mod fake {
         pub key_id: Arc<Mutex<String>>,
         /// The names of the calls answered.
         pub calls: Arc<Mutex<Vec<String>>>,
+        pub trouble: Arc<Mutex<Trouble>>,
         stop: tokio::sync::watch::Sender<bool>,
         thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// What the service has to say besides its answers.
+    #[derive(Clone, Copy)]
+    pub(in crate::encryption) struct Trouble {
+        pub healthz: &'static str,
+        /// The gRPC status of every Decrypt.
+        pub decrypt: &'static str,
+    }
+
+    impl Default for Trouble {
+        fn default() -> Self {
+            Self {
+                healthz: "ok",
+                decrypt: "0",
+            }
+        }
     }
 
     impl Fake {
@@ -557,6 +649,8 @@ pub(super) mod fake {
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let (listening, ready) = sync_channel(1);
             let (key, seen, at) = (key_id.clone(), calls.clone(), socket.to_owned());
+            let trouble = Arc::new(Mutex::new(Trouble::default()));
+            let troubled = trouble.clone();
             let thread = std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -571,8 +665,10 @@ pub(super) mod fake {
                             _ = stopped.changed() => return,
                         };
                         let (key, seen) = (key.clone(), seen.clone());
+                        let troubled = troubled.clone();
                         let service = hyper::service::service_fn(move |request| {
-                            answer(request, key.clone(), seen.clone())
+                            let trouble = *lock(&troubled);
+                            answer(request, key.clone(), seen.clone(), trouble)
                         });
                         tokio::spawn(
                             hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -586,6 +682,7 @@ pub(super) mod fake {
                 socket: socket.to_owned(),
                 key_id,
                 calls,
+                trouble,
                 stop,
                 thread: Some(thread),
             }
@@ -615,6 +712,7 @@ pub(super) mod fake {
         request: http::Request<hyper::body::Incoming>,
         key: Arc<Mutex<String>>,
         seen: Arc<Mutex<Vec<String>>>,
+        trouble: Trouble,
     ) -> Result<Response<impl hyper::body::Body<Data = Bytes, Error = Infallible>>, Infallible>
     {
         let name = request.uri().path().rsplit('/').next().unwrap().to_owned();
@@ -626,7 +724,7 @@ pub(super) mod fake {
         let reply = match &*name {
             "Status" => proto::StatusResponse {
                 version: "v2".into(),
-                healthz: "ok".into(),
+                healthz: trouble.healthz.into(),
                 key_id,
             }
             .encode_to_vec(),
@@ -644,6 +742,7 @@ pub(super) mod fake {
             }
             "Decrypt" => {
                 let request = proto::DecryptRequest::decode(message).unwrap();
+                status = trouble.decrypt;
                 if request.annotations["key.kms.example.com"] != request.key_id.as_bytes() {
                     status = "3";
                 }
@@ -689,7 +788,7 @@ pub(super) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Fake, socket};
+    use super::fake::{Fake, Trouble, socket};
     use super::*;
 
     fn plugin(fake: &Fake) -> Arc<Plugin> {
@@ -761,6 +860,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(absent.health().is_ok());
+    }
+
+    #[test]
+    fn a_key_that_is_out_of_reach_is_told_from_a_wrong_one() {
+        let at = socket("away");
+        let fake = Fake::start(&at);
+        let sealed = plugin(&fake).seal(b"p", b"value").unwrap();
+        let other = plugin(&fake);
+        let refused = |decrypt, healthz| {
+            *lock(&fake.trouble) = Trouble { healthz, decrypt };
+            open(&other, b"p", &sealed).unwrap_err()
+        };
+        // INVALID_ARGUMENT, whatever else is wrong, and INTERNAL from a plugin that knows why.
+        assert!(matches!(refused("3", "ok"), KmsError::Unwrap { .. }));
+        assert!(matches!(refused("3", "gone"), KmsError::Unwrap { .. }));
+        assert!(matches!(refused("13", "gone"), KmsError::Away { .. }));
+        *lock(&fake.trouble) = Trouble::default();
+        assert_eq!(open(&other, b"p", &sealed).unwrap(), b"value");
+
+        let third = plugin(&fake);
+        let mut damaged = sealed.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            open(&third, b"p", &damaged),
+            Err(KmsError::Seal(SealError::Unauthentic))
+        ));
+        let fourth = plugin(&fake);
+        drop(fake);
+        assert!(matches!(
+            open(&fourth, b"p", &sealed),
+            Err(KmsError::Away { .. })
+        ));
+        let _back = Fake::start(&at);
+        assert_eq!(open(&fourth, b"p", &sealed).unwrap(), b"value");
+    }
+
+    #[test]
+    fn a_healthy_plugin_that_unwraps_nothing_is_believed_in_the_end() {
+        let mut unclear = Unclear::default();
+        let start = Instant::now();
+        assert!(!unclear.is_away(Cause::Lasting, start));
+        assert!(unclear.is_away(Cause::Unclear, start));
+        assert!(unclear.is_away(Cause::Unclear, start + UNCLEAR_FOR / 2));
+        assert!(!unclear.is_away(Cause::Unclear, start + UNCLEAR_FOR));
+        // An outage in between starts the time anew.
+        assert!(unclear.is_away(Cause::Away, start + UNCLEAR_FOR));
+        assert!(unclear.is_away(Cause::Unclear, start + UNCLEAR_FOR * 2));
     }
 
     #[test]

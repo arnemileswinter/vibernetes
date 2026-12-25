@@ -180,6 +180,7 @@ pub fn encode_outcome(outcome: &Result<Revision, TxnError>) -> Bytes {
             | TxnError::OutOfOrder { .. }
             | TxnError::RevisionsExhausted
             | TxnError::Image(_)
+            | TxnError::KeyAway(_)
             | TxnError::Backend(_),
         ) => {
             out.put_u8(9);

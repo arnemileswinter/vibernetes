@@ -762,6 +762,13 @@ fn health_checks(
                 None => Ok(()),
             },
         );
+        let hold = member.hold.clone();
+        health.add("replica", &[Readyz], move || match hold.reason() {
+            Some(why) => Err(format!(
+                "this server is behind the control plane and waits for a key: {why}"
+            )),
+            None => Ok(()),
+        });
         let leadership = member.node.leadership();
         health.add("leader", &[Readyz], move || {
             match leadership.borrow().leader {
@@ -1579,7 +1586,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     drop(leadership);
     if let Some(member) = &member {
         // Ends the leadership signal the loops wait on.
-        member.node.shutdown().await;
+        member.stop_consensus().await;
     }
     loops.await??;
     match member {

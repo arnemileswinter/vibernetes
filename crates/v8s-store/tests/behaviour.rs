@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use v8s_store::{
-    Backend, BackendError, Batch, Config, Expect, Memory, Op, OpenError, Range, RangeError, Record,
-    Revision, SealError, Sealer, Store, TxnError, WatchClosed, WatchError,
+    Backend, BackendError, Batch, Change, Config, Expect, LogBatch, Memory, Op, OpenError, Range,
+    RangeError, Record, Revision, SealError, Sealer, Store, TxnError, WatchClosed, WatchError,
 };
 
 fn b(s: &str) -> Bytes {
@@ -876,6 +876,26 @@ struct ToySealer {
     active: u8,
 }
 
+/// Opens nothing while the one that holds the key is away.
+struct Remote(Arc<AtomicBool>);
+
+impl Sealer for Remote {
+    fn seal(&self, path: &[u8], plaintext: &Bytes) -> Result<Bytes, SealError> {
+        ToySealer { active: 1 }.seal(path, plaintext)
+    }
+
+    fn open(&self, path: &[u8], envelope: &Bytes) -> Result<Bytes, SealError> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(SealError::away("no answer"));
+        }
+        ToySealer { active: 1 }.open(path, envelope)
+    }
+
+    fn needs_reseal(&self, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+}
+
 impl ToySealer {
     fn mask(id: u8, path: &[u8]) -> u8 {
         id ^ path.len() as u8
@@ -1039,6 +1059,52 @@ async fn a_dump_keeps_what_is_stale_recognisable() {
     other.install(dump, 1).await.unwrap();
     assert!(other.is_stale(b"secrets/a") && !other.is_stale(b"secrets/b"));
     assert_eq!(other.get(b"secrets/a").unwrap().bytes, b("old"));
+}
+
+#[tokio::test]
+async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
+    let away = Arc::new(AtomicBool::new(true));
+    let open = || {
+        let config = Config {
+            sealer: Some(Arc::new(Remote(away.clone()))),
+            ..sealed(1)
+        };
+        Store::open(Box::new(Memory::new()), config).unwrap()
+    };
+    let batch = |revision, key: &str, value| LogBatch {
+        changes: vec![Change {
+            revision,
+            key: b(key),
+            value: Some(value),
+            last: None,
+            ttl: None,
+        }],
+    };
+    let store = open();
+    store.replay(batch(1, "plain/a", b("x")), 1).await.unwrap();
+    let envelope = ToySealer { active: 1 }.seal(b"secrets/a", &b("x")).unwrap();
+    let secret = batch(2, "secrets/a", envelope);
+    for _ in 0..2 {
+        let refused = store.replay(secret.clone(), 2).await.unwrap_err();
+        assert!(matches!(refused, TxnError::KeyAway(_)), "{refused:?}");
+        assert!(refused.to_string().contains("secrets/a"), "{refused}");
+        assert_eq!(store.revision(), 1);
+        assert!(store.get(b"secrets/a").is_none());
+        assert!(!store.backend_failing());
+    }
+    away.store(false, Ordering::SeqCst);
+    store.replay(secret, 2).await.unwrap();
+    assert_eq!(store.get(b"secrets/a").unwrap().bytes, b("x"));
+
+    let dump = store.dump().await.unwrap();
+    away.store(true, Ordering::SeqCst);
+    let late = open();
+    let refused = late.install(dump.clone(), 2).await.unwrap_err();
+    assert!(matches!(refused, TxnError::KeyAway(_)), "{refused:?}");
+    assert!(late.get(b"plain/a").is_none());
+    away.store(false, Ordering::SeqCst);
+    late.install(dump, 2).await.unwrap();
+    assert_eq!(late.get(b"secrets/a").unwrap().bytes, b("x"));
 }
 
 #[tokio::test]

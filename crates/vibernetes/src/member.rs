@@ -1253,6 +1253,8 @@ pub struct Member {
     pub node: Node,
     /// Whether this server leads: where the control loops run.
     pub leading: watch::Receiver<bool>,
+    /// Tells whether this server waits for a key before it goes on with the log.
+    pub hold: replica::Hold,
     forward: Forward,
     net: Arc<Net<Tls>>,
     tasks: Vec<JoinHandle<()>>,
@@ -1334,7 +1336,8 @@ impl Member {
                 "created a cluster"
             );
         }
-        let (machine, driver) = replica::replica(store.clone(), &settings.dir);
+        let (mut machine, driver) = replica::replica(store.clone(), &settings.dir);
+        let hold = machine.hold_for_keys();
         let options = Options::new(CoreConfig::new(identity.node, random_id()?));
         let node = Node::start(options, Box::new(log), machine, net.clone()).await?;
         let reset = is_reset(&settings.dir);
@@ -1378,6 +1381,10 @@ impl Member {
             ),
             fatal("store", &stopping, async move { stored.failed().await }),
         ];
+        let (leader, held) = (node.clone(), hold.clone());
+        tasks.push(supervise::restartable("hand-over", move || {
+            replica::hand_over(leader.clone(), held.clone())
+        }));
         if reset {
             let ending = finish_reset(store.clone(), settings.dir.clone());
             tasks.push(tokio::spawn(ending));
@@ -1446,6 +1453,7 @@ impl Member {
             store,
             node,
             leading,
+            hold,
             forward,
             net,
             tasks,
@@ -1472,11 +1480,19 @@ impl Member {
         }
     }
 
+    /// Stops consensus, also while it waits for a key, and with it the signal of leadership.
+    pub async fn stop_consensus(&self) {
+        self.stopping.store(true, Ordering::Release);
+        // Consensus stops only when nothing is being applied any more.
+        self.hold.end();
+        self.node.shutdown().await;
+    }
+
     /// Stops consensus, then the store.
     pub async fn shutdown(self) {
         self.stopping.store(true, Ordering::Release);
         self.net.channel().close();
-        self.node.shutdown().await;
+        self.stop_consensus().await;
         for task in &self.tasks {
             task.abort();
         }

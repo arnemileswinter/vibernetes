@@ -119,6 +119,10 @@ pub enum TxnError {
     /// read to its end, or a value in it not opened. Nothing was changed.
     #[error("image of the state: {0}")]
     Image(Arc<ImageError>),
+    /// Whoever holds the key of a value in the replayed batch or the image cannot be
+    /// reached. Nothing was changed, and the same batch or image may be tried again.
+    #[error("{0}")]
+    KeyAway(Arc<OpenError>),
     /// The backend failed; nothing of the transaction is visible.
     #[error("backend: {0}")]
     Backend(Arc<BackendError>),
@@ -216,6 +220,17 @@ fn unopened(key: &Bytes, source: SealError) -> BackendError {
     })
 }
 
+/// Why a batch with this value is not applied.
+fn not_applied(key: &Bytes, source: SealError) -> TxnError {
+    match source {
+        SealError::Away(_) => TxnError::KeyAway(Arc::new(OpenError::Unseal {
+            key: key.clone(),
+            source,
+        })),
+        SealError::Failed(_) => TxnError::Backend(Arc::new(unopened(key, source))),
+    }
+}
+
 impl Writer {
     fn sealer_for(&self, key: &[u8]) -> Option<&dyn Sealer> {
         self.sealer
@@ -223,9 +238,9 @@ impl Writer {
             .filter(|_| self.shared.is_sealed(key))
     }
 
-    fn open(&self, key: &Bytes, stored: &Bytes) -> Result<Bytes, BackendError> {
+    fn open(&self, key: &Bytes, stored: &Bytes) -> Result<Bytes, TxnError> {
         match self.sealer_for(key) {
-            Some(sealer) => sealer.open(key, stored).map_err(|e| unopened(key, e)),
+            Some(sealer) => sealer.open(key, stored).map_err(|e| not_applied(key, e)),
             None => Ok(stored.clone()),
         }
     }
@@ -612,10 +627,7 @@ impl Writer {
             revision = change.revision;
 
             let key = &change.key;
-            let opened = |stored: &Bytes| {
-                self.open(key, stored)
-                    .map_err(|e| TxnError::Backend(Arc::new(e)))
-            };
+            let opened = |stored: &Bytes| self.open(key, stored);
             let previous = match view.get(key) {
                 Some(earlier) => earlier.clone(),
                 None => state.index.get(key).cloned(),
@@ -815,12 +827,16 @@ impl Writer {
         let sealer = self.sealer.clone();
         let mut take = |entry: DumpEntry| -> Result<Option<Record>, ImageError> {
             let sealer = sealer.as_deref().filter(|_| shared.is_sealed(&entry.key));
-            let bytes = match sealer {
-                Some(sealer) => sealer
-                    .open(&entry.key, &entry.value)
-                    .map_err(|e| unopened(&entry.key, e))?,
-                None => entry.value.clone(),
-            };
+            let bytes =
+                match sealer {
+                    Some(sealer) => sealer.open(&entry.key, &entry.value).map_err(|source| {
+                        OpenError::Unseal {
+                            key: entry.key.clone(),
+                            source,
+                        }
+                    })?,
+                    None => entry.value.clone(),
+                };
             // What did not change is there already, and not kept twice.
             let known = read()
                 .index
@@ -867,7 +883,14 @@ impl Writer {
             Ok(None)
         });
         if let Some(error) = refused {
-            return Err(TxnError::Image(Arc::new(error)));
+            return Err(match error.downcast::<OpenError>() {
+                Ok(unopened) if unopened.is_away() => TxnError::KeyAway(Arc::new(*unopened)),
+                Ok(unopened) => {
+                    let error: ImageError = unopened;
+                    TxnError::Image(Arc::new(error))
+                }
+                Err(error) => TxnError::Image(Arc::new(error)),
+            });
         }
         shared
             .backend_failing

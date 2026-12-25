@@ -93,6 +93,20 @@ pub enum OpenError {
     Thread(#[source] std::io::Error),
 }
 
+impl OpenError {
+    /// Whether only a key was out of reach.
+    #[must_use]
+    pub fn is_away(&self) -> bool {
+        matches!(
+            self,
+            Self::Unseal {
+                source: SealError::Away(_),
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RangeError {
     /// The revision is not the current one, and it is too old to read: the event

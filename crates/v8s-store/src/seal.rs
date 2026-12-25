@@ -17,11 +17,22 @@ pub trait Sealer: Send + Sync + 'static {
 
 /// Why a value could not be sealed or opened. Must not carry key material.
 #[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct SealError(Box<dyn std::error::Error + Send + Sync>);
+pub enum SealError {
+    /// Trying again gives the same.
+    #[error(transparent)]
+    Failed(Box<dyn std::error::Error + Send + Sync>),
+    /// Whoever holds the key cannot be reached. Nothing is known to be wrong with the
+    /// key or the value, and the same call may succeed later.
+    #[error(transparent)]
+    Away(Box<dyn std::error::Error + Send + Sync>),
+}
 
 impl SealError {
     pub fn new(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Self(source.into())
+        Self::Failed(source.into())
+    }
+
+    pub fn away(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Away(source.into())
     }
 }

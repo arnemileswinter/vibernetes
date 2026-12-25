@@ -291,7 +291,10 @@ impl Sealer for Rules {
             Some(Sealed::Named) => self.open_named(rule, path, stored),
             Some(Sealed::Wrapped) => self.open_wrapped(rule, path, stored),
         };
-        opened.map(Bytes::from).map_err(SealError::new)
+        opened.map(Bytes::from).map_err(|error| match error {
+            OpenFailure::Kms(KmsError::Away { .. }) => SealError::away(error),
+            _ => SealError::new(error),
+        })
     }
 
     fn needs_reseal(&self, path: &[u8], stored: &[u8]) -> bool {

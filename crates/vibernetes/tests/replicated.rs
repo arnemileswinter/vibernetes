@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use v8s_consensus::{
     Transport, TransportError, cluster,
 };
 use v8s_store::{Config, Expect, Op, Range, SealError, Sealer, Store, TxnError};
-use vibernetes::replica;
+use vibernetes::replica::{self, Hold};
 
 #[derive(Default)]
 struct Hub(Mutex<BTreeMap<NodeId, Node>>);
@@ -76,16 +76,26 @@ struct Server {
 }
 
 async fn start(hub: &Arc<Hub>, id: NodeId, disks: &Disks) -> Server {
+    start_sealed(hub, id, disks, Arc::new(Xor)).await.0
+}
+
+async fn start_sealed(
+    hub: &Arc<Hub>,
+    id: NodeId,
+    disks: &Disks,
+    sealer: Arc<dyn Sealer>,
+) -> (Server, Hold) {
     let (sink, proposals) = replica::sink();
     let config = Config {
         log: Some(sink),
         volatile_prefixes: vec![Bytes::from("v/")],
-        sealer: Some(Arc::new(Xor)),
+        sealer: Some(sealer),
         sealed_prefixes: vec![Bytes::from("secret/")],
         ..Config::default()
     };
     let store = Store::open(Box::new(disks.state.clone()), config).unwrap();
-    let (machine, driver) = replica::replica(store.clone(), &staging());
+    let (mut machine, driver) = replica::replica(store.clone(), &staging());
+    let hold = machine.hold_for_keys();
     let mut core = CoreConfig::new(id, id * 7919);
     core.heartbeat_ms = 20;
     core.election_min_ms = 200;
@@ -101,7 +111,86 @@ async fn start(hub: &Arc<Hub>, id: NodeId, disks: &Disks) -> Server {
         .unwrap();
     hub.0.lock().unwrap().insert(id, node.clone());
     tokio::spawn(replica::drive(driver, node.clone(), proposals));
-    Server { store, node }
+    (Server { store, node }, hold)
+}
+
+/// Every server seals with a data key of its own, and needs a service to open the others'.
+#[derive(Clone)]
+struct Wrapping {
+    own: u8,
+    away: Arc<AtomicBool>,
+    /// What this service answers for a key is not that key.
+    wrong: Arc<AtomicBool>,
+}
+
+impl Sealer for Wrapping {
+    fn seal(&self, _: &[u8], plain: &Bytes) -> Result<Bytes, SealError> {
+        Ok([&[self.own][..], &plain[..]].concat().into())
+    }
+
+    fn open(&self, _: &[u8], sealed: &Bytes) -> Result<Bytes, SealError> {
+        if sealed[0] != self.own {
+            if self.away.load(Ordering::SeqCst) {
+                return Err(SealError::away("the service does not answer"));
+            }
+            if self.wrong.load(Ordering::SeqCst) {
+                return Err(SealError::new("envelope is not authentic"));
+            }
+        }
+        Ok(sealed.slice(1..))
+    }
+
+    fn needs_reseal(&self, _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Three servers, the one that leads, and what each has of the service and waits for.
+struct Wrapped {
+    hub: Arc<Hub>,
+    disks: Vec<Disks>,
+    servers: Vec<Server>,
+    services: Vec<Wrapping>,
+    holds: Vec<Hold>,
+}
+
+impl Wrapped {
+    async fn start() -> Self {
+        let mut all = Self {
+            hub: Arc::new(Hub::default()),
+            disks: disks(3),
+            servers: Vec::new(),
+            services: Vec::new(),
+            holds: Vec::new(),
+        };
+        for (id, disks) in (1..).zip(&all.disks) {
+            let service = Wrapping {
+                own: id as u8,
+                away: Arc::default(),
+                wrong: Arc::default(),
+            };
+            let sealer = Arc::new(service.clone());
+            let (server, hold) = start_sealed(&all.hub, id, disks, sealer).await;
+            all.servers.push(server);
+            all.services.push(service);
+            all.holds.push(hold);
+        }
+        all
+    }
+
+    fn set_away(&self, at: usize, away: bool) {
+        self.services[at].away.store(away, Ordering::SeqCst);
+    }
+
+    async fn waits(&self, at: usize) {
+        for _ in 0..1000 {
+            if self.holds[at].reason().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("server {at} waits for no key");
+    }
 }
 
 fn disks(members: u64) -> Vec<Disks> {
@@ -317,6 +406,114 @@ async fn a_new_server_and_a_restarted_one_hold_the_same_state_and_revision() {
         assert!(server.store.get(b"v/event").is_none());
         assert_eq!(server.store.revision(), servers[0].store.revision());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_that_cannot_reach_a_key_keep_the_log_and_catch_up() {
+    let mut all = Wrapped::start().await;
+    let first = leader(&all.servers).await;
+    commit(&all.servers, put("a/before", "plain", None)).await;
+    converged(&all.servers).await;
+    let others: Vec<usize> = (0..3).filter(|at| *at != first).collect();
+    for at in &others {
+        all.set_away(*at, true);
+    }
+    // More than one batch, so that what is agreed on goes on without being applied.
+    let sealed = commit(&all.servers, put("secret/token", "hunter2", None)).await;
+    let mut last = sealed;
+    for i in 0..20 {
+        last = commit(&all.servers, put(&format!("a/{i}"), "plain", None)).await;
+    }
+    assert_eq!(leader(&all.servers).await, first, "the lead moved");
+    for at in &others {
+        all.waits(*at).await;
+        let reason = all.holds[*at].reason().unwrap();
+        assert!(reason.contains("secret/token"), "{reason}");
+        let server = &all.servers[*at];
+        assert!(server.node.failure().borrow().is_none());
+        // It stands before the entry, and says of no read that it is current.
+        assert_eq!(server.store.revision(), sealed - 1);
+        assert!(server.store.get(b"a/19").is_none());
+        let read = tokio::time::timeout(Duration::from_millis(500), server.node.read_barrier());
+        assert!(!matches!(read.await, Ok(Ok(_))));
+        let status = server.node.status().await.unwrap();
+        assert!(status.last_index > status.applied);
+    }
+
+    // One is stopped and started meanwhile; it opens what it has and waits again.
+    let again = others[1];
+    let id = again as u64 + 1;
+    all.holds[again].end();
+    let stopped = all.servers[again].node.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .unwrap();
+    let sealer = Arc::new(all.services[again].clone());
+    let (server, hold) = start_sealed(&all.hub, id, &all.disks[again], sealer).await;
+    all.servers[again] = server;
+    all.holds[again] = hold;
+    all.waits(again).await;
+
+    for at in &others {
+        all.set_away(*at, false);
+    }
+    // The longest pause between two tries.
+    let caught_up = async {
+        while (all.servers.iter()).any(|server| server.store.revision() < last) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), caught_up)
+        .await
+        .unwrap();
+    converged(&all.servers).await;
+    for at in others {
+        assert_eq!(all.holds[at].reason(), None);
+        let secret = all.servers[at].store.get(b"secret/token").unwrap();
+        assert_eq!(secret.bytes, "hunter2");
+        all.servers[at].node.read_barrier().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_key_is_not_waited_for() {
+    let all = Wrapped::start().await;
+    let first = leader(&all.servers).await;
+    let other = (first + 1) % 3;
+    all.services[other].wrong.store(true, Ordering::SeqCst);
+    commit(&all.servers, put("secret/token", "hunter2", None)).await;
+    let failure = all.servers[other].node.failed();
+    let failure = tokio::time::timeout(Duration::from_secs(10), failure).await;
+    assert!(failure.unwrap().to_string().contains("not authentic"));
+    assert_eq!(all.holds[other].reason(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_that_cannot_reach_a_key_hands_the_lead_to_one_that_can() {
+    let all = Wrapped::start().await;
+    let first = leader(&all.servers).await;
+    let stuck = (first + 1) % 3;
+    all.set_away(stuck, true);
+    commit(&all.servers, put("secret/token", "hunter2", None)).await;
+    all.waits(stuck).await;
+    for (server, hold) in all.servers.iter().zip(&all.holds) {
+        tokio::spawn(replica::hand_over(server.node.clone(), hold.clone()));
+    }
+    let mut moved = all.servers[first].node.leadership();
+    let _ = (all.servers[first].node)
+        .transfer_leadership(Some(stuck as u64 + 1))
+        .await;
+    moved
+        .wait_for(|lead| lead.leader == Some(stuck as u64 + 1))
+        .await
+        .unwrap();
+    // It leads the log and cannot serve; another one takes over and takes writes.
+    let written = commit(&all.servers, put("a/after", "plain", None));
+    tokio::time::timeout(Duration::from_secs(60), written)
+        .await
+        .unwrap();
+    assert_ne!(leader(&all.servers).await, stuck);
+    assert!(all.holds[stuck].reason().is_some());
 }
 
 /// Takes what a store cannot commit itself to the one that leads, as the server's

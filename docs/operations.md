@@ -214,6 +214,20 @@ resources:
   `kmsv2 Provider <name> is not healthy`. While it runs, a plugin that is gone
   shows as `kms-providers` on `/healthz` and `/readyz`; objects are still
   read, and after three minutes writes of the resources it seals fail.
+- Each server of a replicated control plane seals with a data key of its own,
+  and asks the KMS service once for each key of another server. While the
+  service cannot be reached, a server waits with the first change it cannot
+  open: it still votes and keeps the log, confirms no read as current and is
+  not ready (`/readyz/replica` names the object and the reason). It asks again
+  every 1 to 10 s and catches up by itself. A leader in that state hands the
+  lead to another server. After 16 MiB of changes that wait it takes no more
+  until the service is back, and with a majority of such servers no write is
+  accepted from then on.
+- A server that is started during such an outage is not up before the service
+  answers: opening the store takes the service.
+- A key the service refuses, or a value that is damaged, ends the server. A
+  plugin that fails without saying why although it calls itself healthy is
+  believed after a minute.
 - With `--encryption-provider-config-automatic-reload` a changed file is taken
   up within a minute, if its plugins are healthy and it opens everything that
   is stored. Otherwise the server logs why and keeps the one in use. Without
@@ -484,7 +498,8 @@ kubectl top nodes
   have not failed); a server where that fails exits and is to be started
   again. `/readyz` also checks `etcd-readiness` (the server could tell within
   the last 5 s that it is up to date, which takes the majority), `leader` on
-  a replicated server (a leader is known), `informer-sync` (a server that
+  a replicated server (a leader is known), `replica` there (it does not wait
+  for a KMS service to open a change), `informer-sync` (a server that
   starts as the leader is ready only once its controllers and scheduler have
   read the cluster; a server that was ready stays so when it takes over
   later, and `v8s_control_loops_synced` on `/metrics` and the log line

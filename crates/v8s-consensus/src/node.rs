@@ -934,6 +934,8 @@ impl<T: Transport> Driver<T> {
             Waiter::Propose(reply) => !reply.is_closed(),
             Waiter::Change(reply) => !reply.is_closed(),
         });
+        // A state machine that waits applies nothing that would let go of who gave up.
+        self.release_reads();
         let overdue = self
             .dirty_since
             .is_some_and(|since| since.elapsed() >= self.options.sync_interval);

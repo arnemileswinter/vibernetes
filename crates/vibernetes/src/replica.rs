@@ -14,15 +14,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use v8s_consensus::{
-    Index, InstallError, MachineError, Node, ProposeError, SnapshotSink, SnapshotSource,
+    Index, InstallError, MachineError, Node, NodeId, ProposeError, SnapshotSink, SnapshotSource,
     StateMachine,
 };
 use v8s_store::{Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Store, TxnError};
 
 const BATCH: u8 = 1;
 const NO_TTL: u64 = u64::MAX;
+/// How long a replica waits before it asks for a missing key again, at first and at most.
+const HOLD: std::ops::RangeInclusive<Duration> = Duration::from_secs(1)..=Duration::from_secs(10);
+/// How long a leader that cannot go on keeps the lead, and how often another one is tried.
+const HAND_OVER: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 #[error("replicated data is malformed")]
@@ -176,19 +180,21 @@ impl Incoming {
         })
     }
 
-    /// Everything that was written, as the image it is.
-    fn image(mut self) -> Result<Image, MachineError> {
+    /// Nothing is written after this.
+    fn finish(&mut self) -> Result<(), MachineError> {
         let mut file = self
             .file
             .take()
             .ok_or_else(|| MachineError::new(Malformed))?;
-        file.flush().map_err(MachineError::new)?;
-        drop(file);
+        file.flush().map_err(MachineError::new)
+    }
+
+    /// Everything that was written, as the image it is; read as long as this is kept.
+    fn image(&self) -> Result<Image, MachineError> {
         let file = File::open(&self.path).map_err(MachineError::new)?;
         let mut staged = Staged {
             left: file.metadata().map_err(MachineError::new)?.len(),
             input: BufReader::new(file),
-            _file: self,
         };
         let mut revision = staged.bytes(8).map_err(MachineError::new)?;
         Ok(Image {
@@ -202,8 +208,6 @@ impl Incoming {
 struct Staged {
     left: u64,
     input: BufReader<File>,
-    /// Removes the file when the last entry was read.
-    _file: Incoming,
 }
 
 impl Staged {
@@ -265,9 +269,62 @@ impl SnapshotSink for Incoming {
     }
 }
 
+/// A replica that cannot open an entry, because whoever holds its key is out of reach, waits
+/// for the key. It is still a member: it votes and keeps the log, up to what may wait to be
+/// applied, and confirms no read. A key that is wrong is not waited for.
+#[derive(Clone)]
+pub struct Hold {
+    why: Arc<watch::Sender<Option<String>>>,
+    ended: Arc<watch::Sender<bool>>,
+}
+
+impl Default for Hold {
+    fn default() -> Self {
+        Self {
+            why: Arc::new(watch::Sender::new(None)),
+            ended: Arc::new(watch::Sender::new(false)),
+        }
+    }
+}
+
+impl Hold {
+    /// What is waited for, while something is.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        self.why.borrow().clone()
+    }
+
+    /// Nothing is waited for from now on: the server stops.
+    pub fn end(&self) {
+        self.ended.send_replace(true);
+    }
+
+    /// Whether to try again; returns when it is time to.
+    async fn wait(&self, index: Index, why: String, pause: &mut Duration) -> bool {
+        if self.why.send_replace(Some(why.clone())).as_ref() != Some(&why) {
+            tracing::warn!(index, why, "waiting for a key to go on with the log");
+        }
+        let mut ended = self.ended.subscribe();
+        let ended = async { ended.wait_for(|ended| *ended).await.is_ok() };
+        if tokio::time::timeout(*pause, ended).await.is_ok() {
+            return false;
+        }
+        *pause = (*pause * 2).min(*HOLD.end());
+        true
+    }
+
+    fn over(&self, index: Index) {
+        if self.why.send_replace(None).is_some() {
+            tracing::info!(index, "the key is there; going on with the log");
+        }
+    }
+}
+
 /// The store as consensus sees it.
 pub struct Replica {
     store: Store,
+    /// Without one a missing key is an error like any other.
+    hold: Option<Hold>,
     applied: Index,
     voided: Arc<AtomicU64>,
     /// Where an image from a leader waits until it is whole.
@@ -276,6 +333,42 @@ pub struct Replica {
 
 fn failed(error: TxnError) -> MachineError {
     MachineError::new(error)
+}
+
+impl Replica {
+    /// Has the replica wait for a key that is out of reach, and tells whether it does.
+    pub fn hold_for_keys(&mut self) -> Hold {
+        self.hold.get_or_insert_default().clone()
+    }
+
+    /// Whether to try again what `outcome` is of.
+    async fn holds(
+        &self,
+        index: Index,
+        outcome: &Result<(), TxnError>,
+        pause: &mut Duration,
+    ) -> bool {
+        match (&self.hold, outcome) {
+            (Some(hold), Err(TxnError::KeyAway(why))) => {
+                hold.wait(index, why.to_string(), pause).await
+            }
+            (Some(hold), _) => {
+                hold.over(index);
+                false
+            }
+            (None, _) => false,
+        }
+    }
+
+    async fn replay(&self, batch: &LogBatch, index: Index) -> Result<(), TxnError> {
+        let mut pause = *HOLD.start();
+        loop {
+            let outcome = self.store.replay(batch.clone(), index).await;
+            if !self.holds(index, &outcome, &mut pause).await {
+                return outcome;
+            }
+        }
+    }
 }
 
 impl StateMachine for Replica {
@@ -292,7 +385,7 @@ impl StateMachine for Replica {
             return Ok(());
         };
         let batch = decode_batch(command).map_err(MachineError::new)?;
-        match self.store.replay(batch, index).await {
+        match self.replay(&batch, index).await {
             Ok(()) => Ok(()),
             // The same on every replica, since they hold the same state: the
             // batch is void everywhere, and its origin is told so.
@@ -325,16 +418,24 @@ impl StateMachine for Replica {
         Incoming::create(&self.staging)
     }
 
-    async fn install(&mut self, index: Index, image: Incoming) -> Result<(), InstallError> {
-        let image = image.image().map_err(InstallError::Image)?;
-        match self.store.install(image, index).await {
+    async fn install(&mut self, index: Index, mut image: Incoming) -> Result<(), InstallError> {
+        image.finish().map_err(InstallError::Image)?;
+        let mut pause = *HOLD.start();
+        let installed = loop {
+            let staged = image.image().map_err(InstallError::Image)?;
+            let outcome = self.store.install(staged, index).await;
+            if !self.holds(index, &outcome, &mut pause).await {
+                break outcome;
+            }
+        };
+        match installed {
             Ok(()) => {
                 self.applied = index;
                 Ok(())
             }
-            Err(error @ (TxnError::Image(_) | TxnError::OutOfOrder { .. })) => {
-                Err(InstallError::Image(failed(error)))
-            }
+            Err(
+                error @ (TxnError::Image(_) | TxnError::OutOfOrder { .. } | TxnError::KeyAway(_)),
+            ) => Err(InstallError::Image(failed(error))),
             Err(error) => Err(InstallError::Storage(failed(error))),
         }
     }
@@ -371,6 +472,7 @@ pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
     (
         Replica {
             store: store.clone(),
+            hold: None,
             applied,
             voided: voided.clone(),
             staging: staging.to_owned(),
@@ -447,9 +549,62 @@ pub async fn drive(driver: Driver, node: Node, mut proposals: Proposals) {
     }
 }
 
+/// The voter whose id follows `last`, going round, leaving out `own`.
+fn successor(voters: impl Iterator<Item = NodeId>, own: NodeId, last: NodeId) -> Option<NodeId> {
+    voters
+        .filter(|id| *id != own)
+        .min_by_key(|id| (*id <= last, *id))
+}
+
+/// Runs for as long as the node does. A leader that waits for a key takes no write and
+/// confirms no read, and keeps every other server from leading. Another one may have the key:
+/// the lead goes round among the voters until one can go on.
+pub async fn hand_over(node: Node, hold: Hold) {
+    let mut last = None;
+    let mut waited = false;
+    loop {
+        tokio::time::sleep(HAND_OVER).await;
+        let Some(status) = node.status().await else {
+            return;
+        };
+        if hold.reason().is_none() || status.leader != Some(status.id) {
+            waited = false;
+            continue;
+        }
+        if !std::mem::replace(&mut waited, true) {
+            continue;
+        }
+        let members = status.membership.members.iter();
+        let voters = members
+            .filter(|(_, member)| member.voter)
+            .map(|(id, _)| *id);
+        let Some(to) = successor(voters, status.id, last.unwrap_or(status.id)) else {
+            continue;
+        };
+        last = Some(to);
+        tracing::warn!(
+            to,
+            "this server leads and waits for a key; handing the lead to another one"
+        );
+        if let Err(error) = node.transfer_leadership(Some(to)).await {
+            tracing::warn!(to, %error, "the lead was not taken over");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lead_goes_round_among_the_others() {
+        let next = |last| successor([1, 4, 7, 9].into_iter(), 4, last);
+        assert_eq!(next(4), Some(7));
+        assert_eq!(next(7), Some(9));
+        assert_eq!(next(9), Some(1));
+        assert_eq!(next(1), Some(7));
+        assert_eq!(successor([4].into_iter(), 4, 4), None);
+    }
 
     #[test]
     fn batches_survive_the_log() {
@@ -515,11 +670,19 @@ mod tests {
             assert_eq!(sent, source.size());
             let staged = sink.path.clone();
             assert!(staged.exists());
-            let image = sink.image().unwrap();
-            assert_eq!(image.revision, 4711);
-            let read: Result<Vec<_>, _> = image.entries.collect();
-            assert!(!staged.exists(), "what was staged is gone once it is read");
-            assert_eq!(read.unwrap(), entries);
+            sink.finish().unwrap();
+            // It may have to be read more than once.
+            for _ in 0..2 {
+                let image = sink.image().unwrap();
+                assert_eq!(image.revision, 4711);
+                let read: Result<Vec<_>, _> = image.entries.collect();
+                assert_eq!(read.unwrap(), entries);
+            }
+            drop(sink);
+            assert!(
+                !staged.exists(),
+                "what was staged is gone once it is done with"
+            );
         }
         std::fs::remove_dir_all(&staging).unwrap();
     }

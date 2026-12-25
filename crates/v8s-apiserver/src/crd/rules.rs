@@ -741,4 +741,143 @@ mod tests {
         let absent = json!({});
         assert!(rules.check(&absent, None).is_empty());
     }
+
+    fn strings(value: &Value) -> Vec<&str> {
+        let items = value.as_array().into_iter().flatten();
+        items.filter_map(Value::as_str).collect()
+    }
+
+    /// The expressions of upstream's `TestValidationExpressions`,
+    /// `TestValidationExpressionsAtSchemaLevels`, `TestMessageExpression`,
+    /// `TestOptionalOldSelf…`, `TestCelCompilation` and `BenchmarkRegex` (v1.38). Those
+    /// that only fail when they run are accepted.
+    #[test]
+    fn expressions_are_accepted_and_refused_as_upstream() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("testdata/rule_expressions.json")).unwrap();
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let place = if case["resource"] == true {
+                Place::Resource
+            } else {
+                Place::Elsewhere
+            };
+            let optional = case["optionalOldSelf"] == true;
+            let check = |expression: &str, is_message: bool| {
+                CelRules::default()
+                    .check(&case["schema"], place, expression, is_message, optional)
+                    .map(drop)
+            };
+            for (is_message, accepted, refused) in [
+                (false, "accepted", "refused"),
+                (true, "acceptedMessages", "refusedMessages"),
+            ] {
+                for expression in strings(&case[accepted]) {
+                    if let Err(problem) = check(expression, is_message) {
+                        wrong.push(format!("{}: {expression}: {problem}", case["name"]));
+                    }
+                }
+                for case in case[refused].as_array().into_iter().flatten() {
+                    let [expression, expected] = strings(case)[..] else {
+                        panic!("{case} is no expression with its problem");
+                    };
+                    match check(expression, is_message) {
+                        Err(problem) if problem.contains(expected) => {}
+                        other => wrong.push(format!("{expression}: {expected}: {other:?}")),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The rules of a schema and below that are refused.
+    fn refused(schema: &Value, place: Place, found: &mut Vec<String>) {
+        if !schema.is_object() {
+            return;
+        }
+        for rule in schema["x-kubernetes-validations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let optional = rule["optionalOldSelf"] == true;
+            for (key, is_message) in [("rule", false), ("messageExpression", true)] {
+                let expression = text(rule, key);
+                if !expression.is_empty()
+                    && CelRules::default()
+                        .check(schema, place, &expression, is_message, optional)
+                        .is_err()
+                {
+                    found.push(expression);
+                }
+            }
+        }
+        for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+            refused(property, place.property(schema, name), found);
+        }
+        for key in ["items", "additionalProperties"] {
+            refused(&schema[key], Place::Elsewhere, found);
+        }
+    }
+
+    /// The schemas with rules of the definitions in upstream's tree (v1.38): the Gateway API
+    /// and API exports in its integration tests, volume snapshots, and those its tests write.
+    #[test]
+    fn the_rules_of_real_definitions_are_accepted() {
+        let schemas: Vec<Value> =
+            serde_json::from_str(include_str!("testdata/rule_schemas.json")).unwrap();
+        let mut found = Vec::new();
+        for case in &schemas {
+            let place = if case["resource"] == true {
+                Place::Resource
+            } else {
+                Place::Elsewhere
+            };
+            refused(&case["schema"], place, &mut found);
+        }
+        // What upstream's tests expect to be refused as well.
+        assert_eq!(
+            found,
+            [
+                "self.z == 100",
+                "self = 42",
+                "self.metadata.labels.size() > 0",
+                "asdausidyhASDNJm",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stored_rule_keeps_its_type_errors() {
+        let schema = |rule: &str| {
+            json!({"type": "integer", "x-kubernetes-validations": [
+                {"rule": rule, "messageExpression": "self"},
+            ]})
+        };
+        let old = json!({"spec": {"versions": [
+            {"schema": {"openAPIV3Schema": schema("self == 'one'")}},
+        ]}});
+        let check = |rules: &CelRules, expression: &str, is_message: bool| {
+            rules
+                .check(
+                    &schema(expression),
+                    Place::Elsewhere,
+                    expression,
+                    is_message,
+                    false,
+                )
+                .map(drop)
+        };
+        let (new, update) = (CelRules::default(), CelRules::replacing(&old));
+        let refused = check(&new, "self == 'one'", false).unwrap_err();
+        assert!(refused.contains("applied to '(int, string)'"), "{refused}");
+        assert_eq!(check(&update, "self == 'one'", false), Ok(()));
+        assert!(check(&update, "self == 'two'", false).is_err());
+        assert_eq!(
+            check(&new, "self", true),
+            Err("messageExpression must evaluate to a string".to_owned())
+        );
+        assert_eq!(check(&update, "self", true), Ok(()));
+    }
 }

@@ -144,20 +144,19 @@ impl<'s> Literals<'_, 's> {
     }
 
     fn argument(&mut self, call: &Node, function: &str, args: &[Node]) {
-        let Some(arg) = args.first() else {
-            return;
-        };
-        let Expr::Literal(value) = &arg.expr else {
-            return;
-        };
-        let invalid = match (function, value) {
-            ("duration" | "timestamp", _) => fails(call),
-            ("matches", Value::String(pattern)) => !re2::is_valid(pattern),
-            _ => false,
-        };
-        if invalid {
-            let message = format!("invalid {function} argument");
-            self.problems.push((arg.id, message));
+        for arg in args {
+            let Expr::Literal(value) = &arg.expr else {
+                continue;
+            };
+            let invalid = match (function, value) {
+                ("duration" | "timestamp", _) => fails(call),
+                ("matches" | "find" | "findAll", Value::String(pattern)) => !re2::is_valid(pattern),
+                _ => false,
+            };
+            if invalid {
+                let message = format!("invalid {function} argument");
+                self.problems.push((arg.id, message));
+            }
         }
     }
 
@@ -272,6 +271,179 @@ impl<'s> Literals<'_, 's> {
                     .or_else(|| self.not_text(&entry.value))
             }),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Env, Type};
+
+    fn check(source: &str) -> Result<(), String> {
+        let env = Env::new().variable("x", Type::Dyn).mutation(true);
+        env.check(source).map(drop).map_err(|error| error.message)
+    }
+
+    fn accepted(sources: &[&str]) {
+        for source in sources {
+            assert_eq!(check(source), Ok(()), "{source}");
+        }
+    }
+
+    /// With where the problem is and what it says.
+    fn refused(cases: &[(&str, &str, &str)]) {
+        for (source, place, problem) in cases {
+            let found = check(source).unwrap_err();
+            let expected = format!("ERROR: <input>:{place}: {problem}\n");
+            assert!(found.starts_with(&expected), "{source}: {found}");
+        }
+    }
+
+    /// The tables of cel-go's `TestValidateDurationLiterals`, `TestValidateTimestampLiterals`
+    /// and `TestValidateRegexLiterals` (v0.33.4).
+    #[test]
+    fn what_a_literal_cannot_be_converted_to() {
+        accepted(&[
+            "duration('2h3m4s5us')",
+            "duration(x)",
+            "timestamp('1000-01-01T00:00:00Z')",
+            "timestamp(-6213559680)",
+            "timestamp(x)",
+            "'hello'.matches('el*')",
+            "'hello'.matches(x)",
+        ]);
+        refused(&[
+            ("duration('1')", "1:10", "invalid duration argument"),
+            ("duration('1d')", "1:10", "invalid duration argument"),
+            (
+                "duration('1us')\n < duration('1nns')",
+                "2:13",
+                "invalid duration argument",
+            ),
+            (
+                "timestamp('1000-00-00T00:00:00Z')",
+                "1:11",
+                "invalid timestamp argument",
+            ),
+            (
+                "timestamp('1000-01-01T00:00:00ZZ')",
+                "1:11",
+                "invalid timestamp argument",
+            ),
+            (
+                "timestamp(-62135596801)",
+                "1:11",
+                "invalid timestamp argument",
+            ),
+            ("'hello'.matches('x++')", "1:17", "invalid matches argument"),
+            (
+                "'hello'.matches('(?<name%>el*)')",
+                "1:17",
+                "invalid matches argument",
+            ),
+            (
+                "'hello'.matches('??el*')",
+                "1:17",
+                "invalid matches argument",
+            ),
+            ("matches('hello', ')')", "1:18", "invalid matches argument"),
+            ("'hello'.find(')')", "1:14", "invalid find argument"),
+        ]);
+    }
+
+    /// The table of cel-go's `TestValidateHomogeneousAggregateLiterals` (v0.33.4).
+    #[test]
+    fn mixed_lists_and_maps() {
+        accepted(&[
+            "x in ['hello', 'world']",
+            "x in ['hello', ?optional.ofNonZeroValue('')]",
+            "x in [?optional.ofNonZeroValue(''), 'hello', ?optional.of('')]",
+            "x in {'hello': false, 'world': true}",
+            "{'hello': false, ?'world': optional.ofNonZeroValue(true)}",
+            "{?'hello': optional.ofNonZeroValue(false), 'world': true}",
+        ]);
+        refused(&[
+            (
+                "x in ['hello', 0]",
+                "1:16",
+                "expected type 'string' but found 'int'",
+            ),
+            (
+                "{'hello':'world', 1:'!'}",
+                "1:19",
+                "expected type 'string' but found 'int'",
+            ),
+            (
+                "x in {'hello':'world', 'goodbye':true}",
+                "1:34",
+                "expected type 'string' but found 'bool'",
+            ),
+        ]);
+    }
+
+    /// The rows of cel-go's `TestStringFormat` and `TestStringFormatHeterogeneousLiterals`
+    /// (v0.33.4) about compilation, with `JSONPatch` for its messages.
+    #[test]
+    fn format_strings() {
+        accepted(&[
+            "'list: %s'.format([[[1, 2, [3.0, 4]]]])",
+            "'list size: %d'.format([[[1, 2, [3.0, 4]]].size()])",
+            "'list element: %s'.format([[[1, 2, [3.0, 4]]][0]])",
+            "'100%% of %.3f and %s'.format([1.5, x])",
+        ]);
+        let integers = "decimal clause can only be used on integers";
+        let doubles = "clause can only be used on doubles";
+        let binary = "only integers and bools can be formatted as binary";
+        let hex = "only integers, byte buffers, and strings can be formatted as hex";
+        let octal = "octal clause can only be used on integers";
+        let text = "string clause can only be used on strings, bools, bytes, ints, doubles, maps, \
+                    lists, types, durations, and timestamps, was given JSONPatch";
+        let unparsed = "could not parse formatting clause: ";
+        for (format, args, problem) in [
+            ("%a", "1", "unrecognized formatting clause \"a\""),
+            ("%d %d %d", "0, 1", "index 2 out of range"),
+            ("string is %b", "'abc'", binary),
+            ("%d", "duration('30m2s')", integers),
+            ("octal: %o", "'a string'", octal),
+            ("double is %x", "0.5", hex),
+            (
+                "double is %E",
+                "0.5",
+                "unrecognized formatting clause \"E\"",
+            ),
+            ("object is %s", "JSONPatch{}", text),
+            ("%s", "[1, 2, JSONPatch{}]", text),
+            ("%s", "{1: 'a', 2: JSONPatch{}}", text),
+            ("null: %d", "null", integers),
+            ("null: %e", "null", doubles),
+            ("null: %f", "null", doubles),
+            ("null: %x", "null", hex),
+            ("null: %X", "null", hex),
+            ("null: %b", "null", binary),
+            ("null: %o", "null", octal),
+            ("%s %s", "'abc'", "index 1 out of range"),
+            (
+                "%s %s",
+                "'abc', 'def', 'ghi'",
+                "too many arguments supplied to string.format (expected 2, got 3)",
+            ),
+            ("filler %", "", "unexpected end of string"),
+            ("%j", "123", unparsed),
+            ("int is %d", "5.2", integers),
+            ("double is %f", "true", doubles),
+            (
+                "double is %.34",
+                "5.0",
+                "error while parsing precision: could not find end of precision specifier",
+            ),
+            ("double is %e", "true", doubles),
+            ("%x is a double", "2.5", hex),
+            ("%X is a double", "2.5", hex),
+            ("an octal: %o", "3.14", octal),
+        ] {
+            let source = format!("'{format}'.format([{args}])");
+            let found = check(&source).unwrap_err();
+            assert!(found.contains(problem), "{source}: {found}");
         }
     }
 }

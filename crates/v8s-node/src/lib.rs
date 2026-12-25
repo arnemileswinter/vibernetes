@@ -9,6 +9,7 @@ mod events;
 pub mod network;
 pub mod node;
 mod pod;
+mod spdy;
 mod sys;
 mod volume;
 

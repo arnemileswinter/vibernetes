@@ -713,6 +713,49 @@ async fn a_node_sees_its_own_pods_whole_and_the_others_as_network_peers() {
 }
 
 #[tokio::test]
+async fn request_bodies_nested_beyond_the_limit_are_refused() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let deep = 10_000;
+    let json = format!(
+        r#"{{"metadata":{{"name":"deep"}},"data":{}{}}}"#,
+        "[".repeat(deep),
+        "]".repeat(deep)
+    );
+    let refused = client.call(Method::POST, CONFIGMAPS, &[], json).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+
+    let unclosed = format!(r#"{{"metadata":{{"name":"deep"}},"data":{}"#, "[".repeat(deep));
+    let refused = client.call(Method::POST, CONFIGMAPS, &[], unclosed).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+
+    let yaml = [("content-type", "application/yaml")];
+    let manifest = format!(
+        "metadata:\n  name: deep\ndata: {}{}\n",
+        "[".repeat(deep),
+        "]".repeat(deep)
+    );
+    let refused = client.call(Method::POST, CONFIGMAPS, &yaml, manifest).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+
+    let merge = [("content-type", "application/merge-patch+json")];
+    let body = json!({"metadata": {"name": "flat"}});
+    assert_eq!(
+        client.post(CONFIGMAPS, &body).await.status,
+        StatusCode::CREATED
+    );
+    let patch = format!(
+        r#"{{"metadata":{{"annotations":{}{}}}}}"#,
+        "[".repeat(deep),
+        "]".repeat(deep)
+    );
+    let path = format!("{CONFIGMAPS}/flat");
+    let refused = client.call(Method::PATCH, &path, &merge, patch).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(client.get(&path).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn finalizers_gate_deletion() {
     let server = server().await;
     let mut client = server.admin().await;

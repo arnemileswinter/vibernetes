@@ -1,15 +1,15 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rustls_pki_types::CertificateDer;
+use v8s_api::meta::validation::is_qualified_name;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::time::Time;
 use v8s_api::value::Value;
-use v8s_crypto::alg::KeyType;
-use v8s_crypto::cert::{CertificateInfo, certifies};
-use v8s_crypto::csr::{CertificateRequest, CsrError};
-use v8s_crypto::key::PublicKey;
+use v8s_crypto::alg::RequestKeyType;
+use v8s_crypto::cert::{CertificateInfo, subject_names};
+use v8s_crypto::csr::{KeyRefusal, RequestedKey, StubRequestError};
 
-use super::access::{default_to, existing_mut, field, int, list, remove, string};
+use super::access::{default_to, existing_mut, field, int, list, remove, string, string_map};
 use super::apimachinery::{dns1123_subdomain, immutable};
 use super::signername::{self, is_kubernetes_signer};
 use super::x509::{self, CERTIFICATE};
@@ -33,6 +33,7 @@ const MAX_MAX_EXPIRATION_SECONDS: i64 = 91 * 86400;
 /// The most bytes of a public key, a proof of possession and a PKCS#10 request.
 const MAX_KEY_MATERIAL_SIZE: usize = 10 * 1024;
 const MAX_CERTIFICATE_CHAIN_SIZE: usize = 100 * 1024;
+const MAX_ANNOTATIONS_SIZE: usize = 256 * 1024;
 const TERMINAL: [&str; 3] = ["Issued", "Denied", "Failed"];
 /// How far `status.notBefore` may be from this server's clock, in seconds.
 const NOT_BEFORE_SKEW: i64 = 300;
@@ -75,24 +76,47 @@ fn validate_uid(spec: &Value, key: &str) -> ErrorList {
     errors
 }
 
+/// The value and the detail a refused key is reported with. `stub` says whether the key
+/// came in a certification request, which may hold more kinds of key.
+fn refusal(refused: KeyRefusal, stub: bool, shown: &str) -> (BadValue, &'static str) {
+    match refused {
+        KeyRefusal::Malformed if stub => (BadValue::Omitted, "must be a valid PKCS#10 CSR"),
+        KeyRefusal::Malformed => (shown.into(), "must be a valid PKIX-serialized public key"),
+        KeyRefusal::Curve if stub => (
+            "curve".into(),
+            "elliptic public keys must use curve P256, P384, or P521",
+        ),
+        KeyRefusal::Curve => (
+            "curve".into(),
+            "elliptic public keys must use curve P256 or P384",
+        ),
+        KeyRefusal::RsaModulus(bits) => (
+            format!("{bits}-bit modulus").into(),
+            "RSA keys must have modulus size 3072 or 4096",
+        ),
+        KeyRefusal::UnknownType if stub => (
+            BadValue::Omitted,
+            "unknown public key type; supported types are Ed25519, ECDSA, RSA, and ML-DSA",
+        ),
+        KeyRefusal::UnknownType => (
+            shown.into(),
+            "unknown public key type; supported types are Ed25519, ECDSA, and RSA",
+        ),
+    }
+}
+
 fn validate_stub_request(request: &[u8]) -> ErrorList {
     let path = spec_path("stubPKCS10Request");
     if request.len() > MAX_KEY_MATERIAL_SIZE {
         return Error::too_long(&path, MAX_KEY_MATERIAL_SIZE).into();
     }
-    let invalid = |shown: BadValue, detail: &str| -> ErrorList {
-        Error::invalid(&path, shown, detail).into()
+    let (shown, detail) = match RequestedKey::from_stub_request(request) {
+        Ok(_) => return ErrorList::new(),
+        Err(StubRequestError::Malformed) => (BadValue::Omitted, "must be a valid PKCS#10 CSR"),
+        Err(StubRequestError::BadSignature) => (BadValue::Omitted, "invalid signature"),
+        Err(StubRequestError::Key(refused)) => refusal(refused, true, ""),
     };
-    match CertificateRequest::from_der(request) {
-        Ok(request) if request.public_key().key_type() == KeyType::Rsa2048 => invalid(
-            "2048-bit modulus".into(),
-            "RSA keys must have modulus size 3072 or 4096",
-        ),
-        // A key of a kind `v8s-crypto` does not verify with is left to the signer to judge.
-        Ok(_) | Err(CsrError::Unsupported) => ErrorList::new(),
-        Err(CsrError::Malformed) => invalid(BadValue::Omitted, "must be a valid PKCS#10 CSR"),
-        Err(CsrError::BadSignature) => invalid(BadValue::Omitted, "invalid signature"),
-    }
+    Error::invalid(&path, shown, detail).into()
 }
 
 /// The form older node agents use: the public key, and the pod's UID signed with it.
@@ -105,25 +129,66 @@ fn validate_public_key(spec: &Value, key: &[u8], proof: &[u8]) -> ErrorList {
     if proof.len() > MAX_KEY_MATERIAL_SIZE {
         return Error::too_long(&proof_path, MAX_KEY_MATERIAL_SIZE).into();
     }
-    let Ok(public_key) = PublicKey::from_spki(key) else {
-        let shown = string(spec, "pkixPublicKey");
-        let detail = "must be a valid PKIX-serialized public key";
-        return Error::invalid(&key_path, shown, detail).into();
+    let shown = string(spec, "pkixPublicKey");
+    let public_key = match RequestedKey::from_spki(key) {
+        // This form predates ML-DSA keys, which prove possession by a request only.
+        Ok(public_key) if is_ml_dsa(public_key.key_type()) => {
+            let (shown, detail) = refusal(KeyRefusal::UnknownType, false, shown);
+            return Error::invalid(&key_path, shown, detail).into();
+        }
+        Ok(public_key) => public_key,
+        Err(refused) => {
+            let (shown, detail) = refusal(refused, false, shown);
+            return Error::invalid(&key_path, shown, detail).into();
+        }
     };
-    // The proof is over SHA-256 of the UID whatever the key; only for these two key
-    // types is that also the digest the key verifies with.
-    let verifiable = matches!(public_key.key_type(), KeyType::Ed25519 | KeyType::EcdsaP256);
-    if verifiable && public_key.verify(string(spec, "podUID").as_bytes(), proof) {
+    if public_key.signed(string(spec, "podUID").as_bytes(), proof) {
         return ErrorList::new();
     }
     let detail = "could not verify proof-of-possession signature";
     Error::invalid(&proof_path, BadValue::Omitted, detail).into()
 }
 
+fn is_ml_dsa(key_type: RequestKeyType) -> bool {
+    matches!(
+        key_type,
+        RequestKeyType::MlDsa44 | RequestKeyType::MlDsa65 | RequestKeyType::MlDsa87
+    )
+}
+
+/// The annotations the node agent passes on from the pod: keys with a domain prefix,
+/// compared without regard to case, within the size any annotations may have.
+fn validate_user_annotations(spec: &Value) -> ErrorList {
+    let path = spec_path("unverifiedUserAnnotations");
+    let mut errors = ErrorList::new();
+    let mut size = 0;
+    for (key, value) in string_map(spec, "unverifiedUserAnnotations") {
+        size += key.len() + value.len();
+        let key = key.to_lowercase();
+        if key.is_empty() {
+            errors.push(Error::required(&path, ""));
+            continue;
+        }
+        let malformed = is_qualified_name(&key);
+        if malformed.is_empty() && key.split('/').count() != 2 {
+            let detail = "must be a domain-prefixed key (such as \"acme.io/foo\")";
+            errors.push(Error::invalid(&path, key.as_str(), detail));
+        }
+        for detail in malformed {
+            errors.push(Error::invalid(&path, key.as_str(), detail));
+        }
+    }
+    if size > MAX_ANNOTATIONS_SIZE {
+        errors.push(Error::too_long(&path, MAX_ANNOTATIONS_SIZE));
+    }
+    errors
+}
+
 fn validate(object: &Value) -> ErrorList {
     let spec = spec(object);
     let signer = string(spec, "signerName");
     let mut errors = signername::validate(&spec_path("signerName"), signer);
+    errors.append(validate_user_annotations(spec));
     for key in ["podName", "serviceAccountName", "nodeName"] {
         errors.append(dns1123_subdomain(string(spec, key), &spec_path(key)));
     }
@@ -206,26 +271,67 @@ fn time(object: &Value, key: &str) -> Option<i64> {
         .map(Time::unix)
 }
 
-/// The public key the certificate is to be issued to; none if it is of a kind
-/// `v8s-crypto` does not read.
-fn requested_key(spec: &Value) -> Result<Option<PublicKey>, Error> {
+/// The public key the certificate is to be issued to.
+fn requested_key(spec: &Value) -> Result<RequestedKey, Error> {
     if let Some(request) = bytes(spec, "stubPKCS10Request") {
-        return match CertificateRequest::from_der(&request) {
-            Ok(request) => Ok(Some(request.public_key().clone())),
-            Err(CsrError::Unsupported) => Ok(None),
-            Err(_) => {
-                let path = spec_path("stubPKCS10Request");
-                let detail = "must be a valid PKCS#10 CSR";
-                Err(Error::invalid(&path, BadValue::Omitted, detail))
-            }
-        };
+        return RequestedKey::from_stub_request(&request).map_err(|_| {
+            let path = spec_path("stubPKCS10Request");
+            Error::invalid(&path, BadValue::Omitted, "must be a valid PKCS#10 CSR")
+        });
     }
     let key = bytes(spec, "pkixPublicKey").unwrap_or_default();
-    PublicKey::from_spki(&key).map(Some).map_err(|_| {
+    RequestedKey::from_spki(&key).map_err(|_| {
         let path = spec_path("pkixPublicKey");
         let detail = "must be a valid PKIX-serialized public key";
         Error::invalid(&path, BadValue::Omitted, detail)
     })
+}
+
+/// Whether `address` is a mailbox as RFC 5322 writes it: `local@domain`, alone or in
+/// angle brackets after a display name.
+fn is_mail_address(address: &str) -> bool {
+    let address = address.trim();
+    let mailbox = match address.strip_suffix('>') {
+        Some(rest) => rest.rsplit_once('<').map(|(_, mailbox)| mailbox),
+        None => Some(address),
+    };
+    let Some((local, domain)) = mailbox.and_then(|mailbox| mailbox.rsplit_once('@')) else {
+        return false;
+    };
+    let atom = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    let dot_atom = |text: &str| {
+        text.split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| atom(c) || !c.is_ascii()))
+    };
+    let quoted = local.len() >= 2 && local.starts_with('"') && local.ends_with('"');
+    let literal = domain.starts_with('[') && domain.ends_with(']');
+    (dot_atom(local) || quoted) && (dot_atom(domain) || literal)
+}
+
+/// What the names of the leaf certificate must not be; none if they cannot be read.
+fn validate_leaf_names(leaf: &CertificateDer<'_>, path: &Path) -> Option<ErrorList> {
+    let names = subject_names(leaf).ok()?;
+    let mut errors = ErrorList::new();
+    let mut wrong = |name: &str, detail: &str| errors.push(Error::invalid(path, name, detail));
+    for name in &names.dns_names {
+        if name.is_empty() {
+            wrong(name, "leaf certificate should not contain empty DNSName");
+        }
+        if name.contains("..") {
+            wrong(name, "leaf certificate's DNSName should not contain '..'");
+        }
+        if name.starts_with('.') || name.ends_with('.') {
+            let detail = "leaf certificate's DNSName should not start or end with '.'";
+            wrong(name, detail);
+        }
+    }
+    for address in &names.email_addresses {
+        if !is_mail_address(address) {
+            let detail = "leaf certificate should not contain invalid EmailAddress";
+            wrong(address, detail);
+        }
+    }
+    Some(errors)
 }
 
 /// The times of the status against the leaf certificate and the lifetime asked for.
@@ -316,30 +422,43 @@ fn validate_issued(object: &Value, old: &Value, now: Time) -> Result<(), ErrorLi
     let Some(certificate) = x509::certificate(&leaf.der) else {
         return Err(wrong("leaf certificate does not parse as valid X.509"));
     };
-    let key = requested_key(spec(old))?;
     let issued_to = CertificateDer::from(leaf.der.as_slice());
-    if key.is_some_and(|key| !certifies(&issued_to, &key)) {
-        return Err(wrong(
-            "leaf certificate was not issued to the requested public key",
-        ));
-    }
-
-    validate_validity(object, old, &certificate, now)?;
-
-    while let Some((block, after)) = x509::decode(rest) {
-        if block.kind != CERTIFICATE {
+    let Some(mut errors) = validate_leaf_names(&issued_to, &chain_path) else {
+        return Err(wrong("leaf certificate does not parse as valid X.509"));
+    };
+    // The names are reported together with the first violation found after them.
+    let mut remaining = || -> Result<(), ErrorList> {
+        if !requested_key(spec(old))?.certified_by(&issued_to) {
             return Err(wrong(
-                "issued certificate chain must consist entirely of CERTFICATE PEM blocks",
+                "leaf certificate was not issued to the requested public key",
             ));
         }
-        if x509::certificate(&block.der).is_none() {
-            return Err(wrong(
-                "intermediate certificate does not parse as valid X.509",
-            ));
+
+        validate_validity(object, old, &certificate, now)?;
+
+        while let Some((block, after)) = x509::decode(rest) {
+            if block.kind != CERTIFICATE {
+                return Err(wrong(
+                    "issued certificate chain must consist entirely of CERTFICATE PEM blocks",
+                ));
+            }
+            if x509::certificate(&block.der).is_none() {
+                return Err(wrong(
+                    "intermediate certificate does not parse as valid X.509",
+                ));
+            }
+            rest = after;
         }
-        rest = after;
+        Ok(())
+    };
+    if let Err(more) = remaining() {
+        errors.append(more);
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 /// The status without the fields that hold nothing, which is how two of them compare.
@@ -563,5 +682,248 @@ mod tests {
               contain at least one certificate"
             ]
         );
+    }
+
+    #[test]
+    fn every_key_a_workload_may_ask_for_proves_its_possession() {
+        use v8s_crypto::alg::RequestKeyType;
+        for key_type in [
+            RequestKeyType::EcdsaP256,
+            RequestKeyType::EcdsaP384,
+            RequestKeyType::EcdsaP521,
+            RequestKeyType::MlDsa44,
+            RequestKeyType::MlDsa65,
+            RequestKeyType::MlDsa87,
+        ] {
+            let key = v8s_crypto::csr::generate(key_type).unwrap();
+            let mut request = request();
+            request["spec"]["stubPKCS10Request"] = json!(STANDARD.encode(&key.request));
+            assert_eq!(
+                messages(&validate(&request)),
+                Vec::<String>::new(),
+                "{key_type}"
+            );
+
+            let mut forged = key.request.clone();
+            let last = forged.len() - 1;
+            forged[last] ^= 1;
+            request["spec"]["stubPKCS10Request"] = json!(STANDARD.encode(&forged));
+            assert_eq!(
+                messages(&validate(&request)),
+                ["spec.stubPKCS10Request: Invalid value: invalid signature"],
+                "{key_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_public_key_needs_a_proof_that_verifies() {
+        use v8s_crypto::alg::KeyType;
+        use v8s_crypto::key::PrivateKey;
+
+        let private = PrivateKey::generate(KeyType::Ed25519).unwrap();
+        let mut request = request();
+        request["spec"]["stubPKCS10Request"] = Value::Null;
+        request["spec"]["pkixPublicKey"] = json!(STANDARD.encode(private.public_key().spki()));
+        request["spec"]["proofOfPossession"] =
+            json!(STANDARD.encode(private.sign(b"pod-uid").unwrap()));
+        assert_eq!(messages(&validate(&request)), Vec::<String>::new());
+
+        request["spec"]["proofOfPossession"] =
+            json!(STANDARD.encode(private.sign(b"another-uid").unwrap()));
+        assert_eq!(
+            messages(&validate(&request)),
+            [
+                "spec.proofOfPossession: Invalid value: could not verify proof-of-possession \
+                 signature"
+            ]
+        );
+
+        let small = PrivateKey::generate(KeyType::Rsa2048).unwrap();
+        request["spec"]["pkixPublicKey"] = json!(STANDARD.encode(small.public_key().spki()));
+        assert_eq!(
+            messages(&validate(&request)),
+            [
+                "spec.pkixPublicKey: Invalid value: \"2048-bit modulus\": RSA keys must have \
+                 modulus size 3072 or 4096"
+            ]
+        );
+    }
+
+    #[test]
+    fn user_annotations_take_keys_with_a_domain_prefix() {
+        let mut request = request();
+        request["spec"]["unverifiedUserAnnotations"] = json!({"Example.com/Purpose": "mesh"});
+        assert_eq!(messages(&validate(&request)), Vec::<String>::new());
+
+        request["spec"]["unverifiedUserAnnotations"] = json!({"purpose": "mesh"});
+        assert_eq!(
+            messages(&validate(&request)),
+            [
+                "spec.unverifiedUserAnnotations: Invalid value: \"purpose\": must be a \
+                 domain-prefixed key (such as \"acme.io/foo\")"
+            ]
+        );
+
+        let huge = "x".repeat(MAX_ANNOTATIONS_SIZE);
+        request["spec"]["unverifiedUserAnnotations"] = json!({"example.com/purpose": huge});
+        assert_eq!(validate(&request).len(), 1);
+    }
+
+    #[test]
+    fn a_mailbox_has_a_local_part_and_a_domain() {
+        for valid in [
+            "a@example.com",
+            "Ann <ann.b@example.com>",
+            "\"a b\"@example.com",
+        ] {
+            assert!(is_mail_address(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "example.com",
+            "a@",
+            "@example.com",
+            "a..b@example.com",
+            "a b@c",
+        ] {
+            assert!(!is_mail_address(invalid), "{invalid}");
+        }
+    }
+
+    mod signing {
+        use serde_json::json;
+        use v8s_api::ident::{GroupVersionResource, ResourceScope};
+        use v8s_api::status::Status;
+
+        use super::{Value, condition, request};
+        use crate::registry::{Registry, UserInfo, WriteOptions, system_user};
+
+        static REQUESTS: GroupVersionResource = GroupVersionResource::from_static(
+            "certificates.k8s.io",
+            "v1",
+            "podcertificaterequests",
+        );
+        static CLUSTER_ROLES: GroupVersionResource =
+            GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles");
+        static BINDINGS: GroupVersionResource = GroupVersionResource::from_static(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "clusterrolebindings",
+        );
+        const SIGNER_A: &str = "a.example.com/signer";
+        const SIGNER_B: &str = "b.example.com/signer";
+        const CONTROLLER_A: &str = "system:serviceaccount:signers:signer-a";
+
+        async fn create(registry: &Registry, scope: ResourceScope, body: Value) -> Value {
+            let root = system_user("test");
+            let body = body.to_string();
+            let written = registry
+                .create(&root, &scope, body.as_bytes(), &WriteOptions::default())
+                .await
+                .unwrap();
+            serde_json::from_slice(&written.object).unwrap()
+        }
+
+        /// A registry in which signer A's controller may sign for signer A only, and one
+        /// request addressed to each signer.
+        async fn fixture() -> (Registry, Value, Value) {
+            let config = Registry::store_config(v8s_store::Config::default());
+            let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+            let registry = Registry::new(store);
+            registry.bootstrap().await.unwrap();
+            let role = json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRole",
+                "metadata": {"name": "signer-a"},
+                "rules": [
+                    {"apiGroups": ["certificates.k8s.io"], "resources": ["signers"],
+                     "resourceNames": [SIGNER_A], "verbs": ["sign"]},
+                    {"apiGroups": ["certificates.k8s.io"],
+                     "resources": ["podcertificaterequests/status"], "verbs": ["update"]},
+                ],
+            });
+            let binding = json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRoleBinding",
+                "metadata": {"name": "signer-a"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                            "name": "signer-a"},
+                "subjects": [{"kind": "ServiceAccount", "namespace": "signers",
+                              "name": "signer-a"}],
+            });
+            create(&registry, ResourceScope::all(CLUSTER_ROLES.clone()), role).await;
+            create(&registry, ResourceScope::all(BINDINGS.clone()), binding).await;
+            let scope = ResourceScope::namespaced(REQUESTS.clone(), "default");
+            let addressed_to = |name: &str, signer: &str| {
+                let mut body = request();
+                body["apiVersion"] = json!("certificates.k8s.io/v1");
+                body["kind"] = json!("PodCertificateRequest");
+                body["metadata"] = json!({"name": name});
+                body["spec"]["signerName"] = json!(signer);
+                body
+            };
+            let for_a = create(&registry, scope.clone(), addressed_to("for-a", SIGNER_A)).await;
+            let for_b = create(&registry, scope, addressed_to("for-b", SIGNER_B)).await;
+            (registry, for_a, for_b)
+        }
+
+        async fn deny(
+            registry: &Registry,
+            user: &UserInfo,
+            mut request: Value,
+        ) -> Result<(), Status> {
+            request["status"] = json!({"conditions": [condition("Denied")]});
+            let name = request["metadata"]["name"].as_str().unwrap().to_owned();
+            let target = ResourceScope::namespaced(REQUESTS.clone(), "default")
+                .object(name)
+                .subresource("status");
+            let body = request.to_string();
+            registry
+                .update(user, &target, body.as_bytes(), &WriteOptions::default())
+                .await
+                .map(|_| ())
+        }
+
+        #[tokio::test]
+        async fn a_signer_decides_only_the_requests_addressed_to_it() {
+            let (registry, for_a, for_b) = fixture().await;
+            let controller = UserInfo {
+                name: CONTROLLER_A.to_owned(),
+                groups: vec![
+                    "system:serviceaccounts".to_owned(),
+                    "system:authenticated".to_owned(),
+                ],
+                ..UserInfo::default()
+            };
+            let refused = deny(&registry, &controller, for_b.clone())
+                .await
+                .unwrap_err();
+            assert!(refused.is_invalid(), "{refused:?}");
+            let expected = format!(
+                "spec.signerName: Forbidden: User {CONTROLLER_A:?} is not permitted to \
+                 \"sign\" for signer {SIGNER_B:?}"
+            );
+            assert!(refused.message.contains(&expected), "{refused:?}");
+
+            deny(&registry, &controller, for_a).await.unwrap();
+            // A write that changes nothing of the status needs no signer.
+            let mut untouched = for_b.clone();
+            untouched["metadata"]["labels"] = json!({"seen": "yes"});
+            let name = "for-b";
+            let target = ResourceScope::namespaced(REQUESTS.clone(), "default")
+                .object(name)
+                .subresource("status");
+            let body = untouched.to_string();
+            let written = registry
+                .update(
+                    &controller,
+                    &target,
+                    body.as_bytes(),
+                    &WriteOptions::default(),
+                )
+                .await;
+            assert!(written.is_ok(), "{written:?}");
+        }
     }
 }

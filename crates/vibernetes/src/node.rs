@@ -20,9 +20,10 @@ use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config, SwapBehavior};
+use v8s_node::{Agent, Clock, Config, Policies, SwapBehavior};
 use v8s_proxy::ProxyConfig;
 
+use crate::flags::{Flag, FlagError};
 use crate::{Error, cluster_dns};
 
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
@@ -68,6 +69,42 @@ pub struct Options {
     /// The resolver configuration pods inherit; without it the node looks for one
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
+    pub resource_managers: Policies,
+}
+
+/// Help for the flags [`resource_manager_flag`] takes.
+pub const RESOURCE_MANAGER_USAGE: &str = "\
+Where containers of this node get CPUs, memory and devices from:
+  --cpu-manager-policy=<policy>
+                             none or static: with static, containers of Guaranteed pods
+                             that ask for whole CPUs get them for themselves (default none)
+  --memory-manager-policy=<policy>
+                             None or Static: with Static, memory of Guaranteed pods is set
+                             aside on NUMA nodes (default None)
+  --topology-manager-policy=<policy>
+                             none, best-effort, restricted or single-numa-node: how far
+                             CPUs, memory and devices must share NUMA nodes (default none)
+  --topology-manager-scope=<scope>
+                             container or pod (default container)
+  --reserved-cpus=<list>     CPUs of the system that no container gets for itself, such
+                             as 0-1; the static CPU policy needs them
+  --reserved-memory=<node>:memory=<quantity>
+                             memory of a NUMA node that is the system's; repeatable";
+
+/// Takes one of the flags [`Policies::FLAGS`] names.
+pub fn resource_manager_flag<I: Iterator<Item = String>>(
+    policies: &mut Policies,
+    flag: Flag<'_, I>,
+) -> Result<(), FlagError> {
+    let name = flag.name().to_owned();
+    let value = flag.value()?;
+    policies
+        .set(&name, &value)
+        .map_err(|reason| FlagError::Invalid {
+            name,
+            value,
+            reason,
+        })
 }
 
 /// The identity of the node's own API.
@@ -164,6 +201,7 @@ pub async fn run(
         Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
+    config.resource_managers = options.resource_managers;
     // A node that is not told how its pods resolve names uses what the cluster told it
     // last, so that it starts without the cluster; one that was never told asks, but
     // not for long.

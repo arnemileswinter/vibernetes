@@ -51,6 +51,49 @@ pub struct Policies {
     pub reserved_memory: Vec<(u32, u64)>,
 }
 
+impl Policies {
+    /// The flags [`Policies::set`] knows, named as the kubelet names them.
+    pub const FLAGS: [&'static str; 6] = [
+        "cpu-manager-policy",
+        "memory-manager-policy",
+        "topology-manager-policy",
+        "topology-manager-scope",
+        "reserved-cpus",
+        "reserved-memory",
+    ];
+
+    /// Sets what the flag `name` stands for. `reserved-memory` is
+    /// `<NUMA node>:memory=<quantity>`, several separated by commas or given one
+    /// after the other.
+    ///
+    /// # Errors
+    /// When the value is not one the flag can have.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        match name {
+            "cpu-manager-policy" => self.cpu = CpuPolicy::parse(value)?,
+            "memory-manager-policy" => self.memory = MemoryPolicy::parse(value)?,
+            "topology-manager-policy" => self.topology = TopologyPolicy::parse(value)?,
+            "topology-manager-scope" => self.topology_scope = TopologyScope::parse(value)?,
+            "reserved-cpus" => {
+                topology::parse_cpu_list(value)?;
+                self.reserved_cpus = Some(value.to_owned());
+            }
+            "reserved-memory" => {
+                for part in value.split(',') {
+                    let invalid = || format!("{part:?} is not <NUMA node>:memory=<quantity>");
+                    let (node, amount) = part.split_once(":memory=").ok_or_else(invalid)?;
+                    let node: u32 = node.trim().parse().map_err(|_| invalid())?;
+                    let amount: Quantity = amount.trim().parse().map_err(|_| invalid())?;
+                    let bytes = u64::try_from(amount.value()).map_err(|_| invalid())?;
+                    self.reserved_memory.push((node, bytes));
+                }
+            }
+            other => return Err(format!("{other} is no resource manager flag")),
+        }
+        Ok(())
+    }
+}
+
 /// Why a pod is not placed, in upstream's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {

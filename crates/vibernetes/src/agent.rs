@@ -14,11 +14,14 @@ use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
+use v8s_node::Policies;
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
 use crate::{Error, address, cluster_dns, logging, node};
+
+const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
@@ -117,6 +120,7 @@ struct Options {
     cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
     network_kubeconfig: Option<PathBuf>,
+    resource_managers: Policies,
     help: bool,
 }
 
@@ -163,6 +167,9 @@ impl Options {
                     options.network_kubeconfig = Some(flag.value()?.into());
                 }
                 "help" => options.help = flag.switch()?,
+                name if Policies::FLAGS.contains(&name) => {
+                    node::resource_manager_flag(&mut options.resource_managers, flag)?;
+                }
                 _ => return Err(flag.unknown()),
             }
             Ok(())
@@ -432,6 +439,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             enable_system_log_handler: options.enable_system_log_handler,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
+            resource_managers: options.resource_managers,
         },
     );
     tokio::select! {
@@ -445,9 +453,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}\n{PLACEMENT}"))?;
     if options.help {
-        println!("{USAGE}");
+        println!("{USAGE}\n{PLACEMENT}");
         return Ok(());
     }
     logging::init(options.log_level.as_deref())?;

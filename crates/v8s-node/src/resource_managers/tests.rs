@@ -200,3 +200,32 @@ async fn policies_the_machine_cannot_honour_keep_every_pod_out() {
     assert_eq!(refused.reason, "UnexpectedAdmissionError");
     assert!(refused.message.contains("reserved"), "{}", refused.message);
 }
+
+#[test]
+fn the_kubelets_flags_set_the_policies() {
+    let mut policies = Policies::default();
+    for (name, value) in [
+        ("cpu-manager-policy", "static"),
+        ("memory-manager-policy", "Static"),
+        ("topology-manager-policy", "single-numa-node"),
+        ("topology-manager-scope", "pod"),
+        ("reserved-cpus", "0-1"),
+        ("reserved-memory", "0:memory=1Gi,1:memory=512Mi"),
+    ] {
+        assert!(Policies::FLAGS.contains(&name));
+        policies.set(name, value).unwrap();
+    }
+    let expected = Policies {
+        cpu: CpuPolicy::Static,
+        memory: MemoryPolicy::Static,
+        topology: TopologyPolicy::SingleNumaNode,
+        topology_scope: TopologyScope::Pod,
+        reserved_cpus: Some("0-1".to_owned()),
+        reserved_memory: vec![(0, 1 << 30), (1, 512 << 20)],
+    };
+    assert_eq!(policies, expected);
+    assert!(policies.set("cpu-manager-policy", "dynamic").is_err());
+    assert!(policies.set("reserved-cpus", "3-1").is_err());
+    assert!(policies.set("reserved-memory", "0:hugepages-2Mi=1Gi").is_err());
+    assert!(policies.set("max-pods", "10").is_err());
+}

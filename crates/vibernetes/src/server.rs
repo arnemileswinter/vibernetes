@@ -42,6 +42,7 @@ use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
+use v8s_node::Policies;
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use vibernetes::backup;
@@ -79,6 +80,8 @@ impl std::str::FromStr for NodePorts {
             .ok_or_else(|| "expected <first>-<last>, two ports in rising order".to_owned())
     }
 }
+
+const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 
 const USAGE: &str = "\
 usage: vibernetes server [flags]
@@ -193,6 +196,7 @@ struct Options {
     snapshot_retention: NonZeroUsize,
     snapshot_dir: Option<PathBuf>,
     disable_snapshots: bool,
+    resource_managers: Policies,
     help: bool,
 }
 
@@ -238,6 +242,7 @@ impl Options {
             snapshot_retention: snapshot_schedule::DEFAULT_RETENTION,
             snapshot_dir: None,
             disable_snapshots: false,
+            resource_managers: Policies::default(),
             help: false,
         };
         flags::parse(args, |flag| {
@@ -296,6 +301,9 @@ impl Options {
                 "snapshot-dir" => options.snapshot_dir = Some(flag.value()?.into()),
                 "disable-snapshots" => options.disable_snapshots = flag.switch()?,
                 "help" => options.help = flag.switch()?,
+                name if Policies::FLAGS.contains(&name) => {
+                    node::resource_manager_flag(&mut options.resource_managers, flag)?;
+                }
                 _ => return Err(flag.unknown()),
             }
             Ok(())
@@ -501,6 +509,7 @@ async fn own_node(
             enable_system_log_handler: options.enable_system_log_handler,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
+            resource_managers: options.resource_managers.clone(),
         },
     );
     let ended = tokio::select! {
@@ -965,9 +974,9 @@ const MAX_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 64;
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}\n{PLACEMENT}"))?;
     if options.help {
-        println!("{USAGE}");
+        println!("{USAGE}\n{PLACEMENT}");
         return Ok(());
     }
     logging::init(options.log_level.as_deref())?;

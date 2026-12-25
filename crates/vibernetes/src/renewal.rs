@@ -14,7 +14,9 @@ pub const RETRY: Duration = Duration::from_secs(3600);
 /// How soon a wall clock that jumped is noticed.
 const STEP: Duration = Duration::from_secs(60);
 
-fn unix(time: SystemTime) -> i64 {
+/// Seconds since 1970, as a [`Validity`] counts.
+#[must_use]
+pub fn unix(time: SystemTime) -> i64 {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
 }
@@ -40,7 +42,8 @@ pub fn validity<'a>(
 
 /// How long `validity` needs no renewal yet, at `now`; `None` when it needs one: four
 /// fifths are over, or the clock was set back to before it began.
-fn remaining(validity: Validity, now: i64) -> Option<Duration> {
+#[must_use]
+pub fn remaining(validity: Validity, now: i64) -> Option<Duration> {
     let lifetime = validity.not_after.saturating_sub(validity.not_before);
     let due = validity.not_before.saturating_add(lifetime / 5 * 4);
     if now < validity.not_before || now >= due {

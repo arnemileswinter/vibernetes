@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -20,6 +20,7 @@ use v8s_api::client::{
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope, parse_api_version};
 use v8s_api::selector::labels::Selector;
 use v8s_api::status::Status;
+use v8s_api::time::Time;
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::discovery::RemoteVersion;
 use v8s_apiserver::aggregator::proxy::Route;
@@ -65,7 +66,8 @@ use v8s_controllers::validatingadmissionpolicy_status::{
     ExpressionWarning, TypeChecker, ValidatingAdmissionPolicyStatusController,
 };
 use v8s_controllers::workloads;
-use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::cert::{TrustBundle, Validity};
+use vibernetes::renewal;
 use vibernetes::supervise::{self, Ended};
 
 use crate::Error;
@@ -88,9 +90,8 @@ const SCHEDULER: &str = "system:kube-scheduler";
 const ACCOUNT_NAMESPACE: &str = "kube-system";
 const SERVICE_ACCOUNTS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "serviceaccounts");
-/// How long the token of a controller is valid, as upstream, and when it is replaced.
+/// How long the token of a controller is asked to be valid, as upstream.
 const TOKEN_SECONDS: u64 = 600;
-const TOKEN_RENEWAL: Duration = Duration::from_secs(TOKEN_SECONDS / 2);
 
 /// This server's own HTTP endpoint, the way to what extension API servers serve.
 #[derive(Clone)]
@@ -302,12 +303,28 @@ struct AccountToken {
     manager: Arc<InProcess>,
     account: &'static str,
     endpoint: Endpoint,
-    held: tokio::sync::Mutex<Option<(Arc<HttpClient>, Instant)>>,
+    held: tokio::sync::Mutex<Option<(Arc<HttpClient>, Validity)>>,
+}
+
+/// The token of the answer to a TokenRequest made at `now`, and how long it is valid.
+fn issued(answer: &[u8], now: i64) -> Result<(Token, Validity), Status> {
+    let answer: serde_json::Value =
+        serde_json::from_slice(answer).map_err(Status::internal_error)?;
+    let status = &answer["status"];
+    let token =
+        Token::new(status["token"].as_str().unwrap_or_default()).map_err(Status::internal_error)?;
+    let end = status["expirationTimestamp"].as_str().unwrap_or_default();
+    let end: Time = end.parse().map_err(Status::internal_error)?;
+    let validity = Validity {
+        not_before: now,
+        not_after: end.unix(),
+    };
+    Ok((token, validity))
 }
 
 impl AccountToken {
     /// A token of the account, which is created if it is not there.
-    async fn request(&self) -> Result<Token, Status> {
+    async fn request(&self) -> Result<(Token, Validity), Status> {
         let accounts = ResourceScope::namespaced(SERVICE_ACCOUNTS, ACCOUNT_NAMESPACE);
         let account = accounts.object(self.account);
         let options = WriteOptions::default();
@@ -332,6 +349,7 @@ impl AccountToken {
             "kind": "TokenRequest",
             "spec": {"expirationSeconds": TOKEN_SECONDS},
         });
+        let now = renewal::unix(SystemTime::now());
         let answer = self
             .manager
             .create_subresource(
@@ -340,21 +358,18 @@ impl AccountToken {
                 &options,
             )
             .await?;
-        let answer: serde_json::Value =
-            serde_json::from_slice(&answer).map_err(Status::internal_error)?;
-        let token = answer["status"]["token"].as_str().unwrap_or_default();
-        Token::new(token).map_err(Status::internal_error)
+        issued(&answer, now)
     }
 
     async fn client(&self) -> Result<Arc<HttpClient>, Status> {
         let mut held = self.held.lock().await;
-        let now = Instant::now();
-        if let Some((client, renewal)) = &*held
-            && now < *renewal
+        if let Some((client, validity)) = &*held
+            && renewal::remaining(*validity, renewal::unix(SystemTime::now())).is_some()
         {
             return Ok(client.clone());
         }
-        let credentials = Credentials::Token(self.request().await?);
+        let (token, validity) = self.request().await?;
+        let credentials = Credentials::Token(token);
         let client = match held.take() {
             Some((client, _)) => {
                 client.set_credentials(credentials);
@@ -366,7 +381,7 @@ impl AccountToken {
                 Arc::new(HttpClient::new(config).map_err(Status::internal_error)?)
             }
         };
-        *held = Some((client.clone(), now + TOKEN_RENEWAL));
+        *held = Some((client.clone(), validity));
         Ok(client)
     }
 }
@@ -1016,6 +1031,24 @@ mod tests {
     use super::*;
 
     mod policy_paths;
+
+    #[test]
+    fn a_controller_renews_its_token_by_the_end_the_server_gave_it() {
+        let answer = |end: &str| {
+            let answer = json!({"status": {"token": "abc", "expirationTimestamp": end}});
+            serde_json::to_vec(&answer).unwrap()
+        };
+        let now = 1_800_000_000;
+        let end = Time::from_unix(now + 600).to_string();
+        let (_, validity) = issued(&answer(&end), now).unwrap();
+        let good = |at| renewal::remaining(validity, at).is_some();
+        assert!(good(now) && good(now + 479));
+        // Soon enough before the end, after it, and on a clock that was set back.
+        assert!(!good(now + 480) && !good(now + 7200) && !good(now - 1));
+        for end in ["", "soon"] {
+            assert!(issued(&answer(end), now).is_err(), "{end:?}");
+        }
+    }
 
     /// Whether the default policy allows the certificate controller `verb` for `signer`,
     /// asked as admission asks.

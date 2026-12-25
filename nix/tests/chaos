@@ -171,11 +171,19 @@ class Cluster:
         self.start(n)
         return self.wait(f"server {n} after its restart", lambda: self.ready(n))
 
-    def names(self, n):
+    def held(self, n):
+        """Name to resourceVersion of every ConfigMap server `n` holds."""
         status, body = self.call(n, "GET", "/api/v1/namespaces/default/configmaps", timeout=60)
         if status != 200:
             raise Failed(f"server {n} answers a list with {status}")
-        return {item["metadata"]["name"] for item in json.loads(body)["items"]}
+        items = json.loads(body)["items"]
+        held = {item["metadata"]["name"]: item["metadata"]["resourceVersion"] for item in items}
+        if len(held) != len(items):
+            raise Failed(f"server {n} lists {len(items) - len(held)} objects twice")
+        return held
+
+    def names(self, n):
+        return set(self.held(n))
 
     def stop(self):
         for n, proc in self.procs.items():
@@ -194,14 +202,18 @@ class Workload:
         self.reachable = {1, 2, 3}
         self.acked, self.unacked, self.latency = {}, {}, []
         self.seen, self.resumes, self.relists = set(), 0, 0
+        self.latest, self.stale, self.reads, self.disorder = None, [], 0, []
         self.watch_on = None
-        self.done = threading.Event()
-        self.threads = [threading.Thread(target=self.write, daemon=True), threading.Thread(target=self.watch, daemon=True)]
+        self.done, self.closed = threading.Event(), threading.Event()
+        # A writer per server: one that hangs holds up only its own.
+        self.writers = [threading.Thread(target=self.write, args=(n,), daemon=True) for n in (1, 2, 3)]
+        self.watcher = threading.Thread(target=self.watch, daemon=True)
+        self.reader = threading.Thread(target=self.read, daemon=True)
 
     def start(self, watch_on):
         self.watch_on = watch_on
         self.version = json.loads(self.c.call(watch_on, "GET", "/api/v1/namespaces/default/configmaps")[1])["metadata"]["resourceVersion"]
-        for thread in self.threads:
+        for thread in self.writers + [self.watcher, self.reader]:
             thread.start()
 
     def exclude(self, n):
@@ -212,14 +224,16 @@ class Workload:
         with self.lock:
             self.reachable.add(n)
 
-    def write(self):
+    def write(self, n):
         i = 0
         while not self.done.is_set():
-            i += 1
             with self.lock:
-                targets = sorted(self.reachable)
-            n = targets[i % len(targets)]
-            name = f"w{i:06d}"
+                reachable = n in self.reachable
+            if not reachable:
+                self.done.wait(0.1)
+                continue
+            i += 1
+            name = f"w{n}-{i:06d}"
             began = time.time()
             try:
                 status, _ = self.c.call(n, "POST", "/api/v1/namespaces/default/configmaps",
@@ -231,42 +245,72 @@ class Workload:
                 if status == 201:
                     self.acked[name] = (began, ended, n)
                     self.latency.append(ended - began)
+                    self.latest = name
                 else:
                     self.unacked[name] = (began, ended, n, status)
-            time.sleep(max(0.0, 1 / self.rate - (ended - began)))
+            self.done.wait(max(0.0, 3 / self.rate - (ended - began)))
+
+    def read(self):
+        """Reads the write acknowledged last through every server in turn: a
+        server that answers must know it, whichever server took the write."""
+        turn = 0
+        while not self.done.is_set():
+            turn += 1
+            with self.lock:
+                name, targets = self.latest, sorted(self.reachable)
+            if name and targets:
+                n = targets[turn % len(targets)]
+                try:
+                    status, _ = self.c.call(n, "GET", f"/api/v1/namespaces/default/configmaps/{name}", timeout=20)
+                except (OSError, http.client.HTTPException):
+                    status = 0
+                with self.lock:
+                    self.reads += status == 200
+                    if status == 404:
+                        self.stale.append((name, n))
+            self.done.wait(0.05)
+
+    def stop_writing(self):
+        self.done.set()
+        for thread in self.writers:
+            thread.join()
 
     def watch(self):
         n = self.watch_on
-        while not self.done.is_set():
+        while not self.closed.is_set():
             try:
                 conn = self.c.connect(n, 30)
                 conn.request("GET", f"/api/v1/namespaces/default/configmaps?watch=true&allowWatchBookmarks=true&resourceVersion={self.version}")
                 response = conn.getresponse()
                 if response.status != 200:
                     raise OSError(response.status)
-                while not self.done.is_set():
+                while not self.closed.is_set():
                     line = response.readline()
                     if not line:
                         break
                     event = json.loads(line)
                     if event["type"] == "ERROR":
                         self.relists += 1
-                        self.done.wait(1)
+                        self.closed.wait(1)
                         break
-                    self.version = event["object"]["metadata"]["resourceVersion"]
+                    version = event["object"]["metadata"]["resourceVersion"]
+                    if event["type"] != "BOOKMARK" and int(version) <= int(self.version):
+                        self.disorder.append((self.version, version))
+                    self.version = version
                     if event["type"] == "ADDED":
                         with self.lock:
                             self.seen.add(event["object"]["metadata"]["name"])
             except (OSError, http.client.HTTPException, ValueError):
                 pass
-            if self.done.is_set():
+            if self.closed.is_set():
                 break
             # Resume where the stream ended, on whichever server answers.
             self.resumes += 1
             with self.lock:
                 targets = sorted(self.reachable)
-            n = targets[self.resumes % len(targets)]
-            self.done.wait(0.2)
+            if targets:
+                n = targets[self.resumes % len(targets)]
+            self.closed.wait(0.2)
 
     def first_ack_after(self, moment):
         with self.lock:
@@ -275,8 +319,7 @@ class Workload:
 
     def finish(self):
         """Stops, waits for the servers to agree, and returns (acked, lost, notes)."""
-        self.done.set()
-        self.threads[0].join()
+        self.stop_writing()
         notes = []
         deadline = time.time() + SETTLE
         while True:
@@ -288,10 +331,18 @@ class Workload:
             raise Failed(f"servers disagree after {SETTLE:.0f} s: {({n: len(s) for n, s in sets.items()})}")
         held = next(iter(sets.values()))
         lost = sorted(set(self.acked) - held)
+        versions = [self.c.held(n) for n in sets]
+        if any(v != versions[0] for v in versions):
+            raise Failed("servers hold the same objects at different revisions")
+        if self.stale:
+            raise Failed(f"{len(self.stale)} stale reads: an acknowledged write was not found, first {self.stale[0]}")
+        if self.disorder:
+            raise Failed(f"the watch delivered revisions out of order {len(self.disorder)} times, first {self.disorder[0]}")
         deadline = time.time() + 10
         while set(self.acked) - self.seen and time.time() < deadline:
             time.sleep(0.2)
-        self.threads[1].join(1)
+        self.closed.set()
+        self.watcher.join(1)
         missed = set(self.acked) - self.seen
         if missed:
             raise Failed(f"the watch missed {len(missed)} acknowledged writes ({self.resumes} resumes, {self.relists} relists)")
@@ -299,6 +350,7 @@ class Workload:
             raise Failed(f"the watch could not resume from its revision {self.relists} times")
         ambiguous = sum(1 for name in self.unacked if name in held)
         notes.append(f"watch resumed {self.resumes}x")
+        notes.append(f"{self.reads} reads current")
         if self.unacked:
             notes.append(f"{len(self.unacked)} unacked, {ambiguous} of them took effect on all servers")
         ordered = sorted(self.latency)
@@ -369,6 +421,17 @@ def partition(c, w):
     if len(others) != 1:
         raise Failed(f"servers leading besides the cut-off one: {others}")
     c.signal(leader, signal.SIGCONT)
+    # Back but not yet told that it was replaced: whatever it answers must be current.
+    for _ in range(40):
+        with w.lock:
+            name = w.latest
+        try:
+            status, _ = c.call(leader, "GET", f"/api/v1/namespaces/default/configmaps/{name}", timeout=5)
+        except (OSError, http.client.HTTPException):
+            status = 0
+        if status == 404:
+            raise Failed(f"the replaced leader answered a read from stale state ({name} not found)")
+        time.sleep(0.05)
     w.include(leader)
     c.wait("the stale leader to step down", lambda: c.leaders() == others, 30)
     c.wait("the control loops to run once", lambda: c.loops() == others, 30)
@@ -463,8 +526,9 @@ def torn_write(c, w):
 def restore(c, w):
     w.start(watch_on=1)
     time.sleep(5)
-    w.done.set()
-    w.threads[0].join()
+    w.stop_writing()
+    # Nobody is left to watch: a watch does not outlive every server.
+    w.closed.set()
     before = set(w.acked)
     time.sleep(1)
     follower = next(n for n in c.procs if n not in c.leaders())
@@ -512,8 +576,9 @@ def all_down(c, w):
     time.sleep(5)
     for n in (1, 2, 3):
         w.exclude(n)
-    w.done.set()
-    w.threads[0].join()
+    w.stop_writing()
+    # Nobody is left to watch: a watch does not outlive every server.
+    w.closed.set()
     before = set(w.acked)
     for n in (1, 2, 3):
         c.procs[n].send_signal(signal.SIGKILL)
@@ -572,8 +637,10 @@ def main():
             workload = Workload(cluster, args.rate)
             try:
                 failover, notes = SCENARIOS[name](cluster, workload)
-            finally:
+            except Failed:
                 workload.done.set()
+                workload.closed.set()
+                raise
             acked, lost, more = workload.finish()
             notes += more
             result = "pass" if lost == 0 else "FAIL"

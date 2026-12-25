@@ -384,7 +384,7 @@ impl Node {
 
     async fn register(&mut self) {
         let csi = self.csi.clone();
-        self.registrar = Some(tokio::spawn(async move { csi.run().await }));
+        self.registrar = Some(tokio::spawn(async move { csi.run(&[]).await }));
         let csi = self.csi.clone();
         eventually("the driver registers", async || {
             csi.drivers.client(DRIVER).is_ok()

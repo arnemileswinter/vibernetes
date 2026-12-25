@@ -5,6 +5,7 @@ mod api;
 mod clock;
 mod config;
 pub mod cri;
+mod dra;
 mod events;
 pub mod kubelet_api;
 pub mod network;

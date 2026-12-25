@@ -1,5 +1,6 @@
-//! Generates the gRPC bindings from the vendored protocol files: CRI, CSI and the kubelet's
-//! plugin registration. The agent is a client of all three; servers exist for tests only.
+//! Generates the gRPC bindings from the vendored protocol files: CRI, CSI, the kubelet's
+//! plugin registration and its DRA plugin APIs. The agent is a client of all of them;
+//! servers exist for tests only.
 
 const CRI: &str = "../../vendor/cri/v1.38.0";
 const CSI: &str = "../../vendor/csi/v1.14.0";
@@ -25,5 +26,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &[CSI.to_owned(), KUBELET.to_owned()],
         )?;
+    // The agent calls every version of the DRA services with the newest messages, which
+    // older versions decode; only messages and test servers are generated.
+    let dra = [
+        "dra/v1/api.proto",
+        "dra/v1beta1/api.proto",
+        "dra-health/v1/api.proto",
+        "dra-health/v1alpha1/api.proto",
+    ]
+    .map(|file| format!("{KUBELET}/{file}"));
+    for file in &dra {
+        println!("cargo::rerun-if-changed={file}");
+    }
+    tonic_prost_build::configure()
+        .build_client(false)
+        .build_transport(false)
+        .server_mod_attribute(".", "#[cfg(test)]")
+        .compile_protos(&dra, &[KUBELET.to_owned()])?;
     Ok(())
 }

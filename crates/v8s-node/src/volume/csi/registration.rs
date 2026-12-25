@@ -1,6 +1,7 @@
 //! Plugin registration: drivers announce themselves with a socket in the registry
-//! directory, the agent asks each socket who it is, records CSI drivers and tells the
-//! plugin the outcome. A socket that disappears takes its driver with it.
+//! directory, the agent asks each socket who it is, records CSI drivers, hands plugins of
+//! other types to their [`PluginHandler`] and tells the plugin the outcome. A socket that
+//! disappears takes its driver with it.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use tonic::Request;
-use v8s_api::client::Client;
+use v8s_api::client::{BoxFuture, Client};
 
 use super::client::{DriverClient, channel};
 use super::pluginregistration::registration_client::RegistrationClient;
@@ -30,6 +31,22 @@ const MAX_PLUGINS: usize = 64;
 const CSI_PLUGIN: &str = "CSIPlugin";
 
 type Version = (u64, u64, u64);
+
+/// Takes the plugins of one type other than CSI that register on this node.
+pub(crate) trait PluginHandler: Send + Sync {
+    /// The type the plugins announce.
+    fn plugin_type(&self) -> &'static str;
+
+    /// Takes up the plugin `name` that serves on `endpoint`, or says why not.
+    fn register<'a>(
+        &'a self,
+        name: &'a str,
+        endpoint: &'a Path,
+        versions: &'a [String],
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn deregister(&self, name: &str, endpoint: &Path);
+}
 
 struct Registered {
     client: DriverClient,
@@ -136,7 +153,13 @@ struct Identity {
 enum State {
     /// A CSI driver of this name is registered from the socket.
     Registered(String),
-    /// Not a CSI plugin; nothing to do until the socket is replaced.
+    /// A handler took the plugin of this name and endpoint.
+    Handled {
+        handler: usize,
+        name: String,
+        endpoint: PathBuf,
+    },
+    /// A plugin of a type nobody handles; nothing to do until the socket is replaced.
     Foreign,
     Failed {
         retry_at: Instant,
@@ -194,11 +217,7 @@ pub(super) struct Registrar<'a> {
     pub node_name: &'a str,
     pub registry: &'a Path,
     pub drivers: &'a Drivers,
-}
-
-enum Outcome {
-    Registered(String),
-    Foreign,
+    pub handlers: &'a [&'a dyn PluginHandler],
 }
 
 impl Registrar<'_> {
@@ -229,12 +248,18 @@ impl Registrar<'_> {
             .map(|(path, _)| path.clone())
             .collect();
         for path in gone {
-            if let Some(Socket {
-                state: State::Registered(driver),
-                ..
-            }) = known.remove(&path)
-            {
-                self.deregister(&driver).await;
+            match known.remove(&path).map(|socket| socket.state) {
+                Some(State::Registered(driver)) => self.deregister(&driver).await,
+                Some(State::Handled {
+                    handler,
+                    name,
+                    endpoint,
+                }) => {
+                    if let Some(handler) = self.handlers.get(handler) {
+                        handler.deregister(&name, &endpoint);
+                    }
+                }
+                _ => {}
             }
         }
         for (path, identity) in present {
@@ -246,11 +271,11 @@ impl Registrar<'_> {
                 Some(_) => continue,
             };
             let state = match self.register(&path).await {
-                Ok(Outcome::Registered(driver)) => {
+                Ok(State::Registered(driver)) => {
                     tracing::info!(%driver, socket = %path.display(), "registered CSI driver");
                     State::Registered(driver)
                 }
-                Ok(Outcome::Foreign) => State::Foreign,
+                Ok(state) => state,
                 Err(error) => {
                     tracing::warn!(%error, socket = %path.display(), "plugin registration failed");
                     State::Failed {
@@ -263,33 +288,46 @@ impl Registrar<'_> {
         }
     }
 
-    async fn register(&self, socket: &Path) -> Result<Outcome, String> {
+    async fn register(&self, socket: &Path) -> Result<State, String> {
         let mut plugin = RegistrationClient::new(channel(socket).map_err(|e| e.to_string())?);
         let info = registration_call(InfoRequest {}, async |r| plugin.get_info(r).await).await?;
+        let endpoint = if info.endpoint.is_empty() {
+            socket.to_path_buf()
+        } else {
+            PathBuf::from(&info.endpoint)
+        };
+        let handler = self
+            .handlers
+            .iter()
+            .position(|handler| handler.plugin_type() == info.r#type);
         let result = if info.r#type == CSI_PLUGIN {
-            let endpoint = if info.endpoint.is_empty() {
-                socket.to_path_buf()
-            } else {
-                PathBuf::from(&info.endpoint)
-            };
             self.register_driver(&info.name, &endpoint, &info.supported_versions)
                 .await
-                .map(|()| Outcome::Registered(info.name.clone()))
+                .map(|()| State::Registered(info.name.clone()))
+        } else if let Some(handler) = handler {
+            self.handlers[handler]
+                .register(&info.name, &endpoint, &info.supported_versions)
+                .await
+                .map(|()| State::Handled {
+                    handler,
+                    name: info.name.clone(),
+                    endpoint: endpoint.clone(),
+                })
         } else {
-            Ok(Outcome::Foreign)
+            Ok(State::Foreign)
         };
         let status = match &result {
-            Ok(Outcome::Registered(_)) => RegistrationStatus {
-                plugin_registered: true,
-                error: String::new(),
-            },
-            Ok(Outcome::Foreign) => RegistrationStatus {
+            Ok(State::Foreign) => RegistrationStatus {
                 plugin_registered: false,
                 error: format!(
                     "no handler registered for plugin type: {} at socket {}",
                     info.r#type,
                     socket.display()
                 ),
+            },
+            Ok(_) => RegistrationStatus {
+                plugin_registered: true,
+                error: String::new(),
             },
             Err(error) => RegistrationStatus {
                 plugin_registered: false,
@@ -298,8 +336,14 @@ impl Registrar<'_> {
         };
         let notified =
             registration_call(status, async |r| plugin.notify_registration_status(r).await).await;
-        if let (Ok(Outcome::Registered(driver)), Err(error)) = (&result, notified) {
-            self.deregister(driver).await;
+        if let Err(error) = notified {
+            match &result {
+                Ok(State::Registered(driver)) => self.deregister(driver).await,
+                Ok(State::Handled { handler, name, .. }) => {
+                    self.handlers[*handler].deregister(name, &endpoint);
+                }
+                _ => return result,
+            }
             return Err(format!("notifying the plugin of its registration: {error}"));
         }
         result

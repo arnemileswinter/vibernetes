@@ -30,6 +30,7 @@ use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral
 use super::status::StartFailure;
 use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
+use crate::dra::Dra;
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
 use crate::network::{HostPort, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
@@ -54,6 +55,12 @@ const HOOK_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SyncError(String);
+
+impl SyncError {
+    pub(crate) fn new(message: String) -> Self {
+        Self(message)
+    }
+}
 
 impl From<RuntimeError> for SyncError {
     fn from(error: RuntimeError) -> Self {
@@ -122,6 +129,7 @@ pub(crate) struct Syncer<R> {
     pub allocations: Allocations,
     /// Told about every sandbox that comes and goes, for the pod's host ports.
     pub pod_network: Option<Arc<PodNetwork>>,
+    pub dra: Arc<Dra>,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
@@ -174,6 +182,7 @@ impl<R: Runtime> Syncer<R> {
         Self {
             allocations: Allocations::load(&config.root_dir),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone()),
+            dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
             volumes: VolumeManager::new(
                 client.clone(),
                 clock,
@@ -903,6 +912,10 @@ impl<R: Runtime> Syncer<R> {
             .volumes
             .container_devices(container, volumes)
             .map_err(|e| config_error(e.to_string()))?;
+        let cdi_devices = self
+            .dra
+            .container_devices(pod, container)
+            .map_err(|e| config_error(e.to_string()))?;
         let config = generate::container_config(ContainerInputs {
             pod,
             container,
@@ -911,6 +924,7 @@ impl<R: Runtime> Syncer<R> {
             restart_count,
             volume_mounts,
             devices,
+            cdi_devices,
             hosts_file: hosts_file.as_deref(),
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,

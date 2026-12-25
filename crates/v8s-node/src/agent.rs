@@ -14,7 +14,7 @@ use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
-use crate::volume::csi::Sha256;
+use crate::volume::csi::{PluginHandler, Sha256};
 use crate::{Clock, Config};
 
 /// The node agent: everything that makes this machine a node of the cluster.
@@ -119,6 +119,8 @@ impl<R: Runtime> Agent<R> {
             }
         };
         let csi = syncer.volumes.csi();
+        let dra = syncer.dra.clone();
+        let plugin_handlers: [&dyn PluginHandler; 1] = [&dra];
         let volumes_in_use = syncer.volumes.in_use();
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),
@@ -145,6 +147,13 @@ impl<R: Runtime> Agent<R> {
             events,
         )
         .with_volumes_in_use(volumes_in_use);
-        tokio::join!(write_events, node.run(), pods.run(), csi.run(), network);
+        tokio::join!(
+            write_events,
+            node.run(),
+            pods.run(),
+            csi.run(&plugin_handlers),
+            dra.run(),
+            network
+        );
     }
 }

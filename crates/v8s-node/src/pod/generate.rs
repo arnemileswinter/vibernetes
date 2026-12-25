@@ -149,6 +149,8 @@ pub(crate) struct ContainerInputs<'a> {
     pub volume_mounts: Vec<v1::Mount>,
     /// The block volumes of the pod this container uses as devices.
     pub devices: Vec<v1::Device>,
+    /// The CDI devices its resource claims give this container.
+    pub cdi_devices: Vec<String>,
     /// The pod's hosts file, when the agent manages one.
     pub hosts_file: Option<&'a Path>,
     /// The host file the container's termination message is written to.
@@ -272,6 +274,11 @@ pub(crate) fn container_config(
         working_dir: container.working_dir.clone().unwrap_or_default(),
         mounts: mounts(&inputs),
         devices: inputs.devices.clone(),
+        cdi_devices: inputs
+            .cdi_devices
+            .iter()
+            .map(|name| v1::CdiDevice { name: name.clone() })
+            .collect(),
         labels,
         annotations,
         log_path: format!("{}/{}.log", container.name, inputs.restart_count),

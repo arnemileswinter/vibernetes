@@ -34,7 +34,9 @@ use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
+pub(crate) use self::client::channel;
 use self::client::{Access, DriverClient, volume_capability};
+pub(crate) use self::registration::PluginHandler;
 use self::registration::{Drivers, Registrar};
 use self::vol_data::{EPHEMERAL, PERSISTENT, VolData};
 use super::in_use::VolumesInUse;
@@ -89,7 +91,7 @@ mod proto {
 }
 
 use self::proto::csi::v1;
-use self::proto::pluginregistration;
+pub(crate) use self::proto::pluginregistration;
 
 const PLUGIN: &str = "kubernetes.io/csi";
 const PLUGIN_DIR: &str = "kubernetes.io~csi";
@@ -408,13 +410,15 @@ impl Csi {
     }
 
     /// Registers the drivers that announce themselves in `plugins_registry`, until dropped.
-    pub(crate) async fn run(&self) {
+    /// Plugins of other types than CSI go to the handler of their type.
+    pub(crate) async fn run(&self, handlers: &[&dyn PluginHandler]) {
         let registry = self.root.join("plugins_registry");
         Registrar {
             client: &*self.client,
             node_name: &self.node_name,
             registry: &registry,
             drivers: &self.drivers,
+            handlers,
         }
         .run()
         .await;

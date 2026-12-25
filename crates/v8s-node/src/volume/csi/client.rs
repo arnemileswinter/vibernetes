@@ -76,7 +76,7 @@ where
 
 /// The channel to the unix socket at `socket`, dialled on first use and again whenever
 /// the connection is lost.
-pub(super) fn channel(socket: &Path) -> Result<Channel, CsiError> {
+pub(crate) fn channel(socket: &Path) -> Result<Channel, CsiError> {
     let invalid = || CsiError::Endpoint(socket.display().to_string());
     let path = socket.to_str().ok_or_else(invalid)?;
     if !socket.is_absolute() {

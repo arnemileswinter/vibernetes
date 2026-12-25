@@ -16,7 +16,7 @@ use super::probe::ProbeManager;
 use super::publish::{self, Published};
 use super::runtime_pod::{self, RuntimePod, State, describe, uid};
 use super::status::{self, Inputs, StartFailure, is_owned_condition};
-use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
+use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
 use crate::api;
 use crate::cri::Runtime;
 use crate::events::{WARNING, pod_reference};
@@ -244,6 +244,10 @@ impl<R: Runtime> Worker<R> {
                     Err(_) => return Next::Wait(RETRY),
                 }
             }
+            if let Err(error) = syncer.dra.unprepare(pod).await {
+                tracing::warn!(pod = %describe(pod), %error, "removed pod keeps its claims");
+                return Next::Wait(RETRY);
+            }
             let log_dir = pod_log_dir(&syncer.config.pod_logs_dir, pod);
             syncer.remove_pod(pod_uid, &runtime, Some(&log_dir)).await;
             return Next::Done;
@@ -291,16 +295,29 @@ impl<R: Runtime> Worker<R> {
                     }
                     let restart_all =
                         restarting_all && !actions::all_containers_removed(pod, &runtime);
-                    let synced = syncer
-                        .sync(
-                            pod,
-                            &runtime,
-                            &*shared.probes,
-                            &volumes,
-                            &mut self.failures,
-                            restart_all,
-                        )
-                        .await;
+                    let synced = match syncer.dra.prepare(pod).await {
+                        Ok(()) => {
+                            syncer
+                                .sync(
+                                    pod,
+                                    &runtime,
+                                    &*shared.probes,
+                                    &volumes,
+                                    &mut self.failures,
+                                    restart_all,
+                                )
+                                .await
+                        }
+                        Err(error) => {
+                            syncer.events.record(
+                                &pod_reference(pod, None),
+                                WARNING,
+                                "FailedPrepareDynamicResources",
+                                format!("Failed to prepare dynamic resources: {error}"),
+                            );
+                            Err(SyncError::new(error.to_string()))
+                        }
+                    };
                     match synced {
                         Ok(Some(retry)) => wait = wait.min(retry),
                         Ok(None) => {}
@@ -330,7 +347,15 @@ impl<R: Runtime> Worker<R> {
                 );
                 match self.terminate(pod, &runtime).await {
                     None => return Next::Again,
-                    Some(true) => self.phase = Phase::Terminated,
+                    // Claims are let go of before the pod is reported as stopped: whoever
+                    // waits for that may hand its devices to the next pod.
+                    Some(true) => match syncer.dra.unprepare(pod).await {
+                        Ok(()) => self.phase = Phase::Terminated,
+                        Err(error) => {
+                            tracing::warn!(pod = %describe(pod), %error, "stopped pod keeps its claims");
+                            wait = RETRY;
+                        }
+                    },
                     Some(false) => wait = RETRY,
                 }
             }
@@ -375,6 +400,7 @@ impl<R: Runtime> Worker<R> {
             allocations: Some(&syncer.allocations),
             restarting_all,
         });
+        syncer.dra.update_status(pod, &mut status);
         status::finalize(
             &mut status,
             &self.last_status,

@@ -96,7 +96,7 @@ fn validate_ip_block(block: &Value, path: &Path, options: &Options<'_>) -> Error
         let Some((_, excepted)) = parse_cidr_sloppy(except) else {
             continue;
         };
-        if !network.contains(excepted.network) || network.prefix >= excepted.prefix {
+        if !network.contains(excepted.address()) || network.prefix() >= excepted.prefix() {
             errors.push(Error::invalid(
                 &except_path,
                 except,

@@ -15,29 +15,8 @@ pub struct Cidr {
     bits: u8,
 }
 
-fn to_bits(address: IpAddr) -> (u128, u8) {
-    match address {
-        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
-        IpAddr::V6(v6) => (u128::from(v6), 128),
-    }
-}
-
 fn mask(address: IpAddr, bits: u8) -> IpAddr {
-    let (value, width) = to_bits(address);
-    let keep = u32::from(bits);
-    let masked = if keep == 0 {
-        0
-    } else {
-        value >> (u32::from(width) - keep) << (u32::from(width) - keep)
-    };
-    match address {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "an IPv4 address is 32 bits"
-        )]
-        IpAddr::V4(_) => IpAddr::V4((masked as u32).into()),
-        IpAddr::V6(_) => IpAddr::V6(masked.into()),
-    }
+    v8s_api::cidr::Cidr::containing(address, bits).address()
 }
 
 impl Cidr {
@@ -63,7 +42,7 @@ impl Cidr {
         if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad_bits());
         }
-        let width = to_bits(address).1;
+        let width = v8s_api::cidr::Family::of(&address).bits();
         let bits = bits
             .parse::<u8>()
             .ok()

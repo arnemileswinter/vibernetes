@@ -288,38 +288,7 @@ pub(super) fn legacy_ip(path: &Path, value: &str, strict: bool, valid_old: &[&st
     parse_ip(path, value, strict).err().unwrap_or_default()
 }
 
-/// A network: its address with the bits beyond the prefix cleared, and the prefix length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cidr {
-    pub network: IpAddr,
-    pub prefix: u8,
-}
-
-impl Cidr {
-    pub(super) fn contains(&self, ip: IpAddr) -> bool {
-        match (self.network, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => mask_v4(ip, self.prefix) == net,
-            (IpAddr::V6(net), IpAddr::V6(ip)) => mask_v6(ip, self.prefix) == net,
-            _ => false,
-        }
-    }
-}
-
-impl std::fmt::Display for Cidr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.network, self.prefix)
-    }
-}
-
-fn mask_v4(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
-    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-    Ipv4Addr::from(u32::from(ip) & mask)
-}
-
-fn mask_v6(ip: Ipv6Addr, prefix: u8) -> Ipv6Addr {
-    let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
-    Ipv6Addr::from(u128::from(ip) & mask)
-}
+pub(super) use v8s_api::cidr::Cidr;
 
 /// The address as written and the network it lies in, accepting what older servers did.
 pub(super) fn parse_cidr_sloppy(value: &str) -> Option<(IpAddr, Cidr)> {
@@ -330,17 +299,11 @@ pub(super) fn parse_cidr_sloppy(value: &str) -> Option<(IpAddr, Cidr)> {
         return None;
     }
     let mut prefix: u8 = length.parse().ok()?;
-    let network = match ip {
-        // An IPv4-mapped address written as IPv6 takes an IPv6 prefix length.
-        IpAddr::V4(v4) if v6_syntax => {
-            prefix = prefix.checked_sub(96).filter(|p| *p <= 32)?;
-            IpAddr::V4(mask_v4(v4, prefix))
-        }
-        IpAddr::V4(v4) if prefix <= 32 => IpAddr::V4(mask_v4(v4, prefix)),
-        IpAddr::V6(v6) if prefix <= 128 => IpAddr::V6(mask_v6(v6, prefix)),
-        _ => return None,
-    };
-    Some((ip, Cidr { network, prefix }))
+    // An IPv4-mapped address written as IPv6 takes an IPv6 prefix length.
+    if ip.is_ipv4() && v6_syntax {
+        prefix = prefix.checked_sub(96)?;
+    }
+    Some((ip, Cidr::new(ip, prefix)?))
 }
 
 fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList> {
@@ -363,7 +326,7 @@ fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList>
             Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
                 Some("must not have an IPv4-mapped IPv6 address")
             }
-            Some(_) if ip != cidr.network => {
+            Some(_) if ip != cidr.address() => {
                 Some("must not have bits set beyond the prefix length")
             }
             Some(_) => None,

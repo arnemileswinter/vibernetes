@@ -334,7 +334,7 @@ fn parse_route(payload: &[u8]) -> Option<Route> {
         Family::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let mut route = Route {
-        destination: Cidr::new(unspecified, header[1]),
+        destination: Cidr::containing(unspecified, header[1]),
         link: None,
         priority: 0,
         source: None,
@@ -342,7 +342,7 @@ fn parse_route(payload: &[u8]) -> Option<Route> {
     };
     for (kind, value) in attributes(&payload[12..]) {
         match kind {
-            RTA_DST => route.destination = Cidr::new(address_of(value)?, header[1]),
+            RTA_DST => route.destination = Cidr::containing(address_of(value)?, header[1]),
             RTA_OIF => route.link = u32_of(value),
             RTA_PRIORITY => route.priority = u32_of(value)?,
             RTA_PREFSRC => route.source = address_of(value),

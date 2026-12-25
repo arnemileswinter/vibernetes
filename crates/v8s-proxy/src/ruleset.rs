@@ -43,17 +43,12 @@ impl Family {
         }
     }
 
-    pub(crate) const fn loopback(self) -> Cidr {
-        match self {
-            Self::V4 => Cidr {
-                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
-                prefix: 8,
-            },
-            Self::V6 => Cidr {
-                addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                prefix: 128,
-            },
-        }
+    pub(crate) fn loopback(self) -> Cidr {
+        let (address, prefix) = match self {
+            Self::V4 => (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+            Self::V6 => (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+        };
+        Cidr(v8s_api::cidr::Cidr::containing(address, prefix))
     }
 }
 
@@ -86,69 +81,50 @@ impl Protocol {
     }
 }
 
-/// A network in canonical form: host bits are zero.
+/// A network in canonical form: host bits are zero. Written without a prefix length when
+/// it holds one address, as nft prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Cidr {
-    addr: IpAddr,
-    prefix: u8,
-}
+pub struct Cidr(v8s_api::cidr::Cidr);
 
 impl Cidr {
     #[must_use]
     pub fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
-        let addr = match addr {
-            IpAddr::V4(a) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(prefix.min(32)));
-                (prefix <= 32)
-                    .then(|| IpAddr::V4(Ipv4Addr::from(a.to_bits() & mask.unwrap_or(0))))?
-            }
-            IpAddr::V6(a) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(prefix.min(128)));
-                (prefix <= 128)
-                    .then(|| IpAddr::V6(Ipv6Addr::from(a.to_bits() & mask.unwrap_or(0))))?
-            }
-        };
-        Some(Self { addr, prefix })
+        v8s_api::cidr::Cidr::new(addr, prefix).map(Self)
     }
 
     /// Parses `address/prefix`, ignoring surrounding whitespace.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let (addr, prefix) = s.trim().split_once('/')?;
-        Self::new(addr.parse().ok()?, prefix.parse().ok()?)
+        s.trim().parse().ok().map(Self)
     }
 
     #[must_use]
     pub const fn host(addr: IpAddr) -> Self {
-        let prefix = match addr {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        Self { addr, prefix }
+        Self(v8s_api::cidr::Cidr::host(addr))
     }
 
     #[must_use]
     pub const fn family(&self) -> Family {
-        Family::of(&self.addr)
+        Family::of(&self.0.address())
     }
 
     #[must_use]
     pub const fn is_zero(&self) -> bool {
-        self.prefix == 0
+        self.0.is_zero()
     }
 
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        Self::new(ip, self.prefix).is_some_and(|net| net.addr == self.addr)
+        self.0.contains(ip)
     }
 }
 
 impl fmt::Display for Cidr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if *self == Self::host(self.addr) {
-            write!(f, "{}", self.addr)
+        if self.0.is_host() {
+            write!(f, "{}", self.0.address())
         } else {
-            write!(f, "{}/{}", self.addr, self.prefix)
+            write!(f, "{}", self.0)
         }
     }
 }

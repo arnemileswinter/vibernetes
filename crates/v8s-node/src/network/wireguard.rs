@@ -129,7 +129,7 @@ fn allowed_ip_of(value: &[u8]) -> Option<Cidr> {
             _ => {}
         }
     }
-    Some(Cidr::new(address?, prefix?))
+    Some(Cidr::containing(address?, prefix?))
 }
 
 fn peer_of(value: &[u8]) -> Option<PeerState> {

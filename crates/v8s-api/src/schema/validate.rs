@@ -593,18 +593,7 @@ fn format_accepts(format: &str, text: &str) -> bool {
         "byte" => is_base64(text),
         "ipv4" => text.parse::<Ipv4Addr>().is_ok(),
         "ipv6" => text.parse::<Ipv6Addr>().is_ok(),
-        "cidr" => text.split_once('/').is_some_and(|(address, bits)| {
-            let bits = bits.parse::<u8>().ok().filter(|_| !bits.starts_with('+'));
-            match (
-                address.parse::<Ipv4Addr>(),
-                address.parse::<Ipv6Addr>(),
-                bits,
-            ) {
-                (Ok(_), _, Some(bits)) => bits <= 32,
-                (_, Ok(_), Some(bits)) => bits <= 128,
-                _ => false,
-            }
-        }),
+        "cidr" => crate::cidr::split(text).is_some(),
         "mac" => matches(
             r"^(?i)([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$|^(?i)([0-9a-f]{2}[:-]){7}[0-9a-f]{2}$|^(?i)([0-9a-f]{4}\.){2}[0-9a-f]{4}$",
             text,

@@ -58,10 +58,7 @@ pub struct ServiceNetwork {
 impl Default for ServiceNetwork {
     fn default() -> Self {
         Self {
-            cluster_ip_ranges: vec![Cidr {
-                network: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
-                prefix: 24,
-            }],
+            cluster_ip_ranges: vec![Cidr::containing(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24)],
             node_ports: 30000..=32767,
         }
     }
@@ -77,21 +74,22 @@ impl ServiceNetwork {
     ) -> Result<Self, InvalidServiceNetwork> {
         let mut ranges = Vec::new();
         for text in cluster_ip_ranges {
-            let cidr = parse_cidr_sloppy(text)
-                .filter(|(ip, cidr)| *ip == cidr.network && cidr.to_string() == *text)
-                .map(|(_, cidr)| cidr)
+            let cidr = text
+                .parse::<Cidr>()
+                .ok()
+                .filter(|cidr| cidr.to_string() == *text)
                 .ok_or_else(|| {
                     InvalidServiceNetwork(format!("{text:?} is not a CIDR in canonical form"))
                 })?;
-            if cidr.network.is_ipv6() && cidr.prefix < 64 {
+            if cidr.is_ipv6() && cidr.prefix() < 64 {
                 return Err(InvalidServiceNetwork(format!(
                     "shortest allowed prefix length for service CIDR is 64, got {}",
-                    cidr.prefix
+                    cidr.prefix()
                 )));
             }
             ranges.push(cidr);
         }
-        let families: Vec<Family> = ranges.iter().map(|r| Family::of(r.network)).collect();
+        let families: Vec<Family> = ranges.iter().map(|r| Family::of(r.address())).collect();
         if !matches!(
             families[..],
             [_] | [Family::V4, Family::V6] | [Family::V6, Family::V4]
@@ -114,7 +112,7 @@ impl ServiceNetwork {
     fn families(&self) -> Vec<Family> {
         self.cluster_ip_ranges
             .iter()
-            .map(|range| Family::of(range.network))
+            .map(|range| Family::of(range.address()))
             .collect()
     }
 }
@@ -224,13 +222,13 @@ struct Pool {
 
 impl Pool {
     fn new(cidr: Cidr) -> Self {
-        let family = Family::of(cidr.network);
+        let family = Family::of(cidr.address());
         let bits: u32 = if family == Family::V4 { 32 } else { 128 };
-        let host_bits = bits - u32::from(cidr.prefix).min(bits);
+        let host_bits = bits - u32::from(cidr.prefix()).min(bits);
         let span = 1u128
             .checked_shl(host_bits)
             .map_or(u128::MAX, |size| size - 1);
-        let network = number(cidr.network);
+        let network = number(cidr.address());
         let first = network.saturating_add(1);
         let mut last = network.saturating_add(span);
         if family == Family::V4 {

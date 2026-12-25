@@ -46,6 +46,7 @@ use super::in_use::VolumesInUse;
 use super::selinux::{self, SeLinux};
 use super::usage::Figures;
 use crate::api::{CSI_DRIVERS, NODES, SECRETS, SERVICE_ACCOUNTS, VOLUME_ATTACHMENTS};
+use crate::pod::generate::pod_dir;
 use crate::{Clock, sys};
 
 /// The generated bindings, nested as their packages are.
@@ -497,20 +498,19 @@ impl Csi {
         ))
     }
 
-    fn pod_volumes_dir(&self, pod_uid: &str) -> PathBuf {
-        self.root
-            .join("pods")
-            .join(pod_uid)
-            .join("volumes")
-            .join(PLUGIN_DIR)
+    fn pod_dir(&self, pod_uid: &str) -> Result<PathBuf, CsiError> {
+        pod_dir(&self.root, pod_uid).map_err(io_error("finding the pod's directory"))
     }
 
-    fn pod_devices_dir(&self, pod_uid: &str) -> PathBuf {
-        self.root
-            .join("pods")
-            .join(pod_uid)
+    fn pod_volumes_dir(&self, pod_uid: &str) -> Result<PathBuf, CsiError> {
+        Ok(self.pod_dir(pod_uid)?.join("volumes").join(PLUGIN_DIR))
+    }
+
+    fn pod_devices_dir(&self, pod_uid: &str) -> Result<PathBuf, CsiError> {
+        Ok(self
+            .pod_dir(pod_uid)?
             .join("volumeDevices")
-            .join(PLUGIN_DIR)
+            .join(PLUGIN_DIR))
     }
 
     fn plugin_dir(&self) -> PathBuf {
@@ -530,6 +530,7 @@ impl Csi {
 
     fn paths(&self, setup: &Setup<'_>, pod_uid: &str) -> Result<Paths, CsiError> {
         if setup.block {
+            self.pod_dir(pod_uid)?;
             let block = self.block_dir();
             return Ok(Paths {
                 staging: block.join("staging").join(setup.spec_name),
@@ -539,7 +540,7 @@ impl Csi {
             });
         }
         let global = self.global_dir(setup.driver, &setup.volume_handle)?;
-        let pod_volume = self.pod_volumes_dir(pod_uid).join(setup.spec_name);
+        let pod_volume = self.pod_volumes_dir(pod_uid)?.join(setup.spec_name);
         Ok(Paths {
             staging: global.join("globalmount"),
             staging_data: global,
@@ -552,12 +553,18 @@ impl Csi {
     fn reconstruct(&self) {
         for pod_dir in sub_dirs(&self.root.join("pods")) {
             let pod_uid = file_name(&pod_dir);
-            for volume in sub_dirs(&self.pod_volumes_dir(&pod_uid)) {
+            let (Ok(volumes), Ok(devices)) = (
+                self.pod_volumes_dir(&pod_uid),
+                self.pod_devices_dir(&pod_uid),
+            ) else {
+                continue;
+            };
+            for volume in sub_dirs(&volumes) {
                 if let Ok(Some(data)) = vol_data::load(&volume) {
                     self.claim_recorded(&data, &pod_uid);
                 }
             }
-            for device in sub_dirs(&self.pod_devices_dir(&pod_uid)) {
+            for device in sub_dirs(&devices) {
                 let data_dir = self.block_dir().join(file_name(&device)).join("data");
                 if let Ok(Some(data)) = vol_data::load(&data_dir) {
                     self.claim_recorded(&data, &pod_uid);
@@ -1126,7 +1133,7 @@ impl Csi {
     /// Names the pod's device where the kubelet's layout has it.
     fn link_device(&self, pod_uid: &str, spec_name: &str, device: &Path) -> Result<(), CsiError> {
         let links = [
-            self.pod_devices_dir(pod_uid).join(spec_name),
+            self.pod_devices_dir(pod_uid)?.join(spec_name),
             self.block_dir().join(spec_name).join("dev").join(pod_uid),
         ];
         for link in links {
@@ -1154,7 +1161,8 @@ impl Csi {
             .into_iter()
             .map(|pod_dir| file_name(&pod_dir))
             .filter(move |other| other != pod_uid)
-            .flat_map(move |other| sub_dirs(&self.pod_volumes_dir(&other)))
+            .filter_map(|other| self.pod_volumes_dir(&other).ok())
+            .flat_map(|volumes| sub_dirs(&volumes))
             .filter_map(|volume| vol_data::load(&volume).ok().flatten())
             .filter(move |data| {
                 data.get(vol_data::DRIVER).map(String::as_str) == Some(driver)
@@ -1203,7 +1211,7 @@ impl Csi {
     /// Unpublishes every CSI volume of the pod and unstages those no other pod uses.
     /// Nothing is forgotten on an error: the next call continues where this one stopped.
     pub(crate) async fn tear_down_pod(&self, pod_uid: &str) -> Result<(), CsiError> {
-        for volume in sub_dirs(&self.pod_volumes_dir(pod_uid)) {
+        for volume in sub_dirs(&self.pod_volumes_dir(pod_uid)?) {
             match vol_data::load(&volume).map_err(io_error("reading the volume's record"))? {
                 Some(data) => self.unpublish_mount(pod_uid, &volume, &data).await?,
                 // Nothing was published from here; a mount of unknown origin is left to
@@ -1214,7 +1222,7 @@ impl Csi {
                 }
             }
         }
-        for link in sub_dirs(&self.pod_devices_dir(pod_uid)) {
+        for link in sub_dirs(&self.pod_devices_dir(pod_uid)?) {
             self.unpublish_device(pod_uid, &link).await?;
         }
         self.published

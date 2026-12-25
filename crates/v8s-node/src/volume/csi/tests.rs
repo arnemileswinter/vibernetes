@@ -892,6 +892,25 @@ async fn a_driver_that_can_tells_how_full_its_volumes_are() {
 }
 
 #[tokio::test]
+async fn what_is_no_pod_uid_reaches_no_driver() {
+    let (node, driver) = Node::with_driver(&[Rpc::StageUnstageVolume]).await;
+    node.csi_driver(spec(NO_ATTACH)).await;
+    let mut pod = node.pod("p", json!({})).await;
+    pod.metadata.uid = Some("../../elsewhere".to_owned());
+    for mode in ["Filesystem", "Block"] {
+        let pv = volume("pv", json!({"volumeMode": mode}));
+        let set_up = node
+            .csi
+            .set_up_persistent(&pod, &pv, &bound(), false, None)
+            .await;
+        let refused = set_up.unwrap_err().to_string();
+        assert!(refused.contains("is not the uid of a pod"), "{refused}");
+    }
+    node.csi.tear_down_pod(uid(&pod)).await.unwrap_err();
+    assert_eq!(driver.take_names(), [] as [&str; 0]);
+}
+
+#[tokio::test]
 async fn a_block_volume_is_published_as_a_device_of_the_pod() {
     let (node, driver) = Node::with_driver(&[Rpc::StageUnstageVolume]).await;
     node.csi_driver(spec(NO_ATTACH)).await;

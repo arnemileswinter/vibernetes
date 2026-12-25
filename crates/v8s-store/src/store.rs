@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,7 +25,7 @@ pub struct Config {
     pub volatile_prefixes: Vec<Bytes>,
     /// Bound on the summed key and value sizes of volatile keys.
     pub volatile_max_bytes: usize,
-    /// Seals the values of durable keys under `sealed_prefixes`.
+    /// Seals the values of keys under `sealed_prefixes`, on disk, in the log and in dumps.
     pub sealer: Option<Arc<dyn Sealer>>,
     pub sealed_prefixes: Vec<Bytes>,
     /// Bounds of the event ring that watches replay from.
@@ -87,7 +87,7 @@ impl Default for Config {
 pub enum OpenError {
     #[error("backend: {0}")]
     Backend(#[from] BackendError),
-    #[error("stored value cannot be opened: {source}")]
+    #[error("the stored value of {} cannot be opened: {source}", String::from_utf8_lossy(.key))]
     Unseal { key: Bytes, source: SealError },
     #[error("writer thread: {0}")]
     Thread(#[source] std::io::Error),
@@ -164,8 +164,9 @@ pub(crate) struct Shared {
     pub position: AtomicU64,
     /// Whether the backend refused the last thing asked of it.
     pub backend_failing: AtomicBool,
+    /// Keys whose value on disk [`Sealer::needs_reseal`].
+    stale: Mutex<BTreeSet<Bytes>>,
     volatile_prefixes: Vec<Bytes>,
-    sealer: Option<Arc<dyn Sealer>>,
     sealed_prefixes: Vec<Bytes>,
     watch_queue: usize,
     max_watchers: usize,
@@ -176,12 +177,13 @@ impl Shared {
         self.volatile_prefixes.iter().any(|p| key.starts_with(p))
     }
 
-    /// The sealer if `key` is durable and under a sealed prefix.
-    pub fn sealer_for(&self, key: &[u8]) -> Option<&dyn Sealer> {
-        let sealed = self.sealed_prefixes.iter().any(|p| key.starts_with(p));
-        self.sealer
-            .as_deref()
-            .filter(|_| sealed && !self.is_volatile(key))
+    /// Whether `key` is under a sealed prefix.
+    pub fn is_sealed(&self, key: &[u8]) -> bool {
+        self.sealed_prefixes.iter().any(|p| key.starts_with(p))
+    }
+
+    pub fn stale(&self) -> MutexGuard<'_, BTreeSet<Bytes>> {
+        self.stale.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -232,13 +234,14 @@ impl Store {
             log: config.log,
             position: AtomicU64::new(0),
             backend_failing: AtomicBool::new(false),
+            stale: Mutex::default(),
             volatile_prefixes: config.volatile_prefixes,
-            sealer: config.sealer,
             sealed_prefixes: config.sealed_prefixes,
             watch_queue: config.watch_queue.max(1),
             max_watchers: config.max_watchers,
         };
 
+        let sealer = config.sealer;
         let mut index = BTreeMap::new();
         let mut stale = BTreeSet::new();
         let mut failed = None;
@@ -253,21 +256,13 @@ impl Store {
             if failed.is_some() || (volatile && !logged) {
                 return;
             }
-            if volatile {
-                volatile_bytes += record.key.len() + record.value.len();
-                // Counted anew: later than the writer meant, never earlier.
-                if let Some(ttl) = record.ttl {
-                    deadlines.insert((now + ttl, record.key.clone()));
-                    deadline_of.insert(record.key.clone(), now + ttl);
-                }
-            }
-            let bytes = match shared.sealer_for(&record.key) {
+            let bytes = match sealer.as_deref().filter(|_| shared.is_sealed(&record.key)) {
                 Some(sealer) => match sealer.open(&record.key, &record.value) {
                     Ok(plain) => {
-                        if sealer.needs_reseal(&record.value) {
+                        if sealer.needs_reseal(&record.key, &record.value) {
                             stale.insert(record.key.clone());
                         }
-                        Bytes::from(plain)
+                        plain
                     }
                     Err(source) => {
                         failed = Some(OpenError::Unseal {
@@ -279,6 +274,14 @@ impl Store {
                 },
                 None => record.value,
             };
+            if volatile {
+                volatile_bytes += record.key.len() + bytes.len();
+                // Counted anew: later than the writer meant, never earlier.
+                if let Some(ttl) = record.ttl {
+                    deadlines.insert((now + ttl, record.key.clone()));
+                    deadline_of.insert(record.key.clone(), now + ttl);
+                }
+            }
             let value = Value {
                 bytes,
                 create_revision: record.create_revision,
@@ -302,6 +305,7 @@ impl Store {
         shared.state = RwLock::new(State::new(index, revision));
         let position = backend.position()?;
         shared.position = AtomicU64::new(position);
+        shared.stale = Mutex::new(stale);
 
         let shared = Arc::new(shared);
         let (queue, receiver) = sync_channel(shared.commit_queue);
@@ -310,7 +314,7 @@ impl Store {
             backend,
             queue: receiver,
             ceiling,
-            stale,
+            sealer,
             volatile_bytes,
             deadlines,
             deadline_of,
@@ -471,6 +475,22 @@ impl Store {
         let (reply, result) = oneshot::channel();
         self.send(Msg::Reseal { prefix, reply })?;
         result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// Seals and opens with `sealer` from here on, provided that it opens every value the
+    /// backend holds; otherwise nothing changes. Which values are stale is found out anew,
+    /// also for the sealer in use, whose active key may be another by now. Returns how
+    /// many are.
+    pub async fn use_sealer(&self, sealer: Arc<dyn Sealer>) -> Result<usize, TxnError> {
+        let (reply, result) = oneshot::channel();
+        self.control(Msg::Sealer { sealer, reply })?;
+        result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// Whether the value on disk is one that writing it again would seal otherwise.
+    #[must_use]
+    pub fn is_stale(&self, key: &[u8]) -> bool {
+        self.shared.stale().contains(key)
     }
 
     /// Commits what is queued, then stops the writer and releases the backend.

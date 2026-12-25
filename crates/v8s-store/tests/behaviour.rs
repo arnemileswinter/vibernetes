@@ -871,14 +871,14 @@ impl ToySealer {
 }
 
 impl Sealer for ToySealer {
-    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+    fn seal(&self, path: &[u8], plaintext: &Bytes) -> Result<Bytes, SealError> {
         let mask = Self::mask(self.active, path);
         Ok(std::iter::once(self.active)
             .chain(plaintext.iter().map(|b| b ^ mask))
             .collect())
     }
 
-    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError> {
+    fn open(&self, path: &[u8], envelope: &Bytes) -> Result<Bytes, SealError> {
         match envelope.split_first() {
             Some((id, body)) if *id <= self.active => {
                 Ok(body.iter().map(|b| b ^ Self::mask(*id, path)).collect())
@@ -887,7 +887,7 @@ impl Sealer for ToySealer {
         }
     }
 
-    fn needs_reseal(&self, envelope: &[u8]) -> bool {
+    fn needs_reseal(&self, _: &[u8], envelope: &[u8]) -> bool {
         envelope.first() != Some(&self.active)
     }
 }
@@ -982,4 +982,49 @@ async fn stale_envelopes_are_resealed_on_write_and_on_request() {
     let store = Store::open(Box::new(disk), sealed(2)).unwrap();
     assert_eq!(store.get(b"secrets/b").unwrap(), untouched);
     assert_eq!(store.reseal(Bytes::new()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn another_sealer_is_taken_only_if_it_opens_everything() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(2)).unwrap();
+    store
+        .commit(vec![put("secrets/a", "one"), put("plain/a", "x")])
+        .await
+        .unwrap();
+    let revision = store.revision();
+    assert!(!store.is_stale(b"secrets/a"));
+
+    let refused = store.use_sealer(Arc::new(ToySealer { active: 1 })).await;
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("secrets/a"), "{message}");
+    store.commit(vec![put("secrets/b", "two")]).await.unwrap();
+    assert_eq!(stored(&disk, "secrets/b")[0], 2);
+
+    let sealer = Arc::new(ToySealer { active: 3 });
+    assert_eq!(store.use_sealer(sealer.clone()).await.unwrap(), 2);
+    assert!(store.is_stale(b"secrets/a") && !store.is_stale(b"plain/a"));
+    assert_eq!(store.revision(), revision + 1);
+    store.commit(vec![put("secrets/a", "one")]).await.unwrap();
+    assert_eq!(stored(&disk, "secrets/a")[0], 3);
+    assert!(!store.is_stale(b"secrets/a"));
+    assert_eq!(store.use_sealer(sealer).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_dump_keeps_what_is_stale_recognisable() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    store.commit(vec![put("secrets/a", "old")]).await.unwrap();
+    store
+        .use_sealer(Arc::new(ToySealer { active: 2 }))
+        .await
+        .unwrap();
+    store.commit(vec![put("secrets/b", "new")]).await.unwrap();
+    let dump = store.dump().await.unwrap();
+
+    let other = Store::open(Box::new(Memory::new()), sealed(2)).unwrap();
+    other.install(dump, 1).await.unwrap();
+    assert!(other.is_stale(b"secrets/a") && !other.is_stale(b"secrets/b"));
+    assert_eq!(other.get(b"secrets/a").unwrap().bytes, b("old"));
 }

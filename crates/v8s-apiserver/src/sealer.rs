@@ -1,20 +1,23 @@
 //! Lets the store seal values with the crypto keyring.
 
+use bytes::Bytes;
 use v8s_crypto::seal::Keyring;
 use v8s_store::{SealError, Sealer};
 
 pub struct KeyringSealer(pub Keyring);
 
 impl Sealer for KeyringSealer {
-    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
-        self.0.seal(path, plaintext).map_err(SealError::new)
+    fn seal(&self, path: &[u8], plaintext: &Bytes) -> Result<Bytes, SealError> {
+        let sealed = self.0.seal(path, plaintext).map_err(SealError::new)?;
+        Ok(sealed.into())
     }
 
-    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError> {
-        self.0.open(path, envelope).map_err(SealError::new)
+    fn open(&self, path: &[u8], envelope: &Bytes) -> Result<Bytes, SealError> {
+        let opened = self.0.open(path, envelope).map_err(SealError::new)?;
+        Ok(opened.into())
     }
 
-    fn needs_reseal(&self, envelope: &[u8]) -> bool {
+    fn needs_reseal(&self, _: &[u8], envelope: &[u8]) -> bool {
         self.0.needs_reseal(envelope)
     }
 }
@@ -23,7 +26,6 @@ impl Sealer for KeyringSealer {
 mod tests {
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use v8s_crypto::alg::Aead;
     use v8s_crypto::seal::SealingKey;
     use v8s_store::{Backend, Batch, Config, Expect, Memory, Op, OpenError, Record, Store};

@@ -286,21 +286,21 @@ async fn concurrent_commits_get_distinct_increasing_revisions() {
 struct Xor(std::sync::atomic::AtomicU8);
 
 impl v8s_store::Sealer for Xor {
-    fn seal(&self, _: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, v8s_store::SealError> {
+    fn seal(&self, _: &[u8], plaintext: &Bytes) -> Result<Bytes, v8s_store::SealError> {
         let mask = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) | 1;
         Ok(std::iter::once(mask)
             .chain(plaintext.iter().map(|b| b ^ mask))
             .collect())
     }
 
-    fn open(&self, _: &[u8], envelope: &[u8]) -> Result<Vec<u8>, v8s_store::SealError> {
+    fn open(&self, _: &[u8], envelope: &Bytes) -> Result<Bytes, v8s_store::SealError> {
         let (mask, body) = envelope
             .split_first()
             .ok_or_else(|| v8s_store::SealError::new("empty"))?;
         Ok(body.iter().map(|b| b ^ mask).collect())
     }
 
-    fn needs_reseal(&self, _: &[u8]) -> bool {
+    fn needs_reseal(&self, _: &[u8], _: &[u8]) -> bool {
         false
     }
 }

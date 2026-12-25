@@ -39,15 +39,15 @@ impl Transport for Link {
 struct Xor;
 
 impl Sealer for Xor {
-    fn seal(&self, _: &[u8], plain: &[u8]) -> Result<Vec<u8>, SealError> {
+    fn seal(&self, _: &[u8], plain: &Bytes) -> Result<Bytes, SealError> {
         Ok(plain.iter().map(|b| b ^ 0x5A).collect())
     }
 
-    fn open(&self, _: &[u8], sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+    fn open(&self, _: &[u8], sealed: &Bytes) -> Result<Bytes, SealError> {
         Ok(sealed.iter().map(|b| b ^ 0x5A).collect())
     }
 
-    fn needs_reseal(&self, _: &[u8]) -> bool {
+    fn needs_reseal(&self, _: &[u8], _: &[u8]) -> bool {
         false
     }
 }

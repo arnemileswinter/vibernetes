@@ -1,13 +1,18 @@
-/// Encrypts values before they reach the backend.
+use bytes::Bytes;
+
+/// Decides what the backend holds for a value, and encrypts it.
 ///
-/// An envelope is self-describing: `open` finds the key and algorithm from the
-/// envelope alone, so values sealed under older keys stay readable. `path` is
-/// the store key and must be bound as associated data.
+/// What is stored is self-describing: `open` finds the key and algorithm from the stored
+/// bytes alone, so values sealed under older keys stay readable. `path` is the store key;
+/// an envelope must bind it as associated data.
 pub trait Sealer: Send + Sync + 'static {
-    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError>;
-    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError>;
-    /// Whether `envelope` was sealed with anything but the active key and algorithm.
-    fn needs_reseal(&self, envelope: &[u8]) -> bool;
+    /// The envelope of `plaintext`, or `plaintext` itself where `path` is to be stored in
+    /// the clear.
+    fn seal(&self, path: &[u8], plaintext: &Bytes) -> Result<Bytes, SealError>;
+    fn open(&self, path: &[u8], stored: &Bytes) -> Result<Bytes, SealError>;
+    /// Whether [`seal`](Self::seal) would now use another key or algorithm than `stored`
+    /// is sealed with, or none, or one where it has none.
+    fn needs_reseal(&self, path: &[u8], stored: &[u8]) -> bool;
 }
 
 /// Why a value could not be sealed or opened. Must not carry key material.

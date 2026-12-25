@@ -909,8 +909,10 @@ impl Registry {
                     .update(Some(&old), object, options.manager(), ctx.now)
                     .object;
             }
-            // A write that changes nothing is not one: the revision stays.
-            if timeless(&object) == timeless(&old) {
+            // A write that changes nothing is not one: the revision stays. Unless what is
+            // stored is sealed with a former key: then the write is there to replace it.
+            let stale = !options.dry_run && self.inner.store.is_stale(&key);
+            if !stale && timeless(&object) == timeless(&old) {
                 return Ok(Written {
                     object: current.bytes,
                     created: false,

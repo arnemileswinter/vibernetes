@@ -10,8 +10,9 @@ use tokio::sync::oneshot;
 
 use crate::backend::{Backend, BackendError, Batch, Record};
 use crate::log::{Change, Dump, DumpEntry, LogBatch};
+use crate::seal::{SealError, Sealer};
 use crate::state::State;
-use crate::store::Shared;
+use crate::store::{OpenError, Shared};
 use crate::{Event, Revision, Value};
 
 /// The ceiling is persisted this far ahead of the revision that crosses it, so
@@ -155,6 +156,10 @@ pub(crate) enum Msg {
         prefix: Bytes,
         reply: Reply<usize>,
     },
+    Sealer {
+        sealer: Arc<dyn Sealer>,
+        reply: Reply<usize>,
+    },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -169,8 +174,7 @@ pub(crate) struct Writer {
     pub queue: Receiver<Msg>,
     /// Highest revision that may be handed out before the ceiling must move.
     pub ceiling: Revision,
-    /// Durable keys whose envelope on disk is not sealed with the active key.
-    pub stale: BTreeSet<Bytes>,
+    pub sealer: Option<Arc<dyn Sealer>>,
     pub volatile_bytes: usize,
     /// When volatile keys with a time to live expire. Only a store that
     /// originates batches acts on them, by logging the deletes.
@@ -201,7 +205,32 @@ struct Pending {
 
 type Txn = (Vec<Op>, Option<Reply<Revision>>);
 
+fn unopened(key: &Bytes, source: SealError) -> BackendError {
+    BackendError::new(OpenError::Unseal {
+        key: key.clone(),
+        source,
+    })
+}
+
 impl Writer {
+    fn sealer_for(&self, key: &[u8]) -> Option<&dyn Sealer> {
+        self.sealer
+            .as_deref()
+            .filter(|_| self.shared.is_sealed(key))
+    }
+
+    fn open(&self, key: &Bytes, stored: &Bytes) -> Result<Bytes, BackendError> {
+        match self.sealer_for(key) {
+            Some(sealer) => sealer.open(key, stored).map_err(|e| unopened(key, e)),
+            None => Ok(stored.clone()),
+        }
+    }
+
+    fn needs_reseal(&self, key: &[u8], stored: &[u8]) -> bool {
+        self.sealer_for(key)
+            .is_some_and(|sealer| sealer.needs_reseal(key, stored))
+    }
+
     pub fn run(mut self) {
         let mut closing = None;
         // Transactions that wait for the batch in flight to settle.
@@ -306,6 +335,9 @@ impl Writer {
                 }
                 Some(Msg::Reseal { prefix, reply }) => {
                     let _ = reply.send(self.reseal(&prefix));
+                }
+                Some(Msg::Sealer { sealer, reply }) => {
+                    let _ = reply.send(self.use_sealer(sealer));
                 }
                 Some(Msg::Shutdown(done)) => {
                     closing = Some(done);
@@ -509,8 +541,8 @@ impl Writer {
                 // gone wrong and is to stop the writer, not to be smoothed over.
                 volatile_bytes = volatile_bytes - size(&previous) + size(&current);
             }
-            let stored = |bytes: &Bytes| match self.shared.sealer_for(key) {
-                Some(sealer) => sealer.seal(key, bytes).map(Bytes::from),
+            let stored = |bytes: &Bytes| match self.sealer_for(key) {
+                Some(sealer) => sealer.seal(key, bytes),
                 None => Ok(bytes.clone()),
             };
             let seal_failed = |e| TxnError::Backend(Arc::new(BackendError::new(e)));
@@ -576,18 +608,17 @@ impl Writer {
             revision = change.revision;
 
             let key = &change.key;
-            let opened = |bytes: &Bytes| match shared.sealer_for(key) {
-                Some(sealer) => sealer.open(key, bytes).map(Bytes::from),
-                None => Ok(bytes.clone()),
+            let opened = |stored: &Bytes| {
+                self.open(key, stored)
+                    .map_err(|e| TxnError::Backend(Arc::new(e)))
             };
-            let open_failed = |e| TxnError::Backend(Arc::new(BackendError::new(e)));
             let previous = match view.get(key) {
                 Some(earlier) => earlier.clone(),
                 None => state.index.get(key).cloned(),
             };
             let current = match &change.value {
                 Some(stored) => Some(Value {
-                    bytes: opened(stored).map_err(open_failed)?,
+                    bytes: opened(stored)?,
                     create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
                     mod_revision: revision,
                 }),
@@ -607,12 +638,7 @@ impl Writer {
                 durable.insert(key, record);
             }
             view.insert(key, current.clone());
-            let last = change
-                .last
-                .as_ref()
-                .map(opened)
-                .transpose()
-                .map_err(open_failed)?;
+            let last = change.last.as_ref().map(opened).transpose()?;
             events.push(Arc::new(Event {
                 revision,
                 key: key.clone(),
@@ -658,8 +684,19 @@ impl Writer {
 
         let now = Instant::now();
         for (event, change) in events.iter().zip(&batch.changes) {
-            self.stale.remove(&event.key);
-            if shared.is_volatile(&event.key) {
+            let volatile = shared.is_volatile(&event.key);
+            // Whoever sealed the value may have another active key than this store.
+            let stale = (logged || !volatile)
+                && change
+                    .value
+                    .as_ref()
+                    .is_some_and(|stored| self.needs_reseal(&event.key, stored));
+            if stale {
+                shared.stale().insert(event.key.clone());
+            } else {
+                shared.stale().remove(&event.key);
+            }
+            if volatile {
                 let size =
                     |v: &Option<Value>| v.as_ref().map_or(0, |v| event.key.len() + v.bytes.len());
                 self.volatile_bytes =
@@ -683,11 +720,8 @@ impl Writer {
     }
 
     fn record(&self, key: &Bytes, value: &Value) -> Result<Record, BackendError> {
-        let bytes = match self.shared.sealer_for(key) {
-            Some(sealer) => sealer
-                .seal(key, &value.bytes)
-                .map_err(BackendError::new)?
-                .into(),
+        let bytes = match self.sealer_for(key) {
+            Some(sealer) => sealer.seal(key, &value.bytes).map_err(BackendError::new)?,
             None => value.bytes.clone(),
         };
         Ok(Record {
@@ -699,24 +733,34 @@ impl Writer {
         })
     }
 
-    /// Everything a store needs to continue from the current revision.
-    fn dump(&self) -> Result<Dump, TxnError> {
-        let state = self
-            .shared
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Everything a store needs to continue from the current revision. Stale envelopes
+    /// go out as they are, so that who installs the dump knows them for stale too.
+    fn dump(&mut self) -> Result<Dump, TxnError> {
+        let shared = Arc::clone(&self.shared);
+        let mut kept = HashMap::new();
+        let stale = shared.stale().clone();
+        if !stale.is_empty() {
+            let loaded = self.backend.load(&mut |record| {
+                if stale.contains(&record.key) {
+                    kept.insert(record.key, record.value);
+                }
+            });
+            loaded.map_err(|e| TxnError::Backend(Arc::new(e)))?;
+        }
+        let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let entries = state
             .index
             .iter()
             .map(|(key, value)| {
-                let record = self.record(key, value)?;
                 Ok(DumpEntry {
-                    key: record.key,
-                    value: record.value,
-                    create_revision: record.create_revision,
-                    mod_revision: record.mod_revision,
+                    key: key.clone(),
+                    value: match kept.remove(key) {
+                        Some(stored) => stored,
+                        None => self.record(key, value)?.value,
+                    },
+                    create_revision: value.create_revision,
+                    mod_revision: value.mod_revision,
                     ttl: self
                         .deadline_of
                         .get(key)
@@ -759,18 +803,12 @@ impl Writer {
         let mut index = BTreeMap::new();
         let mut stale = BTreeSet::new();
         for entry in &dump.entries {
-            let bytes = match shared.sealer_for(&entry.key) {
-                Some(sealer) => {
-                    if sealer.needs_reseal(&entry.value) {
-                        stale.insert(entry.key.clone());
-                    }
-                    let opened = sealer.open(&entry.key, &entry.value);
-                    opened
-                        .map_err(|e| backend_failed(BackendError::new(e)))?
-                        .into()
-                }
-                None => entry.value.clone(),
-            };
+            let bytes = self
+                .open(&entry.key, &entry.value)
+                .map_err(backend_failed)?;
+            if self.needs_reseal(&entry.key, &entry.value) {
+                stale.insert(entry.key.clone());
+            }
             if logged || !shared.is_volatile(&entry.key) {
                 persist.puts.push(Record {
                     key: entry.key.clone(),
@@ -806,7 +844,7 @@ impl Writer {
         shared.position.store(position, Ordering::Release);
 
         let now = Instant::now();
-        self.stale = stale;
+        *shared.stale() = stale;
         self.deadlines.clear();
         self.deadline_of.clear();
         self.volatile_bytes = 0;
@@ -827,8 +865,8 @@ impl Writer {
         let shared = Arc::clone(&self.shared);
         let mut resealed = 0;
         loop {
-            let keys: Vec<Bytes> = self
-                .stale
+            let keys: Vec<Bytes> = shared
+                .stale()
                 .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(|key| key.starts_with(prefix))
                 .take(RESEAL_CHUNK)
@@ -851,9 +889,37 @@ impl Writer {
             }
             self.persist(&batch)?;
             for key in &keys {
-                self.stale.remove(key);
+                shared.stale().remove(key);
             }
             resealed += keys.len();
         }
+    }
+
+    fn use_sealer(&mut self, sealer: Arc<dyn Sealer>) -> Result<usize, TxnError> {
+        let shared = Arc::clone(&self.shared);
+        let logged = shared.log.is_some();
+        let mut stale = BTreeSet::new();
+        let mut failed = None;
+        let loaded = self.backend.load(&mut |record| {
+            let dropped = !logged && shared.is_volatile(&record.key);
+            if failed.is_some() || dropped || !shared.is_sealed(&record.key) {
+                return;
+            }
+            match sealer.open(&record.key, &record.value) {
+                Ok(_) => {
+                    if sealer.needs_reseal(&record.key, &record.value) {
+                        stale.insert(record.key);
+                    }
+                }
+                Err(source) => failed = Some(unopened(&record.key, source)),
+            }
+        });
+        if let Some(error) = loaded.err().or(failed) {
+            return Err(TxnError::Backend(Arc::new(error)));
+        }
+        let count = stale.len();
+        *shared.stale() = stale;
+        self.sealer = Some(sealer);
+        Ok(count)
     }
 }

@@ -183,6 +183,10 @@ struct Dataplane {
     pod_cidrs: Vec<Cidr>,
     /// The addresses of every node of the cluster.
     node_addresses: BTreeSet<IpAddr>,
+    /// Address and consensus port of the servers that name one.
+    control_tcp: BTreeSet<(IpAddr, u16)>,
+    /// Address and port of every node's tunnel.
+    control_udp: BTreeSet<(IpAddr, u16)>,
     host_ports: BTreeMap<String, SandboxPorts>,
     /// Whether `host_ports` holds every sandbox's ports. Until the sandboxes that outlived
     /// the last agent are accounted for, the host port rules in the kernel stay as found.

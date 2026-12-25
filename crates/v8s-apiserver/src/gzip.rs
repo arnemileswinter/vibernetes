@@ -6,14 +6,10 @@ const LEVEL: u8 = 6;
 
 /// The checksum of what was seen so far with `data` after it; starts from `!0` and is
 /// complemented at the end.
-pub(crate) fn crc32_step(mut crc: u32, data: &[u8]) -> u32 {
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    crc
+pub(crate) fn crc32_step(crc: u32, data: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(!crc);
+    hasher.update(data);
+    !hasher.finalize()
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -38,5 +34,12 @@ mod tests {
     #[test]
     fn crc_matches_the_reference_value() {
         assert_eq!(super::crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn a_checksum_taken_in_steps_is_the_checksum_of_the_whole() {
+        let stepped = super::crc32_step(super::crc32_step(!0, b"12345"), b"6789");
+        assert_eq!(!stepped, 0xcbf4_3926);
+        assert_eq!(super::crc32_step(!0, b""), !0);
     }
 }

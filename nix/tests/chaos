@@ -9,6 +9,7 @@ row per scenario and exits non-zero if one failed. See docs/testing.md.
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -43,11 +44,11 @@ def own_address():
 
 
 OWN_NETWORK = "CHAOS_OWN_NETWORK"
+# A new network namespace has a loopback interface that is down. An address and a route make it
+# look like any host's network to the servers.
+NETWORK_UP = "ip link set lo up && ip address add 192.0.2.10/32 dev lo && ip route add default dev lo"
 if os.environ.get(OWN_NETWORK):
-    # The namespace is new and has a loopback interface that is down. An address and a route
-    # make it look like any host's network to the servers.
-    for command in ("link set lo up", "address add 192.0.2.10/32 dev lo", "route add default dev lo"):
-        subprocess.run(["ip", *command.split()], check=True)
+    subprocess.run(["sh", "-c", NETWORK_UP], check=True)
 
 HOST = own_address()
 
@@ -74,7 +75,7 @@ class Cluster:
     def log(self, n):
         return self.root / f"s{n}.log"
 
-    def start(self, n, extra=()):
+    def start(self, n, extra=(), directory=None, wrap=()):
         self.dir(n).mkdir(exist_ok=True)
         api, peer = self.ports[n]
         log = open(self.log(n), "ab")
@@ -82,7 +83,7 @@ class Cluster:
         if n in self.clocks:
             env |= {"LD_PRELOAD": self.faketime, "FAKETIME": self.clocks[n], "FAKETIME_DONT_RESET": "1"}
         self.procs[n] = subprocess.Popen(
-            [self.binary, "server", "--disable-agent", f"--data-dir={self.dir(n)}",
+            [*wrap, self.binary, "server", "--disable-agent", f"--data-dir={directory or self.dir(n)}",
              f"--bind-address={HOST}", f"--advertise-address={HOST}", f"--secure-port={api}", f"--cluster-port={peer}", *extra],
             stdout=log, stderr=log, env=env)
 
@@ -718,8 +719,22 @@ def turned_away(c, seed, token, what):
         raise Failed(f"{what} gave the machine that shows it something: the members are {c.members(seed)}")
 
 
-def grow_from_one(c, w):
-    """A server that began alone and was restored alone becomes the first of three, on the directory it has."""
+def has_everything(c, held, ids):
+    """Every one of the servers has the objects of each time in `held` as they were."""
+    for n in ids:
+        now = c.held(n)
+        for then in held:
+            changed = [name for name, version in then.items() if now.get(name) != version]
+            if changed:
+                raise Failed(f"on server {n} {len(changed)} of {len(then)} objects from before are gone or have another revision, first {changed[0]}")
+            newest = max(map(int, then.values()))
+            back = [name for name, version in now.items() if name not in then and int(version) <= newest]
+            if back:
+                raise Failed(f"revisions went back on server {n}: {back[0]} was written after revision {newest} and has {now[back[0]]}")
+
+
+def grow_from_one(c, w, restored=True):
+    """A server that began alone, and was restored alone or not, becomes the first of three, on the directory it has."""
     def serve(*extra):
         c.start(1, extra)
         c.wait("server 1", lambda: (c.dir(1) / "admin.kubeconfig").exists())
@@ -738,20 +753,21 @@ def grow_from_one(c, w):
     w.exclude(3)
     w.start(watch_on=1)
     time.sleep(5)
-    # What is acknowledged after the snapshot is lost with the disk, so nothing is.
-    w.pause(1)
-    snapshot = c.root / "state.snap"
-    c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(1)}")
-    stop()
-    lost = c.root / "lost"
-    c.dir(1).rename(lost)
-    c.dir(1).mkdir(mode=0o700)
-    shutil.copy2(lost / "sealing.key", c.dir(1) / "sealing.key")
-    shutil.copytree(lost / "pki", c.dir(1) / "pki")
-    c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}")
-    serve()
-    w.include(1)
-    time.sleep(5)
+    if restored:
+        # What is acknowledged after the snapshot is lost with the disk, so nothing is.
+        w.pause(1)
+        snapshot = c.root / "state.snap"
+        c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(1)}")
+        stop()
+        lost = c.root / "lost"
+        c.dir(1).rename(lost)
+        c.dir(1).mkdir(mode=0o700)
+        shutil.copy2(lost / "sealing.key", c.dir(1) / "sealing.key")
+        shutil.copytree(lost / "pki", c.dir(1) / "pki")
+        c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}")
+        serve()
+        w.include(1)
+        time.sleep(5)
     stop()
     # Killed on the way, wherever that is: the next start does the rest.
     for moment in (0.02, 0.05, 0.1, 0.2, 0.4):
@@ -775,25 +791,18 @@ def grow_from_one(c, w):
     failover = w.first_ack_after(killed)
     c.wait("new leader", lambda: len(c.leaders()) == 1, 30)
     loops = controllers_follow(c, "after-growing")
-    now = c.held(2)
-    for then in held:
-        changed = [name for name, version in then.items() if now.get(name) != version]
-        if changed:
-            raise Failed(f"{len(changed)} objects from before are gone or have another revision, first {changed[0]}")
-        newest = max(map(int, then.values()))
-        back = [name for name, version in now.items() if name not in then and int(version) <= newest]
-        if back:
-            raise Failed(f"revisions went back: {back[0]} was written after revision {newest} and has {now[back[0]]}")
+    has_everything(c, held, c.ids[1:])
     c.restart(1)
     w.include(1)
     time.sleep(3)
+    has_everything(c, held, c.ids)
     if failover > FAILOVER_BOUND:
         raise Failed(f"writes resumed after {failover:.1f} s, bound {FAILOVER_BOUND:.0f} s")
     return failover, [f"served as the first of several after {took:.1f} s", f"control loops acted {loops:.1f} s after the namespace"]
 
 
 # These form the control plane themselves.
-FORM_THEMSELVES = {"grow-from-one"}
+FORM_THEMSELVES = {"grow-from-one", "grow-unrestored"}
 
 
 def rotate_after_removal(c, w):
@@ -1250,21 +1259,30 @@ def tc(*args):
         raise Failed(f"tc {' '.join(map(str, args[:3]))}: {done.stderr.strip()[-200:]}")
 
 
+@contextlib.contextmanager
+def peer_link(c):
+    """Yields what sets the link between the servers, and only it, to given terms of netem."""
+    link = ("dev", "lo", "parent", "1:4", "handle", "40:")
+    tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", 4, "priomap", *[0] * 16)
+    try:
+        tc("qdisc", "add", *link, "netem", "delay", "0ms")
+        for _, peer in c.ports.values():
+            for end in ("sport", "dport"):
+                tc("filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", end, peer, "0xffff",
+                   "flowid", "1:4")
+        yield lambda *terms: tc("qdisc", "change", *link, "netem", *terms)
+    finally:
+        tc("qdisc", "del", "dev", "lo", "root")
+
+
 def lossy_link(c, w):
     """Packets between the servers get lost, late and out of order; those of the clients do not."""
-    lossy = ("dev", "lo", "parent", "1:4", "handle", "40:")
-    tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", 4, "priomap", *[0] * 16)
-    tc("qdisc", "add", *lossy, "netem", "delay", "0ms")
-    for _, peer in c.ports.values():
-        for end in ("sport", "dport"):
-            tc("filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", end, peer, "0xffff",
-               "flowid", "1:4")
-    try:
+    with peer_link(c) as link:
         w.start(watch_on=1)
         time.sleep(3)
         notes = []
         for loss, delay in ((5, 20), (20, 40)):
-            tc("qdisc", "change", *lossy, "netem", "delay", f"{delay}ms", f"{delay // 2}ms", "loss", f"{loss}%")
+            link("delay", f"{delay}ms", f"{delay // 2}ms", "loss", f"{loss}%")
             began = time.time()
             time.sleep(30)
             waited = w.longest_wait(began, time.time())
@@ -1273,18 +1291,180 @@ def lossy_link(c, w):
             notes.append(f"{loss} % lost at {delay} ms: {acked} writes in 30 s, longest wait {waited:.1f} s")
             if acked == 0 or (loss == 5 and waited > FAILOVER_BOUND):
                 raise Failed(notes[-1])
-        tc("qdisc", "change", *lossy, "netem", "delay", "0ms", "loss", "0%")
+        link("delay", "0ms", "loss", "0%")
         mended = time.time()
         c.wait("acknowledged write over the mended link", lambda: w.first_ack_after(mended) is not None, 60)
         resumed = w.first_ack_after(mended)
         c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
         controllers_follow(c, "after-loss")
         time.sleep(3)
-    finally:
-        tc("qdisc", "del", "dev", "lo", "root")
     if resumed > FAILOVER_BOUND:
         raise Failed(f"writes resumed after {resumed:.1f} s, bound {FAILOVER_BOUND:.0f} s")
     return resumed, notes
+
+
+BULK, BULK_BYTES = 24, 900_000
+
+
+class Behind:
+    """A follower that is so far behind that the leader sends it an image of the state, and what
+    it holds on disk when it is killed over it."""
+
+    def __init__(self, c, w, n):
+        self.c, self.w, self.n, self.round = c, w, n, 0
+        self.via = c.leaders()[0]
+
+    def rewrite(self):
+        """Writes every large object once and returns the revision of each."""
+        self.round += 1
+        revisions = {}
+        for i in range(BULK):
+            name = f"bulk-{i}"
+            body = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name},
+                    "data": {"round": str(self.round), "x": random.choice("abcdefgh") * BULK_BYTES}}
+            path = "/api/v1/namespaces/default/configmaps"
+            method, path = ("POST", path) if self.round == 1 else ("PUT", f"{path}/{name}")
+            status, answer = self.c.call(self.via, method, path, body, timeout=60)
+            if status not in (200, 201):
+                raise Failed(f"{method} {name}: {status} {answer[:200]}")
+            revisions[name] = json.loads(answer)["metadata"]["resourceVersion"]
+        return revisions
+
+    def bulk(self, held):
+        return {name: version for name, version in held.items() if name.startswith("bulk-")}
+
+    def fall_behind(self):
+        """Stops the follower and writes more than any log keeps."""
+        self.w.exclude(self.n)
+        if self.c.running(self.n):
+            self.c.wait("the follower to catch up", lambda: self.bulk(self.c.held(self.n)) == self.bulk(self.c.held(self.via)))
+            self.c.signal(self.n, signal.SIGKILL)
+        self.old = self.bulk(self.c.held(self.via))
+        for _ in range(4):
+            self.new = self.rewrite()
+        image = self.c.root / "image"
+        image.unlink(missing_ok=True)
+        self.c.run("snapshot", "save", image, f"--data-dir={self.c.dir(self.via)}")
+        self.size = image.stat().st_size
+        image.unlink()
+
+    def staged(self):
+        """The size of the image the follower was sent so far."""
+        with contextlib.suppress(FileNotFoundError):
+            return max((f.stat().st_size for f in self.c.dir(self.n).rglob("incoming-state.*")), default=0)
+        return 0
+
+    def holds(self):
+        """Which state is on the disk of the follower, which is dead. A copy recovers where it
+        reaches nobody, becomes a control plane of its own and is asked."""
+        copy = self.c.root / "copy"
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(self.c.dir(self.n), copy, ignore=shutil.ignore_patterns("control", "filler"))
+        self.c.start(self.n, directory=copy, wrap=("unshare", "--net", "sh", "-c", NETWORK_UP + ' && exec "$@"', "sh"))
+        recovering = self.c.procs[self.n]
+        self.c.wait("the copy to recover", lambda: self.c.last(self.n, "waiting for the control plane to have a leader"), 60)
+        time.sleep(2)
+        if recovering.poll() is not None:
+            raise Failed(f"the killed follower does not start: {self.c.log(self.n).read_text(errors='replace')[-300:]}")
+        self.c.signal(self.n, signal.SIGKILL)
+        self.c.run("member", "reset", f"--data-dir={copy}", "--confirm")
+        self.c.start(self.n, directory=copy)
+        self.c.wait("the copy to serve", lambda: self.c.ready(self.n))
+        held = self.c.held(self.n)
+        self.c.signal(self.n, signal.SIGKILL)
+        shutil.rmtree(copy)
+        found = next((what for what, state in (("old", self.old), ("new", self.new)) if self.bulk(held) == state), None)
+        if found is None:
+            mixed = sum(held.get(name) == version for name, version in self.new.items())
+            raise Failed(f"a mixed state: {mixed} of {BULK} large objects are new, {len(self.bulk(held))} are there")
+        # Nothing is deleted, so a state is whole if it lacks nothing up to the last it has.
+        everything = {name: int(version) for name, version in self.c.held(self.via).items() if not name.startswith("bulk-")}
+        small = {name: int(version) for name, version in held.items() if not name.startswith("bulk-")}
+        last = max(small.values(), default=0)
+        if small != {name: version for name, version in everything.items() if version <= last}:
+            raise Failed(f"the {found} state lacks writes from before its last one")
+        return found
+
+    def catch_up(self):
+        self.c.wait("the follower to hold the new state",
+                    lambda: self.c.ready(self.n) and self.bulk(self.c.held(self.n)) == self.new)
+        self.w.include(self.n)
+
+
+def image_kill(c, w):
+    """A follower far behind is killed while it takes the leader's image: at some points of the
+    transfer, and of the installation that follows."""
+    follower = Behind(c, w, next(n for n in c.ids if n not in c.leaders()))
+    notes, found = [], None
+    with peer_link(c) as link:
+        w.start(watch_on=follower.via)
+        follower.rewrite()
+        # Slow enough to hit a point of the transfer.
+        link("rate", "100mbit")
+        points = [(share, 0.0) for share in (0.02, 0.5, 0.95)] + [(1.0, delay) for delay in (0.0, 0.05, 0.2, 0.4, 0.8, 1.6)]
+        for share, delay in points:
+            if found != "old":
+                follower.fall_behind()
+            c.start(follower.n)
+            goal = max(1, share * follower.size - 64 * 1024)
+            c.wait(f"{share:.0%} of an image", lambda: follower.staged() >= goal)
+            time.sleep(delay)
+            staged = follower.staged()
+            c.signal(follower.n, signal.SIGKILL)
+            found = follower.holds()
+            notes.append(f"{share:.0%}+{delay:.2f} s {found}" + ("" if staged else " (done)"))
+        c.restart(follower.n)
+        follower.catch_up()
+        if follower.staged():
+            raise Failed("the follower keeps an image it was killed over")
+    return None, [f"image of {follower.size >> 20} MiB; killed at, holds: " + ", ".join(notes)]
+
+
+def image_full_disk(c, w):
+    """The disk of a follower far behind is full when the image comes, and when it is installed."""
+    follower = Behind(c, w, next(n for n in c.ids if n not in c.leaders()))
+    n, notes = follower.n, []
+    w.start(watch_on=follower.via)
+    follower.rewrite()
+    follower.fall_behind()
+    # From here on its data directory is on a small disk of its own.
+    small = c.root / "small"
+    c.dir(n).rename(small)
+    c.dir(n).mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=400m,mode=700", "small", c.dir(n)], check=True)
+    shutil.copytree(small, c.dir(n), dirs_exist_ok=True)
+    shutil.rmtree(small)
+    filler = c.dir(n) / "filler"
+    for what, room in (("staging", 0.4), ("installing", 1.3)):
+        if notes:
+            follower.fall_behind()
+        disk = os.statvfs(c.dir(n))
+        with open(filler, "wb") as file:
+            os.posix_fallocate(file.fileno(), 0, max(1, disk.f_bavail * disk.f_frsize - int(room * follower.size)))
+        mark = c.log(n).stat().st_size
+        c.start(n)
+
+        def said():
+            return c.log(n).read_text(errors="replace")[mark:]
+
+        c.wait("the disk to be full", lambda: "No space left" in said() or not c.running(n), 60)
+        time.sleep(3)
+        runs = c.running(n)
+        reason = next((line for line in reversed(said().splitlines()) if "No space left" in line), "")
+        if not reason:
+            raise Failed(f"the server does not say that its disk is full: {said()[-300:]}")
+        if runs:
+            c.signal(n, signal.SIGKILL)
+        found = follower.holds()
+        c.start(n)
+        time.sleep(3)
+        filler.unlink()
+        if not c.running(n):
+            c.start(n)
+        follower.catch_up()
+        notes.append(f"room for {room:.0%} of the image: {'goes on' if runs else 'exits'}, holds the {found} state "
+                     f"({reason.split('Z', 1)[-1].strip()[:110]}), catches up with room")
+    return None, [f"image of {follower.size >> 20} MiB", *notes]
 
 
 def clock_skew(c, w):
@@ -1324,19 +1504,23 @@ SCENARIOS = {
     "all-down": all_down,
     "restore": restore,
     "grow-from-one": grow_from_one,
+    "grow-unrestored": lambda c, w: grow_from_one(c, w, restored=False),
     "rotate-after-removal": rotate_after_removal,
     "removed-member-with-ca-key": removed_member_with_ca_key,
     "minority-survivor": minority_survivor,
     "kill-two-of-five": kill_two_of_five,
     "clock-skew": clock_skew,
     "lossy-link": lossy_link,
+    "image-kill": image_kill,
+    "image-full-disk": image_full_disk,
 }
 SERVERS = {"kill-two-of-five": 5}
 # No two servers may be five minutes apart: a certificate counts from that long before it was issued,
 # and a server whose clock is further behind refuses it.
 CLOCKS = {"clock-skew": {2: "+130 x1.15", 3: "-130 x0.85"}}
-# These disturb the network and get one of their own, with everything else that runs along with them.
-DISTURB_NETWORK = {"lossy-link"}
+# These disturb the network or mount a disk, and get namespaces of their own for it, with
+# everything else that runs along with them.
+OWN_NAMESPACES = {"lossy-link", "image-kill", "image-full-disk"}
 
 
 def main():
@@ -1352,9 +1536,9 @@ def main():
     unknown = [s for s in args.scenarios if s not in SCENARIOS]
     if unknown:
         parser.error(f"unknown scenario {unknown[0]}")
-    if DISTURB_NETWORK & set(args.scenarios or SCENARIOS) and not os.environ.get(OWN_NETWORK):
+    if OWN_NAMESPACES & set(args.scenarios or SCENARIOS) and not os.environ.get(OWN_NETWORK):
         os.environ[OWN_NETWORK] = "1"
-        os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", sys.executable, *sys.argv])
+        os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount", sys.executable, *sys.argv])
     rows, failed = [], False
     for name in args.scenarios or SCENARIOS:
         cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary,

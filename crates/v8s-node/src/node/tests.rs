@@ -426,7 +426,7 @@ async fn lease_is_created_then_renewed() {
 #[tokio::test(start_paused = true)]
 async fn run_registers_heartbeats_and_reports_readiness_changes() {
     let f = fixture(|_| {});
-    let (client, runtime) = (f.client.clone(), f.runtime.clone());
+    let (client, runtime, alerts) = (f.client.clone(), f.runtime.clone(), f.alerts.clone());
     let task = tokio::spawn(f.lifecycle.run());
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(condition(&node(&client).await, "Ready").status, "True");
@@ -443,6 +443,17 @@ async fn run_registers_heartbeats_and_reports_readiness_changes() {
         later.spec.unwrap().renew_time,
         first.spec.unwrap().renew_time
     );
+
+    runtime.set_ready(true, true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(condition(&node(&client).await, "Ready").status, "True");
+    alerts.set_shutting_down();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(condition(&node(&client).await, "Ready").status, "False");
+    let scope = ResourceScope::all(EVENTS);
+    let events = client.list(&scope, &ListOptions::default()).await.unwrap();
+    let mut events = events.items.iter().map(|e| e.decode::<Event>().unwrap());
+    assert!(events.any(|e| e.reason.as_deref() == Some("NodeShutdown")));
     task.abort();
 }
 

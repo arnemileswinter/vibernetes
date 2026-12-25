@@ -2937,6 +2937,10 @@ async fn shutdown_stops_critical_pods_last_and_turns_new_ones_away() {
     let started = tokio::time::Instant::now();
     shutdown.terminate_pods().await;
     assert!(started.elapsed() <= Duration::from_secs(31));
+    // Every pod is reported before the machine goes.
+    for name in ["app", "quick", "dns"] {
+        assert_eq!(phase(&cluster.pod(name).await.unwrap()), "Failed", "{name}");
+    }
 
     // Twenty of the thirty seconds belong to the pods that are not critical.
     let stops: Vec<String> = cluster

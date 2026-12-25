@@ -142,6 +142,15 @@ impl PodDirectory {
             .collect()
     }
 
+    /// The pods that have not finished, those ordered to terminate among them.
+    pub(crate) fn unfinished(&self) -> Vec<Arc<Pod>> {
+        self.lock()
+            .values()
+            .filter(|e| !e.settled && !is_terminal(&e.pod))
+            .map(|e| e.pod.clone())
+            .collect()
+    }
+
     /// Orders the pod's worker to terminate it. `false` when the pod is not known or an
     /// earlier order gives it no more time than this one.
     pub(crate) fn terminate(&self, uid: &str, termination: Termination) -> bool {
@@ -186,6 +195,7 @@ mod tests {
         assert!(directory.terminate("u1", order.clone()));
         assert!(!directory.terminate("u1", order.clone()));
         assert!(directory.active().is_empty());
+        assert_eq!(directory.unfinished().len(), 1);
         assert_eq!(directory.take_order("u1"), Some(order.clone()));
         assert_eq!(directory.take_order("u1"), None);
         let shorter = Termination {
@@ -199,6 +209,7 @@ mod tests {
         assert_eq!(directory.stopping("u1"), Some(4));
         directory.settle("u1");
         assert_eq!(directory.stopping("u1"), None);
+        assert!(directory.unfinished().is_empty());
         directory.remove("u1");
         assert_eq!(directory.is_finished("u1"), None);
     }

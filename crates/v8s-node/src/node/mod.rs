@@ -959,7 +959,15 @@ impl<R: Runtime> NodeLifecycle<R> {
                 // the next period.
                 () = volumes_changed() => update.reset_immediately(),
                 // The machine may be gone before the next period.
-                () = alerts.shutdown_begun() => update.reset_immediately(),
+                () = alerts.shutdown_begun() => {
+                    self.events.record(
+                        &node_reference(&self.config.node_name),
+                        events::NORMAL,
+                        "NodeShutdown",
+                        "Shutdown manager detected shutdown event",
+                    );
+                    update.reset_immediately();
+                }
                 _ = runtime_check.tick() => {
                     self.check_runtime().await;
                     // Readiness is announced at once, not at the next period.

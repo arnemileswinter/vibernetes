@@ -21,13 +21,15 @@ const MESSAGE: &str = "Pod was terminated in response to imminent node shutdown.
 /// Pods of at least this priority keep the node working and stop last.
 const CRITICAL_PRIORITY: i32 = 2_000_000_000;
 const POLL: Duration = Duration::from_millis(250);
+/// What pods killed at the end of their time get to be reported and cleared up after.
+const AFTERMATH: Duration = Duration::from_secs(5);
 
 /// The rejection of every pod once the node is going down.
 pub(crate) fn admit(alerts: &Alerts) -> Option<Rejection> {
     alerts.is_shutting_down().then(|| Rejection {
         reason: REJECTION_REASON.to_owned(),
         message: REJECTION_MESSAGE.to_owned(),
-        obstacle: Obstacle::Transient,
+        obstacle: Obstacle::Blocked,
     })
 }
 
@@ -69,14 +71,15 @@ impl NodeShutdown {
     }
 
     /// Marks the node as going down, so that it reports not ready and admits no pod, and
-    /// fails its pods. Returns when their containers have stopped or the time is up,
-    /// whichever comes first.
+    /// fails its pods. Returns when their containers have stopped and their volumes are
+    /// unmounted, or when the time is up.
     pub async fn terminate_pods(&self) {
         self.alerts.set_shutting_down();
+        let mut told = Vec::new();
         for (critical, turn) in [false, true].into_iter().zip(self.turns) {
             let pods: Vec<Arc<Pod>> = self
                 .pods
-                .active()
+                .unfinished()
                 .into_iter()
                 .filter(|pod| is_critical(pod) == critical)
                 .collect();
@@ -106,15 +109,28 @@ impl NodeShutdown {
                     },
                 );
             }
-            let deadline = Instant::now() + turn;
-            let stopped = |pod: &Arc<Pod>| self.pods.is_finished(uid(pod)) != Some(false);
-            while !pods.iter().all(stopped) {
-                if Instant::now() >= deadline {
-                    tracing::warn!(critical, "pods did not stop within their time");
-                    break;
-                }
-                tokio::time::sleep(POLL).await;
+            // The driver of a volume runs in a later turn than the pods that use it.
+            if !self.settled(&pods, turn).await {
+                tracing::warn!(critical, "pods did not stop within their time");
             }
+            told.extend(pods);
         }
+        self.settled(&told, AFTERMATH).await;
+    }
+
+    /// Waits for the pods, so long at most. Returns whether all are done with.
+    async fn settled(&self, pods: &[Arc<Pod>], patience: Duration) -> bool {
+        let waiting = || {
+            pods.iter()
+                .any(|pod| self.pods.stopping(uid(pod)).is_some())
+        };
+        let began = Instant::now();
+        while waiting() {
+            if began.elapsed() >= patience {
+                return false;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        true
     }
 }

@@ -297,6 +297,53 @@ pub(crate) async fn hook_http_get(
     }
 }
 
+/// One header line of a request. The HTTP library decides what a header name and value
+/// may be: nothing that ends the line or starts another one.
+fn header_line(name: &str, value: &str) -> Result<String, String> {
+    if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        return Err(format!("net/http: invalid header field name {name:?}"));
+    }
+    let value = http::HeaderValue::from_str(value)
+        .ok()
+        .and_then(|value| value.to_str().ok().map(str::to_owned))
+        .ok_or_else(|| format!("net/http: invalid header field value for {name:?}"))?;
+    Ok(format!("{name}: {value}\r\n"))
+}
+
+/// The path and query as they go on the request line: a space or control byte is sent
+/// percent-encoded, as upstream's URL does it, and never as itself.
+fn request_path(path: &str) -> Result<String, String> {
+    let mut escaped = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character.is_ascii_control() || character == ' ' {
+            escaped.push_str(&format!("%{:02X}", u32::from(character)));
+        } else {
+            escaped.push(character);
+        }
+    }
+    http::uri::PathAndQuery::try_from(escaped.as_str())
+        .map(|path| path.as_str().to_owned())
+        .map_err(|_| format!("invalid URL path {path:?}"))
+}
+
+/// The request line and headers of the GET request to `target`; `headers` are complete
+/// lines from [`header_line`].
+fn request_head(target: &HttpTarget, headers: &str) -> Result<String, String> {
+    let host = target
+        .host_header
+        .clone()
+        .unwrap_or_else(|| join_host_port(&target.host, target.port));
+    let host = http::HeaderValue::from_str(&host)
+        .ok()
+        .and_then(|value| value.to_str().ok().map(str::to_owned))
+        .filter(|host| !host.contains([' ', '\t']))
+        .ok_or_else(|| format!("http: invalid Host header {host:?}"))?;
+    Ok(format!(
+        "GET {} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n",
+        request_path(&target.path)?
+    ))
+}
+
 /// Sends the GET request of `action` to `host` (the pod's address unless the action names
 /// one). Success is a status from 200 to 399. Redirects are followed while they stay on
 /// the host of the first request; one that leads elsewhere ends the probe as a success.
@@ -334,11 +381,13 @@ pub(crate) async fn http_get(
         has_agent |= header.name.eq_ignore_ascii_case("user-agent");
         has_accept |= header.name.eq_ignore_ascii_case("accept");
         // An empty value removes a default header.
-        if header.value.is_empty() || header.name.contains(['\r', '\n']) {
+        if header.value.is_empty() {
             continue;
         }
-        let value = header.value.replace(['\r', '\n'], "");
-        headers.push_str(&format!("{}: {value}\r\n", header.name));
+        match header_line(&header.name, &header.value) {
+            Ok(line) => headers.push_str(&line),
+            Err(error) => return ActionResult::failure(format!("Get {:?}: {error}", target.url())),
+        }
     }
     if !has_agent {
         headers.push_str(&format!("User-Agent: {user_agent}\r\n"));
@@ -347,14 +396,7 @@ pub(crate) async fn http_get(
         headers.push_str("Accept: */*\r\n");
     }
     let exchange = async |target: &HttpTarget| {
-        let host_header = target
-            .host_header
-            .clone()
-            .unwrap_or_else(|| join_host_port(&target.host, target.port));
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {host_header}\r\n{headers}Connection: close\r\n\r\n",
-            target.path
-        );
+        let request = request_head(target, &headers).map_err(io::Error::other)?;
         let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
         if target.https {
             let connector = tls.ok_or_else(|| {
@@ -482,6 +524,40 @@ pub(crate) async fn grpc(host: &str, port: u16, service: &str, timeout: Duration
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn requests_cannot_be_split_by_pod_supplied_text() {
+        let target = |path: &str, host_header: Option<&str>| HttpTarget {
+            https: false,
+            host: "127.0.0.1".to_owned(),
+            port: 10248,
+            path: path.to_owned(),
+            host_header: host_header.map(str::to_owned),
+        };
+        let smuggled = "/ HTTP/1.1\r\nHost: x\r\n\r\nPOST /evil HTTP/1.1\r\nHost: y\r\n\r\n";
+        assert_eq!(
+            request_head(&target(smuggled, None), "").unwrap(),
+            "GET /%20HTTP/1.1%0D%0AHost:%20x%0D%0A%0D%0APOST%20/evil%20HTTP/1.1%0D%0AHost:%20y%0D%0A%0D%0A \
+             HTTP/1.1\r\nHost: 127.0.0.1:10248\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            request_head(&target("/", Some("x\r\n\r\nPOST /evil HTTP/1.1")), "").unwrap_err(),
+            "http: invalid Host header \"x\\r\\n\\r\\nPOST /evil HTTP/1.1\""
+        );
+        assert_eq!(
+            request_head(&target("/healthz?full=1", Some("example.com")), "").unwrap(),
+            "GET /healthz?full=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            header_line("X-A", "1\r\nX-B: 2").unwrap_err(),
+            "net/http: invalid header field value for \"X-A\""
+        );
+        assert_eq!(
+            header_line("X-A\r\nX-B", "1").unwrap_err(),
+            "net/http: invalid header field name \"X-A\\r\\nX-B\""
+        );
+        assert_eq!(header_line("X-Custom", "a b").unwrap(), "X-Custom: a b\r\n");
+    }
+
     use k8s_openapi::api::core::v1::{ContainerPort, HTTPHeader};
     use tokio::net::TcpListener;
 

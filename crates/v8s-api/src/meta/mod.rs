@@ -18,6 +18,7 @@
 //! revision here".
 
 mod list;
+pub mod object_meta;
 pub mod validation;
 
 use std::fmt;

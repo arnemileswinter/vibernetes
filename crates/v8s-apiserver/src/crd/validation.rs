@@ -12,7 +12,10 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use v8s_api::meta::validation::{is_dns1035_label, is_dns1123_subdomain};
-use v8s_api::schema::{OwnedSchema, Schema, prune, validate as validate_value, validate_resources};
+use v8s_api::schema::{
+    OwnedSchema, Schema, prune, validate as validate_value, validate_embedded_meta,
+    validate_resources,
+};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
@@ -1415,7 +1418,10 @@ impl Defaults {
     ) -> ErrorList {
         if within.of_metadata {
             let resource = within.resource_with(default);
-            let errors = validate_resources(&resource, within.resource, &Path::default(), true);
+            let mut errors = validate_resources(&resource, within.resource, &Path::default(), true);
+            if let Some(metadata) = resource.get("metadata").and_then(Value::as_object) {
+                errors.append(validate_embedded_meta(metadata, &Path::new("metadata")));
+            }
             if let Some(problem) = errors.aggregate() {
                 let detail = format!("must result in valid metadata: {problem}");
                 return Error::invalid(path, default, detail).into();

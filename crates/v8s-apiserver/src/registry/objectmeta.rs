@@ -1,9 +1,7 @@
 //! Object metadata on the write path: the fields the server owns, and validation.
 
-use v8s_api::ident::parse_api_version;
-use v8s_api::meta::validation::{
-    ValidateNameFn, is_dns1123_label, is_label_value, is_qualified_name,
-};
+use v8s_api::meta::object_meta::validate_object_meta;
+use v8s_api::meta::validation::{ValidateNameFn, is_qualified_name};
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
@@ -11,7 +9,6 @@ use v8s_api::value::{Map, Value};
 pub(crate) const FINALIZER_ORPHAN: &str = "orphan";
 pub(crate) const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
 
-const TOTAL_ANNOTATION_SIZE_LIMIT: usize = 256 * 1024;
 const GENERATED_NAME_MAX_BASE: usize = 58;
 const SUFFIX_ALPHABET: &[u8; 27] = b"bcdfghjklmnpqrstvwxz2456789";
 const SUFFIX_LENGTH: usize = 5;
@@ -99,15 +96,6 @@ pub(crate) fn generate_name(base: &str) -> Result<String, Status> {
     Ok(name)
 }
 
-fn string_map<'a>(object: &'a Value, key: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
-    metadata(object)
-        .get(key)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or_default()))
-}
-
 fn validate_finalizer(name: &str, path: &Path, errors: &mut ErrorList) {
     for message in is_qualified_name(name) {
         errors.push(Error::invalid(path, name, message));
@@ -116,137 +104,12 @@ fn validate_finalizer(name: &str, path: &Path, errors: &mut ErrorList) {
 
 /// Validates the metadata of an object that is about to be stored.
 pub(crate) fn validate(object: &Value, namespaced: bool, name_fn: ValidateNameFn) -> ErrorList {
-    let path = Path::new("metadata");
-    let mut errors = ErrorList::new();
-
-    if metadata(object)
-        .get("generation")
-        .and_then(Value::as_i64)
-        .is_some_and(|g| g < 0)
-    {
-        errors.push(Error::invalid(
-            &path.child("generation"),
-            meta_str(object, "generation"),
-            "must be greater than or equal to 0",
-        ));
-    }
-
-    let generate_name = meta_str(object, "generateName");
-    for message in name_fn(generate_name, true)
-        .into_iter()
-        .filter(|_| !generate_name.is_empty())
-    {
-        errors.push(Error::invalid(
-            &path.child("generateName"),
-            generate_name,
-            message,
-        ));
-    }
-    let name = meta_str(object, "name");
-    if name.is_empty() {
-        errors.push(Error::required(
-            &path.child("name"),
-            "name or generateName is required",
-        ));
-    } else {
-        for message in name_fn(name, false) {
-            errors.push(Error::invalid(&path.child("name"), name, message));
-        }
-    }
-
-    let namespace = meta_str(object, "namespace");
-    if namespaced {
-        if namespace.is_empty() {
-            errors.push(Error::required(&path.child("namespace"), ""));
-        } else {
-            for message in is_dns1123_label(namespace) {
-                errors.push(Error::invalid(&path.child("namespace"), namespace, message));
-            }
-        }
-    } else if !namespace.is_empty() {
-        errors.push(Error::forbidden(
-            &path.child("namespace"),
-            "not allowed on this type",
-        ));
-    }
-
-    let labels = path.child("labels");
-    for (key, value) in string_map(object, "labels") {
-        for message in is_qualified_name(key) {
-            errors.push(Error::invalid(&labels, key, message));
-        }
-        for message in is_label_value(value) {
-            errors.push(Error::invalid(&labels, value, message));
-        }
-    }
-
-    let annotations = path.child("annotations");
-    let mut size = 0;
-    for (key, value) in string_map(object, "annotations") {
-        for message in is_qualified_name(&key.to_lowercase()) {
-            errors.push(Error::invalid(&annotations, key, message));
-        }
-        size += key.len() + value.len();
-    }
-    if size > TOTAL_ANNOTATION_SIZE_LIMIT {
-        errors.push(Error::too_long(&annotations, TOTAL_ANNOTATION_SIZE_LIMIT));
-    }
-
-    let owners = path.child("ownerReferences");
-    let mut controllers = 0;
-    let references = metadata(object)
-        .get("ownerReferences")
-        .and_then(Value::as_array);
-    for (i, reference) in references.into_iter().flatten().enumerate() {
-        let at = owners.index(i);
-        let field = |key| reference.get(key).and_then(Value::as_str).unwrap_or("");
-        if parse_api_version(field("apiVersion")).is_err() {
-            errors.push(Error::invalid(
-                &at.child("apiVersion"),
-                field("apiVersion"),
-                "version must not be empty",
-            ));
-        } else if field("apiVersion").is_empty() {
-            errors.push(Error::invalid(
-                &at.child("apiVersion"),
-                "",
-                "version must not be empty",
-            ));
-        }
-        for key in ["kind", "name", "uid"] {
-            if field(key).is_empty() {
-                errors.push(Error::invalid(
-                    &at.child(key),
-                    "",
-                    format!("{key} must not be empty"),
-                ));
-            }
-        }
-        if reference.get("controller").and_then(Value::as_bool) == Some(true) {
-            controllers += 1;
-            if controllers == 2 {
-                errors.push(Error::invalid(
-                    &owners,
-                    "",
-                    "Only one reference can have Controller set to true",
-                ));
-            }
-        }
-    }
-
-    let finalizer_path = path.child("finalizers");
-    let finalizers = finalizers(object);
-    for name in &finalizers {
-        validate_finalizer(name, &finalizer_path, &mut errors);
-    }
-    if finalizers.contains(&FINALIZER_ORPHAN) && finalizers.contains(&FINALIZER_FOREGROUND) {
-        errors.push(Error::invalid(
-            &finalizer_path,
-            finalizers.join(","),
-            format!("finalizer {FINALIZER_ORPHAN} and {FINALIZER_FOREGROUND} cannot be both set"),
-        ));
-    }
-    errors
+    validate_object_meta(
+        metadata(object),
+        namespaced,
+        name_fn,
+        &Path::new("metadata"),
+    )
 }
 
 /// Validates what an update may not change in the metadata.

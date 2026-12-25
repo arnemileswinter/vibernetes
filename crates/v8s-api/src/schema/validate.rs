@@ -15,7 +15,8 @@ use serde_json::{Map, Value};
 use super::format::{declared_type, format_accepts, known_format};
 use super::{Correlated, Kind, ListType, Schema, Tables};
 use crate::gofmt::{self, FloatStyle};
-use crate::meta::validation::{is_dns1035_label, is_dns1123_label};
+use crate::meta::object_meta::validate_object_meta;
+use crate::meta::validation::{is_dns1035_label, is_dns1123_label, name_is_path_segment};
 use crate::quantity::Quantity;
 use crate::status::field::{BadValue, Error, ErrorList, Path};
 use crate::time::{MicroTime, Time};
@@ -366,7 +367,7 @@ impl<'p> Validator<'p> {
             }
             Value::Object(object) => {
                 if self.parts.resources && (resource || schema.embedded_resource()) {
-                    self.embedded_resource(object, name);
+                    self.embedded_resource(object, name, schema.embedded_resource());
                 }
                 for (key, child) in object {
                     if let Some(child_schema) = schema.child(key) {
@@ -464,7 +465,7 @@ impl<'p> Validator<'p> {
                 .push(Error::too_many(&self.at(name), object.len(), size(max)));
         }
         if self.parts.resources && (resource || schema.embedded_resource()) {
-            self.embedded_resource(object, name);
+            self.embedded_resource(object, name, schema.embedded_resource());
         }
         for (key, child) in object {
             if let Some(child_schema) = schema.child(key) {
@@ -726,7 +727,8 @@ impl<'p> Validator<'p> {
         }
     }
 
-    fn embedded_resource(&mut self, object: &Map<String, Value>, name: &str) {
+    /// With `whole` all of the metadata is checked, not just what makes up its URL.
+    fn embedded_resource(&mut self, object: &Map<String, Value>, name: &str, whole: bool) {
         for (field, check) in [
             (
                 "apiVersion",
@@ -760,6 +762,13 @@ impl<'p> Validator<'p> {
             nested.check(metadata, schema, &name, false, None);
             self.errors.append(&mut nested.errors);
         }
+        if whole {
+            if let Some(metadata) = metadata.as_object() {
+                let errors = validate_embedded_meta(metadata, &self.at(&name));
+                self.errors.extend(errors.0);
+            }
+            return;
+        }
         let mut segment = |field: &str, problems: fn(&str) -> Vec<String>| {
             if let Some(text) = metadata.get(field).and_then(Value::as_str) {
                 let at = self.at(&join(&name, field));
@@ -777,6 +786,20 @@ impl<'p> Validator<'p> {
             }
         });
     }
+}
+
+/// Validates the metadata of a resource that is not stored by itself, so it needs no name.
+#[must_use]
+pub fn validate_embedded_meta(metadata: &Map<String, Value>, path: &Path) -> ErrorList {
+    let given = |key: &str| {
+        let value = metadata.get(key).and_then(Value::as_str);
+        value.is_some_and(|value| !value.is_empty())
+    };
+    let mut named = metadata.clone();
+    if !given("name") {
+        named.insert("name".to_owned(), "fakename".into());
+    }
+    validate_object_meta(&named, given("namespace"), name_is_path_segment, path)
 }
 
 fn object_meta() -> Option<Schema<'static>> {

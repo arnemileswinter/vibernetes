@@ -29,7 +29,8 @@ pub use prune::{prune, prune_metadata};
 pub use strict::{StrictError, strict_errors};
 pub use table::{Kind, ListType, ProtoType, Tables};
 pub use validate::{
-    compiled_pattern, validate, validate_lists, validate_resources, validate_update,
+    compiled_pattern, validate, validate_embedded_meta, validate_lists, validate_resources,
+    validate_update,
 };
 
 use table::{Extra, NONE, Span, Str, field_flags, node_flags};

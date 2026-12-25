@@ -299,6 +299,7 @@ for long runs.
 - Driver and protocol on an in-memory network that is cut and healed (`tests/partition.rs`): a leader without a
   majority steps down, refuses writes and confirms no read; random cuts never fork the logs or break what was promised
   about a write. `V8S_NET_SEEDS=<n>` sets the number of random schedules.
+  `.config/nextest.toml` ends these tests after 20 minutes, any other after 5: raise that limit for long runs.
 - The real binary, three processes, real files and TLS, through the Kubernetes API: `nix/tests/chaos` below.
 
 The log store is killed at random points and its file damaged in `tests/crash.rs`; three processes are killed in turn

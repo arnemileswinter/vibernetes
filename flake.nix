@@ -17,6 +17,7 @@
           ./Cargo.lock
           ./clippy.toml
           ./rustfmt.toml
+          ./.config/nextest.toml
           ./crates
           ./vendor
         ];
@@ -41,6 +42,8 @@
           // lib.optionalAttrs stamped { V8S_COMMIT = commit; };
           # Tests run in checks.package, not on every install.
           doCheck = false;
+          # It ends a test that hangs, see .config/nextest.toml.
+          useNextest = true;
           meta = {
             description = "Kubernetes distribution in one Rust binary";
             license = lib.licenses.asl20;

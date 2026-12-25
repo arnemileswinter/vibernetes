@@ -14,6 +14,7 @@ use super::webhook::{Failure, Hook, SharedClient, hooks};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
+use crate::settle::settled;
 
 const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
@@ -25,7 +26,7 @@ const FAILED_OPEN_PREFIX: &str = "failed-open.mutation.webhook.admission.k8s.io/
 const MUTATION_PREFIX: &str = "mutation.webhook.admission.k8s.io/";
 
 /// Which webhooks run again when the object changed after they saw it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Reinvocation {
     last_output: Option<Value>,
     previously_invoked: BTreeSet<String>,
@@ -82,7 +83,8 @@ impl MutatingAdmissionWebhook {
         round: usize,
     ) -> Result<(), Status> {
         for (index, hook) in configurations.iter().flat_map(|c| c.iter()).enumerate() {
-            let Some(matched) = hook.applies(request, object, &*self.authorizer)? else {
+            let applies = settled(|| hook.applies(request, object, &*self.authorizer)).await?;
+            let Some(matched) = applies? else {
                 continue;
             };
             if outcome.reinvocation && !outcome.webhooks.reinvoke.contains(&hook.uid) {

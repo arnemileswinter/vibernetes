@@ -26,6 +26,7 @@ use crate::gzip::gzip;
 use crate::health::HealthChecks;
 use crate::registry::Registry;
 use crate::serve::{Body, full};
+use crate::settle;
 use crate::version;
 
 static PANICS: CounterVec<1> = CounterVec::new(
@@ -354,6 +355,9 @@ impl<A: Authorizer> Authorizer for Authorized<A> {
     fn authorize(&self, attributes: &Attributes<'_>) -> Authorization {
         let started = Instant::now();
         let authorization = self.0.authorize(attributes);
+        if settle::is_open() {
+            return authorization;
+        }
         let result = match authorization.decision {
             Decision::Allow => "allowed",
             Decision::Deny => "denied",

@@ -61,6 +61,7 @@ use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{
     Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
 };
+use crate::settle::settled;
 use crate::streaming::Streaming;
 use crate::version;
 use crate::zpages::Process;
@@ -917,19 +918,26 @@ impl Api {
             headers: &parts.headers,
             now: received,
         };
-        let authenticated = self
-            .authenticator
-            .authenticate(&credentials, parts.uri.path());
+        let path = parts.uri.path();
+        let authenticated = settled(|| self.authenticator.authenticate(&credentials, path)).await;
         let nobody = UserInfo::default();
         let origin = Origin {
             info: &info,
-            user: authenticated.as_ref().unwrap_or(&nobody),
+            user: authenticated
+                .as_ref()
+                .ok()
+                .and_then(|authenticated| authenticated.as_ref().ok())
+                .unwrap_or(&nobody),
             connection: &connection,
             received,
         };
         let audited = match self.audited(&mut parts, &origin) {
             Ok(audited) => audited,
             Err(status) => return error(&status),
+        };
+        let authenticated = match authenticated {
+            Ok(authenticated) => authenticated,
+            Err(status) => return audited.respond(error(&status)),
         };
         let user = match authenticated {
             Ok(user) => user,
@@ -942,12 +950,17 @@ impl Api {
             self.join_attempts.succeeded(address);
         }
         let authenticated = user.clone();
-        let impersonated = impersonate::requested(&mut parts.headers).and_then(|wanted| {
-            let attributes = Attributes::new(&authenticated, &info);
-            wanted
-                .map(|wanted| impersonate::authorize(&*self.authorizer, &wanted, &attributes))
-                .transpose()
-        });
+        let impersonated = match impersonate::requested(&mut parts.headers) {
+            Ok(None) => Ok(None),
+            Ok(Some(wanted)) => {
+                let attributes = Attributes::new(&authenticated, &info);
+                settled(|| impersonate::authorize(&*self.authorizer, &wanted, &attributes))
+                    .await
+                    .flatten()
+                    .map(Some)
+            }
+            Err(status) => Err(status),
+        };
         let (user, constraint) = match impersonated {
             Ok(None) => (user, None),
             Ok(Some(impersonated)) => (impersonated.user, impersonated.constraint),
@@ -972,23 +985,34 @@ impl Api {
         };
 
         let attributes = Attributes::new(&user, &info);
-        let authorization = self.authorizer.authorize(&attributes);
-        let decision = if authorization.is_allowed() {
-            "allow"
-        } else {
-            "forbid"
-        };
-        remarks::annotate("authorization.k8s.io/decision", decision);
-        remarks::annotate("authorization.k8s.io/reason", &authorization.reason);
+        let authorization = settled(|| self.authorizer.authorize(&attributes)).await;
+        match &authorization {
+            Ok(authorization) => {
+                let decision = if authorization.is_allowed() {
+                    "allow"
+                } else {
+                    "forbid"
+                };
+                remarks::annotate("authorization.k8s.io/decision", decision);
+                remarks::annotate("authorization.k8s.io/reason", &authorization.reason);
+            }
+            Err(_) => remarks::annotate("authorization.k8s.io/reason", "internal error"),
+        }
         let remote = self.remote(parts.uri.path());
-        let result = if !authorization.is_allowed() {
-            let resource = if info.is_resource_request {
-                GroupResource::new(info.api_group.as_str(), info.resource.as_str())
-            } else {
-                GroupResource::new("", "")
-            };
-            let message = forbidden_message(&attributes, &authorization.reason);
-            let refused = Status::forbidden(&resource, &info.name, message);
+        let refusal = match &authorization {
+            Ok(authorization) if authorization.is_allowed() => None,
+            Ok(authorization) => {
+                let resource = if info.is_resource_request {
+                    GroupResource::new(info.api_group.as_str(), info.resource.as_str())
+                } else {
+                    GroupResource::new("", "")
+                };
+                let message = forbidden_message(&attributes, &authorization.reason);
+                Some(Status::forbidden(&resource, &info.name, message))
+            }
+            Err(status) => Some(status.clone()),
+        };
+        let result = if let Some(refused) = refusal {
             Err(refused)
         } else if let Some((aggregator, backend)) = remote {
             audited.relays_response();

@@ -26,6 +26,7 @@ pub mod remarks;
 pub mod request_info;
 pub mod resource_metrics;
 pub mod serve;
+mod settle;
 pub mod streaming;
 pub mod tls;
 pub mod version;

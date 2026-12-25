@@ -20,6 +20,7 @@ use crate::authn::AUTHENTICATED_GROUP;
 use crate::authz::node::{NODE_USER_PREFIX, NODES_GROUP};
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::registry::{self, FieldValidation, Registry, UserInfo, system_user};
+use crate::settle::settled;
 
 /// Events a consumer may leave unread before the forwarding task waits for it.
 const WATCH_BUFFER: usize = 16;
@@ -143,7 +144,7 @@ fn object(bytes: Bytes) -> Result<Object> {
 
 impl InProcess {
     /// Refuses what the policy does not allow the identity of this client.
-    fn authorize(&self, access: &Access<'_>) -> Result<()> {
+    async fn authorize(&self, access: &Access<'_>) -> Result<()> {
         let selectors = access.selectors;
         let field_selector = selectors.and_then(|options| options.field_selector.as_deref());
         let label_selector = selectors.and_then(|options| options.label_selector.as_deref());
@@ -161,7 +162,8 @@ impl InProcess {
             field_selector: field_selector.unwrap_or_default(),
             label_selector: label_selector.unwrap_or_default(),
         };
-        let authorization = self.registry.authorizer().authorize(&attributes);
+        let authorizer = self.registry.authorizer();
+        let authorization = settled(|| authorizer.authorize(&attributes)).await?;
         if authorization.is_allowed() {
             return Ok(());
         }
@@ -224,7 +226,7 @@ fn convert(event: registry::WatchEvent) -> Result<WatchEvent> {
 impl Client for InProcess {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            self.authorize(&Access::to("get", target))?;
+            self.authorize(&Access::to("get", target)).await?;
             object(self.registry.get(target)?)
         })
     }
@@ -235,7 +237,8 @@ impl Client for InProcess {
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList>> {
         Box::pin(async move {
-            self.authorize(&Access::within("list", scope, Some(options)))?;
+            self.authorize(&Access::within("list", scope, Some(options)))
+                .await?;
             let list = self.registry.list(scope, &list_options(options))?;
             Ok(ObjectList {
                 resource_version: list.revision.to_string(),
@@ -257,7 +260,8 @@ impl Client for InProcess {
                 field_selector: options.field_selector.clone(),
                 ..ListOptions::default()
             };
-            self.authorize(&Access::within("watch", scope, Some(&selectors)))?;
+            self.authorize(&Access::within("watch", scope, Some(&selectors)))
+                .await?;
             let options = registry::ListOptions {
                 label_selector: options.label_selector.clone(),
                 field_selector: options.field_selector.clone(),
@@ -292,7 +296,8 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            self.authorize(&Access::within("create", scope, None))?;
+            self.authorize(&Access::within("create", scope, None))
+                .await?;
             let options = self.write_options(options);
             let written = self
                 .registry
@@ -309,7 +314,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes>> {
         Box::pin(async move {
-            self.authorize(&Access::to("create", target))?;
+            self.authorize(&Access::to("create", target)).await?;
             let options = self.write_options(options);
             self.registry
                 .create_subresource(&self.user, target, &body, &options)
@@ -324,7 +329,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            self.authorize(&Access::to("update", target))?;
+            self.authorize(&Access::to("update", target)).await?;
             let options = self.write_options(options);
             let written = self
                 .registry
@@ -341,7 +346,7 @@ impl Client for InProcess {
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
         Box::pin(async move {
-            self.authorize(&Access::to("patch", target))?;
+            self.authorize(&Access::to("patch", target)).await?;
             let options = self.write_options(options);
             let (content_type, force) = match patch.patch_type {
                 PatchType::Json => (JSON_PATCH, None),
@@ -370,7 +375,7 @@ impl Client for InProcess {
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>>> {
         Box::pin(async move {
-            self.authorize(&Access::to("delete", target))?;
+            self.authorize(&Access::to("delete", target)).await?;
             let deleted = self.registry.delete(&self.user, target, options).await?;
             if deleted.pending {
                 return object(deleted.object).map(Some);
@@ -386,7 +391,8 @@ impl Client for InProcess {
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.authorize(&Access::within("deletecollection", scope, Some(selection)))?;
+            self.authorize(&Access::within("deletecollection", scope, Some(selection)))
+                .await?;
             self.registry
                 .delete_collection(&self.user, scope, &list_options(selection), options)
                 .await?;

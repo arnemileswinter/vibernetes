@@ -13,6 +13,7 @@ use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, Verdict, hooks};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
+use crate::settle::settled;
 
 const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
@@ -69,7 +70,7 @@ impl ValidatingAdmissionWebhook {
         // form.
         let mut relevant: Vec<(&Hook, Option<View>)> = Vec::new();
         for hook in configurations.iter().flat_map(|c| c.iter()) {
-            match hook.applies(request, object, &*self.authorizer)? {
+            match settled(|| hook.applies(request, object, &*self.authorizer)).await?? {
                 None => {}
                 Some(Matched::Requested) => relevant.push((hook, None)),
                 Some(Matched::Equivalent(version)) => {

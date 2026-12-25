@@ -97,6 +97,7 @@ pub use self::webhook_client::{Connection, Dialer, Target};
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
 use crate::remarks;
+use crate::settle::settled_with;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -337,7 +338,7 @@ pub(crate) fn allowed_for_signer(
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Outcome {
     /// One entry per `Warning` header.
     pub warnings: Vec<String>,
@@ -542,7 +543,15 @@ impl Chain {
     ) -> Result<(), Status> {
         for step in &self.steps {
             match step {
-                Step::Sync(plugin) => plugin.admit(request, object, outcome)?,
+                Step::Sync(plugin) => {
+                    let mut state = (std::mem::take(object), std::mem::take(outcome));
+                    let admitted = settled_with(&mut state, |(object, outcome)| {
+                        plugin.admit(request, object, outcome)
+                    })
+                    .await;
+                    (*object, *outcome) = state;
+                    admitted??;
+                }
                 Step::Async(plugin) => plugin.admit(request, object, outcome).await?,
             }
         }
@@ -578,7 +587,15 @@ impl Chain {
     ) -> Result<(), Status> {
         for step in &self.steps {
             match step {
-                Step::Sync(plugin) => plugin.validate(request, object, outcome)?,
+                Step::Sync(plugin) => {
+                    let mut state = std::mem::take(outcome);
+                    let validated = settled_with(&mut state, |outcome| {
+                        plugin.validate(request, object, outcome)
+                    })
+                    .await;
+                    *outcome = state;
+                    validated??;
+                }
                 Step::Async(plugin) => plugin.validate(request, object, outcome).await?,
             }
         }

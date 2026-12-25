@@ -16,6 +16,7 @@ use super::policy::{Binding, Expression, Inputs, Preamble, environment};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::limits;
+use crate::settle::settled_with;
 
 const POLICIES: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
@@ -99,7 +100,7 @@ fn compile(policy: &Value) -> Policy {
 }
 
 /// Which policy bindings run again when the object changed after they saw it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Reinvocation {
     last_output: Option<Value>,
     previously_invoked: BTreeSet<String>,
@@ -251,7 +252,8 @@ impl MutatingAdmissionPolicy {
             };
             match matched {
                 Matched::Requested => {
-                    self.apply(policy, &bindings, request, request, object, outcome)?;
+                    self.settle(policy, &bindings, request, request, object, outcome)
+                        .await?;
                 }
                 // A policy that named another form of the resource mutates the object
                 // in that form.
@@ -259,7 +261,8 @@ impl MutatingAdmissionPolicy {
                     let view = View::of(request, object, &version).await?;
                     let asked = view.request(request);
                     let mut seen = view.object.clone();
-                    self.apply(policy, &bindings, request, &asked, &mut seen, outcome)?;
+                    self.settle(policy, &bindings, request, &asked, &mut seen, outcome)
+                        .await?;
                     if seen != view.object {
                         *object = view.back(seen).await?;
                     }
@@ -268,6 +271,24 @@ impl MutatingAdmissionPolicy {
         }
         outcome.policies.last_output = Some(object.clone());
         Ok(())
+    }
+
+    async fn settle(
+        &self,
+        policy: &Policy,
+        bindings: &[Arc<Binding>],
+        original: &Request<'_>,
+        request: &Request<'_>,
+        object: &mut Value,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        let mut state = (std::mem::take(object), std::mem::take(outcome));
+        let applied = settled_with(&mut state, |(object, outcome)| {
+            self.apply(policy, bindings, original, request, object, outcome)
+        })
+        .await;
+        (*object, *outcome) = state;
+        applied?
     }
 
     /// Runs one policy through its bindings. `original` is the request as it came,

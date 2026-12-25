@@ -17,6 +17,7 @@ use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::limits;
 use crate::registry::ResourceInfo;
+use crate::settle::settled_with;
 
 const POLICIES: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
@@ -110,6 +111,7 @@ fn compile(policy: &Value) -> Policy {
 }
 
 /// One validation that did not hold, or an error that counts as one.
+#[derive(Clone)]
 struct Denial {
     message: String,
     /// Empty stands for `Invalid`.
@@ -127,7 +129,7 @@ pub struct ValidatingAdmissionPolicy {
 }
 
 /// What the request's policies decided so far.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Verdict {
     /// The policy, the binding if one is to blame, and the denial.
     denied: Vec<(String, Option<String>, Denial)>,
@@ -264,32 +266,41 @@ impl ValidatingAdmissionPolicy {
         }
         let bindings = self.bindings.load(request.registry)?;
         let loaded = (policies.as_slice(), bindings.as_slice());
-        let mut verdict = Verdict::default();
-        self.collect(
-            (request, None),
-            request,
-            object,
-            loaded,
-            &mut verdict,
-            outcome,
-        )?;
-        let selecting = policies
+        let mut state = (Verdict::default(), std::mem::take(outcome));
+        let gathered = self.gather(request, object, loaded, &mut state).await;
+        let verdict;
+        (verdict, *outcome) = state;
+        gathered?;
+        Self::conclude(request, object, verdict, outcome)
+    }
+
+    /// Evaluates the policies on every form of the request's resource they name.
+    async fn gather(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        loaded: (&[Arc<Policy>], &[Arc<Binding>]),
+        state: &mut (Verdict, Outcome),
+    ) -> Result<(), Status> {
+        let collected = settled_with(state, |(verdict, outcome)| {
+            let selected = (request, None);
+            self.collect(selected, request, object, loaded, verdict, outcome)
+        });
+        collected.await??;
+        let selecting = loaded
+            .0
             .iter()
             .filter_map(|policy| policy.criteria.as_ref()?.as_ref().ok());
         for version in equivalent_versions(selecting, request) {
             let view = View::of(request, object, &version).await?;
             let asked = view.request(request);
             let selected = (request, Some(&version));
-            self.collect(
-                selected,
-                &asked,
-                &view.object,
-                loaded,
-                &mut verdict,
-                outcome,
-            )?;
+            let collected = settled_with(state, |(verdict, outcome)| {
+                self.collect(selected, &asked, &view.object, loaded, verdict, outcome)
+            });
+            collected.await??;
         }
-        Self::conclude(request, object, verdict, outcome)
+        Ok(())
     }
 
     /// Evaluates the policies that selected one form of the request's resource:

@@ -49,6 +49,7 @@ use crate::query;
 use crate::registry::{ListOptions, Registry};
 use crate::request_info::RequestInfo;
 use crate::serve::{Body, BoxError, ConnectionInfo, empty};
+use crate::settle::settled;
 
 /// Runs what goes on after its request was answered, a spliced or framed connection, as
 /// a task whose panic ends only it and is counted and reported with the request's path.
@@ -540,7 +541,7 @@ impl Streaming {
                         verb: "create",
                         ..Attributes::new(user, info)
                     };
-                    let authorization = authorizer.authorize(&attributes);
+                    let authorization = settled(|| authorizer.authorize(&attributes)).await?;
                     if !authorization.is_allowed() {
                         return Err(Status::forbidden(
                             &GroupResource::new("", "nodes"),
@@ -562,7 +563,7 @@ impl Streaming {
                     verb: "create",
                     ..Attributes::new(user, info)
                 };
-                let authorization = authorizer.authorize(&attributes);
+                let authorization = settled(|| authorizer.authorize(&attributes)).await?;
                 if !authorization.is_allowed() {
                     return Err(Status::forbidden(
                         &GroupResource::new("", "pods"),

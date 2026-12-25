@@ -24,6 +24,7 @@ use super::{
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::settle::{settled, settled_with};
 
 /// Attempts to find a free generated name, as upstream, or to win a claim a strategy makes
 /// along with the object.
@@ -404,7 +405,8 @@ impl Registry {
                 prepare(&mut object)?;
             }
         }
-        if let Some(result) = strategy.review(&ctx, &mut object) {
+        let reviewed = settled_with(&mut object, |object| strategy.review(&ctx, object));
+        if let Some(result) = reviewed.await? {
             if let Some(chain) = self.admission() {
                 chain.validate(&request, &object, &mut outcome).await?;
             }
@@ -433,7 +435,7 @@ impl Registry {
         }
 
         let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
-        errors.append(strategy.validate(&ctx, &object));
+        errors.append(settled(|| strategy.validate(&ctx, &object)).await?);
         if !errors.is_empty() {
             let name = if generate {
                 ""
@@ -443,7 +445,7 @@ impl Registry {
             return Err(Status::invalid(&info.group_kind(), name, &errors));
         }
         warnings.append(&mut strategy.warnings(&ctx, &object, None));
-        strategy.admit(&ctx, &object, None)?;
+        settled(|| strategy.admit(&ctx, &object, None)).await??;
         strategy.canonicalize(&mut object);
         if !managed {
             let ownership = Ownership::new(info, None);
@@ -657,7 +659,7 @@ impl Registry {
 
     /// A write that makes the object it names is a create, whatever verb asked for it,
     /// and needs the right to create as well.
-    fn may_create(
+    async fn may_create(
         &self,
         gvr: &GroupVersionResource,
         user: &UserInfo,
@@ -678,7 +680,8 @@ impl Registry {
             field_selector: "",
             label_selector: "",
         };
-        let authorization = self.authorizer().authorize(&attributes);
+        let authorizer = self.authorizer();
+        let authorization = settled(|| authorizer.authorize(&attributes)).await?;
         if authorization.is_allowed() {
             return Ok(());
         }
@@ -725,7 +728,7 @@ impl Registry {
                         if meta_str(&object, "name") != name {
                             return Err(name_mismatch(&object, name));
                         }
-                        self.may_create(named, user, namespace, name)?;
+                        self.may_create(named, user, namespace, name).await?;
                         let decoded = Decoded {
                             object,
                             warnings: Vec::new(),
@@ -737,7 +740,7 @@ impl Registry {
                     }
                     // A patch that makes an object out of nothing is an apply.
                     Source::Transform(transform) if subresource.is_none() => {
-                        self.may_create(named, user, namespace, name)?;
+                        self.may_create(named, user, namespace, name).await?;
                         let created = transform(None)?;
                         if meta_str(&created.object, "name") != name {
                             return Err(name_mismatch(&created.object, name));
@@ -889,14 +892,15 @@ impl Registry {
                 objectmeta::validate(&object, info.namespaced, strategy.name_validator());
             errors.append(objectmeta::validate_update(&object, &old));
             if !amend {
-                errors.append(strategy.validate_update(&ctx, &object, &old));
+                let judged = settled(|| strategy.validate_update(&ctx, &object, &old));
+                errors.append(judged.await?);
             }
             if !errors.is_empty() {
                 return Err(Status::invalid(&info.group_kind(), name, &errors));
             }
             if !amend {
                 warnings.append(&mut strategy.warnings(&ctx, &object, Some(&old)));
-                strategy.admit(&ctx, &object, Some(&old))?;
+                settled(|| strategy.admit(&ctx, &object, Some(&old))).await??;
                 strategy.canonicalize(&mut object);
             }
             if let Some(chain) = self.admission() {

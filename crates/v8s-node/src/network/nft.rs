@@ -24,6 +24,9 @@ const HOST_PORT_PRIORITY: i32 = -101;
 const SOURCE_NAT_PRIORITY: i32 = 100;
 /// Before connection tracking.
 const RAW_PRIORITY: i32 = -300;
+const INPUT_PRIORITY: i32 = 0;
+/// CNI names the host end of every pod link `veth<random>`.
+const POD_INTERFACES: &str = "veth*";
 
 /// What the table holds for one address family.
 pub(crate) struct Ruleset<'a> {
@@ -33,6 +36,9 @@ pub(crate) struct Ruleset<'a> {
     pub cluster_cidrs: &'a [Cidr],
     /// By sandbox id. `None` leaves the host port rules in the kernel as they are.
     pub host_ports: Option<&'a BTreeMap<String, SandboxPorts>>,
+    /// TCP ports of this node that pods get no answer on.
+    pub closed_to_pods: &'a [u16],
+    pub wireguard_port: u16,
 }
 
 const fn family_name(family: Family) -> (&'static str, &'static str, &'static str) {
@@ -79,6 +85,7 @@ impl Ruleset<'_> {
         }
         for (chain, kind, hook, priority) in [
             ("guard", "filter", "prerouting", RAW_PRIORITY),
+            ("pod-input", "filter", "input", INPUT_PRIORITY),
             ("prerouting", "nat", "prerouting", HOST_PORT_PRIORITY),
             ("output", "nat", "output", HOST_PORT_PRIORITY),
             ("postrouting", "nat", "postrouting", SOURCE_NAT_PRIORITY),
@@ -93,6 +100,37 @@ impl Ruleset<'_> {
         line(format_args!(
             "add rule {table} guard iifname != \"lo\" {ip} daddr {loopback} drop"
         ));
+        // A pod sends from the addresses routed to its link and from no other: policy
+        // and the rules below tell pods by their source address.
+        let specified = match self.family {
+            Family::V4 => "",
+            Family::V6 => "ip6 saddr != :: ",
+        };
+        line(format_args!(
+            "add rule {table} guard iifname \"{POD_INTERFACES}\" {specified}fib saddr . iif oif \
+             missing drop"
+        ));
+        let closed: Vec<String> = self.closed_to_pods.iter().map(u16::to_string).collect();
+        let closed = closed.join(", ");
+        for cidr in self.cluster_cidrs.iter().filter(in_family) {
+            if !closed.is_empty() {
+                line(format_args!(
+                    "add rule {table} pod-input {ip} saddr {cidr} tcp dport {{ {closed} }} drop"
+                ));
+            }
+            line(format_args!(
+                "add rule {table} pod-input {ip} saddr {cidr} udp dport {} drop",
+                self.wireguard_port
+            ));
+        }
+        if self.family == Family::V6 {
+            // Link-local addresses are in no policy set; pods need them for neighbour
+            // discovery only.
+            line(format_args!(
+                "add rule {table} pod-input iifname \"{POD_INTERFACES}\" ip6 saddr fe80::/10 \
+                 meta l4proto != ipv6-icmp drop"
+            ));
+        }
         for chain in ["prerouting", "output"] {
             line(format_args!(
                 "add rule {table} {chain} fib daddr type local jump host-ports"
@@ -238,6 +276,8 @@ add chain ip v8s-node host-ports
 add chain ip v8s-node host-port-hairpin
 add chain ip v8s-node guard { type filter hook prerouting priority -300; }
 flush chain ip v8s-node guard
+add chain ip v8s-node pod-input { type filter hook input priority 0; }
+flush chain ip v8s-node pod-input
 add chain ip v8s-node prerouting { type nat hook prerouting priority -101; }
 flush chain ip v8s-node prerouting
 add chain ip v8s-node output { type nat hook output priority -101; }
@@ -245,6 +285,9 @@ flush chain ip v8s-node output
 add chain ip v8s-node postrouting { type nat hook postrouting priority 100; }
 flush chain ip v8s-node postrouting
 add rule ip v8s-node guard iifname != "lo" ip daddr 127.0.0.0/8 drop
+add rule ip v8s-node guard iifname "veth*" fib saddr . iif oif missing drop
+add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 tcp dport { 6444, 7000 } drop
+add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 udp dport 51820 drop
 add rule ip v8s-node prerouting fib daddr type local jump host-ports
 add rule ip v8s-node output fib daddr type local jump host-ports
 add rule ip v8s-node postrouting jump host-port-hairpin
@@ -261,6 +304,8 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: None,
+            closed_to_pods: &[6444, 7000],
+            wireguard_port: 51820,
         };
         assert_eq!(ruleset.render(), BASE);
         let v6 = Ruleset {
@@ -273,6 +318,17 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
              { ff00::/8, fd00:42::/48 } oifname != \"v8s-wg\" masquerade\n"
         ));
         assert!(v6.contains("iifname != \"lo\" ip6 daddr ::1/128 drop\n"));
+        assert!(v6.contains(
+            "add rule ip6 v8s-node guard iifname \"veth*\" ip6 saddr != :: fib saddr . iif oif \
+             missing drop\n"
+        ));
+        assert!(v6.contains(
+            "add rule ip6 v8s-node pod-input ip6 saddr fd00:42::/48 tcp dport { 6444, 7000 } drop\n"
+        ));
+        assert!(v6.contains(
+            "add rule ip6 v8s-node pod-input iifname \"veth*\" ip6 saddr fe80::/10 meta l4proto \
+             != ipv6-icmp drop\n"
+        ));
         assert!(!v6.contains("10.42"));
     }
 
@@ -313,6 +369,8 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: Some(&host_ports),
+            closed_to_pods: &[6444, 7000],
+            wireguard_port: 51820,
         };
         let expected = format!(
             "{BASE}{}",
@@ -366,11 +424,13 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             pod_cidrs: &pod,
             cluster_cidrs: &[],
             host_ports: Some(&host_ports),
+            closed_to_pods: &[6444, 7000],
+            wireguard_port: 51820,
         }
         .render();
         assert!(!script.contains("flush ruleset"));
         assert!(!script.contains("comment"));
-        let allowed = |c: char| c.is_ascii_alphanumeric() || " \n\"{}.,:;/!=-_".contains(c);
+        let allowed = |c: char| c.is_ascii_alphanumeric() || " \n\"{}.,:;/!=-_*".contains(c);
         assert!(script.chars().all(allowed), "{script}");
         assert_eq!(
             script

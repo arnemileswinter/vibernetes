@@ -89,6 +89,11 @@ pub struct NetworkConfig {
     /// kernel's unless replaced. Without it such a flow lasts for as long as its client
     /// keeps sending.
     pub udp_flows: Option<Arc<dyn UdpFlows>>,
+    /// TCP ports of the node that only other nodes speak to, such as the consensus
+    /// port: pods get no answer on them and no host port may take them.
+    pub closed_to_pods: Vec<u16>,
+    /// Ports the node's own services listen on, which no host port may take.
+    pub reserved_host_ports: Vec<u16>,
 }
 
 impl NetworkConfig {
@@ -106,6 +111,8 @@ impl NetworkConfig {
             mtu: None,
             preshared_secret: None,
             udp_flows: Some(Arc::new(v8s_proxy::UdpFlows)),
+            closed_to_pods: vec![6444],
+            reserved_host_ports: vec![6443, 10250],
         }
     }
 }
@@ -146,6 +153,8 @@ pub enum NetworkError {
     Pods(String),
     #[error("loading the nftables table: {0}")]
     Nft(std::io::Error),
+    #[error("host port {0} belongs to the node itself")]
+    ReservedHostPort(u16),
     #[error("{0}")]
     Policy(String),
     #[error("{0}")]
@@ -259,7 +268,21 @@ impl PodNetwork {
             .await
             .map_err(|error| NetworkError::Policy(error.to_string()))?;
         let ports = pod.spec.as_ref().map(HostPort::of_pod).unwrap_or_default();
+        if let Some(port) = self.reserved_host_port(&ports) {
+            return Err(NetworkError::ReservedHostPort(port));
+        }
         self.set_host_ports(sandbox_id, pod_ips, ports).await
+    }
+
+    /// The first of `ports` that would take a port of the node's own services, on
+    /// whatever address and protocol.
+    fn reserved_host_port(&self, ports: &[HostPort]) -> Option<u16> {
+        let config = &self.config;
+        ports.iter().map(|port| port.host_port).find(|port| {
+            *port == config.wireguard_port
+                || config.closed_to_pods.contains(port)
+                || config.reserved_host_ports.contains(port)
+        })
     }
 
     /// Forgets a sandbox that is going away.
@@ -321,6 +344,8 @@ impl PodNetwork {
                     family,
                     pod_cidrs: &dataplane.pod_cidrs,
                     cluster_cidrs: &self.config.cluster_cidrs,
+                    closed_to_pods: &self.config.closed_to_pods,
+                    wireguard_port: self.config.wireguard_port,
                     host_ports: dataplane
                         .host_ports_complete
                         .then_some(&dataplane.host_ports),
@@ -381,7 +406,7 @@ impl PodNetwork {
                     continue;
                 };
                 let ports = pod.spec.as_ref().map(HostPort::of_pod).unwrap_or_default();
-                if !ports.is_empty() {
+                if !ports.is_empty() && self.reserved_host_port(&ports).is_none() {
                     ports_by_uid.insert(object.meta.uid.to_string(), ports);
                 }
             }

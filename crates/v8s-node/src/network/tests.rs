@@ -532,3 +532,22 @@ async fn udp_flows_of_host_ports_that_are_gone_are_ended() {
     f.network.remove_host_ports("s1").await.unwrap();
     assert_eq!(*flows.0.lock().unwrap(), [(5354, target), (5353, target)]);
 }
+
+#[tokio::test]
+async fn host_ports_of_the_node_itself_are_refused() {
+    let f = fixture("reserved-hostports", |_| {});
+    let port = |host_port: u16, host_ip: Option<&str>| HostPort {
+        protocol: Protocol::Tcp,
+        host_ip: host_ip.map(|ip| ip.parse().unwrap()),
+        host_port,
+        container_port: 80,
+    };
+    for reserved in [6443, 6444, 10250, 51820] {
+        assert_eq!(
+            f.network
+                .reserved_host_port(&[port(8080, None), port(reserved, Some("127.0.0.1"))]),
+            Some(reserved)
+        );
+    }
+    assert_eq!(f.network.reserved_host_port(&[port(8080, None)]), None);
+}

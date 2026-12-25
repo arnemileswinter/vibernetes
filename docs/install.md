@@ -428,6 +428,22 @@ namespaces without the annotations `scheduler.alpha.kubernetes.io/node-selector`
     - {key: pool, operator: Exists}
 ```
 
+`ResourceQuota` takes what may be used only under a quota that covers it, by
+parts of the names it is measured in or by scope:
+
+```yaml
+- name: ResourceQuota
+  configuration:
+    apiVersion: apiserver.config.k8s.io/v1
+    kind: ResourceQuotaConfiguration
+    limitedResources:
+    - resource: persistentvolumeclaims
+      matchContains: [fast.storageclass.storage.k8s.io/requests.storage]
+    - resource: pods
+      matchScopes:
+      - {scopeName: PriorityClass, operator: In, values: [cluster-services]}
+```
+
 `EventRateLimit` does not start without its limits. `type` is `Server`,
 `Namespace`, `User` or `SourceAndObject`; `cacheSize` is how many namespaces,
 users or sources are told apart at a time (default 4096):

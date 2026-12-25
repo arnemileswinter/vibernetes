@@ -15,8 +15,9 @@ use super::{
     PersistentVolumeClaimResize, PodNodeSelector, PodNodeSelectorConfiguration, PodResizeValidator,
     PodSecurity, PodSecurityConfiguration, PodTolerationRestriction,
     PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority, QuotaEvaluator,
-    ResourceQuota, RuntimeClass, ServiceAccount, Step, StorageObjectInUseProtection,
-    TaintNodesByCondition, ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, webhook_client,
+    ResourceQuota, ResourceQuotaConfiguration, RuntimeClass, ServiceAccount, Step,
+    StorageObjectInUseProtection, TaintNodesByCondition, ValidatingAdmissionPolicy,
+    ValidatingAdmissionWebhook, webhook_client,
 };
 use crate::authz::Authorizer;
 
@@ -257,7 +258,14 @@ static BUILTINS: [Builtin; 39] = [
         )))
     }),
     plugin("ResourceQuota", Guards, |parts| {
-        Ok(Step::asynchronous(ResourceQuota::new(parts.quota.clone())))
+        let configuration = parts
+            .configuration
+            .take("ResourceQuota", ResourceQuotaConfiguration::from_value)?
+            .unwrap_or_default();
+        Ok(Step::asynchronous(ResourceQuota::new(
+            parts.quota.clone(),
+            configuration,
+        )))
     }),
     plugin("AlwaysDeny", Rests, |_| Ok(Step::sync(AlwaysDeny))),
 ];

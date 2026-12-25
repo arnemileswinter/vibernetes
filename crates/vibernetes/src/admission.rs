@@ -12,12 +12,14 @@ use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
     AdmissionConfiguration, BoxFuture, Chain, Charge, ConfigurationError, Connection,
-    DefaultTolerationSeconds, Dependencies, Dialer, Operation, PluginSelection, QuotaEvaluator,
-    ResourceList, Target,
+    DefaultTolerationSeconds, Dependencies, Dialer, LimitedScope, Operation, PluginSelection,
+    QuotaEvaluator, ResourceList, Target,
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::{ListOptions, Registry};
-use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, LookupError, Quota};
+use v8s_controllers::resourcequota::evaluator::{
+    ClaimLookup, Evaluator, LookupError, Quota, ScopeRequirement,
+};
 
 /// The chain of built-in plugins for `registry`, with what the `AdmissionConfiguration`
 /// file at `configuration` sets for them and as `selection` chooses among them.
@@ -163,6 +165,46 @@ impl QuotaEvaluator for Quotas {
             .constraints(required, &to_canonical_bytes(object))
             .map_err(|e| e.to_string())
     }
+
+    fn uncovered_scopes(
+        &self,
+        resource: &GroupResource,
+        limited: &[LimitedScope],
+        quotas: &[Value],
+        object: &Value,
+    ) -> Result<Vec<LimitedScope>, String> {
+        let evaluator = self.evaluator(resource);
+        let object = to_canonical_bytes(object);
+        let limited: Vec<ScopeRequirement> = limited
+            .iter()
+            .map(|scope| ScopeRequirement {
+                scope_name: scope.scope_name.clone(),
+                operator: scope.operator.clone(),
+                values: scope.values.clone(),
+            })
+            .collect();
+        let limited = evaluator
+            .matching_scopes(&object, &limited)
+            .map_err(|e| e.to_string())?;
+        if limited.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut covered = Vec::new();
+        for quota in quotas {
+            let quota = Quota::from_json(&to_canonical_bytes(quota)).map_err(|e| e.to_string())?;
+            let matched = evaluator.matching_scopes(&object, &quota.scope_requirements());
+            covered.extend(matched.map_err(|e| e.to_string())?);
+        }
+        let uncovered = evaluator.uncovered_quota_scopes(&limited, &covered);
+        Ok(uncovered
+            .into_iter()
+            .map(|scope| LimitedScope {
+                scope_name: scope.scope_name,
+                operator: scope.operator,
+                values: scope.values,
+            })
+            .collect())
+    }
 }
 
 /// Reaches a webhook's Service at one of its ready endpoints, so that calls work
@@ -243,5 +285,42 @@ mod tests {
         });
         assert!(!quotas.matches(&pods, &terminating, &lasting).unwrap());
         assert!(quotas.matches(&pods, &terminating, &bounded).unwrap());
+    }
+
+    #[test]
+    fn a_priority_class_is_covered_by_a_quota_about_priority_classes() {
+        let pods = GroupResource::new("", "pods");
+        let quotas = Quotas(Arc::new(NoClaims));
+        let limited = [LimitedScope {
+            scope_name: "PriorityClass".to_owned(),
+            operator: "In".to_owned(),
+            values: vec!["cluster-services".to_owned()],
+        }];
+        let pod = |class: &str| json!({"spec": {"priorityClassName": class}});
+        let quota = |classes: &[&str]| {
+            json!({"spec": {"scopeSelector": {"matchExpressions": [
+                {"scopeName": "PriorityClass", "operator": "In", "values": classes},
+            ]}}})
+        };
+        for (class, quotas_of, uncovered) in [
+            ("other", vec![], 0),
+            ("cluster-services", vec![], 1),
+            ("cluster-services", vec![quota(&["other"])], 1),
+            (
+                "cluster-services",
+                vec![quota(&["other", "cluster-services"])],
+                0,
+            ),
+        ] {
+            let found = quotas.uncovered_scopes(&pods, &limited, &quotas_of, &pod(class));
+            assert_eq!(
+                found.unwrap(),
+                limited[..uncovered],
+                "{class} {quotas_of:?}"
+            );
+        }
+        let services = GroupResource::new("", "services");
+        let found = quotas.uncovered_scopes(&services, &limited, &[], &pod("cluster-services"));
+        assert!(found.unwrap().is_empty());
     }
 }

@@ -55,14 +55,38 @@ impl QuotaEvaluator for Counting {
         }
         Ok(())
     }
+
+    /// An object is in the scope its label `scope` names.
+    fn uncovered_scopes(
+        &self,
+        _: &GroupResource,
+        limited: &[LimitedScope],
+        quotas: &[Value],
+        object: &Value,
+    ) -> Result<Vec<LimitedScope>, String> {
+        let is_covered = |scope: &str| {
+            quotas
+                .iter()
+                .filter_map(|quota| quota["spec"]["scopes"].as_array())
+                .flatten()
+                .any(|s| s == scope)
+        };
+        Ok(limited
+            .iter()
+            .filter(|limited| object["metadata"]["labels"]["scope"] == limited.scope_name.as_str())
+            .filter(|limited| !is_covered(&limited.scope_name))
+            .cloned()
+            .collect())
+    }
 }
 
 static QUOTAS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "resourcequotas");
 
 async fn quota_fixture(hard: Value, used: Option<Value>) -> Arc<Fixture> {
-    let f = Fixture::new(vec![Step::asynchronous(ResourceQuota::new(Arc::new(
-        Counting,
-    )))])
+    let f = Fixture::new(vec![Step::asynchronous(ResourceQuota::new(
+        Arc::new(Counting),
+        ResourceQuotaConfiguration::default(),
+    ))])
     .await;
     let created = f
         .create(
@@ -258,4 +282,60 @@ async fn concurrent_creates_never_exceed_the_quota() {
         "{charged} charged, {admitted} admitted"
     );
     assert!(admitted >= 1);
+}
+
+#[tokio::test]
+async fn limited_resources_need_a_quota() {
+    let configuration = ResourceQuotaConfiguration::from_value(json!({
+        "apiVersion": "apiserver.config.k8s.io/v1",
+        "kind": "ResourceQuotaConfiguration",
+        "limitedResources": [{
+            "resource": "configmaps",
+            "matchContains": ["storage"],
+            "matchScopes": [{"scopeName": "BestEffort", "operator": "Exists"}],
+        }],
+    }));
+    let plugin = ResourceQuota::new(Arc::new(Counting), configuration.unwrap());
+    let f = Fixture::new(vec![Step::asynchronous(plugin)]).await;
+
+    // Nothing of what is limited is used.
+    f.create(&CONFIGMAPS, Some("default"), sized("none", "0"))
+        .await
+        .unwrap();
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), sized("some", "1"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert_eq!(
+        refused.message,
+        "configmaps \"some\" is forbidden: insufficient quota to consume: requests.storage"
+    );
+    let mut scoped = sized("scoped", "0");
+    scoped["metadata"]["labels"] = json!({"scope": "BestEffort"});
+    let refused = f
+        .create(&CONFIGMAPS, Some("default"), scoped)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.message,
+        "insufficient quota to match these scopes: [{BestEffort Exists []}]"
+    );
+
+    let hard = json!({"requests.storage": "10"});
+    let quota = json!({"metadata": {"name": "q"}, "spec": {"hard": hard}});
+    let mut quota = f.create(&QUOTAS, Some("default"), quota).await.unwrap();
+    quota["status"] = json!({"hard": hard, "used": {"requests.storage": "0"}});
+    f.registry
+        .update(
+            &f.user,
+            &ResourceRef::namespaced(QUOTAS.clone(), "default", "q").subresource("status"),
+            quota.to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    f.create(&CONFIGMAPS, Some("default"), sized("some", "1"))
+        .await
+        .unwrap();
 }

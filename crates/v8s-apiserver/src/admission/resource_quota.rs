@@ -1,3 +1,5 @@
+mod configuration;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -6,6 +8,7 @@ use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
+pub use self::configuration::{LimitedScope, ResourceQuotaConfiguration};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::registry::{WriteOptions, system_user};
 
@@ -67,6 +70,16 @@ pub trait QuotaEvaluator: Send + Sync {
         required: &[String],
         object: &Value,
     ) -> Result<(), String>;
+
+    /// Of the limited scopes the object is in, those no scope of a quota is about that
+    /// the object is in as well.
+    fn uncovered_scopes(
+        &self,
+        resource: &GroupResource,
+        limited: &[LimitedScope],
+        quotas: &[Value],
+        object: &Value,
+    ) -> Result<Vec<LimitedScope>, String>;
 }
 
 /// Charges a write against every ResourceQuota of its namespace. The charge is a
@@ -74,12 +87,19 @@ pub trait QuotaEvaluator: Send + Sync {
 /// several servers see one count; nothing is counted in memory.
 pub struct ResourceQuota {
     evaluator: Arc<dyn QuotaEvaluator>,
+    configuration: ResourceQuotaConfiguration,
 }
 
 impl ResourceQuota {
     #[must_use]
-    pub fn new(evaluator: Arc<dyn QuotaEvaluator>) -> Self {
-        Self { evaluator }
+    pub fn new(
+        evaluator: Arc<dyn QuotaEvaluator>,
+        configuration: ResourceQuotaConfiguration,
+    ) -> Self {
+        Self {
+            evaluator,
+            configuration,
+        }
     }
 }
 
@@ -144,19 +164,51 @@ struct Charged {
     used: ResourceList,
 }
 
+/// What a charge needs a quota for.
+#[derive(Default)]
+struct Limited {
+    /// Parts of the names of what is used.
+    names: Vec<String>,
+    /// Scopes of the object no quota is about.
+    scopes: Vec<LimitedScope>,
+}
+
 impl ResourceQuota {
+    fn limited(&self, charge: &Charge<'_>, quotas: &[Value]) -> Result<Limited, Status> {
+        let limits = &self.configuration.limited_resources;
+        let scopes: Vec<LimitedScope> = limits
+            .iter()
+            .flat_map(|limit| limit.match_scopes.iter().cloned())
+            .collect();
+        let scopes = if scopes.is_empty() {
+            scopes
+        } else {
+            self.evaluator
+                .uncovered_scopes(charge.resource, &scopes, quotas, charge.object)
+                .map_err(Status::unclassified)?
+        };
+        let names = limits
+            .iter()
+            .filter(|limit| limit.is(charge.resource))
+            .flat_map(|limit| limit.match_contains.iter().cloned())
+            .collect();
+        Ok(Limited { names, scopes })
+    }
+
     /// The quotas this charge changes, with their new usage; or why it is refused.
     fn check(
         &self,
         request: &Request<'_>,
         charge: &Charge<'_>,
         quotas: Vec<Value>,
+        limited: &Limited,
     ) -> Result<Vec<Charged>, Status> {
         let (resource, object) = (charge.resource, charge.object);
         let forbidden = |cause: String| request.forbidden(object, cause);
         let internal = |cause: String| Status::internal_error(cause);
 
         let mut interesting = Vec::new();
+        let mut covered: BTreeSet<String> = BTreeSet::new();
         for quota in quotas {
             let name = quota
                 .pointer("/metadata/name")
@@ -190,8 +242,10 @@ impl ResourceQuota {
                 )));
             }
             interesting.push((name, quota));
+            covered.extend(restricted);
         }
-        if interesting.is_empty() {
+        let is_limited = !limited.names.is_empty() || !limited.scopes.is_empty();
+        if interesting.is_empty() && !is_limited {
             return Ok(Vec::new());
         }
 
@@ -224,7 +278,8 @@ impl ResourceQuota {
             _ => None,
         };
 
-        let mut charged = Vec::new();
+        let mut charges = Vec::new();
+        let is_free = interesting.is_empty();
         for (name, quota) in interesting {
             // An object the quota already counted is charged for its growth only.
             let delta = match &previous {
@@ -239,9 +294,43 @@ impl ResourceQuota {
                 _ => &usage,
             };
             let delta = without_zeros(delta.clone());
-            if delta.is_empty() {
-                continue;
+            if !delta.is_empty() {
+                charges.push((name, quota, delta));
             }
+        }
+        let growth = previous.as_ref().map_or(&usage, |(_, delta)| delta);
+        let consumes = if is_free {
+            growth.values().any(|quantity| !quantity.is_zero())
+        } else {
+            !charges.is_empty()
+        };
+        if is_limited && consumes {
+            let uncovered: Vec<&str> = usage
+                .iter()
+                .filter(|(name, quantity)| {
+                    quantity.sign() > 0
+                        && !covered.contains(*name)
+                        && limited.names.iter().any(|part| name.contains(part))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !uncovered.is_empty() {
+                return Err(forbidden(format!(
+                    "insufficient quota to consume: {}",
+                    uncovered.join(",")
+                )));
+            }
+            if !limited.scopes.is_empty() {
+                let scopes: Vec<String> = limited.scopes.iter().map(ToString::to_string).collect();
+                return Err(Status::unclassified(format!(
+                    "insufficient quota to match these scopes: [{}]",
+                    scopes.join(" ")
+                )));
+            }
+        }
+
+        let mut charged = Vec::new();
+        for (name, quota, delta) in charges {
             let hard = resource_list(&quota, "/status/hard");
             let before = resource_list(&quota, "/status/used");
             let requested = mask(&delta, &names(&hard));
@@ -290,9 +379,12 @@ impl ResourceQuota {
         }
         let server = system_user("system:apiserver");
         let mut quotas = request.list(&QUOTAS, Some(request.namespace))?;
+        let mut limited = self.limited(&charge, &quotas)?;
         let mut last = None;
         for _ in 0..=RETRIES {
-            let charged = self.check(request, &charge, quotas)?;
+            let charged = self.check(request, &charge, quotas, &limited)?;
+            // The rounds after the first see only the quotas they redo.
+            limited = Limited::default();
             if request.dry_run {
                 return Ok(());
             }

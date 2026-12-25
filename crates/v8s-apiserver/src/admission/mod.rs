@@ -109,7 +109,9 @@ pub use self::pod_toleration_restriction::{
 };
 pub use self::pod_topology_labels::PodTopologyLabels;
 pub use self::priority::Priority;
-pub use self::resource_quota::{Charge, QuotaEvaluator, ResourceList, ResourceQuota};
+pub use self::resource_quota::{
+    Charge, LimitedScope, QuotaEvaluator, ResourceList, ResourceQuota, ResourceQuotaConfiguration,
+};
 pub use self::runtime_class::RuntimeClass;
 pub use self::service_account::ServiceAccount;
 pub use self::standard::{Dependencies, PluginSelection};

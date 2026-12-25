@@ -306,6 +306,19 @@ async fn a_mutating_webhook_patches_and_a_validating_one_sees_the_result() {
         "mutation.webhook.admission.k8s.io/round_0_index_0".to_owned(),
         r#"{"configuration":"m","mutated":true,"webhook":"mutate.example.com"}"#.to_owned(),
     )));
+    let patched = written
+        .audit_annotations
+        .iter()
+        .find(|(key, _)| key == "patch.webhook.admission.k8s.io/round_0_index_0");
+    assert_eq!(
+        serde_json::from_str::<Value>(&patched.unwrap().1).unwrap(),
+        json!({
+            "configuration": "m",
+            "webhook": "mutate.example.com",
+            "patch": [{"op": "add", "path": "/data/added", "value": "yes"}],
+            "patchType": "JSONPatch",
+        })
+    );
 
     let requests = server.requests();
     assert_eq!(requests.len(), 2);

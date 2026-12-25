@@ -23,6 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 use v8s_api::time::MicroTime;
 
+pub(crate) use self::policy::PATCH_PREFIX;
 pub use self::policy::{Level, Policy, PolicyError};
 pub(crate) use self::request::{Audited, Origin, request_object, request_patch};
 use crate::authn::UserInfo;

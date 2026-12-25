@@ -134,7 +134,10 @@ impl Audited {
             crate::metrics::audit_level(decision.level.name());
             (decision.level != Level::None).then(|| {
                 let open = Open::new(log.clone(), decision, audit_id, parts, origin);
-                open.emit(&open.record(), Stage::RequestReceived);
+                let mut record = open.record();
+                open.take_remarks(&mut record);
+                open.emit(&record, Stage::RequestReceived);
+                drop(record);
                 Arc::new(open)
             })
         });
@@ -268,7 +271,7 @@ impl Open {
                 request_object: None,
                 response_object: None,
                 received: origin.received,
-                annotations: remarks::annotations(),
+                annotations: BTreeMap::new(),
                 started: false,
                 complete: false,
             }),
@@ -290,6 +293,15 @@ impl Open {
         }
     }
 
+    /// Adds what was remarked on the request so far. An annotation that is there stays.
+    fn take_remarks(&self, record: &mut Record) {
+        for (key, value) in remarks::annotations() {
+            if self.decision.records_annotation(&key) {
+                record.annotations.entry(key).or_insert(value);
+            }
+        }
+    }
+
     /// Whether the response is to be captured.
     fn start(&self, code: u16) -> bool {
         let mut record = self.record();
@@ -297,7 +309,7 @@ impl Open {
             return false;
         }
         record.response_code = Some(code);
-        record.take_remarks();
+        self.take_remarks(&mut record);
         self.started(&mut record);
         record.captures_response
     }
@@ -316,7 +328,7 @@ impl Open {
         }
         record.complete = true;
         record.response_code = code.or(record.response_code);
-        record.take_remarks();
+        self.take_remarks(&mut record);
         if stage != Stage::Panic {
             self.started(&mut record);
         }
@@ -380,13 +392,6 @@ fn drop_managed_fields(object: &mut Value) {
 }
 
 impl Record {
-    /// Adds what was remarked on the request so far. An annotation that is there stays.
-    fn take_remarks(&mut self) {
-        for (key, value) in remarks::annotations() {
-            self.annotations.entry(key).or_insert(value);
-        }
-    }
-
     fn truncate(&mut self) {
         let truncated = "true".to_owned();
         self.annotations.insert(TRUNCATED.to_owned(), truncated);

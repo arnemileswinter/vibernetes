@@ -12,6 +12,7 @@ use super::equivalent::View;
 use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, hooks};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
+use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
 
 const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
@@ -87,10 +88,13 @@ impl MutatingAdmissionWebhook {
             if outcome.reinvocation && !outcome.webhooks.reinvoke.contains(&hook.uid) {
                 continue;
             }
-            let called = self.call(hook, request, &matched, object, outcome).await;
+            let place = format!("round_{round}_index_{index}");
+            let called = self
+                .call(hook, request, &matched, object, outcome, &place)
+                .await;
             let changed = matches!(called, Ok(true));
             outcome.audit_annotations.push((
-                format!("{MUTATION_PREFIX}round_{round}_index_{index}"),
+                format!("{MUTATION_PREFIX}{place}"),
                 json!({
                     "configuration": hook.configuration,
                     "webhook": hook.name,
@@ -108,10 +112,9 @@ impl MutatingAdmissionWebhook {
             match called {
                 Ok(_) => {}
                 Err(Failure::Calling(_)) if hook.fail_open => {
-                    outcome.audit_annotations.push((
-                        format!("{FAILED_OPEN_PREFIX}round_{round}_index_{index}"),
-                        hook.name.clone(),
-                    ));
+                    outcome
+                        .audit_annotations
+                        .push((format!("{FAILED_OPEN_PREFIX}{place}"), hook.name.clone()));
                 }
                 Err(Failure::Calling(reason)) => return Err(Status::internal_error(reason)),
                 Err(Failure::Rejected(status)) => return Err(status),
@@ -128,6 +131,7 @@ impl MutatingAdmissionWebhook {
         matched: &Matched,
         object: &mut Value,
         outcome: &mut Outcome,
+        place: &str,
     ) -> Result<bool, Failure> {
         // A webhook that named another form of the resource sees the object in that
         // form, and its patch applies to it.
@@ -185,6 +189,16 @@ impl MutatingAdmissionWebhook {
             patched = view.back(patched).await.map_err(Failure::Rejected)?;
         }
         request.prune(&mut patched);
+        outcome.audit_annotations.push((
+            format!("{PATCH_PREFIX}{place}"),
+            json!({
+                "configuration": hook.configuration,
+                "webhook": hook.name,
+                "patch": operations,
+                "patchType": "JSONPatch",
+            })
+            .to_string(),
+        ));
         let changed = patched != *object;
         *object = patched;
         Ok(changed)

@@ -16,6 +16,8 @@ use super::Stage;
 use crate::authz::Attributes;
 
 const API_VERSION: &str = "audit.k8s.io/v1";
+/// Starts the keys of annotations that hold the patch of a mutating webhook.
+pub(crate) const PATCH_PREFIX: &str = "patch.webhook.admission.k8s.io/";
 
 /// How much of a request is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -82,6 +84,12 @@ impl Decision {
     #[must_use]
     pub fn records(&self, stage: Stage) -> bool {
         self.level != Level::None && !self.omitted.contains(stage)
+    }
+
+    /// Whether events carry the annotation `key`: a patch is part of the object, which
+    /// the lower levels leave out.
+    pub(super) fn records_annotation(&self, key: &str) -> bool {
+        self.level >= Level::Request || !key.starts_with(PATCH_PREFIX)
     }
 }
 
@@ -575,6 +583,24 @@ mod tests {
     fn decide(policy: &Policy, user: &UserInfo, method: &Method, path: &str) -> Decision {
         let request = RequestInfo::resolve(method, path, None).unwrap();
         policy.decide(&Attributes::new(user, &request))
+    }
+
+    #[test]
+    fn the_patches_of_webhooks_are_recorded_where_objects_are() {
+        let jane = user("jane", &[]);
+        for (level, recorded) in [
+            (Level::Metadata, false),
+            (Level::Request, true),
+            (Level::RequestResponse, true),
+        ] {
+            let policy = policy(&format!("rules:\n- level: {}\n", level.name()));
+            let decision = decide(&policy, &jane, &Method::POST, "/api/v1/namespaces");
+            assert_eq!(decision.level, level);
+            let key = "patch.webhook.admission.k8s.io/round_0_index_0";
+            assert_eq!(decision.records_annotation(key), recorded, "{level:?}");
+            let key = "mutation.webhook.admission.k8s.io/round_0_index_0";
+            assert!(decision.records_annotation(key), "{level:?}");
+        }
     }
 
     #[test]

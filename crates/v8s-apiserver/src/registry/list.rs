@@ -393,7 +393,7 @@ impl Registry {
             let batch = match (limit, filtered) {
                 (0, _) => 0,
                 (_, false) => limit,
-                (_, true) => (limit - list.items.len()).max(FILTER_BATCH),
+                (_, true) => limit.saturating_sub(list.items.len()).max(FILTER_BATCH),
             };
             let range = Range {
                 prefix: &prefix,

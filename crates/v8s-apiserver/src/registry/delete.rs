@@ -194,7 +194,7 @@ impl Registry {
                     .and_then(Value::as_i64)
                     .filter(|g| *g > 0 && !is_deleting(&object));
                 if let Some(generation) = generation {
-                    set_meta(&mut object, "generation", Some((generation + 1).into()));
+                    set_meta(&mut object, "generation", Some(generation.saturating_add(1).into()));
                 }
                 if !is_deleting(&object) || earlier.is_some_and(|e| seconds < e) {
                     let at = Time::from_unix(now().unix().saturating_add(seconds));

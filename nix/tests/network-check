@@ -52,6 +52,7 @@ cp "$2" "$state/bin/proxy-check.new"
 mv "$state/bin/proxy-check.new" "$state/bin/proxy-check"
 tcpdump=$(nix build --no-link --print-out-paths --inputs-from "$repo" nixpkgs#tcpdump)/bin/tcpdump
 socat=$(nix build --no-link --print-out-paths --inputs-from "$repo" nixpkgs#socat)/bin/socat
+wg=$(nix build --no-link --print-out-paths --inputs-from "$repo" 'nixpkgs#wireguard-tools^out')/bin/wg
 
 on() { "$vm" ssh "$@"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -508,7 +509,7 @@ if [ "$families" = dual ]; then
   for name in server agent; do
     on "$name" "nft list chain ip6 v8s-node postrouting | grep -q masquerade &&
       nft list chain ip6 v8s-node guard | grep -q 'fib saddr' &&
-      wg show v8s-wg allowed-ips | grep -q fd00:142:0: &&
+      $wg show v8s-wg allowed-ips | grep -q fd00:142:0: &&
       [ \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1 ]"
   done
   echo "ip6 table, source check, tunnel routes and forwarding on both nodes"
@@ -517,7 +518,7 @@ if [ "$families" = dual ]; then
   spoofed6=fd00:142:0:2::dead
   on server "nsenter --net=\$(cat $work/xa.netns) ip -6 addr add $spoofed6/128 dev eth0 nodad"
   watch_tunnel "ip6 and src host $ip6_xa and dst host $ip6_xb"
-  send_as "TCP6:[$ip6_xb]:86"
+  send_as "TCP6:[$ip6_xb]:86,bind=[$ip6_xa]"
   expect_probe "from the pod's own address, seen in the tunnel" 1 seen
   watch_tunnel "ip6 and src host $spoofed6"
   send_as "TCP6:[$ip6_xb]:86,bind=[$spoofed6]"
@@ -626,7 +627,8 @@ expect_probe "the rules outlive the proxy" "$first" ask xa 10.96.0.12 80
 start_proxy server
 # shellcheck disable=SC2154
 on server "nft list table ip v8s-proxy" | grep -q "$ip_xa .*expires" || { echo "the affinity set lost its client" >&2; exit 1; }
-for _ in 1 2 3 4 5; do expect_probe "same pod after the restart" "$first" ask xa 10.96.0.12 80; done | tail -n 1
+for _ in 1 2 3 4 5; do expect_probe "same pod after the restart" "$first" ask xa 10.96.0.12 80; done >/dev/null
+echo "same pod after the restart: $first"
 
 step "services: network policy on a pod behind a service"
 enforce "$(policy x b-from-a '{"podSelector":{"matchLabels":{"pod":"b"}},"ingress":[{"from":[{"podSelector":{"matchLabels":{"pod":"a"}}}]}]}')"

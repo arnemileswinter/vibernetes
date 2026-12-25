@@ -26,7 +26,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 redb = { version = "5", default-features = false, features = ["std"] }
 regex-lite = { version = "0.1", default-features = false, features = ["std", "string"] }
 rustix = { version = "1", default-features = false, features = ["fs", "mount", "net", "process", "std"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 saphyr-parser = { version = "0.4", default-features = false }

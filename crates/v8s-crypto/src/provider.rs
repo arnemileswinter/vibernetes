@@ -272,3 +272,9 @@ pub(crate) fn tls() -> Arc<CryptoProvider> {
         .collect();
     Arc::new(provider)
 }
+
+/// What a client offers that talks to servers of any vintage and trusts none of them:
+/// everything the library implements.
+pub(crate) fn permissive_tls() -> Arc<CryptoProvider> {
+    Arc::new(default_provider())
+}

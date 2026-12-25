@@ -176,6 +176,20 @@ pub fn client_config_without_server_verification(
     })
 }
 
+/// The client configuration of HTTPS health probes and lifecycle hooks, and of nothing
+/// else: it does not authenticate the server, and unlike every other configuration of
+/// the tree it also speaks TLS 1.2 with any suite the library has, because a workload
+/// chooses its TLS, not the cluster. A probe asks a container how it is and sends it
+/// nothing worth protecting.
+pub fn probe_client_config() -> Result<ClientConfig, TlsError> {
+    let provider = crate::provider::permissive_tls();
+    Ok(ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+        .with_no_client_auth())
+}
+
 /// Pairs a certificate chain with its key for a server certificate resolver.
 pub fn certified_key(
     chain: Vec<CertificateDer<'static>>,
@@ -296,5 +310,37 @@ mod tests {
             server(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_the_probe_client_talks_to_a_server_older_than_tls_1_3() {
+        let (authority, _) = new_authority("stranger");
+        let key = PrivateKey::generate(crate::alg::KeyType::DEFAULT).unwrap();
+        let spec = crate::cert::LeafSpec {
+            common_name: "workload",
+            organization: None,
+            usage: crate::cert::Usage::Server,
+            dns_names: &[],
+            ip_addresses: &[],
+        };
+        let validity = crate::cert::Validity {
+            not_before: 0,
+            not_after: i64::from(u32::MAX),
+        };
+        let certificate = authority.issue(&spec, key.public_key(), validity).unwrap();
+        let server = || {
+            let key = certified_key(vec![certificate.clone()], &key).unwrap();
+            ServerConfig::builder_with_provider(crate::provider::permissive_tls())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Serving(Arc::new(key))))
+        };
+        handshake(probe_client_config().unwrap(), server()).unwrap();
+        handshake(
+            client_config_without_server_verification(None).unwrap(),
+            server(),
+        )
+        .unwrap_err();
     }
 }

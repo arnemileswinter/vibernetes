@@ -1,16 +1,23 @@
 //! Vibernetes: a Kubernetes distribution in one binary.
 
+mod agent;
+mod certificates;
 mod controllers;
 mod flags;
 mod server;
+mod token;
 
 use std::process::ExitCode;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "\
 usage: vibernetes <command> [flags]
 
 commands:
   server     run a control plane
+  agent      run a worker node
+  token      manage the tokens nodes join with
   version    print the version
 
 `vibernetes <command> --help` lists the flags of a command.";
@@ -19,6 +26,8 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match args.next().as_deref() {
         Some("server") => server::main(args),
+        Some("agent") => agent::main(args),
+        Some("token") => token::main(args),
         Some("version" | "--version") => {
             println!("vibernetes {}", env!("CARGO_PKG_VERSION"));
             Ok(())

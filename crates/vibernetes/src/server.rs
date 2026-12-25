@@ -1,7 +1,7 @@
 //! `vibernetes server`: one control plane. Store, registry, API endpoint and, while this
 //! server leads, the control loops.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -23,6 +23,7 @@ use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
+use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
 use v8s_apiserver::registry::{Registry, Tokens};
@@ -30,12 +31,13 @@ use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, kubelet_client};
 use v8s_apiserver::tls::Tls;
+use v8s_client::JoinToken;
 use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
-use crate::controllers;
+use crate::{controllers, token};
 use crate::flags::{self, FlagError};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -49,7 +51,8 @@ usage: vibernetes server [flags]
   --node-ip=<ip>                    address of this machine in the cluster
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
-  --token-file=<file>               file holding the token nodes join with
+  --token-file=<file>               file holding a token nodes can join with for a day
+                                    after each start: <id>.<secret>
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
   --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
@@ -161,9 +164,11 @@ async fn run(options: Options) -> Result<(), Error> {
     let now = SystemTime::now();
     let dir = &options.data_dir;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if let Some(file) = &options.token_file {
-        std::fs::metadata(file).map_err(|e| format!("--token-file {}: {e}", file.display()))?;
-    }
+    let join_token = options
+        .token_file
+        .as_deref()
+        .map(JoinToken::read)
+        .transpose()?;
 
     let (service_cidr, cluster_cidr) = (options.service_cidr()?, options.cluster_cidr()?);
     // The first address of the range is the `kubernetes` Service.
@@ -180,7 +185,34 @@ async fn run(options: Options) -> Result<(), Error> {
             Err(_) => dns_names.push(san.clone()),
         }
     }
-    let pki = Pki::load_or_create(
+    // The node this machine is has the server's addresses; what belongs to the API alone
+    // is kept out of every node's serving certificate.
+    let mut api_server_names: Vec<String> = dns_names.clone();
+    api_server_names.extend(
+        [
+            "localhost",
+            "kubernetes",
+            "kubernetes.default",
+            "kubernetes.default.svc",
+        ]
+        .map(str::to_owned),
+    );
+    api_server_names.push(format!("kubernetes.default.svc.{}", options.cluster_domain));
+    api_server_names.extend(
+        [
+            service_ip,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+        .map(|ip| ip.to_string()),
+    );
+    api_server_names.extend(
+        ip_addresses
+            .iter()
+            .filter(|ip| **ip != options.advertised() && Some(**ip) != options.node_ip)
+            .map(ToString::to_string),
+    );
+    let pki = Arc::new(Pki::load_or_create(
         PkiConfig {
             dir: dir.join("pki"),
             key_type: KeyType::DEFAULT,
@@ -190,7 +222,7 @@ async fn run(options: Options) -> Result<(), Error> {
             ip_addresses,
         },
         now,
-    )?;
+    )?);
     let kubeconfig =
         pki.admin_kubeconfig(&format!("https://127.0.0.1:{}", options.secure_port), now)?;
     write_private(&dir.join("admin.kubeconfig"), kubeconfig.as_bytes())?;
@@ -216,6 +248,11 @@ async fn run(options: Options) -> Result<(), Error> {
     )?;
     let registry = Registry::new(store.clone());
     registry.bootstrap().await?;
+    if let Some(token) = &join_token {
+        let system = InProcess::new(registry.clone(), "system:vibernetes-server");
+        let description = "The token of the server's --token-file.";
+        token::provision(&system, token, Some(token::DEFAULT_TTL), description).await?;
+    }
 
     let listener =
         TcpListener::bind(SocketAddr::new(options.bind_address, options.secure_port)).await?;
@@ -303,6 +340,8 @@ async fn run(options: Options) -> Result<(), Error> {
         service_cidr,
         cluster_cidr,
         root_ca: pki.cluster_ca().trust_pem().into(),
+        pki: pki.clone(),
+        api_server_names,
     };
     let mut loops = tokio::spawn(controllers::run(settings, leading));
     tokio::select! {

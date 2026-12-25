@@ -7,14 +7,22 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
+k8s-openapi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-apiserver = { path = "../v8s-apiserver" }
+v8s-client = { path = "../v8s-client" }
 v8s-controllers = { path = "../v8s-controllers" }
 v8s-crypto = { path = "../v8s-crypto" }
+v8s-node = { path = "../v8s-node" }
+v8s-proxy = { path = "../v8s-proxy" }
 v8s-scheduler = { path = "../v8s-scheduler" }
 v8s-store = { path = "../v8s-store" }
 

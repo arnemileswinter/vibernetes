@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 use v8s_api::client::Client;
 use v8s_apiserver::inprocess::InProcess;
+use v8s_apiserver::pki::Pki;
 use v8s_apiserver::registry::Registry;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
@@ -36,6 +37,8 @@ use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
 use v8s_controllers::workloads;
 
+use crate::certificates;
+
 /// Keys of one controller worked on at a time.
 const WORKERS: usize = 5;
 /// Prefix lengths of the pod subnet of a node, as upstream.
@@ -51,6 +54,9 @@ pub struct Settings {
     pub cluster_cidr: Cidr,
     /// The certificates clients in the cluster trust the API server by, as PEM.
     pub root_ca: Arc<str>,
+    pub pki: Arc<Pki>,
+    /// Names and addresses of the API alone; no node gets a serving certificate for one.
+    pub api_server_names: Vec<String>,
 }
 
 /// The resources the registry serves, in place of a discovery round trip.
@@ -177,6 +183,12 @@ fn start(
             () = v8s_scheduler::run(scheduler, v8s_scheduler::Config::default()) => {}
             _ = stopped.wait_for(|stop| *stop) => {}
         }
+    });
+    let certificates =
+        certificates::config(settings.pki.clone(), settings.api_server_names.clone());
+    let (certificates_ctx, stopped) = (ctx.clone(), stop.clone());
+    tasks.spawn(async move {
+        v8s_controllers::certificates::run(&certificates_ctx, certificates, stopped).await;
     });
     let stopped = stop.clone();
     tasks.spawn(async move { ctx.run(stopped).await });

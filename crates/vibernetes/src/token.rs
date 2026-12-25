@@ -1,0 +1,374 @@
+//! `vibernetes token`: the bootstrap tokens nodes join with. A token is a Secret of type
+//! `bootstrap.kubernetes.io/token` in `kube-system`; these commands are an administrator's
+//! way to make, see and withdraw them.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use k8s_openapi::jiff::Timestamp;
+use serde::Deserialize;
+use serde_json::json;
+use v8s_api::client::{Client, DeleteOptions, ListOptions, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::status::Reason;
+use v8s_client::{HttpClient, JoinToken, certificates_from_pem, load_kubeconfig};
+use v8s_crypto::cert::CaPin;
+
+use crate::Error;
+use crate::flags::{self, FlagError};
+
+const USAGE: &str = "\
+usage: vibernetes token <command> [flags]
+
+  create     make a token; prints the content of a token file: the token and the hash
+             of the cluster's certificate authority
+    --ttl=<duration>         how long nodes can join with it, as 30m, 24h or 7d
+                             (default 24h; 0 for no end)
+    --description=<text>     what it is for
+    --out=<file>             write the token file there instead of printing it
+    --print-join-command     also print the command that joins a node
+    --server=<url>           the API server as nodes reach it, for that command
+  list       show the tokens, without their secrets
+  delete <id>                withdraw a token
+  ca-hash --ca-file=<file>   print the hash of a certificate authority
+
+  --kubeconfig=<file>        administrator identity (default: $KUBECONFIG, then
+                             admin.kubeconfig in the working directory)";
+
+const NAMESPACE: &str = "kube-system";
+const SECRET_TYPE: &str = "bootstrap.kubernetes.io/token";
+const NAME_PREFIX: &str = "bootstrap-token-";
+/// How long a token is good for unless told otherwise.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
+
+fn secrets() -> ResourceScope {
+    ResourceScope::namespaced(GroupVersionResource::new("", "v1", "secrets"), NAMESPACE)
+}
+
+/// Makes a token nodes can join with from now on, replacing one of the same id. Without
+/// `ttl` it does not expire.
+pub async fn provision(
+    client: &dyn Client,
+    token: &JoinToken,
+    ttl: Option<Duration>,
+    description: &str,
+) -> Result<(), Error> {
+    let (id, secret) = token.parts();
+    let encode = |text: &str| STANDARD.encode(text);
+    let mut data = json!({
+        "token-id": encode(id),
+        "token-secret": encode(secret),
+        "usage-bootstrap-authentication": encode("true"),
+    });
+    if let Some(ttl) = ttl {
+        let expires = SystemTime::now() + ttl;
+        let seconds = expires.duration_since(UNIX_EPOCH)?.as_secs();
+        let expires = Timestamp::from_second(i64::try_from(seconds)?).map_err(|e| e.to_string())?;
+        data["expiration"] = json!(encode(&expires.to_string()));
+    }
+    if !description.is_empty() {
+        data["description"] = json!(encode(description));
+    }
+    let name = format!("{NAME_PREFIX}{id}");
+    let body = Bytes::from(
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": name, "namespace": NAMESPACE},
+            "type": SECRET_TYPE,
+            "data": data,
+        })
+        .to_string(),
+    );
+    let scope = secrets();
+    let options = WriteOptions::default();
+    match client.create(&scope, body.clone(), &options).await {
+        Ok(_) => Ok(()),
+        Err(status) if status.reason == Reason::AlreadyExists => {
+            client.update(&scope.object(&*name), body, &options).await?;
+            Ok(())
+        }
+        Err(status) => Err(status.into()),
+    }
+}
+
+/// A new token: 6 and 16 characters of `[a-z0-9]`, each drawn uniformly.
+fn generate() -> Result<String, Error> {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut token = String::with_capacity(23);
+    while token.len() < 23 {
+        if token.len() == 6 {
+            token.push('.');
+        }
+        let [byte] = v8s_crypto::random::bytes::<1>().map_err(|_| "no randomness")?;
+        // 252 is the largest multiple of 36 a byte can hold.
+        if byte < 252 {
+            token.push(char::from(ALPHABET[usize::from(byte % 36)]));
+        }
+    }
+    Ok(token)
+}
+
+fn parse_ttl(text: &str) -> Result<Option<Duration>, String> {
+    if text == "0" {
+        return Ok(None);
+    }
+    let unit = match text.as_bytes().last() {
+        Some(b's') => 1,
+        Some(b'm') => 60,
+        Some(b'h') => 3600,
+        Some(b'd') => 86400,
+        _ => return Err("expected a number followed by s, m, h or d".to_owned()),
+    };
+    let count: u64 = text[..text.len() - 1]
+        .parse()
+        .map_err(|_| "expected a number followed by s, m, h or d")?;
+    match count.checked_mul(unit) {
+        Some(seconds) if seconds > 0 => Ok(Some(Duration::from_secs(seconds))),
+        _ => Err("out of range".to_owned()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ttl(Option<Duration>);
+
+impl std::str::FromStr for Ttl {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        parse_ttl(text).map(Self)
+    }
+}
+
+fn admin(kubeconfig: Option<PathBuf>) -> Result<HttpClient, Error> {
+    let path = kubeconfig
+        .or_else(|| std::env::var_os("KUBECONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("admin.kubeconfig"));
+    Ok(HttpClient::new(load_kubeconfig(&path, None)?)?)
+}
+
+fn write_token_file(path: &Path, contents: &str) -> Result<(), Error> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file.write_all(contents.as_bytes())?)
+}
+
+async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let (mut kubeconfig, mut ttl, mut description) = (None, Ttl(Some(DEFAULT_TTL)), String::new());
+    let (mut out, mut join_command, mut server) = (None::<PathBuf>, false, None);
+    flags::parse(args, |flag| {
+        match flag.name() {
+            "kubeconfig" => kubeconfig = Some(flag.value()?.into()),
+            "ttl" => ttl = flag.parse()?,
+            "description" => description = flag.value()?,
+            "out" => out = Some(flag.value()?.into()),
+            "print-join-command" => join_command = flag.switch()?,
+            "server" => server = Some(flag.value()?),
+            _ => return Err(flag.unknown()),
+        }
+        Ok(())
+    })?;
+    let client = admin(kubeconfig)?;
+    let authority = client
+        .trust()
+        .certificates()
+        .first()
+        .ok_or("the kubeconfig names no certificate authority")?;
+    let pin = CaPin::of(authority)?;
+    let text = generate()?;
+    let token = JoinToken::parse(&text).map_err(|e| format!("generated token: {e}"))?;
+    provision(&client, &token, ttl.0, &description).await?;
+
+    let contents = format!("{text} {pin}\n");
+    let file = match &out {
+        Some(path) => {
+            write_token_file(path, &contents)?;
+            path.display().to_string()
+        }
+        None => {
+            print!("{contents}");
+            "<file holding the line above>".to_owned()
+        }
+    };
+    if join_command {
+        let server = server.unwrap_or_else(|| client.server().to_string());
+        println!("vibernetes agent --server={server} --token-file={file}");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    #[serde(default)]
+    data: std::collections::BTreeMap<String, String>,
+}
+
+impl Stored {
+    fn text(&self, key: &str) -> String {
+        self.data
+            .get(key)
+            .and_then(|value| STANDARD.decode(value).ok())
+            .and_then(|value| String::from_utf8(value).ok())
+            .unwrap_or_default()
+    }
+}
+
+async fn list(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let client = admin(kubeconfig_only(args)?)?;
+    let options = ListOptions {
+        field_selector: Some(format!("type={SECRET_TYPE}")),
+        ..ListOptions::default()
+    };
+    let tokens = client.list(&secrets(), &options).await?;
+    println!("{:<8} {:<22} DESCRIPTION", "ID", "EXPIRES");
+    for token in &tokens.items {
+        let stored: Stored = token.decode()?;
+        let expires = match stored.text("expiration") {
+            expires if expires.is_empty() => "never".to_owned(),
+            expires => expires,
+        };
+        println!(
+            "{:<8} {:<22} {}",
+            stored.text("token-id"),
+            expires,
+            stored.text("description")
+        );
+    }
+    Ok(())
+}
+
+fn kubeconfig_only(args: impl Iterator<Item = String>) -> Result<Option<PathBuf>, FlagError> {
+    let mut kubeconfig = None;
+    flags::parse(args, |flag| {
+        match flag.name() {
+            "kubeconfig" => kubeconfig = Some(flag.value()?.into()),
+            _ => return Err(flag.unknown()),
+        }
+        Ok(())
+    })?;
+    Ok(kubeconfig)
+}
+
+async fn delete(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let id = args.next().ok_or("which token? give its id")?;
+    let well_formed = id.len() == 6
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !well_formed {
+        // The id only: whoever pastes a whole token here does not get it echoed.
+        return Err("a token id is the six characters before the dot".into());
+    }
+    let client = admin(kubeconfig_only(args)?)?;
+    let name = format!("{NAME_PREFIX}{id}");
+    let target = secrets().object(&*name);
+    client.delete(&target, &DeleteOptions::default()).await?;
+    println!("token {id} deleted");
+    Ok(())
+}
+
+fn ca_hash(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let mut file = None::<PathBuf>;
+    flags::parse(args, |flag| {
+        match flag.name() {
+            "ca-file" => file = Some(flag.value()?.into()),
+            _ => return Err(flag.unknown()),
+        }
+        Ok(())
+    })?;
+    let file = file.ok_or("--ca-file is required")?;
+    let pem = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let certificates = certificates_from_pem(&pem, &file)?;
+    let authority = certificates.first().ok_or("no certificate")?;
+    println!("{}", CaPin::of(authority)?);
+    Ok(())
+}
+
+pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let command = args.next();
+    let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    match command.as_deref() {
+        Some("create") => runtime()?.block_on(create(args)),
+        Some("list") => runtime()?.block_on(list(args)),
+        Some("delete") => runtime()?.block_on(delete(args)),
+        Some("ca-hash") => ca_hash(args),
+        Some("help" | "--help" | "-h") | None => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => Err(usage(format!("unknown command {other:?}").into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use v8s_api::client::fake::FakeClient;
+
+    use super::*;
+
+    #[test]
+    fn generated_tokens_are_bootstrap_tokens() {
+        let first = generate().unwrap();
+        assert!(JoinToken::parse(&first).is_ok());
+        assert_ne!(first, generate().unwrap());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_ttl("0"), Ok(None));
+        assert_eq!(parse_ttl("90s"), Ok(Some(Duration::from_secs(90))));
+        assert_eq!(parse_ttl("30m"), Ok(Some(Duration::from_secs(1800))));
+        assert_eq!(parse_ttl("24h"), Ok(Some(DEFAULT_TTL)));
+        assert_eq!(parse_ttl("7d"), Ok(Some(Duration::from_secs(7 * 86400))));
+        for bad in ["", "h", "24", "-1h", "0h", "1.5h", "99999999999999999999d"] {
+            assert!(parse_ttl(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provisioned_token_is_a_bootstrap_token_secret() {
+        let client = FakeClient::new();
+        let token = JoinToken::parse("abcdef.0123456789abcdef").unwrap();
+        provision(&client, &token, Some(DEFAULT_TTL), "for tests")
+            .await
+            .unwrap();
+        let read = |object: v8s_api::client::Object| -> (serde_json::Value, Stored) {
+            (object.decode().unwrap(), object.decode().unwrap())
+        };
+        let target = secrets().object("bootstrap-token-abcdef");
+        let (secret, stored) = read(client.get(&target).await.unwrap());
+        assert_eq!(secret["type"], SECRET_TYPE);
+        assert_eq!(stored.text("token-id"), "abcdef");
+        assert_eq!(stored.text("token-secret"), "0123456789abcdef");
+        assert_eq!(stored.text("usage-bootstrap-authentication"), "true");
+        assert_eq!(stored.text("description"), "for tests");
+        let expires: Timestamp = stored.text("expiration").parse().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let left = expires.as_second() - i64::try_from(now).unwrap();
+        assert!((86300..=86400).contains(&left), "{left}");
+
+        // Provisioned again, as at every start of a server, it is replaced.
+        let renewed = JoinToken::parse("abcdef.fedcba9876543210").unwrap();
+        provision(&client, &renewed, None, "").await.unwrap();
+        let (_, stored) = read(client.get(&target).await.unwrap());
+        assert_eq!(stored.text("token-secret"), "fedcba9876543210");
+        assert_eq!(stored.text("expiration"), "");
+    }
+}

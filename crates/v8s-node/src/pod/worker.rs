@@ -505,12 +505,20 @@ impl<R: Runtime> Worker<R> {
             .generated(update.pod(), &self.last_status, ended);
 
         // A mirror pod may have been created anew since the last write.
-        if static_pods::is_static(pod) || self.published.as_deref() != Some(&self.last_status) {
-            match publish::publish(&*syncer.client, pod, &self.last_status).await {
+        let refuted = syncer.allocations.is_evaluation_refuted(uid(pod));
+        if static_pods::is_static(pod)
+            || refuted
+            || publish::evaluation_outlived(pod, &self.last_status)
+            || self.published.as_deref() != Some(&self.last_status)
+        {
+            match publish::publish(&*syncer.client, pod, &self.last_status, refuted).await {
                 Ok(Published::Written) => {
                     self.startup
                         .published(pod, &self.last_status, syncer.clock.unix_nanos());
                     self.published = Some(generated);
+                    if refuted {
+                        syncer.allocations.evaluation_withdrawn(uid(pod));
+                    }
                 }
                 // The removal arrives as an update of its own.
                 Ok(Published::Gone) => {}

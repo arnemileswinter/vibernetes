@@ -417,10 +417,12 @@ pub struct PodStatus {
     pub init_container_statuses: Vec<ContainerStatus>,
     #[serde(deserialize_with = "nullable")]
     pub extra_node_allocatable_resources: Vec<ExtraNodeAllocatableResource>,
+    pub allocated_resources: Option<ResourceList>,
+    pub resources: Option<StatusResources>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Condition {
     #[serde(rename = "type", deserialize_with = "nullable")]
     pub kind: String,
@@ -430,6 +432,8 @@ pub struct Condition {
     pub reason: String,
     #[serde(deserialize_with = "nullable")]
     pub message: String,
+    #[serde(deserialize_with = "nullable")]
+    pub observed_generation: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -465,12 +469,21 @@ pub struct Node {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct NodeSpec {
     #[serde(deserialize_with = "nullable")]
     pub unschedulable: bool,
     #[serde(deserialize_with = "nullable")]
     pub taints: Vec<Taint>,
+    pub pod_preemption_policy: Option<PodPreemptionPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PodPreemptionPolicy {
+    /// Who forbids evicting pods for a resize; one name is enough.
+    #[serde(deserialize_with = "nullable")]
+    pub disable_resize_preemption: Vec<IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]

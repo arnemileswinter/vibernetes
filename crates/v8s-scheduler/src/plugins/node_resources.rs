@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::{MAX_NODE_SCORE, Plugin, Rejection};
 use crate::model::{NodeInfo, Pod};
-use crate::resources::Resources;
+use crate::resources::{CPU, EPHEMERAL_STORAGE, MEMORY, Resources};
 
 pub const REASON_TOO_MANY_PODS: &str = "Too many pods";
 
@@ -75,7 +75,59 @@ pub fn insufficient_resources(
 
 /// `delegated` names the resources that devices can provide where the node has none.
 pub fn filter(pod: &Pod, node: &NodeInfo, delegated: &[Box<str>]) -> Result<(), Rejection> {
-    let lacking = insufficient_resources(&pod.info.requests.requests, node, delegated);
+    verdict(insufficient_resources(
+        &pod.info.requests.requests,
+        node,
+        delegated,
+    ))
+}
+
+/// Whether the node has room for what the pod on it asks for in `desired`. The node counts
+/// the pod with that already, so it must merely not be overcommitted. Resizes that other
+/// pods of the node wait for do not stand in the way. `has_class` tells the resources
+/// that devices can provide.
+pub fn filter_resize(
+    pod: &Pod,
+    desired: &Resources,
+    node: &NodeInfo,
+    has_class: impl Fn(&str) -> bool,
+) -> Result<(), Rejection> {
+    let mut used = node.requested.clone();
+    for other in node.pods.iter().filter(|p| p.meta.uid != pod.meta().uid) {
+        if let Some(before_resize) = &other.before_resize {
+            used.sub(&other.requests.requests);
+            used.add(before_resize);
+        }
+    }
+    let offered = &node.allocatable;
+    let native = [
+        (CPU, desired.milli_cpu, offered.milli_cpu, used.milli_cpu),
+        (MEMORY, desired.memory, offered.memory, used.memory),
+        (
+            EPHEMERAL_STORAGE,
+            desired.ephemeral_storage,
+            offered.ephemeral_storage,
+            used.ephemeral_storage,
+        ),
+    ];
+    let scalar = desired
+        .scalar
+        .iter()
+        .map(|(name, wanted)| (&**name, *wanted, offered.scalar(name), used.scalar(name)))
+        .filter(|(name, _, offered, _)| *offered > 0 || !has_class(name));
+    let lacking: Vec<Insufficient> = native
+        .into_iter()
+        .chain(scalar)
+        .filter(|(_, wanted, offered, used)| *wanted > 0 && used > offered)
+        .map(|(name, wanted, offered, _)| Insufficient {
+            reason: format!("Insufficient {name}").into(),
+            unresolvable: wanted > offered,
+        })
+        .collect();
+    verdict(lacking)
+}
+
+fn verdict(lacking: Vec<Insufficient>) -> Result<(), Rejection> {
     if lacking.is_empty() {
         return Ok(());
     }

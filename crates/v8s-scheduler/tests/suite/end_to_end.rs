@@ -753,6 +753,58 @@ async fn a_more_important_pod_preempts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_resize_the_node_put_off_makes_room_and_is_handed_back() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "2").await;
+    for (name, priority) in [("low", 1), ("growing", 1000)] {
+        let spec = with(cpu("1"), json!({"priority": priority}));
+        cluster.pod(name, spec).await;
+        cluster.bound(name).await;
+    }
+    cluster
+        .patch(
+            "growing",
+            json!({
+                "spec": cpu("2"),
+                "status": {
+                    "conditions": [
+                        {"type": "PodResizePending", "status": "True", "reason": "Deferred"},
+                    ],
+                    "containerStatuses": [{"name": "c", "allocatedResources": {"cpu": "1"}}],
+                },
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    assert!(cluster.get("low").await.is_none());
+    let growing = cluster.get("growing").await.unwrap();
+    assert!(growing["status"]["nominatedNodeName"].is_null());
+    let condition = cluster
+        .condition("growing", "SchedulerEvaluationCompleted")
+        .await
+        .unwrap();
+    assert_eq!(condition["status"], "True");
+    assert_eq!(condition["reason"], "DeferredPodResize");
+    assert_eq!(
+        condition["observedGeneration"],
+        growing["metadata"]["generation"]
+    );
+    assert!(cluster.condition("growing", "PodScheduled").await.is_none());
+    assert!(
+        cluster.events().await.contains(&(
+            "Warning".to_owned(),
+            "FailedScheduling".to_owned(),
+            "growing".to_owned(),
+            "0/1 nodes are available: 1 Insufficient cpu. preemption: found potential victims for \
+         pod resize on node n1, preempting 1 victims"
+                .to_owned(),
+            1
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_that_never_preempts_stays_pending() {
     let cluster = Cluster::start();
     cluster.node("n1", "2").await;

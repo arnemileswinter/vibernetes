@@ -49,7 +49,42 @@ fn is_own_disruption(condition: &Value) -> bool {
         && condition.get("reason").and_then(Value::as_str) == Some(TERMINATION_BY_KUBELET)
 }
 
-fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
+/// By this condition the scheduler says that there is room for the deferred resize of the
+/// pod. The agent takes it back once it has acted on it.
+fn is_evaluation(type_: Option<&str>, reason: Option<&str>) -> bool {
+    type_ == Some("SchedulerEvaluationCompleted") && reason == Some("DeferredPodResize")
+}
+
+/// Whether the scheduler has found room for the pod's deferred resize.
+pub(crate) fn is_evaluated(pod: &Pod) -> bool {
+    let conditions = pod.status.as_ref().and_then(|s| s.conditions.as_ref());
+    conditions
+        .into_iter()
+        .flatten()
+        .any(|c| is_evaluation(Some(&c.type_), c.reason.as_deref()) && c.status == "True")
+}
+
+/// Whether the scheduler still speaks of a resize that `status` does not have deferred.
+pub(crate) fn evaluation_outlived(pod: &Pod, status: &PodStatus) -> bool {
+    let mut conditions = status.conditions.iter().flatten();
+    is_evaluated(pod)
+        && !conditions
+            .any(|c| c.type_ == "PodResizePending" && c.reason.as_deref() == Some("Deferred"))
+}
+
+fn text<'a>(condition: &'a Value, field: &str) -> Option<&'a str> {
+    condition.get(field).and_then(Value::as_str)
+}
+
+fn is_resize_deferred(status: &Map<String, Value>) -> bool {
+    let conditions = status.get("conditions").and_then(Value::as_array);
+    conditions.into_iter().flatten().any(|c| {
+        text(c, "type") == Some("PodResizePending") && text(c, "reason") == Some("Deferred")
+    })
+}
+
+fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>, refuted: bool) {
+    let evaluation_holds = !refuted && is_resize_deferred(&wanted);
     let mut conditions: Vec<Value> = current
         .get("conditions")
         .and_then(Value::as_array)
@@ -59,6 +94,7 @@ fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
             c.get("type")
                 .and_then(Value::as_str)
                 .is_some_and(|t| !is_owned_condition(t))
+                && (evaluation_holds || !is_evaluation(text(c, "type"), text(c, "reason")))
         })
         .cloned()
         .collect();
@@ -83,10 +119,13 @@ fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
     current.insert("conditions".to_owned(), Value::Array(conditions));
 }
 
-/// Makes `status` the status of the pod `object`, keeping what other writers put there.
+/// Makes `status` the status of the pod `object`, keeping what other writers put there,
+/// except the scheduler's word that a deferred resize has room when that is `refuted` or
+/// no resize is deferred any more.
 pub(crate) fn set_status(
     object: &mut Map<String, Value>,
     status: &PodStatus,
+    refuted: bool,
 ) -> serde_json::Result<()> {
     let wanted: Map<String, Value> =
         serde_json::to_value(status).and_then(serde_json::from_value)?;
@@ -94,16 +133,17 @@ pub(crate) fn set_status(
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    merge(&mut merged, wanted);
+    merge(&mut merged, wanted, refuted);
     object.insert("status".to_owned(), Value::Object(merged));
     Ok(())
 }
 
-/// Makes `status` the status of `pod` in the API, keeping what other writers put there.
+/// Makes `status` the status of `pod` in the API, by the rules of [`set_status`].
 pub(crate) async fn publish(
     client: &dyn Client,
     pod: &Pod,
     status: &PodStatus,
+    refuted: bool,
 ) -> Result<Published, Status> {
     let target = ResourceScope::namespaced(PODS, namespace(pod)).object(name(pod));
     let mut attempt = 0;
@@ -131,7 +171,7 @@ pub(crate) async fn publish(
             return Ok(Published::Gone);
         }
         let before = object.get("status").cloned();
-        set_status(&mut object, status)
+        set_status(&mut object, status, refuted)
             .map_err(|e| Status::bad_request(format!("encoding pod status: {e}")))?;
         if object.get("status") == before.as_ref() {
             return Ok(Published::Written);
@@ -229,7 +269,7 @@ mod tests {
         let wanted = status(json!({"phase": "Running",
             "conditions": [{"type": "Ready", "status": "False"}, {"type": "example.com/gate", "status": "False"}]}));
         assert_eq!(
-            publish(&client, &pod, &wanted).await.unwrap(),
+            publish(&client, &pod, &wanted, false).await.unwrap(),
             Published::Written
         );
         let got = stored(&client).await;
@@ -244,7 +284,7 @@ mod tests {
 
         let revision = client.revision();
         assert_eq!(
-            publish(&client, &pod, &wanted).await.unwrap(),
+            publish(&client, &pod, &wanted, false).await.unwrap(),
             Published::Written
         );
         assert_eq!(
@@ -258,8 +298,30 @@ mod tests {
     fn no_field_of_a_pod_is_lost_with_a_new_status() {
         let given = every_field::pod();
         let mut object = given.as_object().unwrap().clone();
-        set_status(&mut object, &status(given["status"].clone())).unwrap();
+        set_status(&mut object, &status(given["status"].clone()), false).unwrap();
         assert_eq!(Value::Object(object), given);
+    }
+
+    #[test]
+    fn the_schedulers_word_on_a_resize_stands_until_it_is_acted_on() {
+        let evaluation = json!({"type": "SchedulerEvaluationCompleted", "status": "True",
+            "reason": "DeferredPodResize"});
+        let left = |pending: Value, refuted: bool| {
+            let object = |value: Value| value.as_object().unwrap().clone();
+            let mut current = object(json!({"conditions": [evaluation]}));
+            merge(
+                &mut current,
+                object(json!({"conditions": pending})),
+                refuted,
+            );
+            let conditions = current["conditions"].as_array().unwrap();
+            conditions.contains(&evaluation)
+        };
+        let pending = |reason: &str| json!([{"type": "PodResizePending", "status": "True", "reason": reason}]);
+        assert!(left(pending("Deferred"), false));
+        assert!(!left(pending("Deferred"), true));
+        assert!(!left(pending("Infeasible"), false));
+        assert!(!left(json!([]), false));
     }
 
     #[tokio::test]
@@ -269,12 +331,12 @@ mod tests {
         pod.metadata.uid = Some("someone-else".to_owned());
         let wanted = status(json!({"phase": "Running"}));
         assert_eq!(
-            publish(&client, &pod, &wanted).await.unwrap(),
+            publish(&client, &pod, &wanted, false).await.unwrap(),
             Published::Gone
         );
         pod.metadata.name = Some("absent".to_owned());
         assert_eq!(
-            publish(&client, &pod, &wanted).await.unwrap(),
+            publish(&client, &pod, &wanted, false).await.unwrap(),
             Published::Gone
         );
         delete(&client, &pod).await.unwrap();

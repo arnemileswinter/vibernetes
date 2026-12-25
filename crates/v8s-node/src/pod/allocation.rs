@@ -5,7 +5,7 @@
 //! granted as a whole; what is granted is written to disk first, so a restart of the
 //! agent neither loses a grant nor takes an ungranted change for granted.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -104,6 +104,9 @@ struct State {
     pending: HashMap<String, Pending>,
     /// Pods whose grant is not in force yet, with the error of the last attempt.
     in_progress: HashMap<String, String>,
+    /// Pods whose change found no room although the scheduler says there is some, until
+    /// the API no longer says so.
+    refuted: HashSet<String>,
 }
 
 pub(crate) struct Allocations {
@@ -294,6 +297,19 @@ impl Allocations {
         news
     }
 
+    /// The scheduler is to look anew whether there is room for the pod's change.
+    pub(crate) fn refute_evaluation(&self, pod_uid: &str) {
+        self.lock().refuted.insert(pod_uid.to_owned());
+    }
+
+    pub(crate) fn is_evaluation_refuted(&self, pod_uid: &str) -> bool {
+        self.lock().refuted.contains(pod_uid)
+    }
+
+    pub(crate) fn evaluation_withdrawn(&self, pod_uid: &str) {
+        self.lock().refuted.remove(pod_uid);
+    }
+
     /// The error of the last attempt to put the pod's grant in force, empty when there
     /// was none; `None` when the grant is in force.
     pub(crate) fn in_progress(&self, pod_uid: &str) -> Option<String> {
@@ -331,6 +347,7 @@ impl Allocations {
     pub(crate) fn remove(&self, pod_uid: &str) {
         let removed = self.change(|state| {
             state.pending.remove(pod_uid);
+            state.refuted.remove(pod_uid);
             state.pods.remove(pod_uid).is_some()
         });
         if let Err(error) = removed {
@@ -344,6 +361,7 @@ impl Allocations {
             let before = state.pods.len();
             state.pods.retain(|pod_uid, _| known(pod_uid));
             state.pending.retain(|pod_uid, _| known(pod_uid));
+            state.refuted.retain(|pod_uid| known(pod_uid));
             state.in_progress.retain(|pod_uid, _| known(pod_uid));
             state.pods.len() != before
         });

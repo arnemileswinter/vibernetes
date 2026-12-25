@@ -9,10 +9,10 @@ use std::sync::Arc;
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
 use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
-    Plugin, Rejection, dynamic_resources, image_locality, inter_pod_affinity, node_affinity,
-    node_declared_features, node_name, node_ports, node_resources, node_unschedulable,
-    node_volume_limits, taint_toleration, topology_spread, volume_binding, volume_restrictions,
-    volume_zone,
+    Plugin, Rejection, deferred_pod_scheduling, dynamic_resources, image_locality,
+    inter_pod_affinity, node_affinity, node_declared_features, node_name, node_ports,
+    node_resources, node_unschedulable, node_volume_limits, taint_toleration, topology_spread,
+    volume_binding, volume_restrictions, volume_zone,
 };
 
 pub const NO_NODES_AVAILABLE: &str = "no nodes available to schedule pods";
@@ -38,6 +38,9 @@ impl<'a> Cycle<'a> {
     /// # Errors
     /// When the pod can go nowhere, whatever the nodes look like.
     pub fn new(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Self, Rejection> {
+        if pod.resize.is_some() {
+            return Ok(Self::for_resize(pod, snapshot));
+        }
         let candidates = node_affinity::candidate_nodes(pod)?;
         let restrictions = volume_restrictions::State::new(&pod.info, snapshot)?;
         let claims = volume_binding::pre_filter(&pod.info, &snapshot.volumes)?;
@@ -56,6 +59,21 @@ impl<'a> Cycle<'a> {
         })
     }
 
+    // The pod is where it is; only the room on its node counts.
+    fn for_resize(pod: &'a Pod, snapshot: &'a Snapshot) -> Self {
+        Self {
+            pod,
+            snapshot,
+            candidates: None,
+            restrictions: volume_restrictions::State::default(),
+            claims: None,
+            zones: Vec::new(),
+            devices: None,
+            affinity: inter_pod_affinity::State::default(),
+            spread: topology_spread::State::default(),
+        }
+    }
+
     fn is_candidate(&self, node: &NodeInfo) -> bool {
         self.candidates
             .as_ref()
@@ -69,6 +87,11 @@ impl<'a> Cycle<'a> {
     /// The first rule the node breaks.
     pub fn filter(&self, node: &NodeInfo) -> Result<(), Rejection> {
         let pod = self.pod;
+        if let Some(desired) = &pod.resize {
+            deferred_pod_scheduling::filter(pod, node)?;
+            let has_class = |name: &str| self.snapshot.devices.device_class(name).is_some();
+            return node_resources::filter_resize(pod, desired, node, has_class);
+        }
         node_name::filter(pod, node)?;
         node_unschedulable::filter(pod, node)?;
         taint_toleration::filter(pod, node)?;
@@ -106,6 +129,9 @@ impl<'a> Cycle<'a> {
 
     /// Tells the cross-node rules that `existing` is now on `node`.
     pub fn add_pod(&mut self, existing: &PodInfo, node: &NodeInfo) {
+        if self.pod.resize.is_some() {
+            return;
+        }
         self.restrictions.update(&self.pod.info, existing, 1);
         self.affinity
             .update(&self.pod.info, existing, node, self.snapshot, 1);
@@ -114,6 +140,9 @@ impl<'a> Cycle<'a> {
 
     /// Tells the cross-node rules that `existing` has left `node`.
     pub fn remove_pod(&mut self, existing: &PodInfo, node: &NodeInfo) {
+        if self.pod.resize.is_some() {
+            return;
+        }
         self.restrictions.update(&self.pod.info, existing, -1);
         self.affinity
             .update(&self.pod.info, existing, node, self.snapshot, -1);

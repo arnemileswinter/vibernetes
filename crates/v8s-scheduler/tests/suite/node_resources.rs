@@ -278,6 +278,48 @@ fn status_resources_count_while_a_resize_is_in_progress() {
 }
 
 #[test]
+fn what_the_node_has_given_the_pod_as_a_whole_counts() {
+    let requested = |level: Value, status: Value| {
+        let mut spec = json!({
+            "containers": [container("2m", "1")],
+            "overhead": {"cpu": "3m"},
+        });
+        if !level.is_null() {
+            spec["resources"] = json!({"requests": {"cpu": level}});
+        }
+        let pod = crate::support::full_pod("default", "p", json!({}), spec, status);
+        pod.info.requests.requests.milli_cpu
+    };
+    // The status counts the overhead in.
+    let status = json!({
+        "allocatedResources": {"cpu": "9m"},
+        "resources": {"requests": {"cpu": "7m"}},
+    });
+    assert_eq!(requested(Value::Null, status.clone()), 6 + 3);
+    assert_eq!(requested(json!("4m"), status.clone()), 6 + 3);
+    assert_eq!(requested(json!("8m"), status.clone()), 8 + 3);
+
+    let mut infeasible = status;
+    infeasible["conditions"] =
+        json!([{"type": "PodResizePending", "status": "True", "reason": "Infeasible"}]);
+    assert_eq!(requested(json!("8m"), infeasible), 6 + 3);
+}
+
+#[test]
+fn a_container_taken_out_of_the_spec_counts_until_it_stops() {
+    let requested = |state: Value| {
+        let status = json!({"containerStatuses": [
+            {"name": "gone", "allocatedResources": {"cpu": "5m"}, "state": state},
+        ]});
+        let spec = json!({"containers": [container("2m", "1")]});
+        let pod = crate::support::full_pod("default", "p", json!({}), spec, status);
+        pod.info.requests.requests.milli_cpu
+    };
+    assert_eq!(requested(json!({"running": {}})), 7);
+    assert_eq!(requested(json!({"terminated": {}})), 2);
+}
+
+#[test]
 fn least_allocated_prefers_the_emptier_node() {
     let gib = 1024 * 1024 * 1024_i64;
     let machine = |name: &str, cpu: &str, memory: i64| {

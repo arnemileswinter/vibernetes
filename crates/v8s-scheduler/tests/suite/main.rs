@@ -6,6 +6,7 @@
     reason = "test helpers fail by panicking and take JSON literals by value; tables are tuples"
 )]
 
+mod deferred_pod_scheduling;
 mod dra_allocator;
 mod dra_end_to_end;
 mod dra_extra_resources;

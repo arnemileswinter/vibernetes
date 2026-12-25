@@ -695,12 +695,19 @@ impl<R: Runtime> PodManager<R> {
                         resize::event_message(&prefix, pod, generation, &rejection.message),
                     );
                 }
+                if rejection.reason.starts_with("OutOf") && publish::is_evaluated(pod) {
+                    allocations.refute_evaluation(pod_uid);
+                    if let Some(handle) = self.workers.get(pod_uid) {
+                        handle.poke.notify_one();
+                    }
+                }
             }
         }
     }
 
     /// Tries the resource changes that found no room again: first those that ask for no
-    /// more than before, then by priority, guaranteed pods first, the longest wait first.
+    /// more than before, then by priority, pods that may have made the room by preemption
+    /// before those that never do, guaranteed pods first, the longest wait first.
     async fn retry_pending(&self) {
         let allocations = &self.shared.syncer.allocations;
         let mut waiting: Vec<(Arc<Pod>, i64)> = allocations
@@ -715,10 +722,12 @@ impl<R: Runtime> PodManager<R> {
             })
             .collect();
         waiting.sort_by_key(|(pod, since)| {
-            let priority = pod.spec.as_ref().and_then(|s| s.priority).unwrap_or(0);
+            let spec = pod.spec.as_ref();
+            let priority = spec.and_then(|s| s.priority).unwrap_or(0);
             (
                 asks_for_more(pod, &allocations.allocated_pod(pod)),
                 std::cmp::Reverse(priority),
+                spec.and_then(|s| s.preemption_policy.as_deref()) == Some("Never"),
                 qos_class(pod) != QosClass::Guaranteed,
                 *since,
             )

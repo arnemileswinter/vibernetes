@@ -34,7 +34,7 @@ impl Shown {
     pub(super) fn current(&self) -> serde_json::Result<Value> {
         let mut object: Map<String, Value> = serde_json::from_slice(&self.object)?;
         if let Some(status) = &self.status {
-            publish::set_status(&mut object, status)?;
+            publish::set_status(&mut object, status, false)?;
         }
         Ok(Value::Object(object))
     }

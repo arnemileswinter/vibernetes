@@ -11,11 +11,17 @@ use v8s_api::time::Time;
 
 use crate::dra::extra_resources::PodShape;
 use crate::plugins::node_declared_features;
-use crate::resources::{PODS, PodRequests, Resources, pod_requests};
+use crate::resources::{
+    PODS, PodRequests, Resources, allocated_requests, desired_requests, pod_requests,
+    resize_pending,
+};
 use crate::view;
 use crate::volumes::Volumes;
 
 pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
+/// The type and reason of the condition by which the scheduler tells the node that a
+/// deferred resize is worth another try.
+pub const RESIZE_EVALUATED: (&str, &str) = ("SchedulerEvaluationCompleted", "DeferredPodResize");
 pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +166,9 @@ pub struct PodInfo {
     pub priority: i32,
     pub start_time: Option<Time>,
     pub requests: PodRequests,
+    /// What the pod takes of its node without the resize the node has put off; `None`
+    /// for a pod without one.
+    pub before_resize: Option<Box<Resources>>,
     pub host_ports: Box<[HostPort]>,
     pub affinity: Option<Box<PodAffinity>>,
     /// The claims the pod mounts, in its own namespace and in the order of its volumes.
@@ -599,6 +608,9 @@ pub struct Pod {
     pub extra_resources: Option<Arc<PodShape>>,
     /// The features a node must declare to run the pod.
     pub required_features: Vec<&'static str>,
+    /// What a pod that is on a node asks for in a resize the node has put off for want of
+    /// room, as long as nobody has said that there is room now.
+    pub resize: Option<Resources>,
     pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
 }
 
@@ -683,6 +695,19 @@ impl Pod {
                 )
             });
         let device_requests = ContainerDeviceRequests::of(spec);
+        let deferred = resize_pending(pod) == Some("Deferred");
+        let evaluated = pod.status.conditions.iter().any(|c| {
+            c.kind == RESIZE_EVALUATED.0
+                && c.status == "True"
+                && c.reason == RESIZE_EVALUATED.1
+                && c.observed_generation == meta.generation
+        });
+        let terminal = matches!(pod.status.phase.as_str(), "Succeeded" | "Failed");
+        let resize = deferred
+            && !evaluated
+            && !terminal
+            && !spec.node_name.is_empty()
+            && !meta.is_deleting();
         let resource_claims: Vec<ResourceClaimRef> = spec
             .resource_claims
             .iter()
@@ -693,6 +718,7 @@ impl Pod {
                 priority: spec.priority.unwrap_or(0),
                 start_time: pod.status.start_time,
                 requests: pod_requests(pod),
+                before_resize: deferred.then(|| Box::new(allocated_requests(pod))),
                 host_ports,
                 affinity,
                 claims,
@@ -718,7 +744,7 @@ impl Pod {
             scheduler_name: spec.scheduler_name.as_str().into(),
             node_name: spec.node_name.as_str().into(),
             nominated_node_name: pod.status.nominated_node_name.as_str().into(),
-            terminal: matches!(pod.status.phase.as_str(), "Succeeded" | "Failed"),
+            terminal,
             preemption_never: spec.preemption_policy == "Never",
             tolerations: spec.tolerations.clone(),
             node_affinity: NodeAffinity::new(spec),
@@ -738,6 +764,7 @@ impl Pod {
             device_requests,
             resource_claims,
             required_features: node_declared_features::required(spec),
+            resize: resize.then(|| desired_requests(pod)),
             scheduled_condition,
         })
     }
@@ -765,6 +792,8 @@ pub struct NodeInfo {
     pub images: Arc<[(Box<str>, i64)]>,
     /// The features the node says it has.
     pub declared_features: Arc<[Box<str>]>,
+    /// No pod of the node is to be evicted for another one's resize.
+    pub forbids_resize_preemption: bool,
     pub pods: Vec<Arc<PodInfo>>,
     pub requested: Resources,
     pub non_zero_milli_cpu: i64,
@@ -805,6 +834,11 @@ impl NodeInfo {
                 .map_or(0, v8s_api::quantity::Quantity::value),
             images: images.into(),
             declared_features: node.status.declared_features.clone().into(),
+            forbids_resize_preemption: node
+                .spec
+                .pod_preemption_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.disable_resize_preemption.is_empty()),
             pods: Vec::new(),
             requested: Resources::default(),
             non_zero_milli_cpu: 0,

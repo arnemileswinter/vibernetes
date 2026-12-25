@@ -1913,6 +1913,21 @@ async fn resize_without_room_waits_for_it() {
     assert!(cluster.calls_of("UpdateContainerResources").is_empty());
     assert!(cluster.calls_of("CreateContainer").is_empty());
 
+    // The scheduler says there is room, but there is none: it is to look again.
+    let mut conditions = json!(pod.status.unwrap().conditions);
+    conditions.as_array_mut().unwrap().push(json!({
+        "type": "SchedulerEvaluationCompleted", "status": "True",
+        "reason": "DeferredPodResize", "observedGeneration": 2,
+    }));
+    cluster
+        .patch_pod("grower", json!({"status": {"conditions": conditions}}))
+        .await;
+    cluster
+        .wait_for("grower", "still deferred, to be evaluated again", |p| {
+            pending(p) && condition(p, "SchedulerEvaluationCompleted").is_none()
+        })
+        .await;
+
     cluster.delete_pod("other", Some(0)).await;
     let pod = cluster
         .wait_for("grower", "grown", |p| {

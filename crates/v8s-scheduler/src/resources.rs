@@ -192,6 +192,20 @@ pub(crate) fn peak(containers: impl Iterator<Item = (Lifetime, ResourceList)>) -
     result
 }
 
+// What `list`, which includes the pod's overhead, says without it.
+fn without_overhead(list: &ResourceList, overhead: &ResourceList) -> ResourceList {
+    let mut rest = list.clone();
+    for (name, quantity) in overhead {
+        if let Some(value) = rest.get_mut(name) {
+            value.sub(quantity);
+            if value.sign() < 0 {
+                *value = Quantity::default();
+            }
+        }
+    }
+    rest
+}
+
 /// Which of a container's request sources counts.
 #[derive(Clone, Copy)]
 enum Source {
@@ -200,95 +214,208 @@ enum Source {
     Actuated,
 }
 
-fn container_requests<'a>(
-    container: &'a view::Container,
-    status: Option<&'a view::ContainerStatus>,
-    source: Source,
-    resize_infeasible: bool,
-) -> Option<&'a ResourceList> {
-    let allocated = status.and_then(|s| s.allocated_resources.as_ref());
-    let actuated = status
-        .and_then(|s| s.resources.as_ref())
-        .and_then(|r| r.requests.as_ref());
-    let from_status = match source {
-        Source::Spec => return Some(&container.resources.requests),
-        Source::Allocated => allocated,
-        Source::Actuated => actuated.or(allocated),
-    };
-    from_status.or((!resize_infeasible).then_some(&container.resources.requests))
+/// One way of counting what a pod asks of its node.
+struct Count<'a> {
+    pod: &'a view::Pod,
+    /// Stands in for what a container of the spec does not request.
+    defaults: Option<&'a ResourceList>,
+    /// Counts what the node has allocated to the pod in place of what the spec asks for.
+    as_allocated: bool,
+    /// The node cannot give the pod what its spec asks for.
+    infeasible: bool,
 }
 
-fn aggregate(
-    pod: &view::Pod,
-    defaults: Option<&ResourceList>,
-    source: Source,
-    resize_infeasible: bool,
-) -> ResourceList {
-    let requests_of = |container: &view::Container, statuses: &[view::ContainerStatus]| {
-        let status = statuses.iter().find(|s| s.name == container.name);
-        let requests = container_requests(container, status, source, resize_infeasible);
-        match (requests, defaults) {
-            (Some(requests), Some(defaults)) => with_defaults(requests, defaults),
-            (Some(requests), None) => requests.clone(),
-            (None, Some(defaults)) => defaults.clone(),
-            (None, None) => ResourceList::new(),
+impl<'a> Count<'a> {
+    fn new(pod: &'a view::Pod, defaults: Option<&'a ResourceList>, as_allocated: bool) -> Self {
+        Self {
+            pod,
+            defaults,
+            as_allocated,
+            infeasible: resize_pending(pod) == Some("Infeasible"),
         }
-    };
-    let regular = pod.spec.containers.iter().map(|container| {
-        let statuses = &pod.status.container_statuses;
-        (Lifetime::Regular, requests_of(container, statuses))
-    });
-    let init = pod.spec.init_containers.iter().map(|container| {
-        let statuses = &pod.status.init_container_statuses;
-        (
-            Lifetime::of(container, true),
-            requests_of(container, statuses),
-        )
-    });
-    peak(regular.chain(init))
+    }
+
+    fn of_spec(
+        &self,
+        container: Option<&'a view::Container>,
+        status: Option<&'a view::ContainerStatus>,
+    ) -> Option<&'a ResourceList> {
+        let container = container?;
+        if self.as_allocated
+            && let Some(status) = status
+            && (status.allocated_resources.is_some() || status.state.running.is_some())
+        {
+            return status.allocated_resources.as_ref();
+        }
+        Some(&container.resources.requests)
+    }
+
+    fn of_container(
+        &self,
+        container: Option<&'a view::Container>,
+        status: Option<&'a view::ContainerStatus>,
+        source: Source,
+    ) -> Option<&'a ResourceList> {
+        let allocated = status.and_then(|s| s.allocated_resources.as_ref());
+        let actuated = status
+            .and_then(|s| s.resources.as_ref())
+            .and_then(|r| r.requests.as_ref());
+        let from_status = match source {
+            Source::Spec => return self.of_spec(container, status),
+            Source::Allocated => allocated,
+            Source::Actuated => actuated.or(allocated),
+        };
+        match from_status {
+            None if !self.infeasible => self.of_spec(container, status),
+            known => known,
+        }
+    }
+
+    // The containers of the spec, then those that were taken out of it but still run.
+    fn phase(
+        &self,
+        containers: &'a [view::Container],
+        statuses: &'a [view::ContainerStatus],
+        init: bool,
+        source: Source,
+    ) -> Vec<(Lifetime, ResourceList)> {
+        let mut counted = Vec::with_capacity(containers.len());
+        for container in containers {
+            let status = statuses.iter().find(|s| s.name == container.name);
+            let requests = self
+                .of_container(Some(container), status, source)
+                .cloned()
+                .unwrap_or_default();
+            let requests = match self.defaults {
+                Some(defaults) => with_defaults(&requests, defaults),
+                None => requests,
+            };
+            counted.push((Lifetime::of(container, init), requests));
+        }
+        let removed = statuses.iter().filter(|status| {
+            status.state.running.is_some() && containers.iter().all(|c| c.name != status.name)
+        });
+        for status in removed {
+            let lifetime = if init {
+                Lifetime::Init
+            } else {
+                Lifetime::Regular
+            };
+            let requests = self.of_container(None, Some(status), source);
+            counted.push((lifetime, requests.cloned().unwrap_or_default()));
+        }
+        counted
+    }
+
+    fn aggregate(&self, source: Source) -> ResourceList {
+        let (spec, status) = (&self.pod.spec, &self.pod.status);
+        let regular = self.phase(&spec.containers, &status.container_statuses, false, source);
+        let init = self.phase(
+            &spec.init_containers,
+            &status.init_container_statuses,
+            true,
+            source,
+        );
+        peak(regular.into_iter().chain(init))
+    }
+
+    // What the pod asks for all its containers together, as far as it does.
+    fn pod_level(&self) -> ResourceList {
+        let (spec, status) = (&self.pod.spec, &self.pod.status);
+        let Some(level) = &spec.resources else {
+            return ResourceList::new();
+        };
+        let mut requests = level.requests.clone();
+        let allocated = status
+            .allocated_resources
+            .as_ref()
+            .map(|list| without_overhead(list, &spec.overhead));
+        if self.as_allocated
+            && let Some(allocated) = &allocated
+        {
+            requests = allocated.clone();
+            requests.retain(|name, _| level.requests.contains_key(name));
+        }
+        if !requests.keys().any(|n| is_supported_pod_level_resource(n)) {
+            return ResourceList::new();
+        }
+        if status.resources.is_some() || allocated.is_some() {
+            if self.infeasible {
+                requests.clear();
+            }
+            let actuated = status
+                .resources
+                .as_ref()
+                .and_then(|r| r.requests.as_ref())
+                .map(|list| without_overhead(list, &spec.overhead));
+            for list in actuated.iter().chain(&allocated) {
+                max_list(&mut requests, list);
+            }
+        }
+        requests.retain(|name, _| is_supported_pod_level_resource(name));
+        requests
+    }
+
+    fn total(&self) -> ResourceList {
+        let (spec, status) = (&self.pod.spec, &self.pod.status);
+        let with_extra = |list| with_extra_resources(self.pod, list);
+        let actuated = status.resources.as_ref().and_then(|r| r.requests.as_ref());
+        // The node's own totals already count what the pod uses beyond its spec.
+        let (mut total, actuated) = match (&status.allocated_resources, actuated) {
+            (Some(allocated), Some(actuated)) => (
+                without_overhead(allocated, &spec.overhead),
+                without_overhead(actuated, &spec.overhead),
+            ),
+            _ => (
+                with_extra(self.aggregate(Source::Allocated)),
+                self.aggregate(Source::Actuated),
+            ),
+        };
+        max_list(&mut total, &actuated);
+        if !self.infeasible {
+            max_list(&mut total, &with_extra(self.aggregate(Source::Spec)));
+        }
+        total.extend(self.pod_level());
+        add_list(&mut total, &spec.overhead);
+        total
+    }
 }
 
-fn resize_infeasible(pod: &view::Pod) -> bool {
+// Adds what the pod's status says it uses of the node beyond its spec.
+fn with_extra_resources(pod: &view::Pod, mut list: ResourceList) -> ResourceList {
+    let extra = &pod.status.extra_node_allocatable_resources;
+    if let Some(extra) = extra.iter().find(|entry| entry.container_name.is_empty()) {
+        add_list(&mut list, &extra.requests);
+    }
+    list
+}
+
+/// Why the node has not carried out a resize of the pod, if there is one it has not.
+pub(crate) fn resize_pending(pod: &view::Pod) -> Option<&str> {
     pod.status
         .conditions
         .iter()
         .find(|c| c.kind == "PodResizePending")
-        .is_some_and(|c| c.reason == "Infeasible")
+        .map(|c| c.reason.as_str())
 }
 
-fn requests(pod: &view::Pod, defaults: Option<&ResourceList>) -> ResourceList {
-    let infeasible = resize_infeasible(pod);
-    // What the pod's status says it uses of the node beyond its spec. The node counts
-    // it into what it actuates, and into nothing else.
-    let extra = pod
-        .status
-        .extra_node_allocatable_resources
-        .iter()
-        .find(|entry| entry.container_name.is_empty());
-    let with_extra = |mut list: ResourceList| {
-        if let Some(extra) = extra {
-            add_list(&mut list, &extra.requests);
-        }
-        list
-    };
-    let mut total = with_extra(aggregate(pod, defaults, Source::Allocated, infeasible));
-    max_list(
-        &mut total,
-        &aggregate(pod, defaults, Source::Actuated, infeasible),
-    );
-    if !infeasible {
-        let spec = with_extra(aggregate(pod, defaults, Source::Spec, false));
-        max_list(&mut total, &spec);
-    }
-    if let Some(pod_level) = &pod.spec.resources {
-        for (name, quantity) in &pod_level.requests {
-            if is_supported_pod_level_resource(name) {
-                total.insert(name.clone(), quantity.clone());
-            }
+/// What the pod's spec asks for, whatever the node has given it.
+pub(crate) fn desired_requests(pod: &view::Pod) -> Resources {
+    let spec = Count::new(pod, None, false).aggregate(Source::Spec);
+    let mut total = with_extra_resources(pod, spec);
+    for (name, quantity) in pod.spec.resources.iter().flat_map(|r| &r.requests) {
+        if is_supported_pod_level_resource(name) {
+            total.insert(name.clone(), quantity.clone());
         }
     }
     add_list(&mut total, &pod.spec.overhead);
-    total
+    Resources::from_list(&total)
+}
+
+/// What the pod takes of its node when a resize the node has yet to carry out is left
+/// out.
+pub(crate) fn allocated_requests(pod: &view::Pod) -> Resources {
+    Resources::from_list(&Count::new(pod, None, true).total())
 }
 
 /// What a pod asks of its node.
@@ -312,9 +439,9 @@ pub fn pod_requests(pod: &view::Pod) -> PodRequests {
             Quantity::new(DEFAULT_MEMORY_REQUEST, Format::DecimalSI),
         ),
     ]);
-    let non_zero = requests(pod, Some(&defaults));
+    let non_zero = Count::new(pod, Some(&defaults), false).total();
     PodRequests {
-        requests: Resources::from_list(&requests(pod, None)),
+        requests: Resources::from_list(&Count::new(pod, None, false).total()),
         non_zero_milli_cpu: non_zero.get(CPU).map_or(0, Quantity::milli_value),
         non_zero_memory: non_zero.get(MEMORY).map_or(0, Quantity::value),
     }

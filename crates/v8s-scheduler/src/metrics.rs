@@ -75,6 +75,21 @@ static PREEMPTION_VICTIMS: HistogramVec<0> = HistogramVec::new(
     &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0],
 );
 
+static RESIZE_PREEMPTION_ATTEMPTS: CounterVec<0> = CounterVec::new(
+    "scheduler_resize_preemption_attempts_total",
+    "Total preemption attempts initiated by deferred resize pods in the cluster till now",
+    [],
+    1,
+    (),
+);
+static RESIZE_PREEMPTION_VICTIMS: HistogramVec<0> = HistogramVec::new(
+    "scheduler_resize_preemption_victims",
+    "Number of selected preemption victims for preemption initiated by a deferred resize pod",
+    [],
+    1,
+    &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0],
+);
+
 pub static METRICS: Group = Group(&[
     &ATTEMPTS,
     &ATTEMPT_DURATION,
@@ -84,6 +99,8 @@ pub static METRICS: Group = Group(&[
     &POD_ATTEMPTS,
     &PREEMPTION_ATTEMPTS,
     &PREEMPTION_VICTIMS,
+    &RESIZE_PREEMPTION_ATTEMPTS,
+    &RESIZE_PREEMPTION_VICTIMS,
 ]);
 
 const RESULTS: [&str; 4] = ["", "scheduled", "unschedulable", "error"];
@@ -140,6 +157,15 @@ pub(crate) fn scheduled(history: Option<(u32, Duration)>) {
         SLI_DURATION.with(&[&label]).observe(since.as_secs_f64());
         POD_ATTEMPTS.get().observe(f64::from(attempts));
     }
+}
+
+pub(crate) fn resize_preemption_attempted() {
+    RESIZE_PREEMPTION_ATTEMPTS.get().inc();
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a number of pods")]
+pub(crate) fn preempting_for_resize(victims: usize) {
+    RESIZE_PREEMPTION_VICTIMS.get().observe(victims as f64);
 }
 
 pub(crate) fn unschedulable() {

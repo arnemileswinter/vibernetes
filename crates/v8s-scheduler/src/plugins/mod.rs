@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod deferred_pod_scheduling;
 pub mod dynamic_resources;
 pub mod image_locality;
 pub mod inter_pod_affinity;
@@ -24,6 +25,7 @@ pub const MAX_NODE_SCORE: i64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Plugin {
+    DeferredPodScheduling,
     DynamicResources,
     InterPodAffinity,
     NodeAffinity,

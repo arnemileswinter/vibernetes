@@ -29,7 +29,9 @@ use crate::dra::extra_resources::Entry;
 use crate::events::{EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
-use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, selector_or_nothing};
+use crate::model::{
+    DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, RESIZE_EVALUATED, selector_or_nothing,
+};
 use crate::plugins::Plugin;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
@@ -301,6 +303,7 @@ struct Condition<'a> {
     kind: &'static str,
     status: &'static str,
     reason: &'static str,
+    /// Empty for none.
     message: &'a str,
 }
 
@@ -362,8 +365,10 @@ fn set_condition(conditions: &mut Vec<Value>, condition: &Condition<'_>, generat
         "lastProbeTime": null,
         "lastTransitionTime": now,
         "reason": condition.reason,
-        "message": condition.message,
     });
+    if !condition.message.is_empty() {
+        wanted["message"] = condition.message.into();
+    }
     if generation > 0 {
         wanted["observedGeneration"] = generation.into();
     }
@@ -573,6 +578,7 @@ impl Scheduler<'_> {
                         || known.allocatable != node.allocatable
                         || known.allowed_pods != node.allowed_pods
                         || known.declared_features != node.declared_features
+                        || known.forbids_resize_preemption != node.forbids_resize_preemption
                 });
                 self.cache.set_node(node);
                 if changed {
@@ -633,7 +639,10 @@ impl Scheduler<'_> {
         if pod.terminal {
             self.pod_gone(&new.meta);
         } else if !pod.node_name.is_empty() {
-            self.queue.remove(uid);
+            let resize = pod.is_ours() && pod.resize.is_some();
+            if !resize {
+                self.queue.remove(uid);
+            }
             self.cache.clear_nomination(uid);
             let previous = self.cache.remove_pod(uid);
             self.cache.set_pod(&pod.node_name, Arc::clone(&pod.info));
@@ -646,6 +655,13 @@ impl Scheduler<'_> {
             };
             if let Some(event) = event {
                 self.queue.cluster_changed(event, now);
+            }
+            if resize
+                && (!self.queue.contains(uid)
+                    || old.is_none_or(|old| spec_or_labels_differ(old, new)))
+            {
+                let (key, priority) = (ObjectKey::of(new), pod.info.priority);
+                self.queue.upsert(uid, key, priority, false, now);
             }
         } else if !pod.is_ours() || self.cache.is_assumed(uid) {
             // Another scheduler's pod, or an echo from before our own binding.
@@ -781,6 +797,13 @@ impl Scheduler<'_> {
             return Ok(());
         };
         let mut pod = match Pod::decode(&object) {
+            Ok(pod) if pod.is_ours() && pod.resize.is_some() => {
+                if let Err(reason) = self.attempt_resize(&pod, &object).await {
+                    self.report_failure(pod.meta(), &reason).await;
+                    self.queue.done_error(uid, Instant::now());
+                }
+                return Ok(());
+            }
             Ok(pod) if pod.node_name.is_empty() && !object.meta.is_deleting() => pod,
             _ => {
                 self.queue.remove(uid);
@@ -932,6 +955,91 @@ impl Scheduler<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Looks whether the pod's node has room by now for the resize it has put off, and
+    /// makes room if it may. The resize itself is up to the node, once it is told.
+    async fn attempt_resize(&mut self, pod: &Pod, object: &Object) -> Result<(), String> {
+        let meta = pod.meta();
+        let uid = &*meta.uid;
+        let is_this = |p: &Arc<PodInfo>| {
+            p.meta.uid == meta.uid && p.meta.resource_version == meta.resource_version
+        };
+        let node = self.cache.node(&pod.node_name);
+        if !node.is_some_and(|node| node.pods.iter().any(is_this)) {
+            // The node must count the pod as it is judged.
+            self.pod_set(Some(object), object);
+        }
+        let mut snapshot = self.cache.snapshot();
+        snapshot.nodes.retain(|node| *node.name() == *pod.node_name);
+        if snapshot.nodes.is_empty() {
+            return Err(format!(
+                "getting node {:?} from snapshot for deferred resize pod {}/{}: not found",
+                pod.node_name, meta.namespace, meta.name
+            ));
+        }
+        if !pod.device_requests.is_empty() {
+            snapshot.devices = self.devices.clone();
+        }
+        let NoFit { mut error, cycle } = match place(pod, &snapshot, &mut self.rng) {
+            Decision::Node(_) => {
+                self.resize_fits(meta).await.map_err(|s| s.to_string())?;
+                self.queue.remove(uid);
+                return Ok(());
+            }
+            Decision::Unschedulable(no_fit) => *no_fit,
+        };
+        let helpable = error.rejections.values().any(|r| !r.unresolvable);
+        let budgets = if helpable && !pod.preemption_never {
+            self.budgets().await.map_err(|s| s.to_string())?
+        } else {
+            Vec::new()
+        };
+        let outcome = preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets);
+        drop(cycle);
+        let waits = self.pods.get(&ObjectKey::of(object)).is_some_and(|now| {
+            now.meta.uid == meta.uid && Pod::decode(&now).is_ok_and(|pod| pod.resize.is_some())
+        });
+        if !waits {
+            self.queue.remove(uid);
+            return Ok(());
+        }
+        metrics::resize_preemption_attempted();
+        error.post_filter = outcome.message();
+        if let Outcome::Preempt(candidate) = &outcome {
+            let victims = candidate.victims.len();
+            metrics::preempting_for_resize(victims);
+            error.post_filter = match self.evict(pod, candidate).await {
+                Ok(()) => format!(
+                    "preemption: found potential victims for pod resize on node {}, preempting \
+                     {victims} victims",
+                    candidate.node
+                ),
+                Err(status) => format!("preemption: {status}"),
+            };
+        }
+        self.queue
+            .done_unschedulable(uid, error.plugins(), Instant::now());
+        self.report_failure(meta, &error.to_string()).await;
+        Ok(())
+    }
+
+    /// Tells the pod's node that there is room for the resize, unless the pod has changed
+    /// since that was found.
+    async fn resize_fits(&self, pod: &ObjectMeta) -> Result<(), Status> {
+        let condition = Condition {
+            kind: RESIZE_EVALUATED.0,
+            status: "True",
+            reason: RESIZE_EVALUATED.1,
+            message: "",
+        };
+        let generation = pod.generation;
+        let unchanged = |current: &Object| {
+            current.meta.generation == generation
+                && Pod::decode(current).is_ok_and(|pod| pod.resize.is_some())
+        };
+        self.update_status_if(pod, Some(&condition), &Nomination::Keep, unchanged)
+            .await
     }
 
     fn revert(&mut self, volumes: &PodVolumes) {
@@ -1619,20 +1727,18 @@ impl Scheduler<'_> {
         self.failed(pod.meta(), &message).await;
     }
 
+    async fn report_failure(&mut self, meta: &ObjectMeta, message: &str) {
+        let (reason, action) = ("FailedScheduling", "Scheduling");
+        self.events
+            .record(meta, None, EventType::Warning, reason, action, message)
+            .await;
+    }
+
     /// Reports an attempt that failed for a reason that is not the pod's and queues the
     /// pod for another.
     async fn failed(&mut self, meta: &ObjectMeta, message: &str) {
         let uid = &*meta.uid;
-        self.events
-            .record(
-                meta,
-                None,
-                EventType::Warning,
-                "FailedScheduling",
-                "Scheduling",
-                message,
-            )
-            .await;
+        self.report_failure(meta, message).await;
         let condition = Condition {
             kind: "PodScheduled",
             status: "False",
@@ -1718,16 +1824,7 @@ impl Scheduler<'_> {
         self.queue
             .done_unschedulable(uid, error.plugins(), Instant::now());
         let message = error.to_string();
-        self.events
-            .record(
-                meta,
-                None,
-                EventType::Warning,
-                "FailedScheduling",
-                "Scheduling",
-                &message,
-            )
-            .await;
+        self.report_failure(meta, &message).await;
         let condition = Condition {
             kind: "PodScheduled",
             status: "False",
@@ -1747,12 +1844,24 @@ impl Scheduler<'_> {
         condition: Option<&Condition<'_>>,
         nomination: &Nomination<'_>,
     ) -> Result<(), Status> {
+        self.update_status_if(pod, condition, nomination, |_| true)
+            .await
+    }
+
+    /// As [`Self::update_status`], if the pod as it is now `applies`.
+    async fn update_status_if(
+        &self,
+        pod: &ObjectMeta,
+        condition: Option<&Condition<'_>>,
+        nomination: &Nomination<'_>,
+        applies: impl Fn(&Object) -> bool,
+    ) -> Result<(), Status> {
         let target = ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name);
         let status_target = target.clone().subresource("status");
         let mut outcome = Ok(());
         for _ in 0..STATUS_ATTEMPTS {
             let current = match self.client.get(&target).await {
-                Ok(current) if current.meta.uid == pod.uid => current,
+                Ok(current) if current.meta.uid == pod.uid && applies(&current) => current,
                 Ok(_) => return Ok(()),
                 Err(status) if status.is_not_found() => return Ok(()),
                 Err(status) => return Err(status),
@@ -1816,7 +1925,7 @@ impl Scheduler<'_> {
             reason: "PreemptionByScheduler",
             message: &message,
         };
-        for victim in &candidate.victims {
+        for victim in candidate.victims.iter().filter(|v| !v.is_terminating()) {
             let meta = &victim.meta;
             self.update_status(meta, Some(&condition), &Nomination::Keep)
                 .await?;

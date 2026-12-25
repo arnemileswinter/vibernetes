@@ -14,8 +14,12 @@ use crate::plugins::{Plugin, Rejection};
 pub const NOT_ELIGIBLE_NEVER: &str = "not eligible due to preemptionPolicy=Never.";
 pub const NOT_ELIGIBLE_TERMINATING: &str =
     "not eligible due to a terminating pod on the nominated node.";
+pub const NOT_ELIGIBLE_TERMINATING_RESIZE: &str =
+    "not eligible due to a terminating pod on the assigned node.";
 const NO_VICTIMS: &str = "No preemption victims found for incoming pod";
+const NO_VICTIMS_RESIZE: &str = "No preemption victims found for pod resize";
 const NOT_HELPFUL: &str = "Preemption is not helpful for scheduling";
+const NOT_HELPFUL_RESIZE: &str = "Preemption is not helpful for pod resize";
 
 /// What matters of a PodDisruptionBudget when choosing victims.
 #[derive(Debug, Clone)]
@@ -121,7 +125,12 @@ pub fn select_victims(
         .filter(|p| p.priority < priority)
         .cloned()
         .collect();
-    let no_victims = || Rejection::unresolvable(Plugin::NodeResourcesFit, NO_VICTIMS);
+    let why = if cycle.pod.resize.is_some() {
+        NO_VICTIMS_RESIZE
+    } else {
+        NO_VICTIMS
+    };
+    let no_victims = || Rejection::unresolvable(Plugin::NodeResourcesFit, why);
     if potential.is_empty() {
         return Err(no_victims());
     }
@@ -219,23 +228,36 @@ pub fn preempt(
             .or(fit.absent.as_ref())
             .or(fit.pre_filter.as_ref())
     };
-    let nominated = &pod.nominated_node_name;
-    if !nominated.is_empty()
-        && !rejection_of(nominated).is_some_and(|r| r.unresolvable)
-        && let Some(node) = snapshot.node(nominated)
+    let resize = pod.resize.is_some();
+    let target = if resize {
+        &pod.node_name
+    } else {
+        &pod.nominated_node_name
+    };
+    if !target.is_empty()
+        && (resize || !rejection_of(target).is_some_and(|r| r.unresolvable))
+        && let Some(node) = snapshot.node(target)
         && node
             .pods
             .iter()
             .any(|p| p.priority < pod.info.priority && p.preempted)
     {
-        return Outcome::NotEligible(NOT_ELIGIBLE_TERMINATING);
+        return Outcome::NotEligible(if resize {
+            NOT_ELIGIBLE_TERMINATING_RESIZE
+        } else {
+            NOT_ELIGIBLE_TERMINATING
+        });
     }
 
     let mut error = FitError {
         nodes: fit.nodes,
         absent: Some(Rejection::unresolvable(
             Plugin::NodeResourcesFit,
-            NOT_HELPFUL,
+            if resize {
+                NOT_HELPFUL_RESIZE
+            } else {
+                NOT_HELPFUL
+            },
         )),
         ..FitError::default()
     };

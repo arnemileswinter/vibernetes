@@ -210,7 +210,7 @@ static HEALTHCHECKS: CounterVec<3> = CounterVec::new(
     "kubernetes_healthchecks_total",
     "This metric records the results of all healthcheck.",
     ["name", "type", "status"],
-    256,
+    384,
     (),
 );
 

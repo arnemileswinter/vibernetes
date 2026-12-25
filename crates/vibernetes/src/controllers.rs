@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -38,7 +38,7 @@ use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
 use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
 use v8s_controllers::framework::{
-    Accounts, Context, Purpose, Reconciler, Shutdown, SystemClock, run_workers,
+    Accounts, Context, Informers, Purpose, Reconciler, Shutdown, SystemClock, run_workers,
 };
 use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
@@ -126,6 +126,8 @@ pub struct InformerSync {
     /// Whether this server has been ready since it started.
     served: watch::Receiver<bool>,
     synced: Arc<AtomicBool>,
+    /// What the controllers of this term read from.
+    informers: Arc<Mutex<Option<Arc<Informers>>>>,
 }
 
 impl InformerSync {
@@ -134,7 +136,14 @@ impl InformerSync {
             leading,
             served,
             synced: Arc::default(),
+            informers: Arc::default(),
         }
+    }
+
+    fn informers(&self) -> MutexGuard<'_, Option<Arc<Informers>>> {
+        self.informers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The readiness check. A server that does not lead runs no loops and passes, and so
@@ -144,7 +153,16 @@ impl InformerSync {
         if *self.served.borrow() {
             Ok(())
         } else if *self.leading.borrow() && !self.synced.load(Ordering::Acquire) {
-            Err("the control loops have not read the cluster state yet".to_owned())
+            let informers = self.informers();
+            let missing = informers.as_ref().map(|informers| informers.unsynced());
+            let missing = match missing {
+                None => "they have not started".to_owned(),
+                Some(missing) if missing.is_empty() => "the scheduler still reads".to_owned(),
+                Some(missing) => format!("missing are {}", missing.join(", ")),
+            };
+            Err(format!(
+                "the control loops have not read the cluster state yet: {missing}"
+            ))
         } else {
             Ok(())
         }
@@ -167,6 +185,7 @@ impl InformerSync {
 
     fn reset(&self) {
         self.synced.store(false, Ordering::Release);
+        *self.informers() = None;
         v8s_apiserver::metrics::control_loops_synced(false);
     }
 }
@@ -853,6 +872,7 @@ fn start(
     let scheduling = v8s_scheduler::Config::default();
     let (informers, scheduler_synced) = (ctx.informers.clone(), scheduling.synced.subscribe());
     let (sync, mut stopped) = (settings.informer_sync.clone(), stop.clone());
+    *sync.informers() = Some(informers.clone());
     spawn(&mut tasks, "informer-sync", async move {
         let controllers = async { informers.wait_synced().await };
         // No loop ends while the server leads: this one stays when it has told.

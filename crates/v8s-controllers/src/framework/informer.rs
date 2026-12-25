@@ -239,6 +239,22 @@ impl Informers {
         }
     }
 
+    /// The resources whose informer has not held the whole collection yet, sorted.
+    #[must_use]
+    pub fn unsynced(&self) -> Vec<String> {
+        let informers = self
+            .informers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut unsynced: Vec<String> = informers
+            .iter()
+            .filter(|(_, informer)| !*informer.synced.borrow())
+            .map(|(gvr, _)| gvr.group_resource().to_string())
+            .collect();
+        unsynced.sort_unstable();
+        unsynced
+    }
+
     /// Keeps the informers current until shutdown. Runs once; a second call returns at once.
     pub async fn run(&self, mut shutdown: Shutdown) {
         let pending = self

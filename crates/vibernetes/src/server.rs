@@ -24,7 +24,7 @@ use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::encryption::{Encryption, Rules};
 use v8s_apiserver::handlers::{Api, Encodings};
-use v8s_apiserver::health::{self, HealthChecks};
+use v8s_apiserver::health::{self, HealthChecks, StartHook};
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
@@ -570,6 +570,61 @@ fn on_first_ready() {
     crate::notify::ready();
 }
 
+/// Upstream's names for what is done, or runs, before this server listens. The store holds
+/// all state in memory from its opening on, which is what upstream's informers and watch
+/// caches wait for; a Service and its reservations are one transaction, so there are none
+/// to repair.
+const BEFORE_LISTENING: [&str; 13] = [
+    "generic-apiserver-start-informers",
+    "storage-readiness",
+    "start-apiserver-admission-initializer",
+    "start-system-namespaces-controller",
+    "start-service-ip-repair-controllers",
+    "start-kubernetes-service-cidr-controller",
+    "start-cluster-authentication-info-controller",
+    "rbac/bootstrap-roles",
+    "scheduling/bootstrap-system-priority-classes",
+    "priority-and-fairness-config-producer",
+    "priority-and-fairness-config-consumer",
+    "priority-and-fairness-filter",
+    "bootstrap-controller",
+];
+/// Every stored CustomResourceDefinition is served.
+const DEFINITIONS: [&str; 3] = [
+    "start-apiextensions-informers",
+    "start-apiextensions-controllers",
+    "crd-informer-synced",
+];
+/// Every group-version has its APIService, and the stored ones are routed and watched.
+const API_SERVICES: [&str; 8] = [
+    "start-kube-aggregator-informers",
+    "kube-apiserver-autoregistration",
+    "apiservice-registration-controller",
+    "apiservice-status-local-available-controller",
+    "apiservice-status-remote-available-controller",
+    "apiservice-discovery-controller",
+    "apiservice-openapi-controller",
+    "apiservice-openapiv3-controller",
+];
+
+/// Adds the steps of the start, under upstream's names for its hooks.
+fn with_start_hooks(
+    mut health: HealthChecks,
+    definitions: &StartHook,
+    api_services: &StartHook,
+) -> HealthChecks {
+    health.add_start_hooks(&BEFORE_LISTENING, &StartHook::finished());
+    health.add_start_hooks(&DEFINITIONS, definitions);
+    health.add_start_hooks(&API_SERVICES, api_services);
+    let registered = api_services.clone();
+    health.add(
+        "autoregister-completion",
+        &health::Endpoint::ALL,
+        move || registered.check(),
+    );
+    health
+}
+
 /// Adds to readiness that the control loops of a leading server have read the cluster,
 /// under upstream's name for filled caches.
 fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync) -> HealthChecks {
@@ -1024,6 +1079,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 move || aggregator.served_changed()
             }),
     );
+    let (definitions, api_services) = (custom.loaded(), aggregator.registered());
     supervise::critical("custom-resources", {
         let custom = Arc::clone(&custom);
         async move { custom.run().await }
@@ -1057,7 +1113,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let (ready_once, first_ready) = watch::channel(false);
     let informer_sync = controllers::InformerSync::new(leading.clone(), first_ready);
     let (audit, _written_at_exit) = options.audit.open(dir)?;
-    let mut health = with_informer_sync(health, &informer_sync);
+    let health = with_informer_sync(health, &informer_sync);
+    let mut health = with_start_hooks(health, &definitions, &api_services);
     // Told to who asks, but no reason to leave the `kubernetes` Service: a service that is
     // down is down for every server, and what is stored is still read.
     if let Some(encryption) = &encryption
@@ -1067,6 +1124,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
         health.add("kms-providers", &[HEALTHZ, READYZ], move || {
             encryption.check()
         });
+    }
+    if reload_encryption {
+        health.add_start_hooks(
+            &["start-encryption-provider-config-automatic-reload"],
+            &StartHook::finished(),
+        );
     }
     let api = Api {
         authenticator: Chain::new(vec![
@@ -1110,7 +1173,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // leads. Asked to stop, it first takes itself out, so that clients are sent elsewhere,
     // and only then stops accepting.
     let readiness = health_checks(&store_probe, member.as_ref(), &leaving);
-    let readiness = Arc::new(with_informer_sync(readiness, &informer_sync));
+    let readiness = with_informer_sync(readiness, &informer_sync);
+    let readiness = Arc::new(with_start_hooks(readiness, &definitions, &api_services));
     let kubernetes = KubernetesService::new(
         Arc::new(InProcess::user(registry.clone(), "system:apiserver")),
         KubernetesServiceConfig {

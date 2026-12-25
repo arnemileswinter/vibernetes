@@ -43,6 +43,7 @@ async fn one_informer_serves_every_handler_and_index() {
         log.lock().unwrap().push(format!("{kind} {}", change.key()));
     });
     h.ctx.informers.wait_synced().await;
+    assert!(h.ctx.informers.unsynced().is_empty());
     assert_eq!(*seen.lock().unwrap(), ["add a/p1", "add a/p2", "add ab/p3"]);
 
     let names = |objects: Vec<v8s_api::client::Object>| -> Vec<String> {

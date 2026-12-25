@@ -36,6 +36,7 @@ use self::availability::{Verdict, discovery_path};
 use self::discovery::{AGGREGATED_ACCEPT, RemoteVersion};
 use self::proxy::{Backend, MAX_API_SERVICES, Proxy};
 use crate::egress::ServiceResolver;
+use crate::health::StartHook;
 use crate::pki::Identity;
 use crate::registry::{ListOptions, Registry, WatchEvent, WriteOptions, system_user};
 use crate::resource_metrics;
@@ -109,6 +110,7 @@ pub struct Aggregator {
     remote: Mutex<Remote>,
     generation: AtomicU64,
     serial: AtomicU64,
+    registered: StartHook,
 }
 
 impl Aggregator {
@@ -126,7 +128,15 @@ impl Aggregator {
             remote: Mutex::default(),
             generation: AtomicU64::new(0),
             serial: AtomicU64::new(0),
+            registered: StartHook::default(),
         }
+    }
+
+    /// Finished once every group-version this server serves has its APIService, and the
+    /// stored ones are routed.
+    #[must_use]
+    pub fn registered(&self) -> StartHook {
+        self.registered.clone()
     }
 
     #[must_use]
@@ -424,6 +434,8 @@ impl Aggregator {
                 error = status.message,
                 "registering local APIServices failed"
             );
+        } else {
+            self.registered.finish();
         }
     }
 
@@ -605,7 +617,14 @@ impl Aggregator {
                         self.apply(&stored, &mut progress, &mut schedule).await;
                         self.start_due(&mut schedule, &mut checks);
                     }
-                    _ = tick.tick() => self.start_due(&mut schedule, &mut checks),
+                    _ = tick.tick() => {
+                        // No event tells that what kept the first pass from registering
+                        // is over, such as a control plane without a leader.
+                        if self.registered.check().is_err() {
+                            self.apply(&stored, &mut progress, &mut schedule).await;
+                        }
+                        self.start_due(&mut schedule, &mut checks);
+                    }
                     Some(checked) = checks.join_next(), if !checks.is_empty() => {
                         match checked {
                             Ok(checked) => self.record(checked, &mut schedule).await,

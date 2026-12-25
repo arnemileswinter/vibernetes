@@ -36,6 +36,7 @@ pub use self::validation::{RuleChecker, RuleInfo};
 use self::conditions::NamesInUse;
 use self::resource::{CustomResource, Versions};
 use self::types::{CLEANUP_FINALIZER, Definition, GROUP, Outline};
+use crate::health::StartHook;
 use crate::registry::{
     ConvertFuture, ListOptions, Registry, ResourceInfo, UserInfo, WatchEvent, WriteOptions, now,
     system_user,
@@ -73,6 +74,7 @@ pub struct CustomResources {
     published: RwLock<Arc<Published>>,
     served_changed: Option<Box<dyn Fn() + Send + Sync>>,
     catalog_touched: AtomicBool,
+    loaded: StartHook,
 }
 
 /// Whether what a definition defines is announced to clients.
@@ -139,7 +141,14 @@ impl CustomResources {
             published: RwLock::default(),
             served_changed: None,
             catalog_touched: AtomicBool::new(false),
+            loaded: StartHook::default(),
         }
+    }
+
+    /// Finished once every definition stored before the start is served.
+    #[must_use]
+    pub fn loaded(&self) -> StartHook {
+        self.loaded.clone()
     }
 
     /// What discovery says about custom resources, as of the last pass.
@@ -209,11 +218,16 @@ impl CustomResources {
     pub async fn run(&self) {
         loop {
             let scope = ResourceScope::all(definitions());
+            // Read before the pass: what changes meanwhile is an event after it.
+            let revision = self.registry.revision();
             if let Err(status) = self.sync().await {
                 tracing::warn!(error = %status.message, "custom resource definitions: sync failed");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
             }
+            self.loaded.finish();
             let options = ListOptions {
-                resource_version: Some(self.registry.revision().to_string()),
+                resource_version: Some(revision.to_string()),
                 ..ListOptions::default()
             };
             let Ok(mut watch) = self.registry.watch(&scope, &options) else {

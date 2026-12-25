@@ -438,10 +438,20 @@ kubectl top nodes
   read the cluster; a server that was ready stays so when it takes over
   later, and `v8s_control_loops_synced` on `/metrics` and the log line
   `the control loops have read the cluster` tell when its loops are there)
-  and `shutdown` (the server was not asked to stop).
+  and `shutdown` (the server was not asked to stop). With a KMS plugin
+  `/healthz` and `/readyz` check `kms-providers`, see
+  [Encryption at rest](#encryption-at-rest).
   The first time all of `/readyz` passes is logged as `ready`. A server asked to stop
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.
+- `poststarthook/<name>` on all three are the steps of the start under
+  upstream's names, `[-]` until a step is done: most before the server listens,
+  `crd-informer-synced` and its like once every stored
+  CustomResourceDefinition is served, `autoregister-completion` and the
+  `apiservice-…` ones once every API group has its APIService.
+  `kubectl get --raw='/readyz?verbose'` lists what is missing, and the path of
+  one check, such as `/readyz/informer-sync`, says why: there, which resources
+  the controllers have not read yet.
 - API server metrics: `/metrics` and `/metrics/slis`.
 - `/statusz` and `/flagz` of the API server and of the node show the version, the
   uptime and the flags the process was given, for `system:monitoring`.

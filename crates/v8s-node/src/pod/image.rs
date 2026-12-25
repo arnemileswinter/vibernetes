@@ -1,8 +1,8 @@
 //! Makes a container's image present on the node: pull policy, pull secrets and
 //! credential providers, who may use an image that is already there, back-off.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -23,6 +23,8 @@ use crate::events::{EventRecorder, NORMAL, WARNING};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Reasons of failed pulls kept; beyond it they are dropped.
+const MAX_FAILURES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ImageError {
@@ -30,7 +32,11 @@ pub(crate) enum ImageError {
     NeverPull(String),
     #[error("{0}")]
     Pull(String),
-    #[error("Back-off pulling image {0:?}")]
+    #[error("{0}")]
+    RegistryUnavailable(String),
+    #[error("{0}")]
+    SignatureInvalid(String),
+    #[error("{0}")]
     BackOff(String),
     #[error("Failed to inspect image {image:?}: {cause}")]
     Inspect { image: String, cause: String },
@@ -38,12 +44,33 @@ pub(crate) enum ImageError {
     InvalidName(String),
 }
 
+/// What the runtime begins its message with when it knows why the pull failed.
+const REGISTRY_UNAVAILABLE: &str = "RegistryUnavailable";
+const SIGNATURE_INVALID: &str = "SignatureValidationFailed";
+
 impl ImageError {
+    /// What the runtime's `failure` to pull `image` says.
+    fn of_pull(image: &str, failure: &str) -> Self {
+        if let Some(rest) = failure.strip_prefix(REGISTRY_UNAVAILABLE) {
+            return Self::RegistryUnavailable(format!(
+                "image pull failed for {image} because the registry is unavailable{rest}"
+            ));
+        }
+        if let Some(rest) = failure.strip_prefix(SIGNATURE_INVALID) {
+            return Self::SignatureInvalid(format!(
+                "image pull failed for {image} because the signature validation failed{rest}"
+            ));
+        }
+        Self::Pull(failure.to_owned())
+    }
+
     /// The reason shown in the container's waiting state.
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::NeverPull(_) => "ErrImageNeverPull",
             Self::Pull(_) => "ErrImagePull",
+            Self::RegistryUnavailable(_) => REGISTRY_UNAVAILABLE,
+            Self::SignatureInvalid(_) => SIGNATURE_INVALID,
             Self::BackOff(_) => "ImagePullBackOff",
             Self::Inspect { .. } => "ImageInspectError",
             Self::InvalidName(_) => "InvalidImageName",
@@ -282,6 +309,8 @@ pub(crate) struct ImageManager<R> {
     /// How many pulls run at a time; one keeps memory and I/O bounded on small nodes.
     pulls: tokio::sync::Semaphore,
     providers: Option<Providers>,
+    /// Why the last pull failed, by the key of its back-off.
+    failures: Mutex<HashMap<String, String>>,
     /// With whose credentials images were pulled.
     pulled: Arc<PulledImages>,
 }
@@ -337,12 +366,17 @@ impl<R: Runtime> ImageManager<R> {
             events,
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
             pulls: tokio::sync::Semaphore::new(pulls),
+            failures: Mutex::new(HashMap::new()),
             providers,
             pulled: Arc::new(PulledImages::new(
                 config.root_dir.join("image_manager"),
                 v8s_crypto::digest::sha256,
             )),
         }
+    }
+
+    fn failures(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the pod may use the image that is on the node as `present`.
@@ -504,14 +538,15 @@ impl<R: Runtime> ImageManager<R> {
             .backoff
             .is_in_backoff_since_update(&key, Instant::now())
         {
-            self.events.record(
-                object,
-                NORMAL,
-                "BackOff",
-                format!("Back-off pulling image {requested:?}"),
-            );
-            return Err(ImageError::BackOff(requested.to_owned()));
+            let mut message = format!("Back-off pulling image {requested:?}");
+            self.events
+                .record(object, NORMAL, "BackOff", message.as_str());
+            if let Some(failure) = self.failures().get(&key) {
+                message = format!("{message}: {failure}");
+            }
+            return Err(ImageError::BackOff(message));
         }
+        self.failures().remove(&key);
         let keyring = self.keyring(pod, object, &image).await;
         let mut attempts: Vec<Option<(v1::AuthConfig, Source)>> =
             keyring.lookup(&image).into_iter().map(Some).collect();
@@ -554,10 +589,19 @@ impl<R: Runtime> ImageManager<R> {
             self.pulled.failed(&image);
             crate::metrics::image_pulled(uid(pod), waiting_since.elapsed(), None);
             self.backoff.next(&key, Instant::now());
-            return Err(fail(
-                ImageError::Pull(format!("Failed to pull image {requested:?}: {failure}")),
+            self.events.record(
+                object,
+                WARNING,
                 "Failed",
-            ));
+                format!("Failed to pull image {requested:?}: {failure}"),
+            );
+            let error = ImageError::of_pull(requested, &failure);
+            let mut failures = self.failures();
+            if failures.len() >= MAX_FAILURES {
+                failures.clear();
+            }
+            failures.insert(key, format!("{}: {error}", error.reason()));
+            return Err(error);
         };
         let present = self
             .inspect(&image)
@@ -595,6 +639,38 @@ impl<R: Runtime> ImageManager<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_may_say_why_a_pull_failed() {
+        let cases = [
+            ("test", "ErrImagePull", "test"),
+            (
+                "RegistryUnavailable",
+                "RegistryUnavailable",
+                "image pull failed for test because the registry is unavailable",
+            ),
+            (
+                "RegistryUnavailable: foo",
+                "RegistryUnavailable",
+                "image pull failed for test because the registry is unavailable: foo",
+            ),
+            (
+                "SignatureValidationFailed",
+                "SignatureValidationFailed",
+                "image pull failed for test because the signature validation failed",
+            ),
+            (
+                "SignatureValidationFailed: bar",
+                "SignatureValidationFailed",
+                "image pull failed for test because the signature validation failed: bar",
+            ),
+        ];
+        for (failure, reason, message) in cases {
+            let error = ImageError::of_pull("test", failure);
+            assert_eq!(error.reason(), reason, "{failure}");
+            assert_eq!(error.to_string(), message, "{failure}");
+        }
+    }
 
     #[test]
     fn default_tag() {

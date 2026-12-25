@@ -454,6 +454,11 @@ fn container<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
         .find(|c| c.name == name)
 }
 
+fn waiting_message<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
+    let state = container(pod, name)?.state.as_ref()?;
+    state.waiting.as_ref()?.message.as_deref()
+}
+
 fn waiting_reason<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
     container(pod, name)?
         .state
@@ -768,6 +773,33 @@ async fn failed_init_container_fails_a_pod_that_never_restarts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pull_that_fails_for_a_known_reason_says_so() {
+    let cluster = Cluster::start();
+    cluster.runtime.fail_next(
+        "PullImage",
+        RuntimeError::new(ErrorKind::Other, "SignatureValidationFailed: no key fits"),
+    );
+    let spec = json!({"containers": [{"name": "a", "image": "registry.test/signed:1"}]});
+    cluster.create_pod("signed", spec).await;
+    let because = "image pull failed for registry.test/signed:1 because the signature \
+                   validation failed: no key fits";
+    let reason = "SignatureValidationFailed";
+    let pod = cluster
+        .wait_for("signed", "refused", |p| {
+            waiting_reason(p, "a") == Some(reason)
+        })
+        .await;
+    assert_eq!(waiting_message(&pod, "a"), Some(because));
+    let pod = cluster
+        .wait_for("signed", "pull back-off", |p| {
+            waiting_reason(p, "a") == Some("ImagePullBackOff")
+        })
+        .await;
+    let message = format!("Back-off pulling image \"registry.test/signed:1\": {reason}: {because}");
+    assert_eq!(waiting_message(&pod, "a"), Some(message.as_str()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn image_pull_failures_back_off_and_recover() {
     let cluster = Cluster::start();
     cluster
@@ -782,11 +814,14 @@ async fn image_pull_failures_back_off_and_recover() {
         })
         .await;
     assert_eq!(phase(&pod), "Pending");
-    cluster
+    let pod = cluster
         .wait_for("img", "pull back-off", |p| {
             waiting_reason(p, "a") == Some("ImagePullBackOff")
         })
         .await;
+    let message = waiting_message(&pod, "a").unwrap();
+    let expected = "Back-off pulling image \"registry.test/app:1\": ErrImagePull: ";
+    assert!(message.starts_with(expected), "{message}");
     assert!(
         cluster
             .has_event("Failed", "Failed to pull image \"registry.test/app:1\"")

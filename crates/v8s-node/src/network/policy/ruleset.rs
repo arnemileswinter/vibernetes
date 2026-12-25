@@ -310,7 +310,9 @@ fn merged<T: Step>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     let mut out: Vec<(T, T)> = Vec::with_capacity(ranges.len());
     for (first, last) in ranges {
         match out.last_mut() {
-            Some(open) if open.1.next().is_none_or(|next| first <= next) => {
+            // The last value of one address family is followed by nothing, not by the
+            // first of the other.
+            Some(open) if first <= open.1.next().unwrap_or(open.1) => {
                 open.1 = open.1.max(last);
             }
             _ => out.push((first, last)),

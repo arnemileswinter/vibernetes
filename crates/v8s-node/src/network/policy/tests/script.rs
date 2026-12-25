@@ -127,12 +127,15 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
         nodes: 1,
         ..World::default()
     };
+    // Label keys and values the API would not store select nothing; the names of
+    // namespaces, pods, policies and ports arrive as they are.
     for (i, text) in hostile.iter().enumerate() {
-        world.namespace(text, &[(text, text)]);
+        let app = format!("v{i}");
+        world.namespace(text, &[("ns", app.as_str())]);
         world.pod(
             text,
             text,
-            &[(text, text)],
+            &[("app", app.as_str())],
             &[&format!("10.42.0.{}", i + 2)],
             vec![NamedPort {
                 name: (*text).into(),
@@ -145,10 +148,13 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
             text,
             text,
             &json!({
-                "podSelector": {"matchLabels": {*text: text}},
+                "podSelector": {"matchLabels": {"app": app}},
                 "ingress": [{
-                    "from": [{"namespaceSelector": {"matchLabels": {*text: text}},
-                        "podSelector": {"matchExpressions": [{"key": text, "operator": "In", "values": [text]}]}}],
+                    "from": [
+                        {"namespaceSelector": {"matchLabels": {"ns": app}},
+                         "podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": [app]}]}},
+                        {"podSelector": {"matchLabels": {*text: text}}},
+                    ],
                     "ports": [{"port": text, "protocol": text}, {"port": text}],
                 }],
             }),
@@ -158,7 +164,7 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
     world.pod(
         hostile[0],
         "other",
-        &[(hostile[0], hostile[0])],
+        &[("app", "v0")],
         &["10.42.0.77"],
         vec![],
         0,
@@ -174,7 +180,7 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
         script.contains("ip daddr . th dport @set-"),
         "named ports are in use"
     );
-    let allowed = |c: char| c.is_ascii_alphanumeric() || " \n{}.,:;@-".contains(c);
+    let allowed = |c: char| c.is_ascii_alphanumeric() || " \n{}.,:;@-_".contains(c);
     assert!(script.chars().all(allowed), "{script}");
     for line in script.lines() {
         let words = [

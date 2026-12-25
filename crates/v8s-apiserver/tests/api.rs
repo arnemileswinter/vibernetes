@@ -5,6 +5,7 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use v8s_apiserver::admission;
+use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
     BearerToken, Chain, OpenIdMetadata, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
@@ -42,6 +44,7 @@ struct Server {
     address: SocketAddr,
     pki: Pki,
     store: Store,
+    audit: PathBuf,
     _dir: TempDir,
     _stop: oneshot::Sender<()>,
 }
@@ -94,13 +97,14 @@ async fn server_with(config: Config) -> Server {
         audiences: vec![issuer.clone()],
         issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
     });
+    let audit = dir.0.join("audit.log");
     let api = Arc::new(Api {
         authenticator: Chain::new(vec![
             Box::new(X509),
             Box::new(BearerToken::new(authenticators())),
         ]),
         authorizer: Box::new(registry.authorizer()),
-        audit: None,
+        audit: Some(AuditLog::open(&AuditConfig::new(audit.clone())).unwrap()),
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
@@ -131,6 +135,7 @@ async fn server_with(config: Config) -> Server {
         address,
         pki,
         store,
+        audit,
         _dir: dir,
         _stop: stop,
     }
@@ -603,6 +608,42 @@ async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
         client.call(Method::GET, CONFIGMAPS, &[], "").await.status,
         StatusCode::OK
     );
+}
+
+impl Server {
+    /// The audit event of the request to `uri`, once the log's writer has written it.
+    async fn audited(&self, uri: &str) -> Value {
+        for _ in 0..200 {
+            let written = std::fs::read_to_string(&self.audit).unwrap_or_default();
+            let event = written
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["requestURI"] == uri);
+            if let Some(event) = event {
+                return event;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no audit event for {uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_fails_authentication_is_audited() {
+    let server = server().await;
+    let mut stranger = server.client(None).await;
+    let uri = "/api/v1/namespaces/default/secrets?marker=unknown";
+    let refused = stranger
+        .call(Method::GET, uri, &[("authorization", "Bearer forged")], "")
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let event = server.audited(uri).await;
+    assert_eq!(event["responseStatus"]["code"], 401);
+    assert_eq!(event["verb"], "list");
+    assert_eq!(event["objectRef"]["resource"], "secrets");
+    // Nobody was authenticated, and the token that failed is not written down.
+    assert!(event["user"].get("username").is_none(), "{event}");
+    assert!(!event.to_string().contains("forged"), "{event}");
 }
 
 #[tokio::test]

@@ -841,12 +841,16 @@ fn the_endpoint_of_a_service_proxy_request() {
 
 #[tokio::test]
 async fn the_node_of_a_proxy_request() {
-    let objects = cluster(10250, 80).with(
-        "nodes",
-        json!({"metadata": {"name": "here"}, "status": {"addresses": [
-            {"type": "InternalIP", "address": "127.0.0.1"},
-        ]}}),
-    );
+    let addressed = |name: &str, kind: &str, address: &str| {
+        json!({"metadata": {"name": name}, "status": {"addresses": [
+            {"type": kind, "address": address},
+        ]}})
+    };
+    let objects = cluster(10250, 80)
+        .with("nodes", addressed("here", "InternalIP", "127.0.0.1"))
+        .with("nodes", addressed("mapped", "InternalIP", "::ffff:127.0.0.1"))
+        .with("nodes", addressed("named", "Hostname", "localhost"))
+        .with("nodes", addressed("six", "InternalIP", "::ffff:192.0.2.10"));
     let found = |backend: location::Backend| (backend.security, backend.authority());
     let kubelet = (Security::Kubelet, format!("{NODE_IP}:10250"));
     assert_eq!(
@@ -878,8 +882,22 @@ async fn the_node_of_a_proxy_request() {
         ),
         (Security::Unauthenticated, format!("{NODE_IP}:9100"))
     );
+    // What is dialled on another port is the address that was checked, as it was read.
+    assert_eq!(
+        location::node_proxy(&objects, "six:9100").await.unwrap(),
+        location::Backend {
+            security: Security::Plain,
+            host: "::ffff:192.0.2.10".to_owned(),
+            port: 9100,
+        }
+    );
     for (id, code, message) in [
         ("here", 400, "address not allowed"),
+        ("here:9100", 400, "address not allowed"),
+        // An IPv4 address written as IPv6 is judged as the IPv4 address it is.
+        ("mapped:9100", 400, "address not allowed"),
+        // A name is judged by what it resolves to.
+        ("named:9100", 400, "address not allowed"),
         ("n1:metrics", 400, "invalid node request \"n1:metrics\""),
         ("gone", 404, "nodes \"gone\" not found"),
     ] {

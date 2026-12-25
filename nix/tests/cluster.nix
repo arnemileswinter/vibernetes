@@ -16,7 +16,11 @@ let
     ssh.agent = 16023;
   };
 
-  token = pkgs.writeText "vibernetes-test-token" "vibernetes-vm-test-token";
+  tokenText = "vmtest.0123456789abcdef";
+  token = pkgs.writeText "vibernetes-test-token" tokenText;
+  # The agent's token file also names the cluster's certificate authority, which
+  # exists only once the server has run; the test script writes it.
+  joinToken = "/run/vibernetes-join/token";
 
   devBinDir = "/run/vibernetes-dev";
   devPackage = pkgs.runCommand "vibernetes-dev" { meta.mainProgram = "vibernetes"; } ''
@@ -60,6 +64,7 @@ let
       networking.firewall.enable = false;
 
       environment.systemPackages = [
+        config.services.vibernetes.package
         pkgs.cri-tools
         pkgs.jq
         pkgs.nftables
@@ -106,9 +111,10 @@ in
         extraArgs = [
           "--server=https://server:6443"
           "--node-ip=${config.networking.primaryIPAddress}"
-          "--token-file=${token}"
+          "--token-file=${joinToken}"
         ];
       };
+      systemd.services.vibernetes.unitConfig.ConditionPathExists = joinToken;
       virtualisation = {
         cores = 1;
         memorySize = 1024;
@@ -117,6 +123,17 @@ in
 
   testScript = ''
     start_all()
+
+    with subtest("agent is told the certificate authority of the cluster"):
+        ca = "/var/lib/vibernetes/pki/ca.crt"
+        server.wait_for_file(ca)
+        pin = server.succeed(f"vibernetes token ca-hash --ca-file={ca}").strip()
+        agent.wait_for_unit("multi-user.target")
+        agent.succeed(
+            "install -d -m 0700 ${dirOf joinToken}",
+            f"(umask 077; echo '${tokenText} {pin}' > ${joinToken})",
+            "systemctl start vibernetes.service",
+        )
 
     for m in (server, agent):
         m.wait_for_unit("containerd.service")

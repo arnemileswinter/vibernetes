@@ -3,9 +3,6 @@
 //! server decide by the same list.
 
 use k8s_openapi::api::core::v1::{Pod, Volume};
-use serde::Deserialize;
-use serde::de::IgnoredAny;
-use v8s_api::client::Object;
 
 use super::actions::is_restartable_init;
 use super::admission::Rejection;
@@ -26,27 +23,6 @@ pub(crate) const DECLARED: [&str; 7] = [
 const EXTRA_NODE_ALLOCATABLE: &str = "DRAExtraNodeAllocatableResources";
 const INIT_CONTAINER_RESIZE: &str = "InPlacePodVerticalScalingInitContainers";
 const MEMORY_VOLUME_RESIZE: &str = "InPlacePodVerticalScalingMemoryBackedVolumes";
-
-/// The part of a pod's status that tells of resources its claims add to the node's.
-#[derive(Deserialize, Default)]
-struct WithExtraResources {
-    #[serde(default)]
-    status: ExtraResources,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct ExtraResources {
-    #[serde(default)]
-    extra_node_allocatable_resources: Vec<IgnoredAny>,
-}
-
-/// Whether the pod's containers are to get node resources out of its resource claims.
-pub(crate) fn uses_extra_node_allocatable(object: &Object) -> bool {
-    object
-        .decode::<WithExtraResources>()
-        .is_ok_and(|pod| !pod.status.extra_node_allocatable_resources.is_empty())
-}
 
 /// The features a pod needs of the node it runs on.
 fn needed_to_run(uses_extra_node_allocatable: bool) -> Vec<&'static str> {

@@ -109,9 +109,6 @@ pub(crate) struct PodManager<R> {
     waiting_statics: Vec<Arc<Pod>>,
     /// The mirror pods of this node in the API, by namespace and name.
     mirrors: HashMap<(String, String), Arc<Pod>>,
-    /// Uids of the pods whose claims add to the node's resources, which this node does
-    /// not do; bounded by the pods bound to the node.
-    extra_node_allocatable: HashSet<String>,
     tasks: JoinSet<Finished>,
 }
 
@@ -182,7 +179,6 @@ impl<R: Runtime> PodManager<R> {
             statics: HashMap::new(),
             waiting_statics: Vec::new(),
             mirrors: HashMap::new(),
-            extra_node_allocatable: HashSet::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -269,6 +265,9 @@ impl<R: Runtime> PodManager<R> {
                 }
                 Some(finished) = self.tasks.join_next() => match finished {
                     Ok(Finished::Worker(uid)) => {
+                        if !self.restarting.contains_key(&uid) {
+                            extra_resources::forget(&uid);
+                        }
                         self.shared.view.forget(&uid);
                         self.workers.remove(&uid);
                         self.fingerprints.remove(&uid);
@@ -311,11 +310,6 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn replace(&mut self, objects: &[Object]) {
-        self.extra_node_allocatable = objects
-            .iter()
-            .filter(|object| declared_features::uses_extra_node_allocatable(object))
-            .map(|object| object.meta.uid.clone())
-            .collect();
         let (mirrors, mut pods): (Vec<Arc<Pod>>, Vec<Arc<Pod>>) = objects
             .iter()
             .filter_map(|o| extra_resources::decode(o).ok().map(Arc::new))
@@ -357,11 +351,6 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn apply(&mut self, object: &Object) {
-        if declared_features::uses_extra_node_allocatable(object) {
-            self.extra_node_allocatable.insert(object.meta.uid.clone());
-        } else {
-            self.extra_node_allocatable.remove(&object.meta.uid);
-        }
         match extra_resources::decode(object) {
             Ok(pod) if static_pods::is_mirror(&pod) => {
                 let key = static_pods::key(&pod);
@@ -532,7 +521,10 @@ impl<R: Runtime> PodManager<R> {
 
     fn remove(&mut self, pod_uid: &str) {
         self.waiting_for_room.remove(pod_uid);
-        self.extra_node_allocatable.remove(pod_uid);
+        // A pod that never got a worker has nothing left to stop.
+        if !self.workers.contains_key(pod_uid) {
+            extra_resources::forget(pod_uid);
+        }
         if self.restarting.remove(pod_uid).is_some() {
             self.crashes.remove(pod_uid);
             self.shared.view.forget(pod_uid);
@@ -744,7 +736,7 @@ impl<R: Runtime> PodManager<R> {
             // A pod met again after a restart is admitted with what it was granted.
             let granted = allocations.allocated_pod(&pod);
             let unsupported =
-                declared_features::admit(self.extra_node_allocatable.contains(&pod_uid));
+                declared_features::admit(extra_resources::used_by(&pod_uid));
             let admission = match unsupported {
                 Some(rejection) => Admission::Rejected(rejection),
                 None => self.admit_making_room(&granted, !waited_out).await,

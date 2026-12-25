@@ -60,6 +60,7 @@ fn amount(resources: Option<&ResourceRequirements>, limits: bool, name: &str) ->
 
 /// What the container should run with; a limit it does not name is the pod's.
 pub(crate) fn desired_amounts(pod: &Pod, container: &Container) -> Amounts {
+    let container = &*super::extra_resources::applied(pod, container);
     let own = container.resources.as_ref();
     let pod_level = pod.spec.as_ref().and_then(|s| s.resources.as_ref());
     let limit = |name: &str, value: fn(&Quantity) -> i64| match amount(own, true, name)

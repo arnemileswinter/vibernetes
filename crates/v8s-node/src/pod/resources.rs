@@ -8,6 +8,7 @@ use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
 use v8s_api::quantity::Quantity;
 
+use super::extra_resources;
 use crate::cri::v1;
 
 const CPU: &str = "cpu";
@@ -71,6 +72,7 @@ pub(crate) fn container_resources(
     node_memory_capacity_bytes: i64,
     shared_swap_bytes: u64,
 ) -> v1::LinuxContainerResources {
+    let container = &*extra_resources::applied(pod, container);
     let own = container.resources.as_ref();
     let pod_level = pod.spec.as_ref().and_then(|s| s.resources.as_ref());
     let limit = |name: &str, value: fn(&Quantity) -> i64| {
@@ -393,11 +395,22 @@ fn pod_requests(pod: &Pod, with_overhead: bool) -> Compute {
         return Compute::default();
     };
     let mut total = aggregate(spec, container_requests);
+    if let Some(extra) = extra_resources::of_pod(pod) {
+        total.add(Compute::of(Some(&extra.requests)));
+    }
     total.replace_with(Compute::of(requests(spec.resources.as_ref())));
     if with_overhead {
         total.add(Compute::of(spec.overhead.as_ref()));
     }
     total
+}
+
+/// A limit grows by `by` only where there is one.
+fn raise_limit(limit: Option<i64>, by: Option<i64>) -> Option<i64> {
+    match (limit, by) {
+        (Some(limit), Some(by)) if limit != 0 => Some(limit.saturating_add(by)),
+        _ => limit,
+    }
 }
 
 /// A limit holds for the pod only when every container has one, or the pod itself does.
@@ -419,15 +432,16 @@ fn pod_limits(pod: &Pod, with_overhead: bool) -> Compute {
     if unlimited(MEMORY) {
         total.memory = None;
     }
+    if let Some(extra) = extra_resources::of_pod(pod) {
+        let extra = Compute::of(Some(&extra.limits));
+        total.cpu = raise_limit(total.cpu, extra.cpu);
+        total.memory = raise_limit(total.memory, extra.memory);
+    }
     total.replace_with(Compute::of(limits(spec.resources.as_ref())));
     if with_overhead {
         let overhead = Compute::of(spec.overhead.as_ref());
-        let raise = |limit: Option<i64>, by: Option<i64>| match (limit, by) {
-            (Some(limit), Some(by)) if limit != 0 => Some(limit.saturating_add(by)),
-            _ => limit,
-        };
-        total.cpu = raise(total.cpu, overhead.cpu);
-        total.memory = raise(total.memory, overhead.memory);
+        total.cpu = raise_limit(total.cpu, overhead.cpu);
+        total.memory = raise_limit(total.memory, overhead.memory);
     }
     total
 }
@@ -505,11 +519,6 @@ fn aggregate_all(
     total
 }
 
-/// What the containers of a pod request together at their peak, by resource.
-pub(crate) fn peak_container_requests(spec: &PodSpec) -> BTreeMap<String, Quantity> {
-    aggregate_all(spec, container_requests)
-}
-
 /// What the pod as a whole requests and is limited to, overhead included: the sums over
 /// its containers, replaced by what the pod itself declares.
 pub(crate) fn effective_pod_resources(pod: &Pod) -> ResourceRequirements {
@@ -524,7 +533,14 @@ pub(crate) fn effective_pod_resources(pod: &Pod) -> ResourceRequirements {
             .collect::<Vec<_>>()
     };
 
+    let extra = extra_resources::of_pod(pod).unwrap_or_default();
+    let amounts = |list: &ResourceList| -> BTreeMap<String, Quantity> {
+        list.iter()
+            .map(|(name, text)| (name.clone(), quantity(text)))
+            .collect()
+    };
     let mut requested = aggregate_all(spec, container_requests);
+    add_list(&mut requested, &amounts(&extra.requests));
     requested.extend(declared(requests(pod_level)));
     for (name, text) in spec.overhead.iter().flatten() {
         add_list(
@@ -543,6 +559,11 @@ pub(crate) fn effective_pod_resources(pod: &Pod) -> ResourceRequirements {
             .any(|c| amount(container_limits(c), name).is_none_or(|q| q.is_zero()));
         if partly {
             limited.remove(name);
+        }
+    }
+    for (name, amount) in amounts(&extra.limits) {
+        if let Some(limit) = limited.get_mut(&name).filter(|limit| !limit.is_zero()) {
+            limit.add(&amount);
         }
     }
     let any_declared =
@@ -700,7 +721,12 @@ fn oom_score_adjust(pod: &Pod, container: &Container, memory_capacity: i64) -> i
     } else {
         0
     };
-    let mut adjust = score(memory_request(container).saturating_add(unclaimed));
+    let shared = extra_resources::shared_memory(pod, &container.name);
+    let mut adjust = score(
+        memory_request(container)
+            .saturating_add(unclaimed)
+            .saturating_add(shared),
+    );
 
     let named_among_init = spec
         .init_containers

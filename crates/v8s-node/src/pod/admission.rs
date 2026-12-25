@@ -98,6 +98,9 @@ fn pod_requests(pod: &Pod) -> Requests {
         }
     }
     steady = steady.plus(sidecars).max(peak);
+    if let Some(extra) = super::extra_resources::of_pod(pod) {
+        steady = steady.plus(Requests::of(Some(&extra.requests)));
+    }
     if let Some(pod_level) = spec.resources.as_ref().and_then(|r| r.requests.as_ref()) {
         let declared = Requests::of(Some(pod_level));
         if pod_level.contains_key("cpu") {

@@ -38,12 +38,26 @@ fn now() -> Time {
     Time::from_unix(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
+/// Whether the pod counts in the Terminating scope: it has a deadline.
+fn terminating(pod: &Value) -> bool {
+    pod.pointer("/spec/activeDeadlineSeconds")
+        .and_then(Value::as_i64)
+        .is_some_and(|seconds| seconds >= 0)
+}
+
 impl QuotaEvaluator for Quotas {
     fn handles(&self, charge: &Charge<'_>) -> bool {
         let created = charge.operation == Operation::Create;
         let updated = charge.operation == Operation::Update;
         match (charge.resource.resource.as_str(), charge.subresource) {
-            ("pods", "") if charge.resource.group.is_empty() => created,
+            ("pods", "") if charge.resource.group.is_empty() => {
+                // An update that gives or takes the deadline moves the pod between the
+                // Terminating and the NotTerminating scope.
+                let moved = charge
+                    .old_object
+                    .is_some_and(|old| terminating(old) != terminating(charge.object));
+                created || (updated && moved)
+            }
             ("pods", "resize") if charge.resource.group.is_empty() => updated,
             ("services" | "persistentvolumeclaims", "") if charge.resource.group.is_empty() => {
                 created || updated
@@ -110,5 +124,41 @@ impl Dialer for Endpoints {
             };
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn update<'a>(pods: &'a GroupResource, object: &'a Value, old: &'a Value) -> Charge<'a> {
+        Charge {
+            resource: pods,
+            operation: Operation::Update,
+            subresource: "",
+            object,
+            old_object: Some(old),
+        }
+    }
+
+    #[test]
+    fn a_pod_update_that_changes_its_scope_is_charged() {
+        let pods = GroupResource::new("", "pods");
+        let lasting = json!({"metadata": {"name": "p"}, "spec": {}});
+        let bounded = json!({"metadata": {"name": "p"}, "spec": {"activeDeadlineSeconds": 30}});
+        assert!(Quotas.handles(&update(&pods, &bounded, &lasting)));
+        assert!(Quotas.handles(&update(&pods, &lasting, &bounded)));
+        assert!(!Quotas.handles(&update(&pods, &lasting, &lasting)));
+        assert!(!Quotas.handles(&update(&pods, &bounded, &bounded)));
+
+        let terminating = json!({
+            "metadata": {"name": "q"},
+            "spec": {"hard": {"pods": "0"}, "scopes": ["Terminating"]},
+            "status": {"hard": {"pods": "0"}},
+        });
+        assert!(!Quotas.matches(&pods, &terminating, &lasting).unwrap());
+        assert!(Quotas.matches(&pods, &terminating, &bounded).unwrap());
     }
 }

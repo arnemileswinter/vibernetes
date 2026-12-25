@@ -27,8 +27,8 @@ pub const SECRET_TYPE: &str = "kubernetes.io/service-account-token";
 /// Selects the Secrets this controller needs to see.
 pub const SECRET_FIELD_SELECTOR: &str = "type=kubernetes.io/service-account-token";
 
-const NAME_ANNOTATION: &str = "kubernetes.io/service-account.name";
-const UID_ANNOTATION: &str = "kubernetes.io/service-account.uid";
+pub(crate) const NAME_ANNOTATION: &str = "kubernetes.io/service-account.name";
+pub(crate) const UID_ANNOTATION: &str = "kubernetes.io/service-account.uid";
 const TOKEN_KEY: &str = "token";
 const ROOT_CA_KEY: &str = "ca.crt";
 const NAMESPACE_KEY: &str = "namespace";

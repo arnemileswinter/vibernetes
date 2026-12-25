@@ -10,6 +10,7 @@ mod convert;
 mod decode;
 mod delete;
 mod flowcontrol;
+mod legacy_tokens;
 mod list;
 mod lookups;
 mod node_graph;
@@ -85,6 +86,7 @@ struct Inner {
     tokens: OnceLock<Tokens>,
     admission: OnceLock<Arc<Chain>>,
     service_network: OnceLock<ServiceNetwork>,
+    token_uses: legacy_tokens::TokenUses,
 }
 
 /// How tokens are checked by TokenReview and issued to service accounts.
@@ -109,6 +111,7 @@ impl Registry {
                 tokens: OnceLock::new(),
                 admission: OnceLock::new(),
                 service_network: OnceLock::new(),
+                token_uses: legacy_tokens::TokenUses::default(),
             }),
         }
     }

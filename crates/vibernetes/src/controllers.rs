@@ -43,6 +43,7 @@ use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
     self, AggregatedApi, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig,
 };
+use v8s_controllers::legacy_serviceaccount_token_cleaner::LegacyServiceAccountTokenCleaner;
 use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
@@ -779,6 +780,8 @@ fn start(
         "service-account-tokens",
         tokens.run(stop.clone()),
     );
+    let cleaner = LegacyServiceAccountTokenCleaner::new(&ctx).run(stop.clone());
+    spawn(&mut tasks, "legacy-service-account-token-cleaner", cleaner);
 
     let scheduler: Arc<dyn Client> = Arc::new(Routed {
         identity: SCHEDULER.to_owned(),

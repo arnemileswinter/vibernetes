@@ -6,6 +6,7 @@ pub mod client;
 mod gofmt;
 pub mod ident;
 pub mod intstr;
+pub mod legacy_token;
 pub mod meta;
 pub mod patch;
 pub mod proto;

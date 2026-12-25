@@ -1825,6 +1825,98 @@ async fn discovery_and_documents() {
 }
 
 #[tokio::test]
+async fn the_use_of_a_token_kept_in_a_secret_is_recorded() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let accounts = "/api/v1/namespaces/default/serviceaccounts";
+    let account = admin
+        .post(accounts, &json!({"metadata": {"name": "robot"}}))
+        .await
+        .json();
+    let secrets = "/api/v1/namespaces/default/secrets";
+    let secret = json!({
+        "metadata": {
+            "name": "robot-token",
+            "annotations": {"kubernetes.io/service-account.name": "robot"},
+        },
+        "type": "kubernetes.io/service-account-token",
+    });
+    let created = admin.post(secrets, &secret).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    let registry = Registry::new(server.store.clone());
+    let issuer = "https://kubernetes.default.svc.cluster.local".to_owned();
+    registry.set_tokens(Tokens {
+        authenticators: Vec::new(),
+        audiences: vec![issuer.clone()],
+        issuer: TokenIssuer::new(issuer, server.pki.service_account_signing_key()),
+    });
+    let uid = account["metadata"]["uid"].as_str().unwrap();
+    let token = registry
+        .secret_token("default", "robot", uid, "robot-token")
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+    let mut robot = server.client(None).await;
+    let whoami = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
+    let headers = [("authorization", bearer.as_str())];
+
+    // The signature alone is not enough: the Secret has to hold the token.
+    let refused = robot.call(Method::POST, whoami, &headers, "{}").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+    let path = format!("{secrets}/robot-token");
+    let merge = [("content-type", "application/merge-patch+json")];
+    let kept = json!({"stringData": {"token": token}}).to_string();
+    let patched = admin.call(Method::PATCH, &path, &merge, kept).await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    let accepted = robot.call(Method::POST, whoami, &headers, "{}").await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{:?}", accepted.body);
+    assert!(accepted.headers.get("warning").is_none());
+    let mut labels = Value::Null;
+    for _ in 0..200 {
+        labels = admin.get(&path).await.json()["metadata"]["labels"].clone();
+        if !labels.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last_used = labels["kubernetes.io/legacy-token-last-used"].as_str();
+    assert!(
+        last_used
+            .and_then(v8s_api::legacy_token::start_of)
+            .is_some(),
+        "{labels}"
+    );
+
+    // Listed by its account, the token counts as generated for it.
+    let listed = json!({"secrets": [{"name": "robot-token"}]}).to_string();
+    let patched = admin
+        .call(Method::PATCH, &format!("{accounts}/robot"), &merge, listed)
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    let warned = robot.call(Method::POST, whoami, &headers, "{}").await;
+    assert_eq!(warned.status, StatusCode::CREATED);
+    let warning = warned.headers["warning"].to_str().unwrap();
+    assert!(warning.contains("auto-generated"), "{warning}");
+
+    let marked = json!({
+        "metadata": {"labels": {"kubernetes.io/legacy-token-invalid-since": "2026-01-01"}},
+    });
+    let patched = admin
+        .call(Method::PATCH, &path, &merge, marked.to_string())
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
+    let uri = "/api/v1/namespaces/default/pods?marker=invalidated";
+    let refused = robot.call(Method::GET, uri, &headers, "").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    let event = server.audited(uri).await;
+    assert_eq!(
+        event["annotations"]["authentication.k8s.io/legacy-token-invalidated"],
+        "robot-token/default"
+    );
+}
+
+#[tokio::test]
 async fn service_account_tokens_are_issued_and_accepted() {
     let server = server().await;
     let mut admin = server.admin().await;

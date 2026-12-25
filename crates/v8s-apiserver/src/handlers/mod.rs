@@ -10,7 +10,6 @@ mod protobuf;
 mod table;
 mod watch;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +50,7 @@ use crate::registry::{
     Cursor, Deleted, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue,
     not_served,
 };
+use crate::remarks;
 use crate::request_info::RequestInfo;
 use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{
@@ -818,7 +818,7 @@ impl Api {
             response_code: Some(code.as_u16()),
             request_received: received,
             stage_time: SystemTime::now(),
-            annotations: &BTreeMap::new(),
+            annotations: &remarks::annotations(),
         });
     }
 }
@@ -836,6 +836,20 @@ impl Handler for Api {
     }
 
     async fn handle(
+        &self,
+        request: Request<Incoming>,
+        connection: Arc<ConnectionInfo>,
+    ) -> Response<Body> {
+        let (mut response, warnings) = remarks::collect(self.answer(request, connection)).await;
+        for value in warnings.iter().filter_map(|text| warning(text)) {
+            response.headers_mut().append(&WARNING, value);
+        }
+        response
+    }
+}
+
+impl Api {
+    async fn answer(
         &self,
         request: Request<Incoming>,
         connection: Arc<ConnectionInfo>,

@@ -21,6 +21,7 @@ pub mod openapi;
 pub mod pki;
 mod query;
 pub mod registry;
+pub mod remarks;
 pub mod request_info;
 pub mod resource_metrics;
 pub mod sealer;

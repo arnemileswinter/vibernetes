@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use v8s_crypto::key::{Jwk, KeyError, KeySet, PrivateKey};
 
+use super::legacy_token::{self, TokenSecret};
 use super::{
     AuthnError, CREDENTIAL_ID_KEY, LookupError, Reviewed, TokenAuthenticator, UserInfo, jwt,
 };
@@ -108,6 +109,20 @@ pub enum TokenError {
     ServiceAccountDeleted(String, String),
     #[error("service account token has been invalidated")]
     Invalidated,
+    #[error("token does not match server's copy")]
+    NotTheServersCopy,
+    #[error(
+        "the token in secret {namespace}/{secret} for service account {namespace}/{account} has \
+         been marked invalid. Use tokens from the TokenRequest API or manually created \
+         secret-based tokens, or remove the '{label}' label from the secret to temporarily \
+         allow use of this token"
+    )]
+    MarkedInvalid {
+        namespace: String,
+        secret: String,
+        account: String,
+        label: &'static str,
+    },
     #[error("token is bound to a webhook configuration, which is not supported")]
     WebhookBound,
 }
@@ -301,6 +316,19 @@ pub trait ServiceAccountLookup: Send + Sync {
         namespace: &str,
         name: &str,
     ) -> Result<Option<LiveObject>, LookupError>;
+
+    /// The Secret `name` as the place a token of `account` is kept in. `Ok(None)` when it
+    /// does not exist.
+    fn token_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+        account: &str,
+    ) -> Result<Option<TokenSecret>, LookupError>;
+
+    /// Records on the Secret `name` with that UID that its token was used on `day`. The
+    /// answer to the request does not wait for it.
+    fn record_use(&self, namespace: &str, name: &str, uid: &str, day: &str);
 }
 
 /// The outcome of a successful verification.
@@ -369,6 +397,7 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
             .map_err(|_| TokenError::Signature)?;
 
         let token_audiences = if claims.aud.is_empty() {
+            legacy_token::note_presented(&claims.sub);
             &self.audiences
         } else {
             &claims.aud
@@ -386,7 +415,7 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
             });
         }
         let now = unix(now);
-        let (user, stale_seconds) = self.validate(&claims, now)?;
+        let (user, stale_seconds) = self.validate(&claims, token, now)?;
         Ok(Some(Verified {
             user,
             audiences: matched,
@@ -394,7 +423,12 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         }))
     }
 
-    fn validate(&self, claims: &Claims, now: i64) -> Result<(UserInfo, Option<i64>), TokenError> {
+    fn validate(
+        &self,
+        claims: &Claims,
+        token: &str,
+        now: i64,
+    ) -> Result<(UserInfo, Option<i64>), TokenError> {
         if claims.exp.is_some_and(|exp| now - LEEWAY > exp) {
             return Err(TokenError::Expired);
         }
@@ -412,10 +446,12 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         }
         let namespace = private.namespace.as_str();
         let account = &private.serviceaccount;
+        // Only a token kept in a Secret has no end of its own.
+        let kept_in = private.secret.as_ref().filter(|_| claims.exp.is_none());
         let deleted = |object: &LiveObject| {
             object
                 .deletion_timestamp
-                .is_some_and(|at| at < now - LEEWAY)
+                .is_some_and(|at| kept_in.is_some() || at < now - LEEWAY)
         };
 
         let live = self
@@ -475,6 +511,9 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
                 "secret",
                 "service account secret ref claim",
             )?;
+        }
+        if let Some(secret) = kept_in {
+            legacy_token::check(&self.lookup, token, namespace, &account.name, secret, now)?;
         }
         if let Some(pod) = &private.pod {
             bound(
@@ -745,6 +784,17 @@ mod tests {
                 .get(&(label(kind), namespace.to_owned(), name.to_owned()))
                 .cloned())
         }
+
+        fn token_secret(
+            &self,
+            _namespace: &str,
+            _name: &str,
+            _account: &str,
+        ) -> Result<Option<TokenSecret>, LookupError> {
+            Ok(None)
+        }
+
+        fn record_use(&self, _namespace: &str, _name: &str, _uid: &str, _day: &str) {}
     }
 
     fn at(seconds: i64) -> SystemTime {
@@ -1058,6 +1108,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_token_kept_in_a_secret_ends_with_the_deletion_of_what_it_is_bound_to() {
+        let fixture = Fixture::new();
+        let binding = Binding::Secret(reference("secretname", "secretuid"));
+        let spec = TokenSpec {
+            namespace: "ns",
+            service_account: &reference("saname", "sauid"),
+            binding: &binding,
+            audiences: &[],
+            expiration_seconds: 0,
+            warn_after_seconds: 0,
+        };
+        let token = fixture.issuer.issue_unexpiring(&spec, at(NOW)).unwrap();
+        let refusal = |account_deleted: Option<i64>, secret_deleted: Option<i64>| {
+            let objects = Objects::default()
+                .with(
+                    BoundKind::ServiceAccount,
+                    "ns",
+                    "saname",
+                    "sauid",
+                    account_deleted,
+                )
+                .with(
+                    BoundKind::Secret,
+                    "ns",
+                    "secretname",
+                    "secretuid",
+                    secret_deleted,
+                );
+            fixture
+                .verifier(objects)
+                .verify(&token, None, at(NOW))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert!(matches!(
+            refusal(Some(NOW), None),
+            TokenError::ServiceAccountDeleted(..)
+        ));
+        assert!(matches!(refusal(None, Some(NOW)), TokenError::Invalidated));
     }
 
     #[test]

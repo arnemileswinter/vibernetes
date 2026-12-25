@@ -235,10 +235,9 @@ in
         from = 30000;
         to = 32767;
       };
-      readOnly = true;
       description = ''
         The ports the API server gives to NodePort services and to their
-        health checks; fixed in the binary. Opened with openFirewall.
+        health checks; the same on every server. Opened with openFirewall.
       '';
     };
 
@@ -433,7 +432,10 @@ in
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
           ++ lib.optionals (cfg.role == "server") (
-            [ "--cluster-port=${toString cfg.clusterPort}" ]
+            [
+              "--cluster-port=${toString cfg.clusterPort}"
+              "--service-node-port-range=${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}"
+            ]
             ++ flag "advertise-address" cfg.advertiseAddress
             ++ map (san: "--tls-san=${san}") cfg.tlsSans
             ++ lib.optional cfg.clusterInit "--cluster-init"

@@ -96,6 +96,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.role == "agent" || cfg.wireguardPort == 51820;
+        message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port yet and listens on 51820.";
+      }
+    ];
+
     systemd.tmpfiles.rules = [
       "d ${cfg.dataDir} 0700 root root -"
       "d ${cfg.dataDir}/cni 0700 root root -"
@@ -170,7 +177,11 @@ in
         "network-online.target"
         "containerd.service"
       ];
-      path = [ pkgs.nftables ];
+      # nft programs the pod network and Services; mount attaches volumes.
+      path = [
+        pkgs.nftables
+        pkgs.util-linux
+      ];
 
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (

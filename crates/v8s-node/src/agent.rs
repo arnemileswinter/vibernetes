@@ -23,6 +23,7 @@ use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
+use crate::supervision;
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
 use crate::volume::csi::{PluginHandler, Sha256};
@@ -62,6 +63,12 @@ pub struct Agent<R> {
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
 }
+
+/// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
+/// be silently broken without it.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the node agent stopped: its {0} ended")]
+pub struct AgentStopped(pub &'static str);
 
 impl<R: Runtime> Agent<R> {
     #[must_use]
@@ -140,7 +147,13 @@ impl<R: Runtime> Agent<R> {
 
     /// Runs the agent until the returned future is dropped. Containers keep running when it
     /// stops and are adopted again by the next start.
-    pub async fn run(self) {
+    ///
+    /// The agent does not stop by itself. When this returns, a part the node cannot do
+    /// without has ended and the process should exit for the service manager to start
+    /// it again; a panic in one of the agent's own loops unwinds out of this future for
+    /// the same reason. Parts that can be started again are, and pod workers and probe
+    /// workers that crash are replaced without touching the rest.
+    pub async fn run(self) -> AgentStopped {
         if let Err(error) = validate_sysctl_patterns(&self.config.allowed_unsafe_sysctls) {
             tracing::error!(%error, "invalid entry in the allowed unsafe sysctls");
         }
@@ -179,8 +192,14 @@ impl<R: Runtime> Agent<R> {
             let (client, runtime) = (self.client.clone(), self.runtime.clone());
             let pod_network = self.pod_network;
             async move {
-                if let Some(network) = &pod_network {
-                    network.run(client, runtime).await;
+                match &pod_network {
+                    Some(network) => {
+                        supervision::restarting("pod network", || {
+                            network.run(client.clone(), runtime.clone())
+                        })
+                        .await;
+                    }
+                    None => std::future::pending().await,
                 }
             }
         };
@@ -248,18 +267,28 @@ impl<R: Runtime> Agent<R> {
             events,
         )
         .with_volumes_in_use(volumes_in_use);
-        tokio::join!(
-            write_events,
-            node.run(),
-            pods.run(),
-            csi.run(&plugin_handlers),
-            dra.run(),
-            eviction.run(),
-            image_gc.run(),
-            container_gc.run(),
-            log_rotator.run(),
-            pods_cgroup.run(),
-            network,
-        );
+        let restartable = async {
+            tokio::join!(
+                supervision::restarting("CSI plugin registration", || csi
+                    .run(&plugin_handlers)),
+                supervision::restarting("dynamic resources", || dra.run()),
+                supervision::restarting("image garbage collection", || image_gc.clone().run()),
+                supervision::restarting("container garbage collection", || {
+                    container_gc.clone().run()
+                }),
+                network,
+            );
+        };
+        let ended = tokio::select! {
+            () = node.run() => "node status and lease",
+            () = pods.run() => "pod sync loop",
+            () = write_events => "event writer",
+            () = eviction.run() => "eviction manager",
+            () = log_rotator.run() => "log rotation",
+            () = pods_cgroup.run() => "pods cgroup",
+            () = restartable => "restartable tasks",
+        };
+        tracing::error!(task = ended, "a task the node cannot do without ended");
+        AgentStopped(ended)
     }
 }

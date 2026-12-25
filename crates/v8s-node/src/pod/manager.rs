@@ -27,6 +27,7 @@ use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
 use crate::cri::Runtime;
 use crate::events::{NORMAL, WARNING, pod_reference};
+use crate::supervision;
 
 /// How often the runtime's containers are compared with what the workers know, while
 /// the runtime's event stream is connected and while it is not.
@@ -47,6 +48,10 @@ struct Handle {
 
 enum Finished {
     Worker(String),
+    /// The worker of this pod ended by a panic.
+    Crashed(String),
+    /// The pause after a crash is over: the pod gets a new worker.
+    Restart(String),
     Cleanup(String),
     Reader,
 }
@@ -61,6 +66,9 @@ pub(crate) struct PodManager<R> {
     fingerprints: HashMap<String, u64>,
     /// The pods of this node have been listed at least once.
     synced: bool,
+    /// Pods whose worker crashed, waiting for a new one, and how often each crashed.
+    restarting: HashMap<String, Arc<Pod>>,
+    crashes: HashMap<String, u32>,
     tasks: JoinSet<Finished>,
 }
 
@@ -125,6 +133,8 @@ impl<R: Runtime> PodManager<R> {
             cleaning: HashSet::new(),
             fingerprints: HashMap::new(),
             synced: false,
+            restarting: HashMap::new(),
+            crashes: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -180,13 +190,29 @@ impl<R: Runtime> PodManager<R> {
                         self.shared.view.forget(&uid);
                         self.workers.remove(&uid);
                         self.fingerprints.remove(&uid);
+                        self.crashes.remove(&uid);
                         self.retry_pending().await;
                         self.shared.pods.remove(&uid);
+                    }
+                    Ok(Finished::Crashed(uid)) => self.worker_crashed(uid),
+                    Ok(Finished::Restart(uid)) => {
+                        if let Some(pod) = self.restarting.remove(&uid) {
+                            self.dispatch(pod).await;
+                        }
                     }
                     Ok(Finished::Cleanup(uid)) => {
                         self.cleaning.remove(&uid);
                     }
-                    Ok(Finished::Reader) | Err(_) => {}
+                    // Without its readers the manager would sit on the pods it knows
+                    // for ever; whoever runs it starts everything afresh.
+                    Ok(Finished::Reader) => {
+                        tracing::error!("a reader of the pod manager ended");
+                        return;
+                    }
+                    Err(error) => {
+                        supervision::crashed("pod manager", "a reader or a timer", &error);
+                        return;
+                    }
                 },
                 () = tokio::time::sleep(relist) => {
                     crate::metrics::relist(self.compare_with_runtime()).await;
@@ -238,7 +264,41 @@ impl<R: Runtime> PodManager<R> {
         }
     }
 
+    /// Takes the pod of a crashed worker out of the workers and gives it a new one after
+    /// a pause. One pod's worker crashing is no reason to stop the others.
+    fn worker_crashed(&mut self, pod_uid: String) {
+        let Some(handle) = self.workers.remove(&pod_uid) else {
+            return;
+        };
+        self.fingerprints.remove(&pod_uid);
+        let pod = match &*handle.updates.borrow() {
+            PodUpdate::Present(pod) => Some(pod.clone()),
+            PodUpdate::Removed(_) => None,
+        };
+        let Some(pod) = pod else {
+            // The pod is gone from the API; what it left is removed as an orphan.
+            self.crashes.remove(&pod_uid);
+            self.shared.view.forget(&pod_uid);
+            self.shared.pods.remove(&pod_uid);
+            return;
+        };
+        let crashes = self.crashes.entry(pod_uid.clone()).or_insert(0);
+        *crashes = crashes.saturating_add(1);
+        let pause = supervision::restart_delay(*crashes);
+        tracing::error!(pod = %pod_uid, ?pause, "the pod's worker crashed; it gets a new one");
+        self.restarting.insert(pod_uid.clone(), pod);
+        self.tasks.spawn(async move {
+            tokio::time::sleep(pause).await;
+            Finished::Restart(pod_uid)
+        });
+    }
+
     fn remove(&mut self, pod_uid: &str) {
+        if self.restarting.remove(pod_uid).is_some() {
+            self.crashes.remove(pod_uid);
+            self.shared.view.forget(pod_uid);
+            self.shared.pods.remove(pod_uid);
+        }
         if let Some(handle) = self.workers.get(pod_uid) {
             let last = handle.updates.borrow().pod().clone();
             handle.updates.send_replace(PodUpdate::Removed(last));
@@ -363,6 +423,8 @@ impl<R: Runtime> PodManager<R> {
 
     async fn dispatch(&mut self, pod: Arc<Pod>) {
         let pod_uid = uid(&pod).to_owned();
+        // A newer version of a pod that waits for a new worker gets that worker now.
+        self.restarting.remove(&pod_uid);
         if let Some(handle) = self.workers.get(&pod_uid) {
             if !handle.rejected {
                 self.shared.pods.put(&pod_uid, pod.clone(), &handle.poke);
@@ -401,8 +463,16 @@ impl<R: Runtime> PodManager<R> {
         }
         let (updates, receiver) = watch::channel(PodUpdate::Present(pod));
         let worker = Worker::new(self.shared.clone(), receiver, poke.clone(), rejection);
-        self.tasks
-            .spawn(async move { Finished::Worker(worker.run().await) });
+        let crashed = pod_uid.clone();
+        self.tasks.spawn(async move {
+            match supervision::isolated(worker.run()).await {
+                Ok(pod_uid) => Finished::Worker(pod_uid),
+                Err(error) => {
+                    supervision::crashed("pod worker", &crashed, &error);
+                    Finished::Crashed(crashed)
+                }
+            }
+        });
         self.workers.insert(
             pod_uid,
             Handle {
@@ -458,7 +528,11 @@ impl<R: Runtime> PodManager<R> {
             } else if self.synced && self.cleaning.insert(uid.clone()) {
                 let syncer = syncer.clone();
                 self.tasks.spawn(async move {
-                    remove_orphan(&syncer, &uid).await;
+                    let orphan = uid.clone();
+                    let removal = async move { remove_orphan(&syncer, &orphan).await };
+                    if let Err(error) = supervision::isolated(removal).await {
+                        supervision::crashed("orphan removal", &uid, &error);
+                    }
                     Finished::Cleanup(uid)
                 });
             }

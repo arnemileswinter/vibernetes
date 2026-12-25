@@ -15,6 +15,10 @@ use super::runtime_pod::{RuntimePod, State, uid};
 use crate::Clock;
 use crate::cri::Runtime;
 use crate::events::{EventRecorder, WARNING, pod_reference};
+use crate::supervision;
+
+/// How long a crashed probe worker stays away before the pod's sync starts a new one.
+const CRASH_PAUSE: Duration = Duration::from_secs(10);
 
 const USER_AGENT: &str = "kube-probe/1.38";
 
@@ -155,7 +159,19 @@ impl<R: Runtime> ProbeManager<R> {
                     field_path: format!("spec.{list}{{{}}}", container.name),
                     poke: poke.clone(),
                 };
-                let task = tokio::spawn(self.clone().run(target)).abort_handle();
+                let (this, crashed, poke) = (self.clone(), key.clone(), poke.clone());
+                let task = tokio::spawn(async move {
+                    let ended = supervision::isolated(this.clone().run(target)).await;
+                    if let Err(error) = ended {
+                        supervision::crashed("probe worker", &crashed.0, &error);
+                        // Without its entry the probe is started again by the pod's next
+                        // sync; until then the container keeps its last result.
+                        tokio::time::sleep(CRASH_PAUSE).await;
+                        this.entries().remove(&crashed);
+                        poke.notify_one();
+                    }
+                })
+                .abort_handle();
                 entries.insert(
                     key,
                     Entry {

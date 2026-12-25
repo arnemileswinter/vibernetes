@@ -167,7 +167,7 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     agent.check_cgroups().await?;
     let running = async {
         tokio::select! {
-            () = agent.run() => Ok(()),
+            stopped = agent.run() => Err(Error::from(stopped)),
             proxy = v8s_proxy::run(client, proxy, shutdown) => Ok(proxy?),
             served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => served,
         }

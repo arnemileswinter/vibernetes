@@ -67,9 +67,25 @@ struct PodStatus {
     #[serde(default)]
     phase: Option<String>,
     #[serde(default)]
-    resource_claim_statuses: Option<Vec<PodClaimStatus>>,
+    resource_claim_statuses: ClaimStatuses,
     #[serde(default)]
     extended_resource_claim_status: Option<ExtendedClaimStatus>,
+}
+
+/// The claims made for the pod, by its names for them; `None` where none was needed.
+#[derive(Deserialize, Default)]
+#[serde(from = "Option<Vec<PodClaimStatus>>")]
+struct ClaimStatuses(BTreeMap<String, Option<String>>);
+
+impl From<Option<Vec<PodClaimStatus>>> for ClaimStatuses {
+    fn from(statuses: Option<Vec<PodClaimStatus>>) -> Self {
+        let statuses = statuses.unwrap_or_default().into_iter();
+        Self(
+            statuses
+                .map(|status| (status.name, status.resource_claim_name))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,19 +167,12 @@ impl Pod {
         if claim.resource_claim_template_name.is_none() {
             return ClaimName::Unsupported;
         }
-        let statuses = self.status.resource_claim_statuses.as_deref();
-        match statuses
-            .unwrap_or_default()
-            .iter()
-            .find(|status| status.name == claim.name)
-        {
-            Some(status) => match &status.resource_claim_name {
-                Some(name) => ClaimName::Known {
-                    name,
-                    generated: true,
-                },
-                None => ClaimName::NotNeeded,
+        match self.status.resource_claim_statuses.0.get(&claim.name) {
+            Some(Some(name)) => ClaimName::Known {
+                name,
+                generated: true,
             },
+            Some(None) => ClaimName::NotNeeded,
             None => ClaimName::NotCreated,
         }
     }
@@ -558,8 +567,14 @@ impl ResourceClaimController {
         }
 
         let mut generated: BTreeMap<&str, String> = BTreeMap::new();
+        let mut from_template = pod.claims().iter();
+        let made = if from_template.any(|claim| claim.resource_claim_template_name.is_some()) {
+            self.made_for(&object)
+        } else {
+            BTreeMap::new()
+        };
         for pod_claim in pod.claims() {
-            match self.handle_claim(&object, &pod, pod_claim).await {
+            match self.handle_claim(&object, &pod, pod_claim, &made).await {
                 Ok(Some(claim)) => {
                     generated.insert(&pod_claim.name, claim);
                 }
@@ -584,14 +599,9 @@ impl ResourceClaimController {
 
         if !generated.is_empty() {
             let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
-            for status in pod
-                .status
-                .resource_claim_statuses
-                .as_deref()
-                .unwrap_or_default()
-            {
-                if let Some(claim) = &status.resource_claim_name {
-                    merged.insert(&status.name, claim);
+            for (name, claim) in &pod.status.resource_claim_statuses.0 {
+                if let Some(claim) = claim {
+                    merged.insert(name, claim);
                 }
             }
             for (name, claim) in &generated {
@@ -641,6 +651,7 @@ impl ResourceClaimController {
         object: &Object,
         pod: &Pod,
         pod_claim: &PodClaim,
+        made: &BTreeMap<String, String>,
     ) -> Result<Option<String>, Error> {
         let namespace = &*object.meta.namespace;
         match pod.claim_name(pod_claim) {
@@ -664,8 +675,8 @@ impl ResourceClaimController {
             return Ok(None);
         };
         // One created earlier whose name did not make it into the pod's status.
-        if let Some(existing) = self.find_generated(object, &pod_claim.name) {
-            return Ok(Some(existing));
+        if let Some(existing) = made.get(&pod_claim.name) {
+            return Ok(Some(existing.clone()));
         }
         let template = self.templates.get(namespace, template_name).ok_or_else(|| {
             Error::Invalid(format!(
@@ -708,29 +719,26 @@ impl ResourceClaimController {
         Ok(!generated || not_for_pod(pod, &claim).is_none())
     }
 
-    fn find_generated(&self, pod: &Object, pod_claim: &str) -> Option<String> {
-        let cached = self
-            .claims
-            .controlled_by(&pod.meta.uid)
-            .into_iter()
-            .find(|claim| {
-                claim.meta.namespace == pod.meta.namespace
-                    && owning_pod(claim).is_some()
-                    && annotations(&claim.bytes)
-                        .is_ok_and(|all| all.get(POD_CLAIM_NAME_ANNOTATION) == Some(pod_claim))
-            });
-        if let Some(claim) = cached {
-            return Some(claim.meta.name.to_string());
-        }
-        lock(&self.created)
+    /// The claims made for the pod so far, by its names for them.
+    fn made_for(&self, pod: &Object) -> BTreeMap<String, String> {
+        let mut made: BTreeMap<String, String> = lock(&self.created)
             .members
             .iter()
-            .find(|created| {
-                created.namespace == pod.meta.namespace
-                    && created.pod_uid == pod.meta.uid
-                    && *created.pod_claim == *pod_claim
+            .filter(|created| {
+                created.namespace == pod.meta.namespace && created.pod_uid == pod.meta.uid
             })
-            .map(|created| created.claim.to_string())
+            .map(|created| (created.pod_claim.to_string(), created.claim.to_string()))
+            .collect();
+        for claim in self.claims.controlled_by(&pod.meta.uid) {
+            if claim.meta.namespace == pod.meta.namespace
+                && owning_pod(&claim).is_some()
+                && let Ok(annotations) = annotations(&claim.bytes)
+                && let Some(name) = annotations.get(POD_CLAIM_NAME_ANNOTATION)
+            {
+                made.insert(name.to_string(), claim.meta.name.to_string());
+            }
+        }
+        made
     }
 
     async fn reserve(&self, claim: &Object, pod: &Object) -> Result<(), Error> {

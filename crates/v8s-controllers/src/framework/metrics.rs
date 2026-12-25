@@ -2,9 +2,12 @@
 //! control loops this process leads, under the upstream names. [`METRICS`] is what an
 //! endpoint exposes.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use v8s_metrics::{CounterVec, GaugeVec, Group, HistogramVec};
+use tokio::time::Instant;
+use v8s_metrics::{CounterVec, Encoder, GaugeVec, Group, HistogramVec, Kind};
 
 // 10 ns to 10 s by powers of ten, as upstream.
 const BUCKETS: &[f64] = &[1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0];
@@ -53,6 +56,9 @@ static WORKER_RESTARTS: CounterVec<1> = CounterVec::new(
     QUEUES,
     (),
 );
+/// When the syncs under way began, by controller; no more than there are workers.
+static UNDER_WAY: Mutex<BTreeMap<&'static str, Vec<Instant>>> = Mutex::new(BTreeMap::new());
+
 static LEADING: GaugeVec<1> = GaugeVec::new(
     "leader_election_master_status",
     "Gauge of if the reporting system is master of the relevant lease, 0 indicates backup, 1 indicates master. 'name' is the string used to identify the lease. Please make sure to group by name.",
@@ -66,6 +72,7 @@ pub static METRICS: Group = Group(&[
     &ADDS,
     &QUEUE_DURATION,
     &WORK_DURATION,
+    &unfinished_work,
     &RETRIES,
     &WORKER_RESTARTS,
     &LEADING,
@@ -90,6 +97,66 @@ pub(super) fn taken(name: &str, waited: Duration, depth: usize) {
 pub(super) fn worked(name: &str, took: Duration, depth: usize) {
     WORK_DURATION.with(&[name]).observe(took.as_secs_f64());
     DEPTH.with(&[name]).set(depth as f64);
+}
+
+fn under_way() -> MutexGuard<'static, BTreeMap<&'static str, Vec<Instant>>> {
+    UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A sync that is under way until this is dropped.
+pub(super) struct UnderWay {
+    name: &'static str,
+    since: Instant,
+}
+
+impl UnderWay {
+    pub(super) fn start(name: &'static str, since: Instant) -> Self {
+        under_way().entry(name).or_default().push(since);
+        Self { name, since }
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        if let Some(starts) = under_way().get_mut(self.name)
+            && let Some(at) = starts.iter().position(|since| *since == self.since)
+        {
+            starts.swap_remove(at);
+        }
+    }
+}
+
+/// Tells how long the syncs under way have been so, at the time of asking.
+fn unfinished_work(out: &mut Encoder) {
+    let now = Instant::now();
+    let ages: Vec<(&str, Duration, Duration)> = under_way()
+        .iter()
+        .map(|(name, starts)| {
+            let (mut total, mut longest) = (Duration::ZERO, Duration::ZERO);
+            for since in starts {
+                let age = now.duration_since(*since);
+                total += age;
+                longest = longest.max(age);
+            }
+            (*name, total, longest)
+        })
+        .collect();
+    out.family(
+        "workqueue_unfinished_work_seconds",
+        "How many seconds of work has done that is in progress and hasn't been observed by work_duration. Large values indicate stuck threads. One can deduce the number of stuck threads by observing the rate at which this increases.",
+        Kind::Gauge,
+    );
+    for (name, total, _) in &ages {
+        out.sample(&[("name", *name)], total.as_secs_f64());
+    }
+    out.family(
+        "workqueue_longest_running_processor_seconds",
+        "How many seconds has the longest running processor for workqueue been running.",
+        Kind::Gauge,
+    );
+    for (name, _, longest) in &ages {
+        out.sample(&[("name", *name)], longest.as_secs_f64());
+    }
 }
 
 pub(super) fn retried(name: &str) {

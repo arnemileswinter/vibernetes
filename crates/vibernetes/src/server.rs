@@ -1194,8 +1194,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
     metrics.add(v8s_controllers::endpointslice::metrics::METRICS);
     metrics.add(v8s_controllers::endpointslice_mirroring::metrics::METRICS);
     metrics.add(v8s_controllers::framework::metrics::METRICS);
+    metrics.add(v8s_controllers::hpa::monitor::METRICS);
     metrics.add(v8s_controllers::job::metrics::METRICS);
+    metrics.add(v8s_controllers::nodeipam::metrics::METRICS);
     metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
+    metrics.add(v8s_controllers::pv_binder::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
     metrics.add(v8s_apiserver::pki::METRICS);
     metrics.add(v8s_apiserver::encryption::METRICS);

@@ -11,6 +11,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use v8s_crypto::key::{Jwk, KeyError, KeySet, PrivateKey};
+use v8s_metrics::{CounterVec, Group};
 
 use super::legacy_token::{self, TokenSecret};
 use super::{
@@ -31,6 +32,38 @@ const POD_NAME_KEY: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID_KEY: &str = "authentication.kubernetes.io/pod-uid";
 const NODE_NAME_KEY: &str = "authentication.kubernetes.io/node-name";
 const NODE_UID_KEY: &str = "authentication.kubernetes.io/node-uid";
+
+static STALE: CounterVec<0> = CounterVec::new(
+    "serviceaccount_stale_tokens_total",
+    "Cumulative stale projected service account tokens used",
+    [],
+    1,
+    (),
+);
+static VALID: CounterVec<0> = CounterVec::new(
+    "serviceaccount_valid_tokens_total",
+    "Cumulative valid projected service account tokens used",
+    [],
+    1,
+    (),
+);
+pub(crate) static METRICS: Group = Group(&[&STALE, &VALID]);
+
+/// Notes the use of a token that is to be replaced from `warn_after` on, as those projected
+/// into pods are. Returns by how many seconds it is late.
+fn note_projected(subject: &str, warn_after: i64, now: i64) -> Option<i64> {
+    if now <= warn_after {
+        VALID.get().inc();
+        return None;
+    }
+    let late = now - warn_after;
+    remarks::annotate(
+        "authentication.k8s.io/stale-token",
+        &format!("subject: {subject}, seconds after warning threshold: {late}"),
+    );
+    STALE.get().inc();
+    Some(late)
+}
 
 /// Name and UID of an object a token refers to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,15 +450,6 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         }
         let now = unix(now);
         let (user, stale_seconds) = self.validate(&claims, token, now)?;
-        if let Some(seconds) = stale_seconds {
-            remarks::annotate(
-                "authentication.k8s.io/stale-token",
-                &format!(
-                    "subject: {}, seconds after warning threshold: {seconds}",
-                    claims.sub
-                ),
-            );
-        }
         Ok(Some(Verified {
             user,
             audiences: matched,
@@ -561,8 +585,8 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         }
         let stale_seconds = private
             .warnafter
-            .filter(|at| *at != 0 && now > *at)
-            .map(|at| now - at);
+            .filter(|at| *at != 0)
+            .and_then(|at| note_projected(&claims.sub, at, now));
         let user = UserInfo {
             name: username(namespace, &account.name),
             uid: account.uid.clone(),
@@ -1227,23 +1251,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn use_of_a_stale_token_is_noted_for_the_audit_log() {
+    async fn uses_of_projected_tokens_are_counted_and_late_ones_audited() {
         let fixture = Fixture::new();
-        let token = fixture.token(&Binding::None, &["api"], 100);
         let verifier = fixture.verifier(account());
-        for (now, noted) in [(NOW + 100, None), (NOW + 130, Some(30))] {
-            let using = async {
-                let user = verifier.authenticate_token(&token, at(now)).unwrap();
-                (user.unwrap().name, remarks::annotations())
-            };
-            let ((subject, notes), _) = remarks::collect(using).await;
-            let expected = noted.map(|seconds| {
-                let text =
-                    format!("subject: {subject}, seconds after warning threshold: {seconds}");
-                ("authentication.k8s.io/stale-token".to_owned(), text)
-            });
-            assert_eq!(notes, expected.into_iter().collect());
-        }
+        let token = fixture.token(&Binding::None, &["api"], 100);
+        let used = |now| {
+            verifier.verify(&token, None, at(now)).unwrap();
+            remarks::annotations()
+        };
+        let counted = || (VALID.get().get(), STALE.get().get());
+        let before = counted();
+        let (annotations, _) = remarks::collect(async { used(NOW + 100) }).await;
+        assert!(annotations.is_empty());
+        let between = counted();
+        assert!(between.0 > before.0);
+        let (annotations, _) = remarks::collect(async { used(NOW + 130) }).await;
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(
+            annotations["authentication.k8s.io/stale-token"],
+            "subject: system:serviceaccount:ns:saname, seconds after warning threshold: 30"
+        );
+        assert!(counted().1 > between.1);
     }
 
     #[test]

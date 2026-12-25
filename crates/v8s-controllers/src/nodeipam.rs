@@ -4,6 +4,8 @@
 //! are free again; after a restart the subnets nodes already hold are taken before any new
 //! one is handed out.
 
+pub mod metrics;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use serde::Deserialize;
@@ -14,10 +16,12 @@ use v8s_api::client::{BoxFuture, Client, Object, Patch, WriteOptions};
 use v8s_api::ident::ResourceRef;
 use v8s_api::status::Status;
 
+use self::metrics::Running;
 use crate::cidr::Cidr;
 use crate::framework::resource::NODES;
 use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 
+const NAME: &str = "nodeipam";
 const COMPONENT: &str = "cidrAllocator";
 /// The most subnets one cluster range is split into: 2^16, which bounds a [`CidrSet`]'s
 /// bitmap to 8 KiB.
@@ -273,6 +277,8 @@ pub struct NodeIpamController {
     queue: WorkQueue<ObjectKey>,
     recorder: EventRecorder,
     allocator: Mutex<Allocator>,
+    /// None without ranges to assign from.
+    _running: Option<Running>,
 }
 
 impl NodeIpamController {
@@ -285,6 +291,7 @@ impl NodeIpamController {
             queue: WorkQueue::default(),
             recorder: ctx.recorder(COMPONENT),
             allocator: Mutex::new(Allocator::new(config)?),
+            _running: (!config.cluster_cidrs.is_empty()).then(|| Running::start(NAME)),
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);
         controller.nodes.on_change(move |change| {
@@ -423,7 +430,7 @@ impl NodeIpamController {
 
 impl Reconciler for NodeIpamController {
     fn name(&self) -> &'static str {
-        "nodeipam"
+        NAME
     }
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {

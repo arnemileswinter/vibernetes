@@ -14,7 +14,7 @@ use v8s_api::status::Status;
 
 use super::*;
 use crate::framework::resource::EVENTS;
-use crate::framework::testing::{FakeClock, Harness};
+use crate::framework::testing::{FakeClock, Harness, metric};
 
 const SKIP_LOCAL: &str = "pv-testing-skip-local-store";
 
@@ -757,6 +757,86 @@ async fn an_externally_provisioned_volume_is_bound() {
     harness.advance(Duration::from_secs(1)).await;
     let volume: Value = harness.get(&PERSISTENT_VOLUMES, "", "pvc-uid12-4").await;
     assert_eq!(volume["status"]["phase"], "Released");
+    harness.stop().await;
+}
+
+fn measured(name: &str, plugin: &str, operation: &str) -> f64 {
+    let labels = [("plugin_name", plugin), ("operation_name", operation)];
+    metric(&metrics::METRICS, name, &labels)
+}
+
+#[tokio::test(start_paused = true)]
+async fn provisioning_and_deleting_a_volume_are_measured_to_their_end() {
+    const PLUGIN: &str = "timed.example.com";
+    let count =
+        |operation: &str| measured("volume_operation_total_seconds_count", PLUGIN, operation);
+    let sum = |operation: &str| measured("volume_operation_total_seconds_sum", PLUGIN, operation);
+    let mut harness = Harness::new();
+    harness.start(PvBinder::new(&harness.ctx));
+    harness
+        .create(&STORAGE_CLASSES, "", &class("timed", PLUGIN, "Immediate"))
+        .await;
+    let claim = c("claim", "uid", "1Gi", "", "Pending", Some("timed"), &[]);
+    let claim = harness
+        .create(
+            &PERSISTENT_VOLUME_CLAIMS,
+            "default",
+            &claim_json(&claim, ""),
+        )
+        .await;
+    harness.advance(Duration::from_secs(3)).await;
+    assert_eq!(count("provision").to_string(), "0");
+
+    let uids = Uids::from([("uid", claim.meta.uid.to_string())]);
+    let volume = v(
+        "volume",
+        "1Gi",
+        "uid",
+        "claim",
+        "Pending",
+        "Delete",
+        "timed",
+        &[],
+    );
+    harness
+        .create(&PERSISTENT_VOLUMES, "", &volume_json(&csi(volume), &uids))
+        .await;
+    harness.advance(Duration::from_secs(20)).await;
+    assert_eq!(count("provision").to_string(), "1");
+    assert!(sum("provision") >= 3.0);
+
+    harness
+        .delete(&PERSISTENT_VOLUME_CLAIMS, "default", "claim")
+        .await;
+    harness.advance(Duration::from_secs(2)).await;
+    assert_eq!(count("delete").to_string(), "0");
+    harness.delete(&PERSISTENT_VOLUMES, "", "volume").await;
+    harness.settle().await;
+    assert_eq!(count("delete").to_string(), "1");
+    assert!(sum("delete") >= 2.0);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_of_an_operation_is_counted() {
+    const PLUGIN: &str = "failing.example.com";
+    let harness = Harness::new();
+    let binder = PvBinder::new(&harness.ctx);
+    harness
+        .create(&STORAGE_CLASSES, "", &class("failing", PLUGIN, "Immediate"))
+        .await;
+    harness.settle().await;
+    // Only the cache knows the claim, so writing it fails.
+    let claim = c("claim", "uid", "1Gi", "", "Pending", Some("failing"), &[]);
+    let body = claim_json(&claim, "uid").to_string();
+    let object = Object::from_bytes(Bytes::from(body)).unwrap();
+    binder.claims.apply(ListWatchEvent::Apply(object));
+    let key = ObjectKey::new("default", "claim");
+    binder.sync_claim(&key).await.unwrap_err();
+    assert_eq!(
+        measured("volume_operation_errors_total", PLUGIN, "provision").to_string(),
+        "1"
+    );
     harness.stop().await;
 }
 

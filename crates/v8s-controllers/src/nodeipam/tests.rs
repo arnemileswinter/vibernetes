@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::framework::testing::Harness;
+use crate::framework::testing::{Harness, metric};
 
 fn cidr(text: &str) -> Cidr {
     text.parse().unwrap()
@@ -328,4 +328,22 @@ async fn without_cluster_ranges_nothing_is_assigned() {
     assert_eq!(cidrs_of(&h, "a").await.0, Value::Null);
     assert!(h.events().await.is_empty());
     h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_controller_is_reported() {
+    let running = |name: &str| {
+        let labels = [("name", name), ("manager", "kube-controller-manager")];
+        metric(&metrics::METRICS, "running_managed_controllers", &labels)
+    };
+    let mut h = Harness::new();
+    let controller = start(&mut h, &["10.244.0.0/16"], 24);
+    assert!(running("nodeipam") >= 1.0);
+    h.stop().await;
+    drop(controller);
+
+    let other = Running::start("other");
+    assert_eq!(running("other").to_string(), "1");
+    drop(other);
+    assert_eq!(running("other").to_string(), "0");
 }

@@ -221,6 +221,7 @@ static FAMILIES: Group = Group(&[
     &AUDIT_LEVELS,
     &crate::flowcontrol::METRICS,
     &crate::authn::LEGACY_TOKEN_METRICS,
+    &crate::authn::PROJECTED_TOKEN_METRICS,
     &request::REQUEST_TOTAL,
     &request::REQUEST_DURATION,
     &request::REQUEST_SLI_DURATION,

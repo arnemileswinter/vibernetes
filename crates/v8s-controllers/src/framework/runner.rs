@@ -43,6 +43,7 @@ async fn work(controller: Arc<dyn Reconciler>) {
     while let Some((key, waited)) = queue.take().await {
         metrics::taken(name, waited, queue.len());
         let started = Instant::now();
+        let under_way = metrics::UnderWay::start(name, started);
         let mut held = Held {
             queue,
             key: &key,
@@ -59,6 +60,7 @@ async fn work(controller: Arc<dyn Reconciler>) {
         queue.done(&key);
         held.finished = true;
         drop(held);
+        drop(under_way);
         metrics::worked(name, started.elapsed(), queue.len());
     }
 }

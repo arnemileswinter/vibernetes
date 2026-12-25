@@ -10,7 +10,7 @@ use v8s_api::client::queue::WorkQueue;
 use v8s_api::selector::labels::Selector;
 
 use super::resource::{PODS, REPLICA_SETS};
-use super::testing::{Harness, START, pod_template};
+use super::testing::{Harness, START, metric, pod_template};
 use super::*;
 
 fn pod(name: &str, app: &str, owner_uid: Option<&str>) -> Value {
@@ -313,5 +313,50 @@ async fn a_worker_that_panics_is_replaced_and_counted_and_its_key_comes_back() {
     h.advance(Duration::from_secs(600)).await;
     assert_eq!(controller.synced.load(Ordering::Relaxed), 8);
     assert_eq!(metrics::worker_restarts("panics-once") - before, 8);
+    h.stop().await;
+}
+
+/// Takes ten seconds for each key.
+struct Slow(WorkQueue<ObjectKey>);
+
+impl Reconciler for Slow {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.0
+    }
+
+    fn sync<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_age_of_the_syncs_under_way_is_measured() {
+    // Rounded: the harness waits a moment longer than it is told to.
+    let ages = || {
+        [
+            "workqueue_unfinished_work_seconds",
+            "workqueue_longest_running_processor_seconds",
+        ]
+        .map(|name| metric(&metrics::METRICS, name, &[("name", "slow")]).round() as i64)
+    };
+    let mut h = Harness::new();
+    let controller = Arc::new(Slow(WorkQueue::default()));
+    h.start(controller.clone());
+    h.settle().await;
+    controller.0.add(ObjectKey::new("ns", "first"));
+    h.advance(Duration::from_secs(4)).await;
+    assert_eq!(ages(), [4, 4]);
+    controller.0.add(ObjectKey::new("ns", "second"));
+    h.advance(Duration::from_secs(2)).await;
+    assert_eq!(ages(), [8, 6]);
+    h.advance(Duration::from_secs(20)).await;
+    assert_eq!(ages(), [0, 0]);
     h.stop().await;
 }

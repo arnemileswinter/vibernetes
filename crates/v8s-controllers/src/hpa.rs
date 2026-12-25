@@ -7,6 +7,7 @@
 
 mod calculator;
 mod metrics;
+pub mod monitor;
 mod normalize;
 #[cfg(test)]
 mod tables;
@@ -31,6 +32,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, Time};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::Value;
+use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
@@ -43,6 +45,7 @@ pub use self::metrics::{
     AggregatedApi, ContainerMetrics, NoAggregatedApi, PodMetrics, ResourceMetrics,
 };
 use self::metrics::{Described, MetricsClient};
+use self::monitor::Action;
 use self::normalize::{History, Proposal, Rules, convert_desired_replicas};
 use crate::discovery::Discovery;
 use crate::framework::resource::PODS;
@@ -104,20 +107,46 @@ pub struct HorizontalPodAutoscalerController {
     selectors: Mutex<HashMap<ObjectKey, Selector>>,
 }
 
+/// Why an evaluation, or one metric of it, failed.
+#[derive(Debug, Clone, thiserror::Error)]
+enum Failure {
+    /// The spec names something that cannot exist.
+    #[error("{0}")]
+    Spec(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Internal(error)
+    }
+}
+
+impl Failure {
+    /// The same failure as told by whoever ran into it.
+    fn told(self, tell: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Spec(error) => Self::Spec(tell(&error)),
+            Self::Internal(error) => Self::Internal(tell(&error)),
+        }
+    }
+}
+
 /// A metric that could not be turned into a replica count.
 struct MetricFailure {
     reason: &'static str,
     /// What the event and the condition say.
     cause: String,
-    error: String,
+    error: Failure,
 }
 
 impl MetricFailure {
-    fn new(reason: &'static str, cause: String, error: String) -> Self {
+    fn new(reason: &'static str, cause: String, error: impl Into<Failure>) -> Self {
         Self {
             reason,
             cause,
-            error,
+            error: error.into(),
         }
     }
 }
@@ -350,24 +379,26 @@ impl HorizontalPodAutoscalerController {
     }
 
     /// Reads the target's scale. The error is the message for the event and the
-    /// condition, and the message the evaluation fails with.
+    /// condition, and what the evaluation fails with.
     async fn scale(
         &self,
         namespace: &str,
         target: &CrossVersionObjectReference,
         reference: &str,
-    ) -> Result<Scale, (String, String)> {
+    ) -> Result<Scale, (String, Failure)> {
         let api_version = target.api_version.as_deref().unwrap_or_default();
         if let Err(error) = parse_api_version(api_version) {
             return Err((
                 error.to_string(),
-                format!("invalid API version in scale target reference: {error}"),
+                Failure::Spec(format!(
+                    "invalid API version in scale target reference: {error}"
+                )),
             ));
         }
         let resources = self.resources(api_version, &target.kind).map_err(|error| {
             let failure =
                 format!("unable to determine resource for scale target reference: {error}");
-            (error, failure)
+            (error, Failure::from(failure))
         })?;
         let mut first = None;
         for resource in resources {
@@ -378,7 +409,7 @@ impl HorizontalPodAutoscalerController {
                     return read_scale(target, &scale).map_err(|error| {
                         let failure =
                             format!("failed to query scale subresource for {reference}: {error}");
-                        (error, failure)
+                        (error, Failure::from(failure))
                     });
                 }
                 Err(status) => {
@@ -388,7 +419,7 @@ impl HorizontalPodAutoscalerController {
         }
         let error = first.unwrap_or_else(|| "unrecognized resource".to_owned());
         let failure = format!("failed to query scale subresource for {reference}: {error}");
-        Err((error, failure))
+        Err((error, Failure::from(failure)))
     }
 
     /// Writes `replicas` to the target's scale, again from a fresh read when another
@@ -449,15 +480,24 @@ impl HorizontalPodAutoscalerController {
     }
 
     /// Returns whether the autoscaler is gone.
-    async fn reconcile_key(&self, key: &ObjectKey) -> (bool, Result<(), String>) {
+    async fn reconcile_key(&self, key: &ObjectKey) -> (bool, Result<(), Failure>) {
         let Some(object) = self.autoscalers.get_key(key) else {
             lock(&self.histories).remove(key);
             return (true, Ok(()));
         };
-        (false, self.reconcile(key, &object).await)
+        let started = Instant::now();
+        let mut action = Action::None;
+        let result = self.reconcile(key, &object, &mut action).await;
+        monitor::reconciled(action, result.as_ref().err(), started.elapsed());
+        (false, result)
     }
 
-    async fn reconcile(&self, key: &ObjectKey, object: &Object) -> Result<(), String> {
+    async fn reconcile(
+        &self,
+        key: &ObjectKey,
+        object: &Object,
+        action: &mut Action,
+    ) -> Result<(), Failure> {
         let autoscaler: HorizontalPodAutoscaler =
             object.decode().map_err(|error| error.to_string())?;
         let spec = &autoscaler.spec;
@@ -583,11 +623,13 @@ impl HorizontalPodAutoscalerController {
                         object,
                         EventType::Warning,
                         "FailedComputeMetricsReplicas",
-                        &error,
+                        &error.to_string(),
                     );
-                    return Err(format!(
-                        "failed to compute desired number of replicas based on listed metrics for {reference}: {error}"
-                    ));
+                    return Err(error.told(|error| {
+                        format!(
+                            "failed to compute desired number of replicas based on listed metrics for {reference}: {error}"
+                        )
+                    }));
                 }
             };
             tracing::debug!(autoscaler = %key, desired = metric_replicas, metric = %metric_name, "proposing desired replicas");
@@ -653,8 +695,9 @@ impl HorizontalPodAutoscalerController {
                     false,
                 );
                 self.write_status(&original, &run).await;
-                return Err(format!("failed to rescale {reference}: {error}"));
+                return Err(format!("failed to rescale {reference}: {error}").into());
             }
+            *action = Action::between(current_replicas, desired_replicas);
             run.condition(
                 "AbleToScale",
                 "True",
@@ -866,10 +909,10 @@ impl HorizontalPodAutoscalerController {
         run: &mut Run<'_>,
         scale: &Scale,
         metric_specs: &[MetricSpec],
-    ) -> Result<Computed, (Vec<MetricStatus>, String)> {
+    ) -> Result<Computed, (Vec<MetricStatus>, Failure)> {
         let (selector, pods) = self
             .select_pods(run, scale)
-            .map_err(|error| (Vec::new(), error))?;
+            .map_err(|error| (Vec::new(), Failure::from(error)))?;
         let key = run.key;
         let target = Target {
             now: self.clock.now(),
@@ -883,7 +926,17 @@ impl HorizontalPodAutoscalerController {
         let mut invalid = 0;
         let mut first_failure: Option<MetricFailure> = None;
         for (spec, status) in metric_specs.iter().zip(&mut statuses) {
-            match self.replicas_for_metric(&target, spec, scale).await {
+            let started = Instant::now();
+            let result = self.replicas_for_metric(&target, spec, scale).await;
+            let (action, failure) = match &result {
+                Ok(proposal) => {
+                    let current = run.status.current_replicas.unwrap_or(0);
+                    (Action::between(current, proposal.replicas), None)
+                }
+                Err(failure) => (Action::None, Some(&failure.error)),
+            };
+            monitor::computed(&spec.type_, action, failure, started.elapsed());
+            match result {
                 Ok(proposal) => {
                     *status = proposal.status;
                     if replicas == 0 || proposal.replicas > replicas {
@@ -904,11 +957,12 @@ impl HorizontalPodAutoscalerController {
             }
         }
         let error = first_failure.as_ref().map(|failure| {
-            format!(
-                "invalid metrics ({invalid} invalid out of {}), first error is: {}",
-                metric_specs.len(),
-                failure.error
-            )
+            failure.error.clone().told(|first| {
+                format!(
+                    "invalid metrics ({invalid} invalid out of {}), first error is: {first}",
+                    metric_specs.len(),
+                )
+            })
         });
         if let (Some(failure), Some(error)) = (&first_failure, &error)
             && (invalid >= metric_specs.len() || replicas < scale.spec_replicas)
@@ -949,7 +1003,9 @@ impl HorizontalPodAutoscalerController {
                 .object_metric(target, spec, scale)
                 .await
                 .map_err(|mut failure| {
-                    failure.error = format!("failed to get object metric value: {}", failure.error);
+                    failure.error = failure
+                        .error
+                        .told(|error| format!("failed to get object metric value: {error}"));
                     failure
                 }),
             "Pods" => self.pods_metric(target, spec, scale).await,
@@ -1025,7 +1081,7 @@ impl HorizontalPodAutoscalerController {
                 Err(MetricFailure::new(
                     "InvalidMetricSourceType",
                     error.clone(),
-                    error,
+                    Failure::Spec(error),
                 ))
             }
         }
@@ -1324,7 +1380,7 @@ struct Computed {
     metric: String,
     statuses: Vec<MetricStatus>,
     /// Set when some metrics failed and the others scale up regardless.
-    error: Option<String>,
+    error: Option<Failure>,
 }
 
 fn missing_source(reason: &'static str, kind: &str) -> MetricFailure {

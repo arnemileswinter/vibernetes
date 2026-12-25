@@ -491,8 +491,7 @@ pub(crate) fn metric(metrics: &dyn Collect, name: &str, labels: &[(&str, &str)])
                     .iter()
                     .all(|(label, value)| sample.label(label) == Some(*value))
         })
-        .map(|sample| sample.value)
-        .sum()
+        .fold(0.0, |sum, sample| sum + sample.value)
 }
 
 /// A pod template with one container and the given labels.

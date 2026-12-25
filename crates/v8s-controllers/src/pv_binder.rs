@@ -10,6 +10,7 @@
 //! No volume plugin lives in this process: volumes are provisioned and deleted by external
 //! provisioners, and nothing recycles.
 
+pub mod metrics;
 mod model;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
 
+use self::metrics::Operations;
 use self::model::{
     BETA_STORAGE_PROVISIONER, MIGRATED_TO, PROVISIONED_BY, STORAGE_PROVISIONER, find_best_match,
     volume_mismatch, volume_mode_mismatch,
@@ -129,6 +131,7 @@ pub struct PvBinder {
     /// Claims under their namespace and name, volumes under their name alone.
     queue: WorkQueue<ObjectKey>,
     written: Written,
+    operations: Operations,
 }
 
 impl PvBinder {
@@ -143,6 +146,7 @@ impl PvBinder {
             recorder: ctx.recorder("persistentvolume-controller"),
             queue: WorkQueue::default(),
             written: Written::default(),
+            operations: Operations::default(),
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);
         controller.claims.on_change(move |change| {
@@ -153,7 +157,8 @@ impl PvBinder {
                 Change::Added { key, .. } | Change::Updated { key, .. } => {
                     controller.queue.add(key.clone());
                 }
-                Change::Deleted { old, .. } => {
+                Change::Deleted { key, old } => {
+                    controller.operations.abandoned(key);
                     if let Ok(claim) = Claim::decode(old.clone())
                         && !claim.spec.volume_name.is_empty()
                     {
@@ -172,7 +177,8 @@ impl PvBinder {
                 Change::Added { key, .. } | Change::Updated { key, .. } => {
                     controller.queue.add(key.clone());
                 }
-                Change::Deleted { old, .. } => {
+                Change::Deleted { key, old } => {
+                    controller.operations.completed(key);
                     if let Ok(volume) = Volume::decode(old.clone())
                         && let Some(claim) = &volume.spec.claim_ref
                     {
@@ -301,6 +307,7 @@ impl PvBinder {
 
     async fn sync_claim(&self, key: &ObjectKey) -> Result<(), Error> {
         let Some(claim) = self.claim(key)? else {
+            self.operations.abandoned(key);
             return Ok(());
         };
         if claim.has_annotation(BIND_COMPLETED) {
@@ -323,7 +330,13 @@ impl PvBinder {
                 ))
             })?;
             if let Some(volume) = found {
-                return self.bind(volume, claim).await;
+                let key = ObjectKey::of(&claim.object);
+                let bound = self.bind(volume, claim).await;
+                match bound {
+                    Ok(()) => self.operations.completed(&key),
+                    Err(_) => self.operations.failed(&key),
+                }
+                return bound;
             }
             if self.assign_default_class(&claim).await? {
                 return Ok(());
@@ -472,6 +485,9 @@ impl PvBinder {
                 return Ok(());
             }
         };
+        let key = ObjectKey::of(&claim.object);
+        self.operations
+            .begin(&key, "provision", Some(provisioner.clone()));
         if claim.annotations.get(STORAGE_PROVISIONER) != Some(&provisioner) {
             let saved = self
                 .write(&PERSISTENT_VOLUME_CLAIMS, &claim.object, false, |body| {
@@ -480,6 +496,7 @@ impl PvBinder {
                 })
                 .await;
             if let Err(error) = saved {
+                self.operations.failed(&key);
                 let message = format!("Error saving claim: {error}");
                 self.claim_event(claim, EventType::Warning, "ProvisioningFailed", &message);
                 return Err(error);
@@ -787,9 +804,14 @@ impl PvBinder {
     /// fails.
     async fn delete(&self, volume: Volume) -> Result<(), Error> {
         let provisioner = volume.annotations.get(PROVISIONED_BY).map_or("", |p| p);
+        let key = ObjectKey::of(&volume.object);
         let message = if provisioner.starts_with("kubernetes.io/") {
             format!("no volume plugin matched name: {provisioner}")
         } else if !provisioner.is_empty() || volume.spec.csi.is_some() {
+            // Named by the class, as the annotation may hold any name.
+            let class = self.class(volume.class()).ok().flatten();
+            self.operations
+                .begin(&key, "delete", class.map(|class| class.provisioner));
             return Ok(());
         } else {
             format!(
@@ -798,8 +820,14 @@ impl PvBinder {
                 volume.name()
             )
         };
-        self.fail_volume(volume, "VolumeFailedDelete", &message)
-            .await
+        self.operations.begin(&key, "delete", None);
+        let failed = self
+            .fail_volume(volume, "VolumeFailedDelete", &message)
+            .await;
+        if failed.is_err() {
+            self.operations.failed(&key);
+        }
+        failed
     }
 }
 

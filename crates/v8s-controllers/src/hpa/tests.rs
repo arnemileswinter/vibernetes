@@ -4,7 +4,7 @@ use v8s_api::status::Status;
 use super::*;
 use crate::discovery::{ApiResource, Discovered, Verbs};
 use crate::framework::resource::DEPLOYMENTS;
-use crate::framework::testing::Harness;
+use crate::framework::testing::{Harness, metric};
 
 const NS: &str = "default";
 
@@ -700,4 +700,64 @@ fn selectors_in_messages() {
         selector_text(Some(&selector)),
         "&LabelSelector{MatchLabels:map[string]string{a: 1,b: 2,},MatchExpressions:[]LabelSelectorRequirement{LabelSelectorRequirement{Key:tier,Operator:In,Values:[x y],},},}"
     );
+}
+
+type Labels = [(&'static str, &'static str)];
+
+fn measured(name: &str, labels: &Labels) -> f64 {
+    let name = format!("horizontal_pod_autoscaler_controller_{name}");
+    metric(&monitor::METRICS, &name, labels)
+}
+
+#[tokio::test(start_paused = true)]
+async fn evaluations_and_their_metrics_are_measured() {
+    const NO_ERROR: (&str, &str) = ("error", "none");
+    const UP: (&str, &str) = ("action", "scale_up");
+    const NONE: (&str, &str) = ("action", "none");
+    const RESOURCE: (&str, &str) = ("metric_type", "Resource");
+    let expected: [(&str, &Labels); 9] = [
+        ("reconciliations_total", &[UP, NO_ERROR]),
+        ("reconciliations_total", &[NONE, NO_ERROR]),
+        ("reconciliations_total", &[NONE, ("error", "internal")]),
+        ("reconciliations_total", &[NONE, ("error", "spec")]),
+        ("reconciliation_duration_seconds_count", &[UP, NO_ERROR]),
+        ("metric_computation_total", &[UP, NO_ERROR, RESOURCE]),
+        (
+            "metric_computation_total",
+            &[NONE, ("error", "internal"), RESOURCE],
+        ),
+        (
+            "metric_computation_total",
+            &[NONE, ("error", "spec"), ("metric_type", "Unheard")],
+        ),
+        (
+            "metric_computation_duration_seconds_count",
+            &[UP, NO_ERROR, RESOURCE],
+        ),
+    ];
+    let before = expected.map(|(name, labels)| measured(name, labels));
+
+    let cluster = Cluster::new(Arc::new(NoAggregatedApi));
+    cluster.workload("web", 3, &WEB).await;
+    cluster.set_usage(&[("web-0", 300), ("web-1", 500), ("web-2", 700)]);
+    let spec = json!({"minReplicas": 1, "maxReplicas": 10, "metrics": cpu(30)});
+    cluster.autoscaler("web", "web", spec).await;
+    assert_eq!(cluster.replicas("web"), 5);
+    // Within the tolerance: nothing to do.
+    cluster.set_usage(&[("web-0", 300), ("web-1", 300), ("web-2", 300)]);
+    cluster.harness.advance(Duration::from_secs(16)).await;
+    cluster.set_usage(&[]);
+    cluster.harness.advance(Duration::from_secs(16)).await;
+    let odd = json!({"maxReplicas": 10, "metrics": [{"type": "Unheard"}]});
+    cluster.workload("odd", 1, &[]).await;
+    cluster
+        .harness
+        .delete(&HORIZONTAL_POD_AUTOSCALERS, NS, "web")
+        .await;
+    cluster.autoscaler("odd", "odd", odd).await;
+
+    for ((name, labels), before) in expected.into_iter().zip(before) {
+        assert!(measured(name, labels) >= before + 1.0, "{name} {labels:?}");
+    }
+    cluster.harness.stop().await;
 }

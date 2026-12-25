@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use super::{Field, Schema};
+use crate::value::MAX_REQUEST_BODY;
 
 fn parse(default: Option<&str>) -> Option<Value> {
     serde_json::from_str(default?).ok()
@@ -15,34 +16,50 @@ fn non_nullable_null(value: &Value, schema: Option<Schema<'_>>) -> bool {
     value.is_null() && schema.is_some_and(|s| !s.nullable())
 }
 
+/// The most bytes the defaults of one object may add: no object of this size can be
+/// stored.
+const MAX_DEFAULT_BYTES: usize = 2 * MAX_REQUEST_BODY;
+
 /// Sets every field that is missing, or null where the schema does not allow
 /// null, to the default its schema declares.
+///
+/// A default is repeated in every element that lacks it. An object that this makes larger
+/// than any that can be stored is left without the rest of its defaults.
 pub fn apply_defaults(value: &mut Value, schema: Schema<'_>) {
+    fill(value, schema, &mut { MAX_DEFAULT_BYTES });
+}
+
+/// The value of `default`, for a member called `name`, if there is `room` for it.
+fn charged(default: Option<&str>, name: &str, room: &mut usize) -> Option<Value> {
+    let text = default?;
+    // The name comes with quotes and a colon.
+    *room = room.checked_sub(name.len() + 3 + text.len())?;
+    parse(Some(text))
+}
+
+fn fill(value: &mut Value, schema: Schema<'_>, room: &mut usize) {
     match value {
         Value::Object(object) => {
             for field in schema.fields() {
-                let Some(default) = parse(field.default()) else {
-                    continue;
-                };
-                match object.get(field.name()) {
-                    Some(present) if !non_nullable_null(present, Some(field.schema())) => {}
-                    _ => {
-                        object.insert(field.name().to_owned(), default);
-                    }
+                let set = object
+                    .get(field.name())
+                    .is_some_and(|present| !non_nullable_null(present, Some(field.schema())));
+                if !set && let Some(default) = charged(field.default(), field.name(), room) {
+                    object.insert(field.name().to_owned(), default);
                 }
             }
             for (key, child) in object.iter_mut() {
                 if let Some(field) = schema.field(key) {
-                    apply_defaults(child, field.schema());
+                    fill(child, field.schema(), room);
                 } else if let Some(additional) = schema.additional() {
-                    default_item(child, schema, additional);
+                    default_item(child, schema, additional, room);
                 }
             }
         }
         Value::Array(array) => {
             if let Some(items) = schema.items() {
                 for child in array {
-                    default_item(child, schema, items);
+                    default_item(child, schema, items, room);
                 }
             }
         }
@@ -50,13 +67,13 @@ pub fn apply_defaults(value: &mut Value, schema: Schema<'_>) {
     }
 }
 
-fn default_item(child: &mut Value, parent: Schema<'_>, schema: Schema<'_>) {
+fn default_item(child: &mut Value, parent: Schema<'_>, schema: Schema<'_>, room: &mut usize) {
     if non_nullable_null(child, Some(schema))
-        && let Some(default) = parse(parent.item_default())
+        && let Some(default) = charged(parent.item_default(), "", room)
     {
         *child = default;
     }
-    apply_defaults(child, schema);
+    fill(child, schema, room);
 }
 
 /// Removes object fields that are null where the schema neither allows null
@@ -68,12 +85,12 @@ pub fn prune_nulls(value: &mut Value, schema: Option<Schema<'_>>) {
             object.retain(|key, child| {
                 let field = schema.and_then(|s| s.field(key));
                 let child_schema = field.map(Field::schema).or_else(|| schema?.additional());
-                let default = match field {
-                    Some(field) => parse(field.default()),
-                    None => parse(schema.and_then(Schema::item_default)),
-                };
-                if non_nullable_null(child, child_schema) && default.is_none() {
-                    return false;
+                if non_nullable_null(child, child_schema) {
+                    let default = match field {
+                        Some(field) => field.default(),
+                        None => schema.and_then(Schema::item_default),
+                    };
+                    return parse(default).is_some();
                 }
                 prune_nulls(child, child_schema);
                 true

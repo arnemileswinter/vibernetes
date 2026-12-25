@@ -297,6 +297,27 @@ fn defaults(pairs: &[(&str, &str)]) -> Value {
 }
 
 #[test]
+fn defaults_of_many_elements_are_bounded() {
+    let text = "d".repeat(1024);
+    let schema = json!({
+        "items": { "properties": { "a": { "default": text }, "b": { "default": "b" } } }
+    });
+    let elements = |count: usize| Value::Array(vec![json!({}); count]);
+    let default = json!({ "a": text, "b": "b" });
+    assert_defaulted(
+        schema.clone(),
+        elements(10),
+        Value::Array(vec![default; 10]),
+    );
+
+    // A gigabyte, were each element given its own.
+    let mut value = elements(1 << 20);
+    apply_defaults(&mut value, table(schema).root());
+    let size = serde_json::to_vec(&value).unwrap().len();
+    assert!((6 << 20..12 << 20).contains(&size), "{size}");
+}
+
+#[test]
 fn defaults_fill_missing_fields() {
     assert_defaulted(json!({ "default": "foo" }), json!(4), json!(4));
     assert_defaulted(

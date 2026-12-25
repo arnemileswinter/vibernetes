@@ -481,6 +481,15 @@ impl<'p> Validator<'p> {
     }
 
     fn enumeration(&mut self, value: &Value, schema: Schema<'_>, name: &str) {
+        // Reading a long list of values anew for every value is for those not found so.
+        let mut listed = schema.validation().enumeration().peekable();
+        if listed.peek().is_none() {
+            return;
+        }
+        let text = value.to_string();
+        if !value.is_null() && listed.any(|allowed| allowed == text) {
+            return;
+        }
         let allowed: Vec<Value> = schema
             .validation()
             .enumeration()

@@ -9,6 +9,7 @@ use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, Tag};
 use serde_json::{Map, Number, Value};
 
 use crate::gofmt::{FloatStyle, float, quote};
+use crate::status::field::Reported;
 use crate::value::{MAX_DEPTH, MAX_REQUEST_BODY, height};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,7 +44,7 @@ type Result<T> = std::result::Result<T, YamlError>;
 pub struct Document {
     /// The document as a JSON value; `null` if it is empty.
     pub value: Value,
-    /// The map keys that occur again in their map, each as
+    /// The first map keys that occur again in their map, each as
     /// `line N: key "k" already set in map` with the line of the later value: what strict
     /// decoding reports.
     pub duplicate_keys: Vec<String>,
@@ -104,6 +105,7 @@ fn reader(text: &[u8]) -> Result<Reader<impl Iterator<Item = Next<'_>>>> {
         copied: 0,
         line: 0,
         duplicates: Vec::new(),
+        reported: Reported::default(),
     })
 }
 
@@ -145,6 +147,8 @@ struct Reader<I> {
     /// Where the event read last starts.
     line: usize,
     duplicates: Vec<String>,
+    /// What `duplicates` still has room for.
+    reported: Reported,
 }
 
 /// The bytes copied so far with `bytes` more, which are about to be. The size of an alias
@@ -181,6 +185,7 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
     fn document(&mut self) -> Result<Option<Document>> {
         self.anchors.clear();
         (self.decoded, self.aliased, self.copied) = (0, 0, 0);
+        self.reported = Reported::default();
         loop {
             match self.next()? {
                 Event::StreamStart | Event::Nothing | Event::DocumentEnd => {}
@@ -293,7 +298,8 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
                             Value::String(text) => quote(text),
                             other => other.to_string(),
                         };
-                        if members.insert(key_text(key)?, value).is_some() {
+                        let again = members.insert(key_text(key)?, value).is_some();
+                        if again && self.reported.take(shown.len()) {
                             self.duplicates
                                 .push(format!("line {line}: key {shown} already set in map"));
                         }
@@ -562,6 +568,15 @@ z: -9223372036854775809
             Some("yaml:")
         );
         assert!(documents(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn no_more_than_a_hundred_duplicate_keys_are_reported() {
+        let text = "a: 1\n".repeat(200_000);
+        assert_eq!(read(&text), json!({"a": 1}));
+        assert_eq!(duplicate_keys(text.as_bytes()).len(), Reported::MAX_COUNT);
+        let mut read = documents(b"a: 1\na: 2\n---\nb: 1\nb: 2\n").unwrap();
+        assert!(read.all(|document| document.unwrap().duplicate_keys.len() == 1));
     }
 
     #[test]

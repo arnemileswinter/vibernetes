@@ -3,6 +3,7 @@ use v8s_api::client::fake::FakeClient;
 use v8s_api::time::MicroTime as ApiMicroTime;
 
 use super::*;
+use v8s_api::ident::ResourceScope;
 
 const START: i64 = 100_000;
 
@@ -447,14 +448,24 @@ fn only_pods_claiming_readiness_are_marked() {
 struct Cluster {
     api: Arc<FakeClient>,
     started: Instant,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    _tasks: tokio::task::JoinSet<()>,
+    kubelets: Vec<tokio::task::JoinHandle<()>>,
+    _stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for Cluster {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        for kubelet in &self.kubelets {
+            kubelet.abort();
         }
+    }
+}
+
+struct Wall(Instant);
+
+impl Clock for Wall {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_second(wall(self.0).unix()).unwrap()
     }
 }
 
@@ -469,7 +480,7 @@ async fn put_lease(api: &FakeClient, node: &str, renewed: Time) {
         "spec": {"holderIdentity": node,
                  "renewTime": ApiMicroTime::from_unix(renewed.unix(), 0).to_string()},
     });
-    let scope = ResourceScope::namespaced(LEASES, NODE_LEASE_NAMESPACE);
+    let scope = ResourceScope::namespaced(LEASES.clone(), NODE_LEASE_NAMESPACE);
     let bytes: Bytes = serde_json::to_vec(&body).unwrap().into();
     let options = WriteOptions::default();
     if api
@@ -486,20 +497,18 @@ impl Cluster {
         let api = Arc::new(FakeClient::new());
         let started = Instant::now();
         api.set_now(Time::from_unix(START));
-        let client = api.clone();
-        let controller = tokio::spawn(async move {
-            NodeLifecycleController::new(
-                client,
-                Arc::new(move || wall(started)),
-                NodeLifecycleConfig::default(),
-            )
-            .run()
-            .await;
-        });
+        let ctx = Arc::new(Context::new(api.clone(), Arc::new(Wall(started))));
+        let controller = NodeLifecycleController::new(&ctx, NodeLifecycleConfig::default());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(controller.run(stopped.clone()));
+        tasks.spawn(async move { ctx.run(stopped).await });
         Self {
             api,
             started,
-            tasks: vec![controller],
+            _tasks: tasks,
+            kubelets: Vec::new(),
+            _stop: stop,
         }
     }
 
@@ -514,7 +523,7 @@ impl Cluster {
                  "lastHeartbeatTime": now, "lastTransitionTime": now},
             ]},
         });
-        self.create(ResourceScope::all(NODES), &body).await;
+        self.create(ResourceScope::all(NODES.clone()), &body).await;
     }
 
     async fn create(&self, scope: ResourceScope, body: &Value) {
@@ -533,7 +542,7 @@ impl Cluster {
         let api = self.api.clone();
         let started = self.started;
         let nodes = own(nodes);
-        self.tasks.push(tokio::spawn(async move {
+        self.kubelets.push(tokio::spawn(async move {
             loop {
                 for node in &nodes {
                     put_lease(&api, node, wall(started)).await;
@@ -541,7 +550,7 @@ impl Cluster {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }));
-        self.tasks.len() - 1
+        self.kubelets.len() - 1
     }
 
     async fn pod(&self, name: &str, node: &str, ready: &str) {
@@ -550,7 +559,7 @@ impl Cluster {
             "spec": {"nodeName": node},
             "status": {"conditions": [{"type": "Ready", "status": ready}]},
         });
-        self.create(ResourceScope::namespaced(PODS, "default"), &body)
+        self.create(ResourceScope::namespaced(PODS.clone(), "default"), &body)
             .await;
     }
 
@@ -559,7 +568,7 @@ impl Cluster {
     }
 
     async fn get_node(&self, name: &str) -> Value {
-        self.get(ResourceRef::cluster(NODES, name)).await
+        self.get(ResourceRef::cluster(NODES.clone(), name)).await
     }
 
     async fn ready_of(&self, node: &str) -> Value {
@@ -594,7 +603,7 @@ impl Cluster {
 
     async fn pod_ready(&self, name: &str) -> Value {
         let pod = self
-            .get(ResourceRef::namespaced(PODS, "default", name))
+            .get(ResourceRef::namespaced(PODS.clone(), "default", name))
             .await;
         pod["status"]["conditions"][0]["status"].clone()
     }
@@ -607,7 +616,7 @@ impl Cluster {
         ]}});
         self.api
             .patch(
-                &ResourceRef::cluster(NODES, node),
+                &ResourceRef::cluster(NODES.clone(), node),
                 Patch::merge(patch.to_string()),
                 &WriteOptions::default(),
             )
@@ -636,7 +645,7 @@ async fn a_node_that_stops_renewing_its_lease_becomes_unreachable() {
     assert!(cluster.taints("dying").await.is_empty());
 
     // The last renewal was at 120 s; the grace of 50 s is over at the look after 170 s.
-    cluster.tasks[dying].abort();
+    cluster.kubelets[dying].abort();
     sleep(45).await;
     assert_eq!(cluster.ready_of("dying").await["status"], "True");
     sleep(20).await;
@@ -673,7 +682,7 @@ async fn a_node_that_never_reports_is_unknown_after_the_startup_grace() {
     cluster.kubelets(&["alive"]);
     cluster
         .create(
-            ResourceScope::all(NODES),
+            ResourceScope::all(NODES.clone()),
             &json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "fake"}}),
         )
         .await;
@@ -693,7 +702,7 @@ async fn a_node_that_never_reports_is_unknown_after_the_startup_grace() {
     cluster
         .api
         .delete(
-            &ResourceRef::cluster(NODES, "fake"),
+            &ResourceRef::cluster(NODES.clone(), "fake"),
             &DeleteOptions::default(),
         )
         .await
@@ -709,7 +718,7 @@ async fn when_every_node_is_silent_none_is_evicted_from() {
     let kubelet = cluster.kubelets(&["only"]);
     cluster.pod("pod", "only", "True").await;
     sleep(30).await;
-    cluster.tasks[kubelet].abort();
+    cluster.kubelets[kubelet].abort();
     sleep(120).await;
     assert_eq!(cluster.ready_of("only").await["status"], "Unknown");
     // New pods are kept away, running ones are left alone.
@@ -781,7 +790,7 @@ async fn node_changes_are_mirrored_into_taints_and_labels() {
         "spec": {"unschedulable": true,
                  "taints": [{"key": "example.com/mine", "effect": "NoExecute"}]},
     });
-    let target = ResourceRef::cluster(NODES, "n");
+    let target = ResourceRef::cluster(NODES.clone(), "n");
     cluster
         .api
         .patch(
@@ -815,4 +824,66 @@ async fn node_changes_are_mirrored_into_taints_and_labels() {
         .unwrap();
     sleep(1).await;
     assert_eq!(cluster.taints("n").await, ["example.com/mine:NoExecute"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_unreachability_and_removal_are_recorded() {
+    let mut cluster = Cluster::start();
+    cluster.node("alive").await;
+    cluster.node("dying").await;
+    cluster.kubelets(&["alive"]);
+    cluster.pod("on-dying", "dying", "True").await;
+    sleep(70).await;
+    cluster
+        .api
+        .delete(
+            &ResourceRef::cluster(NODES.clone(), "dying"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    sleep(10).await;
+
+    let events = cluster
+        .api
+        .list(
+            &ResourceScope::all(crate::framework::resource::EVENTS.clone()),
+            &v8s_api::client::ListOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut recorded: Vec<(String, String, String)> = events
+        .items
+        .iter()
+        .map(|event| {
+            let event: Value = event.decode().unwrap();
+            let text = |field: &str| event[field].as_str().unwrap_or_default().to_owned();
+            (text("type"), text("reason"), text("message"))
+        })
+        .filter(|(_, _, message)| !message.contains("alive"))
+        .collect();
+    recorded.sort();
+    let expected = [
+        (
+            "Normal",
+            "NodeNotReady",
+            "Node dying status is now: NodeNotReady",
+        ),
+        (
+            "Normal",
+            "RegisteredNode",
+            "Node dying event: Registered Node dying in Controller",
+        ),
+        (
+            "Normal",
+            "RemovingNode",
+            "Node dying event: Removing Node dying from Controller",
+        ),
+        ("Warning", "NodeNotReady", "Node is not ready"),
+    ];
+    let recorded: Vec<(&str, &str, &str)> = recorded
+        .iter()
+        .map(|(t, r, m)| (t.as_str(), r.as_str(), m.as_str()))
+        .collect();
+    assert_eq!(recorded, expected);
 }

@@ -5,7 +5,7 @@
 //! most of its nodes apply to the cluster as a whole.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,20 +14,21 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time as MetaTime
 use k8s_openapi::jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::time::Instant;
-use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
-use v8s_api::client::{Client, ListWatch, ListWatchOptions, Object, Patch, WriteOptions};
-use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::client::cache::{Change, ObjectKey};
+use v8s_api::client::{Client, Object, Patch, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceRef};
+use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
-use crate::Now;
+use crate::framework::resource::{NODES, PODS};
+use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
 
-const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
-const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
-const LEASES: GroupVersionResource =
+static LEASES: GroupVersionResource =
     GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
+const COMPONENT: &str = "node-controller";
 const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
 const NOT_READY: &str = "node.kubernetes.io/not-ready";
@@ -51,8 +52,6 @@ const TAINT_RETRIES: u32 = 5;
 const TAINT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 /// How soon a node is looked at again when it could not be tainted.
 const TAINTER_RETRY: Duration = Duration::from_millis(50);
-
-const CHANGE_BUFFER: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NodeLifecycleConfig {
@@ -522,59 +521,128 @@ struct State {
     health: HashMap<Box<str>, Health>,
     /// Nodes whose pods still have to be marked not ready.
     retry: HashSet<Box<str>>,
+}
+
+/// What the caches have reported and the loop has not looked at yet, plus the index the
+/// reports keep current. Every set holds a node or pod at most once.
+#[derive(Default)]
+struct Inbox {
+    changed_nodes: BTreeSet<Box<str>>,
+    removed_nodes: BTreeSet<Box<str>>,
+    /// Pods newly assigned to a node.
+    landed_pods: BTreeSet<ObjectKey>,
     /// The pods assigned to each node. One entry per assigned pod.
     by_node: HashMap<Box<str>, BTreeSet<ObjectKey>>,
 }
 
-struct Caches {
-    nodes: Store<ObjectKey>,
-    pods: Store<ObjectKey>,
-    leases: Store<ObjectKey>,
-}
-
 pub struct NodeLifecycleController {
     client: Arc<dyn Client>,
-    now: Now,
+    clock: Arc<dyn Clock>,
+    recorder: EventRecorder,
+    nodes: Arc<Informer>,
+    pods: Arc<Informer>,
+    leases: Arc<Informer>,
     config: NodeLifecycleConfig,
+    inbox: Mutex<Inbox>,
+    reported: Notify,
 }
 
 impl NodeLifecycleController {
     #[must_use]
-    pub fn new(client: Arc<dyn Client>, now: Now, config: NodeLifecycleConfig) -> Self {
-        Self {
-            client,
-            now,
+    pub fn new(ctx: &Context, config: NodeLifecycleConfig) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            clock: ctx.clock.clone(),
+            recorder: ctx.recorder(COMPONENT),
+            nodes: ctx.informers.informer(&NODES),
+            pods: ctx.informers.informer(&PODS),
+            leases: ctx.informers.informer(&LEASES),
             config,
-        }
+            inbox: Mutex::default(),
+            reported: Notify::new(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.nodes.on_change(move |change| {
+            if let Some(controller) = weak.upgrade() {
+                controller.on_node_change(change);
+            }
+        });
+        let weak = Arc::downgrade(&controller);
+        controller.pods.on_change(move |change| {
+            if let Some(controller) = weak.upgrade() {
+                controller.on_pod_change(change);
+            }
+        });
+        controller
     }
 
-    /// Runs until dropped.
-    pub async fn run(&self) {
-        let caches = Caches {
-            nodes: Store::default(),
-            pods: Store::default(),
-            leases: Store::default(),
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&self) -> Time {
+        Time::from_unix(self.clock.now().as_second())
+    }
+
+    fn on_node_change(&self, change: &Change<ObjectKey>) {
+        let mut inbox = self.inbox();
+        match change {
+            Change::Added { key, .. } | Change::Updated { key, .. } => {
+                inbox.changed_nodes.insert(key.name.clone());
+            }
+            Change::Deleted { key, .. } => {
+                inbox.changed_nodes.remove(&key.name);
+                inbox.removed_nodes.insert(key.name.clone());
+            }
+        }
+        drop(inbox);
+        self.reported.notify_one();
+    }
+
+    fn on_pod_change(&self, change: &Change<ObjectKey>) {
+        let (key, old, new) = match change {
+            Change::Added { key, new } => (key, None, pod_node(new)),
+            Change::Updated { key, old, new } => (key, pod_node(old), pod_node(new)),
+            Change::Deleted { key, old } => (key, pod_node(old), None),
         };
-        let (node_changes, mut node_changed) = mpsc::channel(CHANGE_BUFFER);
-        let (pod_changes, mut pod_changed) = mpsc::channel(CHANGE_BUFFER);
-        let (lease_changes, mut lease_changed) = mpsc::channel(CHANGE_BUFFER);
-        let watch = |scope| ListWatch::new(self.client.clone(), scope, ListWatchOptions::default());
-        let reflecting = async {
-            tokio::join!(
-                reflect(
-                    watch(ResourceScope::all(NODES)),
-                    &caches.nodes,
-                    node_changes
-                ),
-                reflect(watch(ResourceScope::all(PODS)), &caches.pods, pod_changes),
-                reflect(
-                    watch(ResourceScope::namespaced(LEASES, NODE_LEASE_NAMESPACE)),
-                    &caches.leases,
-                    lease_changes
-                ),
-            );
-        };
+        if old == new {
+            return;
+        }
+        let mut inbox = self.inbox();
+        if let Some(old) = &old
+            && let Some(pods) = inbox.by_node.get_mut(old.as_str())
+        {
+            pods.remove(key);
+            if pods.is_empty() {
+                inbox.by_node.remove(old.as_str());
+            }
+        }
+        match new {
+            Some(node) => {
+                inbox
+                    .by_node
+                    .entry(node.as_str().into())
+                    .or_default()
+                    .insert(key.clone());
+                inbox.landed_pods.insert(key.clone());
+            }
+            None => {
+                inbox.landed_pods.remove(key);
+                return;
+            }
+        }
+        drop(inbox);
+        self.reported.notify_one();
+    }
+
+    /// Watches over the nodes until shutdown.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
         let deciding = async {
+            tokio::join!(
+                self.nodes.wait_synced(),
+                self.pods.wait_synced(),
+                self.leases.wait_synced()
+            );
             let mut state = State::default();
             let mut tainter = Tainter::new(self.config.eviction_rate, Instant::now());
             let mut zone = Disruption::Initial;
@@ -590,46 +658,54 @@ impl NodeLifecycleController {
                 };
                 tokio::select! {
                     biased;
-                    Some(change) = node_changed.recv() => {
-                        self.node_changed(&mut state, &caches, &change).await;
-                    }
-                    // Leases are only read from their store.
-                    Some(_) = lease_changed.recv() => {}
-                    Some(change) = pod_changed.recv() => {
-                        self.pod_changed(&mut state, &caches, &change).await;
-                    }
-                    _ = tick.tick() => {
-                        let synced = caches.nodes.has_synced()
-                            && caches.pods.has_synced()
-                            && caches.leases.has_synced();
-                        if synced {
-                            self.monitor(&mut state, &mut tainter, &mut zone, &caches).await;
-                        }
-                    }
+                    () = self.reported.notified() => self.take_in(&mut state).await,
+                    _ = tick.tick() => self.monitor(&mut state, &mut tainter, &mut zone).await,
                     () = tainting => self.taint_next(&mut tainter).await,
                 }
             }
         };
-        tokio::join!(reflecting, deciding);
+        tokio::select! {
+            () = deciding => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
     }
 
-    fn record(node: &str, reason: &str, message: &str) {
-        tracing::info!(node, reason, "{message}");
-    }
-
-    async fn node_changed(&self, state: &mut State, caches: &Caches, change: &Change<ObjectKey>) {
-        let node = match change {
-            Change::Added { new, .. } | Change::Updated { new, .. } => new,
-            Change::Deleted { key, .. } => {
-                state.retry.remove(&key.name);
-                return;
-            }
+    fn record(&self, node: &ObjectMeta, reason: &str, message: String) {
+        let regarding = Owner {
+            resource: &NODES,
+            api_version: "v1",
+            kind: "Node",
+            meta: node,
         };
-        // The change may be older than what the cache holds by now.
-        let Some(node) = caches.nodes.get(&ObjectKey::of(node)) else {
+        self.recorder
+            .event(&regarding, EventType::Normal, reason, message);
+    }
+
+    /// Acts on what the caches reported since the last look.
+    async fn take_in(&self, state: &mut State) {
+        let (removed, changed, landed) = {
+            let mut inbox = self.inbox();
+            (
+                std::mem::take(&mut inbox.removed_nodes),
+                std::mem::take(&mut inbox.changed_nodes),
+                std::mem::take(&mut inbox.landed_pods),
+            )
+        };
+        for name in removed {
+            state.retry.remove(&name);
+        }
+        for name in changed {
+            self.node_changed(&name).await;
+        }
+        for pod in landed {
+            self.pod_landed(state, &pod).await;
+        }
+    }
+
+    async fn node_changed(&self, name: &str) {
+        let Some(node) = self.nodes.get("", name) else {
             return;
         };
-        let name = &*node.meta.name;
         let (add, remove) = no_schedule_changes(&NodeView::of(&node));
         if !add.is_empty() || !remove.is_empty() {
             let remove: Vec<(&str, &str)> = remove
@@ -651,7 +727,7 @@ impl NodeLifecycleController {
             let result = self
                 .client
                 .patch(
-                    &ResourceRef::cluster(NODES, name),
+                    &ResourceRef::cluster(NODES.clone(), name),
                     Patch::merge(patch.to_string()),
                     &WriteOptions::default(),
                 )
@@ -662,54 +738,29 @@ impl NodeLifecycleController {
         }
     }
 
-    async fn pod_changed(&self, state: &mut State, caches: &Caches, change: &Change<ObjectKey>) {
-        let (key, old, new) = match change {
-            Change::Added { key, new } => (key, None, Some(new)),
-            Change::Updated { key, old, new } => (key, pod_node(old), Some(new)),
-            Change::Deleted { key, old } => (key, pod_node(old), None),
-        };
-        let node = new.and_then(pod_node);
-        if old == node {
-            return;
-        }
-        if let Some(old) = &old
-            && let Some(pods) = state.by_node.get_mut(old.as_str())
-        {
-            pods.remove(key);
-            if pods.is_empty() {
-                state.by_node.remove(old.as_str());
-            }
-        }
-        let (Some(node), Some(pod)) = (node, new) else {
+    /// A pod that lands on a node already known to be down must not look ready.
+    async fn pod_landed(&self, state: &State, key: &ObjectKey) {
+        let Some(pod) = self.pods.get_key(key) else {
             return;
         };
-        state
-            .by_node
-            .entry(node.as_str().into())
-            .or_default()
-            .insert(key.clone());
-        // A pod that lands on a node already known to be down must not look ready.
+        let Some(node) = pod_node(&pod) else {
+            return;
+        };
         let down = state
             .health
             .get(node.as_str())
             .and_then(|health| health.ready.as_ref())
             .is_some_and(|ready| ready.status != "True");
         if down
-            && caches.nodes.get(&ObjectKey::new("", &node)).is_some()
-            && let Err(error) = self.mark_pods_not_ready(std::slice::from_ref(pod)).await
+            && self.nodes.get("", &node).is_some()
+            && let Err(error) = self.mark_pods_not_ready(std::slice::from_ref(&pod)).await
         {
             tracing::warn!(pod = %key, %error, "marking pod not ready");
         }
     }
 
-    async fn monitor(
-        &self,
-        state: &mut State,
-        tainter: &mut Tainter,
-        zone: &mut Disruption,
-        caches: &Caches,
-    ) {
-        let nodes = caches.nodes.list();
+    async fn monitor(&self, state: &mut State, tainter: &mut Tainter, zone: &mut Disruption) {
+        let nodes = self.nodes.list();
         let present: HashSet<&str> = nodes.iter().map(|n| &*n.meta.name).collect();
         let removed: Vec<Box<str>> = state
             .known
@@ -718,10 +769,14 @@ impl NodeLifecycleController {
             .cloned()
             .collect();
         for name in removed {
-            Self::record(
-                &name,
+            let gone = ObjectMeta {
+                name: name.clone(),
+                ..ObjectMeta::default()
+            };
+            self.record(
+                &gone,
                 "RemovingNode",
-                &format!("Node {name} event: Removing Node {name} from Controller"),
+                format!("Node {name} event: Removing Node {name} from Controller"),
             );
             state.known.remove(&name);
             state.health.remove(&name);
@@ -732,14 +787,14 @@ impl NodeLifecycleController {
         for node in &nodes {
             let name = &*node.meta.name;
             if state.known.insert(name.into()) {
-                Self::record(
-                    name,
+                self.record(
+                    &node.meta,
                     "RegisteredNode",
-                    &format!("Node {name} event: Registered Node {name} in Controller"),
+                    format!("Node {name} event: Registered Node {name} in Controller"),
                 );
                 self.mark_reachable(tainter, node).await;
             }
-            let Some((observed, current)) = self.update_health(state, caches, node).await else {
+            let Some((observed, current)) = self.update_health(state, node).await else {
                 continue;
             };
             if !node.meta.labels.contains_key(EXCLUDE_DISRUPTION_LABEL) {
@@ -753,19 +808,24 @@ impl NodeLifecycleController {
                 .await;
             let went_down = current.status != "True" && observed.status == "True";
             if went_down {
-                Self::record(
-                    name,
+                self.record(
+                    &node.meta,
                     "NodeNotReady",
-                    &format!("Node {name} status is now: NodeNotReady"),
+                    format!("Node {name} status is now: NodeNotReady"),
                 );
             }
             if went_down || (state.retry.contains(name) && observed.status != "True") {
-                let pods: Vec<Object> = state
+                let assigned: Vec<ObjectKey> = self
+                    .inbox()
                     .by_node
                     .get(name)
                     .into_iter()
                     .flatten()
-                    .filter_map(|key| caches.pods.get(key))
+                    .cloned()
+                    .collect();
+                let pods: Vec<Object> = assigned
+                    .iter()
+                    .filter_map(|key| self.pods.get_key(key))
                     .collect();
                 if let Err(error) = self.mark_pods_not_ready(&pods).await {
                     tracing::warn!(node = name, %error, "marking pods not ready; will retry");
@@ -785,16 +845,15 @@ impl NodeLifecycleController {
     async fn update_health(
         &self,
         state: &mut State,
-        caches: &Caches,
         node: &Object,
     ) -> Option<(NodeCondition, Option<NodeCondition>)> {
         let name = &*node.meta.name;
         let view = NodeView::of(node);
         let created = node.meta.creation_timestamp.unwrap_or(Time::from_unix(0));
-        let now = (self.now)();
-        let lease = caches
+        let now = self.now();
+        let lease = self
             .leases
-            .get(&ObjectKey::new(NODE_LEASE_NAMESPACE, name))
+            .get(NODE_LEASE_NAMESPACE, name)
             .and_then(|lease| lease_renewed(&lease));
         let saved = state.health.get(name).cloned();
         let mut probed = probe(saved, view.ready(), created, lease, now, &self.config);
@@ -802,7 +861,7 @@ impl NodeLifecycleController {
         if probed.silent {
             // The lease cache may be behind: the API has the last word before a node is
             // declared unreachable.
-            let target = ResourceRef::namespaced(LEASES, NODE_LEASE_NAMESPACE, name);
+            let target = ResourceRef::namespaced(LEASES.clone(), NODE_LEASE_NAMESPACE, name);
             match self.client.get(&target).await {
                 Ok(live) => {
                     if let Some(renewed) = lease_renewed(&live)
@@ -862,7 +921,7 @@ impl NodeLifecycleController {
         created: Time,
         now: Time,
     ) -> Result<Option<NodeCondition>, Status> {
-        let target = ResourceRef::cluster(NODES, name);
+        let target = ResourceRef::cluster(NODES.clone(), name);
         let live = self.client.get(&target).await?;
         let live_view = NodeView::of(&live);
         if live_view.ready() != seen.ready() {
@@ -947,7 +1006,11 @@ impl NodeLifecycleController {
             return;
         };
         // Asked of the API, not the cache, which may not show yet why the node was queued.
-        let node = match self.client.get(&ResourceRef::cluster(NODES, &*name)).await {
+        let node = match self
+            .client
+            .get(&ResourceRef::cluster(NODES.clone(), &*name))
+            .await
+        {
             Ok(node) => node,
             Err(status) if status.is_not_found() => return,
             Err(error) => {
@@ -1004,7 +1067,7 @@ impl NodeLifecycleController {
         }
         if was_full {
             // Every node gets a full grace period again before it is judged.
-            let wall = (self.now)();
+            let wall = self.now();
             for health in state.health.values_mut() {
                 health.probe = wall;
             }
@@ -1035,12 +1098,12 @@ impl NodeLifecycleController {
     }
 
     async fn mark_pod_not_ready(&self, pod: &Object) -> Result<(), Status> {
-        let target = ResourceRef::namespaced(PODS, &*pod.meta.namespace, &*pod.meta.name);
+        let target = ResourceRef::namespaced(PODS.clone(), &*pod.meta.namespace, &*pod.meta.name);
         let live = self.client.get(&target).await?;
         let mut value: Value = live
             .decode()
             .map_err(|e| Status::internal_error(format_args!("decoding pod: {e}")))?;
-        if !mark_not_ready(&mut value, (self.now)()) {
+        if !mark_not_ready(&mut value, self.now()) {
             return Ok(());
         }
         let body = serde_json::to_vec(&value)
@@ -1052,7 +1115,18 @@ impl NodeLifecycleController {
                 &WriteOptions::default(),
             )
             .await?;
-        tracing::info!(pod = %ObjectKey::of(pod), reason = "NodeNotReady", "Node is not ready");
+        let regarding = Owner {
+            resource: &PODS,
+            api_version: "v1",
+            kind: "Pod",
+            meta: &pod.meta,
+        };
+        self.recorder.event(
+            &regarding,
+            EventType::Warning,
+            "NodeNotReady",
+            "Node is not ready",
+        );
         Ok(())
     }
 
@@ -1063,12 +1137,12 @@ impl NodeLifecycleController {
         add: &[(&str, &str)],
         remove: &[(&str, &str)],
     ) -> Result<(), Status> {
-        let added_at = (self.now)().to_string();
+        let added_at = self.now().to_string();
         let add: Vec<Value> = add
             .iter()
             .map(|(key, effect)| json!({"key": key, "effect": effect, "timeAdded": added_at}))
             .collect();
-        let target = ResourceRef::cluster(NODES, name);
+        let target = ResourceRef::cluster(NODES.clone(), name);
         let mut attempt = 0;
         loop {
             attempt += 1;

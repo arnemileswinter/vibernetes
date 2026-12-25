@@ -167,6 +167,31 @@ in
       '';
     };
 
+    systemReserved = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        cpu = "200m";
+        memory = "500Mi";
+      };
+      description = ''
+        What of the node is kept from pods for the system: `cpu`, `memory`,
+        `ephemeral-storage` and `pid`.
+      '';
+    };
+
+    kubeReserved = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        memory = "300Mi";
+      };
+      description = ''
+        What of the node is kept from pods for the node's own services, in
+        addition to systemReserved.
+      '';
+    };
+
     cpuManagerPolicy = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.enum [
@@ -668,6 +693,8 @@ in
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"
           ++ flag "max-parallel-image-pulls" cfg.maxParallelImagePulls
+          ++ optionsFlag "system-reserved" cfg.systemReserved
+          ++ optionsFlag "kube-reserved" cfg.kubeReserved
           ++ flag "cpu-manager-policy" cfg.cpuManagerPolicy
           ++ optionsFlag "cpu-manager-policy-options" cfg.cpuManagerPolicyOptions
           ++ flag "memory-manager-policy" cfg.memoryManagerPolicy

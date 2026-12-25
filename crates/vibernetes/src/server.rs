@@ -89,10 +89,9 @@ usage: vibernetes server [flags]
                                     name)
   --cri-socket=<path>               socket of the container runtime
   --fail-swap-on=<bool>             as a node, do not start on a machine with swap on
-                                    (default true)
-  --swap-behavior=<name>            what pods get of the swap of a machine started on
-                                    with --fail-swap-on=false: NoSwap (default) or
-                                    LimitedSwap
+                                    (default false: start, and warn)
+  --swap-behavior=<name>            what pods get of the machine's swap: NoSwap
+                                    (default) or LimitedSwap
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -169,7 +168,7 @@ impl Options {
             token_file: None,
             node_name: None,
             cri_socket: node::DEFAULT_CRI_SOCKET.into(),
-            fail_swap_on: true,
+            fail_swap_on: false,
             swap_behavior: v8s_node::SwapBehavior::NoSwap,
             disable_agent: false,
             service_cidr: None,

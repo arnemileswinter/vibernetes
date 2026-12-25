@@ -1,7 +1,6 @@
-//! Swap on the node. By default a node with swap does not start, as its pods' memory
-//! limits and the eviction thresholds assume there is none. A node configured to start
-//! with swap keeps it from its pods, or with `LimitedSwap` shares it among the
-//! containers of burstable pods by the memory they request.
+//! Swap on the node. A node on a machine with swap keeps it from its pods, or with
+//! `LimitedSwap` shares it among the containers of burstable pods by the memory they
+//! request. It can be told not to start on such a machine at all.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -39,8 +38,8 @@ impl FromStr for SwapBehavior {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SwapError {
     #[error(
-        "running with swap on is not supported: turn swap off, or configure the node to \
-         start with swap (fail-swap-on=false)"
+        "swap is on and the node is configured not to start with it (fail-swap-on): turn \
+         swap off, or drop that setting"
     )]
     On,
     #[error("whether swap is on cannot be told: reading {path}: {reason}")]
@@ -61,22 +60,36 @@ fn is_on(swaps: &str) -> bool {
     swaps.lines().skip(1).any(|line| !line.trim().is_empty())
 }
 
-/// Refuses a machine with swap on unless the node is configured to start with it.
-/// That it cannot be told counts as swap being on.
+/// Refuses a machine with swap on when the node is configured not to start with it;
+/// that it cannot be told then counts as swap being on. Otherwise swap that is on is
+/// only pointed out.
 pub(crate) fn check(config: &Config, host_root: &Path) -> Result<(), SwapError> {
-    if !config.fail_swap_on {
-        return Ok(());
-    }
     let path = host_root.join("proc/swaps");
-    match std::fs::read_to_string(&path) {
-        Ok(swaps) if is_on(&swaps) => Err(SwapError::On),
-        Ok(_) => Ok(()),
+    let on = match std::fs::read_to_string(&path) {
+        Ok(swaps) => is_on(&swaps),
         // A kernel built without swap has no such file.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(SwapError::Unreadable {
-            path: path.display().to_string(),
-            reason: error.to_string(),
-        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if config.fail_swap_on => {
+            return Err(SwapError::Unreadable {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            });
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "whether swap is on cannot be told");
+            false
+        }
+    };
+    match (on, config.fail_swap_on, config.swap_behavior) {
+        (true, true, _) => Err(SwapError::On),
+        (true, false, SwapBehavior::NoSwap) => {
+            tracing::warn!(
+                "swap is on: pods are kept from it, but memory figures of the node and \
+                 its eviction thresholds do not account for what the system swaps"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -150,6 +163,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("proc")).unwrap();
         let mut config = Config::new("n1", Vec::new());
+        config.fail_swap_on = true;
         assert_eq!(check(&config, &root), Ok(()));
         std::fs::write(root.join("proc/swaps"), "Filename Type Size Used Priority\n").unwrap();
         assert_eq!(check(&config, &root), Ok(()));

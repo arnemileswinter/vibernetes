@@ -14,6 +14,7 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
@@ -54,8 +55,29 @@ enum Finished {
     /// The pause after a crash is over: the pod gets a new worker.
     Restart(String),
     Cleanup(String),
+    /// The pods stopped to make room for this critical pod have had their time.
+    Room(String),
     Reader,
 }
+
+/// What the node says to a pod bound to it.
+enum Admission {
+    Admitted,
+    Rejected(Rejection),
+    /// Pods are being stopped to make room; they have this many seconds to stop.
+    Waiting(i64),
+}
+
+/// A critical pod that waits for the room of pods that are being stopped.
+struct WaitingForRoom {
+    pod: Arc<Pod>,
+    /// From then on the pod is admitted or turned away with what room there is.
+    until: Instant,
+}
+
+/// How much longer than their grace periods a critical pod waits for the pods stopped
+/// for it.
+const ROOM_MARGIN: Duration = Duration::from_secs(10);
 
 pub(crate) struct PodManager<R> {
     shared: Arc<Shared<R>>,
@@ -70,6 +92,8 @@ pub(crate) struct PodManager<R> {
     /// Pods whose worker crashed, waiting for a new one, and how often each crashed.
     restarting: HashMap<String, Arc<Pod>>,
     crashes: HashMap<String, u32>,
+    /// Critical pods not admitted yet, by uid; bounded by the pods bound to the node.
+    waiting_for_room: HashMap<String, WaitingForRoom>,
     tasks: JoinSet<Finished>,
 }
 
@@ -136,6 +160,7 @@ impl<R: Runtime> PodManager<R> {
             synced: false,
             restarting: HashMap::new(),
             crashes: HashMap::new(),
+            waiting_for_room: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -168,14 +193,17 @@ impl<R: Runtime> PodManager<R> {
                 update = updates.recv() => match update {
                     Some(ListWatchEvent::Replace(objects)) => {
                         self.replace(&objects).await;
+                        self.retry_waiting_for_room().await;
                         self.retry_pending().await;
                     }
                     Some(ListWatchEvent::Apply(object)) => {
                         self.apply(&object).await;
+                        self.retry_waiting_for_room().await;
                         self.retry_pending().await;
                     }
                     Some(ListWatchEvent::Delete(object)) => {
                         self.remove(&object.meta.uid);
+                        self.retry_waiting_for_room().await;
                         self.retry_pending().await;
                     }
                     None => return,
@@ -194,6 +222,12 @@ impl<R: Runtime> PodManager<R> {
                         self.crashes.remove(&uid);
                         self.retry_pending().await;
                         self.shared.pods.remove(&uid);
+                        self.retry_waiting_for_room().await;
+                    }
+                    Ok(Finished::Room(uid)) => {
+                        if let Some(waiting) = self.waiting_for_room.get(&uid) {
+                            self.dispatch(waiting.pod.clone()).await;
+                        }
                     }
                     Ok(Finished::Crashed(uid)) => self.worker_crashed(uid),
                     Ok(Finished::Restart(uid)) => {
@@ -295,7 +329,20 @@ impl<R: Runtime> PodManager<R> {
         });
     }
 
+    /// Tries again to admit the critical pods that wait for room.
+    async fn retry_waiting_for_room(&mut self) {
+        let waiting: Vec<Arc<Pod>> = self
+            .waiting_for_room
+            .values()
+            .map(|waiting| waiting.pod.clone())
+            .collect();
+        for pod in waiting {
+            self.dispatch(pod).await;
+        }
+    }
+
     fn remove(&mut self, pod_uid: &str) {
+        self.waiting_for_room.remove(pod_uid);
         if self.restarting.remove(pod_uid).is_some() {
             self.crashes.remove(pod_uid);
             self.shared.view.forget(pod_uid);
@@ -308,12 +355,16 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn admit(&self, pod: &Pod) -> Option<Rejection> {
-        self.admit_making_room(pod, false).await
+        match self.admit_making_room(pod, false).await {
+            Admission::Rejected(rejection) => Some(rejection),
+            Admission::Admitted | Admission::Waiting(_) => None,
+        }
     }
 
-    /// Admits the pod; with `make_room`, a critical pod the node lacks resources for is
-    /// admitted at the cost of pods that give way to it, which are stopped.
-    async fn admit_making_room(&self, pod: &Pod, make_room: bool) -> Option<Rejection> {
+    /// Decides on the pod; with `make_room`, a critical pod the node lacks resources for
+    /// is not turned away while pods that give way to it hold them: those are stopped
+    /// and the pod waits for them.
+    async fn admit_making_room(&self, pod: &Pod, make_room: bool) -> Admission {
         let syncer = &self.shared.syncer;
         let target = ResourceRef::cluster(NODES, syncer.config.node_name.as_str());
         let node = match syncer.client.get(&target).await.map(|o| o.decode::<Node>()) {
@@ -340,33 +391,37 @@ impl<R: Runtime> PodManager<R> {
             allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
             kernel_release: &self.kernel_release,
         };
-        let mut admitted = admit(pod, &others, &facts);
+        let admitted = admit(pod, &others, &facts);
         if make_room
             && admitted.is_err()
             && let Some(victims) = preemption::victims(pod, &others, &facts)
         {
+            let mut grace_seconds = 0;
             for victim in victims.into_iter().map(|index| others[index]) {
-                tracing::info!(
-                    pod = uid(victim),
-                    critical = uid(pod),
-                    "stopping a pod to admit a critical pod"
-                );
-                syncer.events.record(
-                    &pod_reference(victim, None),
-                    WARNING,
-                    "Preempting",
-                    "Preempted in order to admit critical pod",
-                );
-                self.shared
-                    .pods
-                    .terminate(uid(victim), preemption::order(victim));
+                let order = preemption::order(victim);
+                grace_seconds = grace_seconds.max(order.grace_seconds);
+                // A pod already told to stop is waited for and not told again.
+                if self.shared.pods.terminate(uid(victim), order) {
+                    tracing::info!(
+                        pod = uid(victim),
+                        critical = uid(pod),
+                        "stopping a pod to admit a critical pod"
+                    );
+                    syncer.events.record(
+                        &pod_reference(victim, None),
+                        WARNING,
+                        "Preempting",
+                        "Preempted in order to admit critical pod",
+                    );
+                }
             }
-            admitted = Ok(());
+            return Admission::Waiting(grace_seconds);
         }
         admitted
             .err()
             .or_else(|| crate::shutdown::admit(&self.shared.alerts))
             .or_else(|| crate::eviction::admit(pod, &self.shared.alerts))
+            .map_or(Admission::Admitted, Admission::Rejected)
     }
 
     /// Grants the pod the resources it asks for if they differ from those it holds and
@@ -466,14 +521,27 @@ impl<R: Runtime> PodManager<R> {
             }
             return;
         }
-        let allocations = &self.shared.syncer.allocations;
+        let syncer = self.shared.syncer.clone();
+        let allocations = &syncer.allocations;
         let rejection = if is_terminal(&pod) {
             None
         } else {
+            // A pod that has waited its time is decided on with the room there is.
+            let waited_out = self
+                .waiting_for_room
+                .get(&pod_uid)
+                .is_some_and(|waiting| waiting.until <= Instant::now());
             // A pod met again after a restart is admitted with what it was granted.
-            let rejection = self
-                .admit_making_room(&allocations.allocated_pod(&pod), true)
-                .await;
+            let granted = allocations.allocated_pod(&pod);
+            let admission = self.admit_making_room(&granted, !waited_out).await;
+            let rejection = match admission {
+                Admission::Admitted => None,
+                Admission::Rejected(rejection) => Some(rejection),
+                Admission::Waiting(grace_seconds) => {
+                    self.wait_for_room(pod_uid, pod, grace_seconds);
+                    return;
+                }
+            };
             if rejection.is_none()
                 && let Err(error) = allocations.grant_admitted(&pod)
             {
@@ -489,6 +557,7 @@ impl<R: Runtime> PodManager<R> {
                 &*rejection.message,
             );
         }
+        self.waiting_for_room.remove(&pod_uid);
         let poke = Arc::new(Notify::new());
         let rejected = rejection.is_some();
         if !rejected {
@@ -514,6 +583,23 @@ impl<R: Runtime> PodManager<R> {
                 rejected,
             },
         );
+    }
+
+    /// Keeps a critical pod without a worker until the pods stopped for it are gone or
+    /// have had their grace periods.
+    fn wait_for_room(&mut self, pod_uid: String, pod: Arc<Pod>, grace_seconds: i64) {
+        if let Some(waiting) = self.waiting_for_room.get_mut(&pod_uid) {
+            waiting.pod = pod;
+            return;
+        }
+        let grace = Duration::from_secs(u64::try_from(grace_seconds).unwrap_or(0));
+        let until = Instant::now() + grace + ROOM_MARGIN;
+        self.waiting_for_room
+            .insert(pod_uid.clone(), WaitingForRoom { pod, until });
+        self.tasks.spawn(async move {
+            tokio::time::sleep_until(until).await;
+            Finished::Room(pod_uid)
+        });
     }
 
     /// Wakes the workers whose containers changed without an event, and removes pods the

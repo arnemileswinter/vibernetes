@@ -33,9 +33,10 @@ usage: vibernetes agent [flags]
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
   --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
-  --fail-swap-on=<bool>      do not start on a machine with swap on (default true)
-  --swap-behavior=<name>     what pods get of the swap of a machine started on with
-                             --fail-swap-on=false: NoSwap (default) or LimitedSwap
+  --fail-swap-on=<bool>      do not start on a machine with swap on (default false:
+                             start, and warn)
+  --swap-behavior=<name>     what pods get of the machine's swap: NoSwap (default) or
+                             LimitedSwap
   --cluster-dns=<ip>         address pods resolve names at (default: what the cluster
                              publishes)
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
@@ -221,7 +222,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             wireguard_port: options.wireguard_port,
             cluster_port: None,
             mtu: options.mtu,
-            fail_swap_on: options.fail_swap_on.unwrap_or(true),
+            fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),
             cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
                 address,

@@ -81,6 +81,8 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
 | `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
+| `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
+| `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens:

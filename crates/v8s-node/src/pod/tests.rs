@@ -2232,3 +2232,80 @@ async fn sandbox_without_the_user_namespace_of_its_pod_is_replaced() {
     assert!(!cluster.calls_of("StopPodSandbox").is_empty());
     assert!(cluster.runtime.sandbox_configs().iter().all(in_namespace));
 }
+
+#[tokio::test(start_paused = true)]
+async fn critical_pod_waits_for_the_pods_stopped_for_it() {
+    let cluster = Cluster::start();
+    let cpu = |amount: &str| json!({"requests": {"cpu": amount}});
+    cluster
+        .create_pod(
+            "lesser",
+            json!({"terminationGracePeriodSeconds": 5,
+                "containers": [{"name": "a", "resources": cpu("3")}]}),
+        )
+        .await;
+    cluster.wait_for_phase("lesser", "Running").await;
+    cluster
+        .create_pod(
+            "critical",
+            json!({"priority": 2_000_000_000,
+                "containers": [{"name": "a", "resources": cpu("2")}]}),
+        )
+        .await;
+
+    let stopped = cluster.wait_for_phase("lesser", "Failed").await;
+    let status = stopped.status.unwrap();
+    assert_eq!(status.reason.as_deref(), Some("Preempting"));
+    assert!(
+        status
+            .conditions
+            .iter()
+            .flatten()
+            .any(|c| c.type_ == "DisruptionTarget")
+    );
+    let admitted = cluster.wait_for_phase("critical", "Running").await;
+    assert_ne!(admitted.status.unwrap().reason.as_deref(), Some("OutOfcpu"));
+    assert!(
+        cluster
+            .has_event("Preempting", "Preempted in order to admit critical pod")
+            .await
+    );
+    // The critical pod got nothing in the runtime before the other was stopped.
+    let calls = cluster.runtime.calls();
+    let stop = calls
+        .iter()
+        .position(|call| call.starts_with("StopPodSandbox"))
+        .unwrap();
+    let second_sandbox = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.starts_with("RunPodSandbox"))
+        .nth(1)
+        .unwrap()
+        .0;
+    assert!(stop < second_sandbox, "{calls:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn critical_pod_without_room_to_make_is_turned_away() {
+    let cluster = Cluster::start();
+    let cpu = |amount: &str| json!({"requests": {"cpu": amount}});
+    cluster
+        .create_pod(
+            "peer",
+            json!({"priority": 2_000_000_000,
+                "containers": [{"name": "a", "resources": cpu("3")}]}),
+        )
+        .await;
+    cluster.wait_for_phase("peer", "Running").await;
+    cluster
+        .create_pod(
+            "critical",
+            json!({"priority": 2_000_000_000,
+                "containers": [{"name": "a", "resources": cpu("2")}]}),
+        )
+        .await;
+    let rejected = cluster.wait_for_phase("critical", "Failed").await;
+    assert_eq!(rejected.status.unwrap().reason.as_deref(), Some("OutOfcpu"));
+    assert_eq!(phase(&cluster.pod("peer").await.unwrap()), "Running");
+}

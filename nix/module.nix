@@ -241,6 +241,28 @@ in
       '';
     };
 
+    failSwapOn = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether the node refuses to start on a machine with swap on. Without
+        it the node starts and warns; pods get none of the swap unless
+        swapBehavior shares it.
+      '';
+    };
+
+    swapBehavior = lib.mkOption {
+      type = lib.types.enum [
+        "NoSwap"
+        "LimitedSwap"
+      ];
+      default = "NoSwap";
+      description = ''
+        What pods get of the machine's swap: none, or with LimitedSwap a
+        share for the containers of burstable pods by the memory they request.
+      '';
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -449,6 +471,8 @@ in
             ++ flag "server" cfg.serverUrl
             ++ flag "ca-cert-hash" cfg.caCertHash
           )
+          ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"
+          ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
           ++ cfg.extraFlags
         );
         Restart = "on-failure";

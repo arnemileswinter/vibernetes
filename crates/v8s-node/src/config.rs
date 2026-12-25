@@ -82,7 +82,8 @@ pub struct Config {
     /// it belongs to the critical pods.
     pub shutdown_grace_period: Duration,
     pub shutdown_grace_period_critical_pods: Duration,
-    /// The node does not start on a machine with swap on.
+    /// Whether the node refuses to start on a machine with swap on. Without it, swap
+    /// that is on is kept from the pods unless `swap_behavior` shares it.
     pub fail_swap_on: bool,
     /// What pods get of the swap of a machine the node does start on.
     pub swap_behavior: SwapBehavior,
@@ -122,7 +123,7 @@ impl Config {
             container_log_max_files: 5,
             shutdown_grace_period: Duration::from_secs(30),
             shutdown_grace_period_critical_pods: Duration::from_secs(10),
-            fail_swap_on: true,
+            fail_swap_on: false,
             swap_behavior: SwapBehavior::NoSwap,
         }
     }

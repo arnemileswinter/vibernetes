@@ -2,11 +2,13 @@
 //! kubelet's stats summary.
 //!
 //! The cgroups the agent owns (the node's root, `kubepods`, one per pod) are read
-//! directly; what only the runtime knows (containers, their writable layers, pod network
-//! interfaces, the image filesystem) comes from CRI; directories are measured on disk.
-//! Swap and pressure stalls of a container are read from its cgroup.
+//! directly; what only the runtime knows (containers, their writable layers, the image
+//! filesystem) comes from CRI; directories are measured on disk. Swap and pressure stalls
+//! of a container are read from its cgroup, and its CPU and memory too where the runtime
+//! does not tell them. The network of a pod is that of its sandbox's process.
 
 pub(crate) mod cgroup;
+mod containers;
 pub(crate) mod disk;
 pub(crate) mod host;
 mod load;
@@ -22,6 +24,7 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use self::cgroup::Memory;
+use self::containers::{OfPod, Running, Told};
 use self::disk::DirectoryUsage;
 use self::load::{IoStats, PsiStats, SwapStats};
 use crate::cri::{Runtime, v1};
@@ -46,6 +49,8 @@ const RUNTIME_CONTAINER: &str = "runtime";
 const DEFAULT_INTERFACE: &str = "eth0";
 /// Directory sizes are measured again once they are this old.
 const DISK_USAGE_MAX_AGE: Duration = Duration::from_secs(60);
+/// That the runtime tells too little is said in the journal once in this time.
+const COMPLAIN_EVERY: Duration = Duration::from_secs(60);
 const EMPTY_DIR_PLUGIN: &str = "kubernetes.io~empty-dir";
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -53,6 +58,9 @@ const EMPTY_DIR_PLUGIN: &str = "kubernetes.io~empty-dir";
 pub(crate) struct Summary {
     pub node: NodeStats,
     pub pods: Vec<PodStats>,
+    /// The runtime failed to tell a part of it.
+    #[serde(skip)]
+    pub incomplete: bool,
 }
 
 impl Summary {
@@ -322,19 +330,9 @@ fn value(wrapped: Option<&v1::UInt64Value>) -> Option<u64> {
     wrapped.map(|w| w.value)
 }
 
-fn interface(usage: &v1::NetworkInterfaceUsage) -> InterfaceStats {
-    InterfaceStats {
-        name: usage.name.clone(),
-        rx_bytes: value(usage.rx_bytes.as_ref()),
-        rx_errors: value(usage.rx_errors.as_ref()),
-        tx_bytes: value(usage.tx_bytes.as_ref()),
-        tx_errors: value(usage.tx_errors.as_ref()),
-    }
-}
-
-/// The machine's own interfaces: those of its first process.
-fn host_network(proc: &Path, time: Time) -> Option<NetworkStats> {
-    let interfaces: Vec<InterfaceStats> = host::interfaces(proc, 1)
+/// The interfaces a process sees: those of its pod, or the machine's own.
+fn network(proc: &Path, pid: u32, time: Time) -> Option<NetworkStats> {
+    let interfaces: Vec<InterfaceStats> = host::interfaces(proc, pid)
         .into_iter()
         .map(|interface| InterfaceStats {
             rx_bytes: Some(interface.received[0]),
@@ -376,12 +374,15 @@ pub(crate) struct StatsProvider<R> {
     pod_logs_dir: PathBuf,
     proc: PathBuf,
     /// The last CPU reading per cgroup, to turn the counters into rates. Holds the node,
-    /// its system containers and the pods of the last summary.
+    /// its system containers, the pods of the last summary and those of their containers
+    /// whose use the runtime did not tell.
     cpu_samples: Mutex<HashMap<String, (u64, i64)>>,
     /// Measured directory sizes per pod, of the pods of the last summary.
     disk: Mutex<HashMap<String, (Instant, Arc<PodDisk>)>>,
     /// The volumes that do not count towards what a pod holds on the node's filesystem.
     volume_usage: Option<Arc<VolumeUsage>>,
+    /// When the journal was last told that the runtime tells too little.
+    complained: Mutex<Option<Instant>>,
 }
 
 /// What one pod holds on the node's filesystem.
@@ -410,6 +411,7 @@ impl<R: Runtime> StatsProvider<R> {
             cpu_samples: Mutex::new(HashMap::new()),
             disk: Mutex::new(HashMap::new()),
             volume_usage: None,
+            complained: Mutex::new(None),
         }
     }
 
@@ -447,6 +449,18 @@ impl<R: Runtime> StatsProvider<R> {
 
     fn now(&self) -> Time {
         api::time_from_nanos(self.clock.unix_nanos())
+    }
+
+    fn complain(&self, failures: &[String]) {
+        let mut last = self
+            .complained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !failures.is_empty() && last.is_none_or(|at| at.elapsed() >= COMPLAIN_EVERY) {
+            *last = Some(Instant::now());
+            let failures = failures.join("; ");
+            tracing::warn!(%failures, "the runtime does not tell all figures of the pods");
+        }
     }
 
     fn cpu(&self, key: &str, dir: &Path, keep: &mut Vec<String>) -> Option<CpuStats> {
@@ -631,33 +645,47 @@ impl<R: Runtime> StatsProvider<R> {
 
     fn container(
         &self,
-        stats: &v1::ContainerStats,
+        running: &Running,
         filesystems: &Filesystems,
         disk: &PodDisk,
         pod_cgroup: &Path,
-        created: &HashMap<String, i64>,
+        keep: &mut Vec<String>,
     ) -> Option<ContainerStats> {
-        let attributes = stats.attributes.as_ref()?;
-        let name = attributes.metadata.as_ref()?.name.clone();
+        let Running { container, usage } = running;
+        let name = container.metadata.as_ref()?.name.clone();
         let time = self.now();
-        let cgroup = pod_cgroup.join(format!("{CONTAINER_SCOPE}{}.scope", attributes.id));
-        let cpu = stats.cpu.as_ref().map(|cpu| CpuStats {
-            time: api::time_from_nanos(cpu.timestamp),
-            usage_nano_cores: value(cpu.usage_nano_cores.as_ref()),
-            usage_core_nano_seconds: value(cpu.usage_core_nano_seconds.as_ref()),
-            psi: psi(&cgroup, "cpu"),
-        });
-        let memory = stats.memory.as_ref().map(|memory| MemoryStats {
-            time: api::time_from_nanos(memory.timestamp),
-            available_bytes: value(memory.available_bytes.as_ref()),
-            usage_bytes: value(memory.usage_bytes.as_ref()),
-            working_set_bytes: value(memory.working_set_bytes.as_ref()),
-            rss_bytes: value(memory.rss_bytes.as_ref()),
-            page_faults: value(memory.page_faults.as_ref()),
-            major_page_faults: value(memory.major_page_faults.as_ref()),
-            psi: psi(&cgroup, "memory"),
-        });
-        let rootfs = stats.writable_layer.as_ref().map(|layer| {
+        let cgroup = pod_cgroup.join(format!("{CONTAINER_SCOPE}{}.scope", container.id));
+        let of_cgroup = cgroup::memory(&cgroup);
+        let cpu = usage
+            .as_ref()
+            .and_then(|usage| usage.cpu.as_ref())
+            .filter(|cpu| cpu.usage_core_nano_seconds.is_some())
+            .map(|cpu| CpuStats {
+                time: api::time_from_nanos(cpu.timestamp),
+                usage_nano_cores: value(cpu.usage_nano_cores.as_ref()),
+                usage_core_nano_seconds: value(cpu.usage_core_nano_seconds.as_ref()),
+                psi: psi(&cgroup, "cpu"),
+            })
+            .or_else(|| self.cpu(&container.id, &cgroup, keep));
+        let memory = usage
+            .as_ref()
+            .and_then(|usage| usage.memory.as_ref())
+            .filter(|memory| memory.working_set_bytes.is_some())
+            .map(|memory| MemoryStats {
+                time: api::time_from_nanos(memory.timestamp),
+                available_bytes: value(memory.available_bytes.as_ref()),
+                usage_bytes: value(memory.usage_bytes.as_ref()),
+                working_set_bytes: value(memory.working_set_bytes.as_ref()),
+                rss_bytes: value(memory.rss_bytes.as_ref()),
+                page_faults: value(memory.page_faults.as_ref()),
+                major_page_faults: value(memory.major_page_faults.as_ref()),
+                psi: psi(&cgroup, "memory"),
+            })
+            .or_else(|| Some(self.memory(&cgroup, of_cgroup.as_ref()?)));
+        let layer = usage
+            .as_ref()
+            .and_then(|usage| usage.writable_layer.as_ref());
+        let rootfs = layer.map(|layer| {
             let usage = DirectoryUsage {
                 bytes: value(layer.used_bytes.as_ref()).unwrap_or(0),
                 inodes: value(layer.inodes_used.as_ref()).unwrap_or(0),
@@ -670,34 +698,38 @@ impl<R: Runtime> StatsProvider<R> {
             .map(|usage| FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()));
         Some(ContainerStats {
             name,
-            start_time: created
-                .get(&attributes.id)
-                .map(|nanos| api::time_from_nanos(*nanos)),
+            start_time: Some(api::time_from_nanos(container.created_at)),
             cpu,
             memory,
             io: self.io(&cgroup),
-            swap: cgroup::memory(&cgroup).and_then(|memory| SwapStats::of(&memory, time)),
+            swap: of_cgroup.and_then(|memory| SwapStats::of(&memory, time)),
             rootfs,
             logs,
         })
     }
 
+    /// The network of the pod whose sandbox this is, as its process sees it.
+    fn pod_network(&self, sandbox: &str, pod_cgroup: &Path) -> Option<NetworkStats> {
+        let scope = pod_cgroup.join(format!("{CONTAINER_SCOPE}{sandbox}.scope"));
+        let process = cgroup::processes_of_container(&scope).first?;
+        network(&self.proc, process, self.now())
+    }
+
     async fn pod(
         &self,
         pod: &Arc<Pod>,
-        sandbox: Option<&v1::LinuxPodSandboxStats>,
+        runs: &OfPod,
         filesystems: &Filesystems,
-        created: &HashMap<String, i64>,
         keep: &mut Vec<String>,
     ) -> PodStats {
         let pod_uid = uid(pod);
         let time = self.now();
         let cgroup = self.cgroup_root.join(pod_cgroup_path(pod));
         let disk = self.pod_disk(pod).await;
-        let containers: Vec<ContainerStats> = sandbox
+        let containers: Vec<ContainerStats> = runs
+            .containers
             .iter()
-            .flat_map(|s| &s.containers)
-            .filter_map(|c| self.container(c, filesystems, &disk, &cgroup, created))
+            .filter_map(|running| self.container(running, filesystems, &disk, &cgroup, keep))
             .collect();
         let mut volumes: Vec<VolumeStats> = disk
             .volumes
@@ -720,19 +752,11 @@ impl<R: Runtime> StatsProvider<R> {
             ephemeral.inodes += volume.fs.inodes_used.unwrap_or(0);
         }
         volumes.extend(self.mounted_volumes(pod));
-        let network = sandbox
-            .and_then(|s| s.network.as_ref())
-            .map(|network| NetworkStats {
-                time: api::time_from_nanos(network.timestamp),
-                default: network
-                    .default_interface
-                    .as_ref()
-                    .map(interface)
-                    .unwrap_or_default(),
-                interfaces: network.interfaces.iter().map(interface).collect(),
-            });
-        let process_count = cgroup::number(&cgroup.join("pids.current"))
-            .or_else(|| value(sandbox?.process.as_ref()?.process_count.as_ref()));
+        let network = runs
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| self.pod_network(sandbox, &cgroup));
+        let process_count = cgroup::number(&cgroup.join("pids.current"));
         let memory = cgroup::memory(&cgroup);
         PodStats {
             pod_ref: PodReference {
@@ -762,36 +786,8 @@ impl<R: Runtime> StatsProvider<R> {
         let time = self.now();
         let mut keep = Vec::with_capacity(pods.len() + 4);
         let (filesystems, image_usage) = self.filesystems().await;
-        let sandboxes = match self.runtime.list_pod_sandbox_stats().await {
-            Ok(stats) => stats,
-            Err(error) => {
-                tracing::debug!(%error, "runtime reports no pod stats");
-                Vec::new()
-            }
-        };
-        // When each container was created, which the summary calls its start.
-        let created: HashMap<String, i64> = match self.runtime.list_containers(None).await {
-            Ok(containers) => containers
-                .into_iter()
-                .map(|container| (container.id, container.created_at))
-                .collect(),
-            Err(error) => {
-                tracing::debug!(%error, "start times of containers unknown");
-                HashMap::new()
-            }
-        };
-        let sandbox_of = |pod_uid: &str| {
-            sandboxes
-                .iter()
-                .find(|s| {
-                    s.attributes
-                        .as_ref()
-                        .and_then(|a| a.metadata.as_ref())
-                        .is_some_and(|m| m.uid == pod_uid)
-                })
-                .and_then(|s| s.linux.as_ref())
-        };
-
+        let told = Told::by(&*self.runtime).await;
+        self.complain(&told.failures);
         let mut root_memory = cgroup::memory(&self.cgroup_root);
         if let Some(memory) = &mut root_memory {
             memory.swap = host::swap_used(&self.proc);
@@ -816,7 +812,7 @@ impl<R: Runtime> StatsProvider<R> {
             cpu: self.cpu("", &self.cgroup_root, &mut keep),
             memory: root_memory.as_ref().map(|memory| self.node_memory(memory)),
             io: self.io(&self.cgroup_root),
-            network: host_network(&self.proc, time.clone()),
+            network: network(&self.proc, 1, time.clone()),
             swap: root_memory.and_then(|memory| SwapStats::of(&memory, time.clone())),
             fs: filesystems
                 .node
@@ -830,11 +826,10 @@ impl<R: Runtime> StatsProvider<R> {
         };
 
         let mut stats = Vec::with_capacity(pods.len());
+        let nothing = OfPod::default();
         for pod in pods {
-            stats.push(
-                self.pod(pod, sandbox_of(uid(pod)), &filesystems, &created, &mut keep)
-                    .await,
-            );
+            let runs = told.pods.get(uid(pod)).unwrap_or(&nothing);
+            stats.push(self.pod(pod, runs, &filesystems, &mut keep).await);
         }
         self.cpu_samples
             .lock()
@@ -844,7 +839,11 @@ impl<R: Runtime> StatsProvider<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|pod_uid, _| pods.iter().any(|p| uid(p) == pod_uid));
-        Summary { node, pods: stats }
+        Summary {
+            node,
+            pods: stats,
+            incomplete: !told.failures.is_empty(),
+        }
     }
 }
 

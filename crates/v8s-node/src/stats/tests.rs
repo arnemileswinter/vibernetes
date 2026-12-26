@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::cri::fake::FakeRuntime;
+use crate::cri::{ErrorKind, RuntimeError};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -40,6 +41,21 @@ fn pod(value: serde_json::Value) -> Arc<Pod> {
 
 fn wrapped(value: u64) -> Option<v1::UInt64Value> {
     Some(v1::UInt64Value { value })
+}
+
+fn attributes(id: &str) -> Option<v1::ContainerAttributes> {
+    Some(v1::ContainerAttributes {
+        id: id.to_owned(),
+        ..v1::ContainerAttributes::default()
+    })
+}
+
+/// The interfaces of a process whose `eth0` received and sent these many bytes.
+fn interfaces(received: u64, sent: u64) -> String {
+    format!(
+        "Inter-|\n face |\n lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n\
+         eth0: {received} 2 1 3 0 0 0 0 {sent} 4 5 6 0 0 0 0\n"
+    )
 }
 
 struct Fixture {
@@ -166,47 +182,23 @@ async fn pods_combine_their_cgroup_the_runtime_and_the_disk() {
     let volumes = f.root.join("state/pods/u1/volumes").join(EMPTY_DIR_PLUGIN);
     write(&volumes.join("scratch/data"), &"y".repeat(100_000));
     write(&volumes.join("ram/data"), "z");
-    f.runtime.set_sandbox_stats(vec![v1::PodSandboxStats {
-        attributes: Some(v1::PodSandboxAttributes {
-            metadata: Some(v1::PodSandboxMetadata {
-                uid: "u1".to_owned(),
-                ..v1::PodSandboxMetadata::default()
-            }),
-            ..v1::PodSandboxAttributes::default()
+    let (sandbox, container) = f.runtime.add_running("u1", "c");
+    f.runtime.set_container_stats(vec![v1::ContainerStats {
+        attributes: attributes(&container),
+        memory: Some(v1::MemoryUsage {
+            working_set_bytes: wrapped(30 * MIB),
+            ..v1::MemoryUsage::default()
         }),
-        linux: Some(v1::LinuxPodSandboxStats {
-            network: Some(v1::NetworkUsage {
-                default_interface: Some(v1::NetworkInterfaceUsage {
-                    name: "eth0".to_owned(),
-                    rx_bytes: wrapped(11),
-                    tx_bytes: wrapped(22),
-                    ..v1::NetworkInterfaceUsage::default()
-                }),
-                ..v1::NetworkUsage::default()
-            }),
-            containers: vec![v1::ContainerStats {
-                attributes: Some(v1::ContainerAttributes {
-                    metadata: Some(v1::ContainerMetadata {
-                        name: "c".to_owned(),
-                        attempt: 0,
-                    }),
-                    ..v1::ContainerAttributes::default()
-                }),
-                memory: Some(v1::MemoryUsage {
-                    working_set_bytes: wrapped(30 * MIB),
-                    ..v1::MemoryUsage::default()
-                }),
-                writable_layer: Some(v1::FilesystemUsage {
-                    used_bytes: wrapped(4096),
-                    inodes_used: wrapped(3),
-                    ..v1::FilesystemUsage::default()
-                }),
-                ..v1::ContainerStats::default()
-            }],
-            ..v1::LinuxPodSandboxStats::default()
+        writable_layer: Some(v1::FilesystemUsage {
+            used_bytes: wrapped(4096),
+            inodes_used: wrapped(3),
+            ..v1::FilesystemUsage::default()
         }),
-        ..v1::PodSandboxStats::default()
+        ..v1::ContainerStats::default()
     }]);
+    let scope = cgroup.join(format!("cri-containerd-{sandbox}.scope"));
+    write(&scope.join("container/cgroup.procs"), "70\n");
+    write(&f.root.join("proc/70/net/dev"), &interfaces(11, 22));
 
     let summary = f.provider.summary(std::slice::from_ref(&pod)).await;
     let stats = summary.pod("u1").unwrap();
@@ -336,53 +328,11 @@ async fn a_container_started_when_the_runtime_created_it() {
         "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
         "spec": {"containers": [{"name": "c", "image": "i"}]},
     }));
-    let metadata = |name: &str| {
-        Some(v1::ContainerMetadata {
-            name: name.to_owned(),
-            attempt: 0,
-        })
-    };
-    f.runtime.add_local_image("i");
-    let sandbox = v1::PodSandboxConfig::default();
-    let sandbox_id = f
-        .runtime
-        .run_pod_sandbox(sandbox.clone(), String::new())
-        .await
-        .unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let config = v1::ContainerConfig {
-        metadata: metadata("c"),
-        image: Some(v1::ImageSpec {
-            image: "i".to_owned(),
-            ..v1::ImageSpec::default()
-        }),
-        ..v1::ContainerConfig::default()
-    };
-    let id = f
-        .runtime
-        .create_container(&sandbox_id, config, sandbox)
-        .await
-        .unwrap();
-    f.runtime.set_sandbox_stats(vec![v1::PodSandboxStats {
-        attributes: Some(v1::PodSandboxAttributes {
-            metadata: Some(v1::PodSandboxMetadata {
-                uid: "u1".to_owned(),
-                ..v1::PodSandboxMetadata::default()
-            }),
-            ..v1::PodSandboxAttributes::default()
-        }),
-        linux: Some(v1::LinuxPodSandboxStats {
-            containers: vec![v1::ContainerStats {
-                attributes: Some(v1::ContainerAttributes {
-                    id: id.clone(),
-                    metadata: metadata("c"),
-                    ..v1::ContainerAttributes::default()
-                }),
-                ..v1::ContainerStats::default()
-            }],
-            ..v1::LinuxPodSandboxStats::default()
-        }),
-        ..v1::PodSandboxStats::default()
+    let (_, id) = f.runtime.add_running("u1", "c");
+    f.runtime.set_container_stats(vec![v1::ContainerStats {
+        attributes: attributes(&id),
+        ..v1::ContainerStats::default()
     }]);
     let created = f.runtime.list_containers(None).await.unwrap()[0].created_at;
     let summary = f.provider.summary(&[pod]).await;
@@ -399,6 +349,8 @@ async fn swap_and_stalls_are_reported_at_every_level() {
     }));
     let cgroup = f.root.join("cgroup");
     let of_pod = cgroup.join(pod_cgroup_path(&pod));
+    let (_, id) = f.runtime.add_running("u1", "c");
+    let scope = of_pod.join(format!("cri-containerd-{id}.scope"));
     let agent = "system.slice/agent.service";
     let stall = "some avg10=1.50 avg60=0.25 avg300=0.00 total=2500\n\
                  full avg10=0.00 avg60=0.00 avg300=0.00 total=40\n";
@@ -407,7 +359,7 @@ async fn swap_and_stalls_are_reported_at_every_level() {
         cgroup.join(agent),
         cgroup.join(RUNTIME_CGROUP),
         of_pod.clone(),
-        of_pod.join("cri-containerd-abc.scope"),
+        scope.clone(),
     ] {
         write(&dir.join("cpu.stat"), "usage_usec 5\n");
         write(&dir.join("memory.stat"), "anon 5\n");
@@ -417,42 +369,24 @@ async fn swap_and_stalls_are_reported_at_every_level() {
             write(&dir.join(format!("{resource}.pressure")), stall);
         }
     }
-    let limit = of_pod.join("cri-containerd-abc.scope/memory.swap.max");
+    let limit = scope.join("memory.swap.max");
     write(&limit, "100\n");
     let proc = f.root.join("proc");
     write(&proc.join("self/cgroup"), &format!("0::/{agent}\n"));
     write(&proc.join("stat"), "cpu 1\nbtime 700\n");
     write(&proc.join("meminfo"), "SwapTotal: 9 kB\nSwapFree: 5 kB\n");
-    write(
-        &proc.join("1/net/dev"),
-        "Inter-|\n face |\n lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n\
-         eth0: 10 2 1 3 0 0 0 0 20 4 5 6 0 0 0 0\n",
-    );
-    f.runtime.set_sandbox_stats(vec![v1::PodSandboxStats {
-        attributes: Some(v1::PodSandboxAttributes {
-            metadata: Some(v1::PodSandboxMetadata {
-                uid: "u1".to_owned(),
-                ..v1::PodSandboxMetadata::default()
-            }),
-            ..v1::PodSandboxAttributes::default()
+    write(&proc.join("1/net/dev"), &interfaces(10, 20));
+    f.runtime.set_container_stats(vec![v1::ContainerStats {
+        attributes: attributes(&id),
+        cpu: Some(v1::CpuUsage {
+            usage_core_nano_seconds: wrapped(1),
+            ..v1::CpuUsage::default()
         }),
-        linux: Some(v1::LinuxPodSandboxStats {
-            containers: vec![v1::ContainerStats {
-                attributes: Some(v1::ContainerAttributes {
-                    id: "abc".to_owned(),
-                    metadata: Some(v1::ContainerMetadata {
-                        name: "c".to_owned(),
-                        attempt: 0,
-                    }),
-                    ..v1::ContainerAttributes::default()
-                }),
-                cpu: Some(v1::CpuUsage::default()),
-                memory: Some(v1::MemoryUsage::default()),
-                ..v1::ContainerStats::default()
-            }],
-            ..v1::LinuxPodSandboxStats::default()
+        memory: Some(v1::MemoryUsage {
+            working_set_bytes: wrapped(1),
+            ..v1::MemoryUsage::default()
         }),
-        ..v1::PodSandboxStats::default()
+        ..v1::ContainerStats::default()
     }]);
 
     let wire = serde_json::to_value(f.provider.summary(&[pod]).await).unwrap();
@@ -487,4 +421,139 @@ async fn swap_and_stalls_are_reported_at_every_level() {
         node["systemContainers"][0]["startTime"],
         "1970-01-01T00:16:40Z"
     );
+}
+
+/// The files of a container that used two seconds of CPU and holds 30 MiB.
+fn uses(scope: &Path) {
+    write(&scope.join("cpu.stat"), "usage_usec 2000000\n");
+    write(&scope.join("memory.current"), &(40 * MIB).to_string());
+    write(
+        &scope.join("memory.stat"),
+        &format!("anon 1\ninactive_file {}\n", 10 * MIB),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_runtime_does_not_tell_is_read_from_the_cgroups() {
+    let f = fixture("untold");
+    let pod = |uid: &str| {
+        pod(json!({
+            "metadata": {"name": uid, "namespace": "ns", "uid": uid},
+            "spec": {"containers": [{"name": "c", "image": "i"}]},
+        }))
+    };
+    let pods = [pod("told"), pod("untold")];
+    let mut ids = Vec::new();
+    for (pod, process) in pods.iter().zip([70, 80]) {
+        let (sandbox, id) = f.runtime.add_running(uid(pod), "c");
+        let of_pod = f.root.join("cgroup").join(pod_cgroup_path(pod));
+        uses(&of_pod.join(format!("cri-containerd-{id}.scope")));
+        write(
+            &of_pod.join(format!("cri-containerd-{sandbox}.scope/cgroup.procs")),
+            &format!("{process}\n"),
+        );
+        let table = interfaces(process, process);
+        write(&f.root.join(format!("proc/{process}/net/dev")), &table);
+        write(
+            &f.root.join(format!("logs/ns_{0}_{0}/c/0.log", uid(pod))),
+            &"x".repeat(20_000),
+        );
+        ids.push(id);
+    }
+    f.runtime.set_container_stats(vec![v1::ContainerStats {
+        attributes: attributes(&ids[0]),
+        cpu: Some(v1::CpuUsage {
+            usage_core_nano_seconds: wrapped(7),
+            ..v1::CpuUsage::default()
+        }),
+        memory: Some(v1::MemoryUsage {
+            working_set_bytes: wrapped(5 * MIB),
+            ..v1::MemoryUsage::default()
+        }),
+        ..v1::ContainerStats::default()
+    }]);
+
+    let figures = |summary: &Summary, uid: &str| {
+        let pod = summary.pod(uid).unwrap();
+        let [container] = &*pod.containers else {
+            panic!("{uid} has {} containers", pod.containers.len());
+        };
+        assert!(container.logs.clone().unwrap().used_bytes.unwrap() >= 20_000);
+        (
+            container
+                .cpu
+                .clone()
+                .unwrap()
+                .usage_core_nano_seconds
+                .unwrap(),
+            container.memory.clone().unwrap().working_set_bytes.unwrap() / MIB,
+            pod.network.clone().unwrap().default.rx_bytes.unwrap(),
+        )
+    };
+    // The runtime leaves one container out.
+    let summary = f.provider.summary(&pods).await;
+    assert!(!summary.incomplete);
+    assert_eq!(figures(&summary, "told"), (7, 5, 70));
+    assert_eq!(figures(&summary, "untold"), (2_000_000_000, 30, 80));
+
+    // It refuses the call as a whole.
+    let refusal = RuntimeError::new(ErrorKind::Other, "cgroups: invalid group path");
+    f.runtime.fail_next("ListContainerStats", refusal.clone());
+    let summary = f.provider.summary(&pods).await;
+    assert!(summary.incomplete);
+    for uid in ["told", "untold"] {
+        assert_eq!(figures(&summary, uid).0, 2_000_000_000, "{uid}");
+    }
+    assert!(!f.provider.summary(&pods).await.incomplete);
+
+    // It does not even tell which containers there are.
+    f.runtime.fail_next("ListContainers", refusal);
+    let summary = f.provider.summary(&pods).await;
+    assert!(summary.incomplete);
+    let told = summary.pod("told").unwrap();
+    assert!(told.containers.is_empty());
+    assert!(told.network.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_journal_is_told_of_a_silent_runtime_once_in_a_while() {
+    let f = fixture("complaints");
+    let said = || *f.provider.complained.lock().unwrap();
+    f.provider.complain(&[]);
+    assert_eq!(said(), None);
+    f.provider.complain(&["it broke".to_owned()]);
+    let first = said().unwrap();
+    tokio::time::sleep(COMPLAIN_EVERY / 2).await;
+    f.provider.complain(&["it broke".to_owned()]);
+    assert_eq!(said(), Some(first));
+    tokio::time::sleep(COMPLAIN_EVERY / 2).await;
+    f.provider.complain(&["it broke".to_owned()]);
+    assert!(said().unwrap() > first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_what_runs_is_reported() {
+    let f = fixture("ended");
+    let pod = pod(json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [{"name": "c", "image": "i"}]},
+    }));
+    let (_, ended) = f.runtime.add_running("u1", "c");
+    f.runtime.exit_container("c", 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_, runs) = f.runtime.add_running("u1", "c");
+    let layer = |id: &str, bytes| v1::ContainerStats {
+        attributes: attributes(id),
+        writable_layer: Some(v1::FilesystemUsage {
+            used_bytes: wrapped(bytes),
+            ..v1::FilesystemUsage::default()
+        }),
+        ..v1::ContainerStats::default()
+    };
+    f.runtime
+        .set_container_stats(vec![layer(&ended, 1), layer(&runs, 2)]);
+    let summary = f.provider.summary(&[pod]).await;
+    let containers = &summary.pod("u1").unwrap().containers;
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].rootfs.clone().unwrap().used_bytes, Some(2));
 }

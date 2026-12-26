@@ -108,8 +108,8 @@ fn names(pods: &[Arc<Pod>]) -> Vec<&str> {
 
 fn summary(pods: Vec<PodStats>) -> Summary {
     Summary {
-        node: NodeStats::default(),
         pods,
+        ..Summary::default()
     }
 }
 
@@ -545,7 +545,7 @@ fn signals_are_observed_from_the_summary() {
             }),
             ..NodeStats::default()
         },
-        pods: Vec::new(),
+        ..Summary::default()
     };
     assert_eq!(
         observe(&summary),

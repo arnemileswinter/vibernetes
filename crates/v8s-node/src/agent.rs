@@ -1,7 +1,6 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tokio::sync::watch;
 
 use v8s_api::client::{BoxFuture, Client};
@@ -12,7 +11,7 @@ use crate::events::EventRecorder;
 use crate::eviction::EvictionManager;
 use crate::image_gc::ImageGc;
 use crate::log_rotation::LogRotator;
-use crate::metrics::{Cgroups, RuntimeCounts, Scanner, Source};
+use crate::metrics::{Cgroups, RuntimeCounts, Scanner, Source, SummaryDocument};
 use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::oom;
@@ -47,12 +46,14 @@ struct NodeSource<R> {
 }
 
 impl<R: Runtime> Source for NodeSource<R> {
-    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>> {
+    fn summary(&self) -> BoxFuture<'_, Result<SummaryDocument, String>> {
         Box::pin(async move {
             let summary = self.stats.summary(&self.pods.active()).await;
-            serde_json::to_vec(&summary)
-                .map(Bytes::from)
-                .map_err(|error| error.to_string())
+            let body = serde_json::to_vec(&summary).map_err(|error| error.to_string())?;
+            Ok(SummaryDocument {
+                body: body.into(),
+                incomplete: summary.incomplete,
+            })
         })
     }
 

@@ -10,7 +10,7 @@ use v8s_api::ident::ResourceScope;
 use super::*;
 use crate::api::EVENTS;
 use crate::cri::fake::FakeRuntime;
-use crate::cri::v1;
+use crate::cri::{ErrorKind, RuntimeError};
 use crate::node::Machine;
 use crate::pod::resources::pod_cgroup_path;
 use crate::{Clock, Config};
@@ -131,35 +131,11 @@ impl Fixture {
         pod
     }
 
-    /// Has the runtime report a container `c` for each of the pods.
-    fn runtime_reports(&self, uids: &[&str]) {
-        let stats = uids
-            .iter()
-            .map(|uid| v1::PodSandboxStats {
-                attributes: Some(v1::PodSandboxAttributes {
-                    metadata: Some(v1::PodSandboxMetadata {
-                        uid: (*uid).to_owned(),
-                        ..v1::PodSandboxMetadata::default()
-                    }),
-                    ..v1::PodSandboxAttributes::default()
-                }),
-                linux: Some(v1::LinuxPodSandboxStats {
-                    containers: vec![v1::ContainerStats {
-                        attributes: Some(v1::ContainerAttributes {
-                            metadata: Some(v1::ContainerMetadata {
-                                name: "c".to_owned(),
-                                attempt: 0,
-                            }),
-                            ..v1::ContainerAttributes::default()
-                        }),
-                        ..v1::ContainerStats::default()
-                    }],
-                    ..v1::LinuxPodSandboxStats::default()
-                }),
-                ..v1::PodSandboxStats::default()
-            })
-            .collect();
-        self.runtime.set_sandbox_stats(stats);
+    /// Has the runtime run a container `c` for each of the pods.
+    fn runs(&self, uids: &[&str]) {
+        for uid in uids {
+            self.runtime.add_running(uid, "c");
+        }
     }
 
     async fn events(&self) -> Vec<Value> {
@@ -325,7 +301,7 @@ async fn disk_pressure_clears_unused_images_and_dead_containers_before_pods() {
         &"x".repeat(50_000),
     );
     f.pod("quiet", 0, container(""));
-    f.runtime_reports(&["writer", "quiet"]);
+    f.runs(&["writer", "quiet"]);
 
     assert_eq!(f.manager.synchronize().await, ["writer"]);
     assert_eq!(f.alerts.pressures(), [Pressure::Disk]);
@@ -366,7 +342,12 @@ async fn pods_over_their_local_storage_limits_are_evicted() {
         &f.root.join("logs/default_logger_logger/c/0.log"),
         &"x".repeat(100_000),
     );
-    f.runtime_reports(&["logger"]);
+    f.runs(&["logger"]);
+    // The logs count although the runtime does not say what its containers use.
+    f.runtime.fail_next(
+        "ListContainerStats",
+        RuntimeError::new(ErrorKind::Other, "cgroups: invalid group path"),
+    );
     assert_eq!(f.manager.synchronize().await, ["logger"]);
     let order = f.pods.take_order("logger").unwrap();
     assert_eq!(
@@ -451,7 +432,7 @@ async fn a_look_that_panics_is_followed_by_another() {
     let mut f = fixture("panic", memory_only());
     f.pod("greedy", 300 * MI, container(""));
     f.node_memory(950 * MI);
-    f.runtime.panic_next("ListPodSandboxStats", 1);
+    f.runtime.panic_next("ListContainerStats", 1);
     assert!(f.manager.look().await.is_empty());
     tokio::time::sleep(MONITORING_INTERVAL).await;
     assert_eq!(f.manager.look().await, ["greedy"]);

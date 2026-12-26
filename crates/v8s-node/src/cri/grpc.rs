@@ -461,11 +461,11 @@ impl Runtime for GrpcRuntime {
         .await
     }
 
-    async fn list_pod_sandbox_stats(&self) -> Result<Vec<v1::PodSandboxStats>> {
+    async fn list_container_stats(&self) -> Result<Vec<v1::ContainerStats>> {
         let mut client = self.runtime.clone();
-        let request = v1::ListPodSandboxStatsRequest { filter: None };
+        let request = v1::ListContainerStatsRequest { filter: None };
         let response = call(request, REQUEST_TIMEOUT, async |r| {
-            client.list_pod_sandbox_stats(r).await
+            client.list_container_stats(r).await
         })
         .await?;
         Ok(response.stats)

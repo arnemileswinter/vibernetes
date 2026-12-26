@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use super::v1::{ContainerEventType, ContainerState, NamespaceMode, PodSandboxState};
 use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
 use crate::Clock;
+use crate::pod::runtime_pod::POD_UID_LABEL;
 
 /// Exit code of a container that ended on SIGTERM.
 pub const EXIT_SIGTERM: i32 = 143;
@@ -89,7 +90,7 @@ struct State {
     network_ready: bool,
     pull_auth: Vec<Option<v1::AuthConfig>>,
     image_fs: v1::ImageFsInfoResponse,
-    sandbox_stats: Vec<v1::PodSandboxStats>,
+    container_stats: Vec<v1::ContainerStats>,
     runtime_handlers: Vec<v1::RuntimeHandler>,
     runtime_features: Option<v1::RuntimeFeatures>,
     cni_plugins: Option<CniPlugins>,
@@ -328,8 +329,61 @@ impl FakeRuntime {
         self.state().cni_plugins = Some(plugins);
     }
 
-    pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
-        self.state().sandbox_stats = stats;
+    /// What the runtime says its containers use, by the id in the attributes.
+    pub fn set_container_stats(&self, stats: Vec<v1::ContainerStats>) {
+        self.state().container_stats = stats;
+    }
+
+    /// A container `name` that runs in a sandbox of its own for the pod with `pod_uid`;
+    /// returns the ids of both.
+    pub fn add_running(&self, pod_uid: &str, name: &str) -> (String, String) {
+        let now = self.clock.unix_nanos();
+        let labels = HashMap::from([(POD_UID_LABEL.to_owned(), pod_uid.to_owned())]);
+        let mut state = self.state();
+        let sandbox_id = state.id("sandbox");
+        let config = v1::PodSandboxConfig {
+            metadata: Some(v1::PodSandboxMetadata {
+                uid: pod_uid.to_owned(),
+                ..v1::PodSandboxMetadata::default()
+            }),
+            labels: labels.clone(),
+            ..v1::PodSandboxConfig::default()
+        };
+        state.sandboxes.insert(
+            sandbox_id.clone(),
+            Sandbox {
+                config,
+                runtime_handler: String::new(),
+                state: PodSandboxState::SandboxReady,
+                created_at: now,
+                ip: String::new(),
+            },
+        );
+        let id = state.id("container");
+        let config = v1::ContainerConfig {
+            metadata: Some(v1::ContainerMetadata {
+                name: name.to_owned(),
+                attempt: 0,
+            }),
+            labels,
+            ..v1::ContainerConfig::default()
+        };
+        state.containers.insert(
+            id.clone(),
+            Container {
+                sandbox_id: sandbox_id.clone(),
+                config,
+                state: ContainerState::ContainerRunning,
+                created_at: now,
+                started_at: now,
+                finished_at: 0,
+                exit_code: 0,
+                reason: String::new(),
+                message: String::new(),
+                image_id: String::new(),
+            },
+        );
+        (sandbox_id, id)
     }
 
     pub fn remove_local_image(&self, name: &str) {
@@ -969,10 +1023,10 @@ impl Runtime for FakeRuntime {
         Ok(state.image_fs.clone())
     }
 
-    async fn list_pod_sandbox_stats(&self) -> Result<Vec<v1::PodSandboxStats>> {
+    async fn list_container_stats(&self) -> Result<Vec<v1::ContainerStats>> {
         let mut state = self.state();
-        state.enter("ListPodSandboxStats", "")?;
-        Ok(state.sandbox_stats.clone())
+        state.enter("ListContainerStats", "")?;
+        Ok(state.container_stats.clone())
     }
 
     async fn reopen_container_log(&self, container_id: &str) -> Result<()> {

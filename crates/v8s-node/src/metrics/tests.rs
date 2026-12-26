@@ -10,7 +10,7 @@ use v8s_metrics::{Sample, parse};
 use super::kubelet::{cgroup_operation, pod_worker, relist, runtime_operation};
 use super::pods::evicted;
 use super::probes::{forget, probe_took, probed};
-use super::{Cgroups, Endpoints, Mount, RuntimeCounts, Source};
+use super::{Cgroups, Endpoints, Mount, RuntimeCounts, Source, SummaryDocument};
 use crate::cri::v1;
 
 const SUMMARY: &str = r#"{
@@ -53,21 +53,26 @@ const POD: &str = r#"{
 /// A node whose summary never changes.
 pub(crate) struct Fixed {
     summary: Result<&'static str, &'static str>,
+    incomplete: bool,
 }
 
 impl Default for Fixed {
     fn default() -> Self {
         Self {
             summary: Ok(SUMMARY),
+            incomplete: false,
         }
     }
 }
 
 impl Source for Fixed {
-    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>> {
+    fn summary(&self) -> BoxFuture<'_, Result<SummaryDocument, String>> {
         let summary = self
             .summary
-            .map(|summary| Bytes::from_static(summary.as_bytes()))
+            .map(|summary| SummaryDocument {
+                body: Bytes::from_static(summary.as_bytes()),
+                incomplete: self.incomplete,
+            })
             .map_err(str::to_owned);
         Box::pin(async move { summary })
     }
@@ -205,6 +210,7 @@ async fn swap_is_reported_once_the_summary_has_it() {
         "node-a",
         Arc::new(Fixed {
             summary: Ok(summary),
+            ..Fixed::default()
         }),
     );
     let text = text(&endpoints, "/metrics/resource").await;
@@ -227,7 +233,13 @@ async fn swap_is_reported_once_the_summary_has_it() {
 #[tokio::test]
 async fn a_missing_summary_is_a_scrape_error() {
     for summary in [Err("the runtime does not answer"), Ok("not json")] {
-        let endpoints = Endpoints::new("node-a", Arc::new(Fixed { summary }));
+        let endpoints = Endpoints::new(
+            "node-a",
+            Arc::new(Fixed {
+                summary,
+                incomplete: false,
+            }),
+        );
         let answer = endpoints.respond("/metrics/resource", None, &[]).await;
         let text = String::from_utf8(answer.body).unwrap();
         let samples = samples(&text);
@@ -239,11 +251,32 @@ async fn a_missing_summary_is_a_scrape_error() {
         "node-a",
         Arc::new(Fixed {
             summary: Err("no runtime"),
+            ..Fixed::default()
         }),
     );
     let answer = endpoints.respond("/stats/summary", None, &[]).await;
     assert!(!answer.ok);
     assert_eq!(answer.body, b"Internal Error: no runtime");
+}
+
+#[tokio::test]
+async fn an_incomplete_summary_is_a_scrape_error_with_the_figures_there_are() {
+    let endpoints = Endpoints::new(
+        "node-a",
+        Arc::new(Fixed {
+            incomplete: true,
+            ..Fixed::default()
+        }),
+    );
+    let text = text(&endpoints, "/metrics/resource").await;
+    let samples = samples(&text);
+    assert_eq!(find(&samples, "scrape_error", &[]).value, 1.0);
+    assert_eq!(find(&samples, "resource_scrape_error", &[]).value, 1.0);
+    find(
+        &samples,
+        "container_cpu_usage_seconds_total",
+        &[("container", "app")],
+    );
 }
 
 #[tokio::test]

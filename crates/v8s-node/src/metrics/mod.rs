@@ -79,11 +79,19 @@ impl RuntimeCounts {
     }
 }
 
+/// The stats summary of a node and its pods.
+#[derive(Debug, Clone)]
+pub struct SummaryDocument {
+    /// The JSON of the kubelet's Summary API (`stats.v1alpha1`).
+    pub body: Bytes,
+    /// Something in it could not be found out.
+    pub incomplete: bool,
+}
+
 /// What the endpoints read the node through.
 pub trait Source: Send + Sync + 'static {
-    /// The stats summary of the node and its pods, as the JSON of the kubelet's Summary
-    /// API (`stats.v1alpha1`), or why there is none.
-    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>>;
+    /// The stats summary, or why there is none.
+    fn summary(&self) -> BoxFuture<'_, Result<SummaryDocument, String>>;
 
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>>;
 
@@ -147,7 +155,7 @@ impl Endpoints {
                 Ok(summary) => Answer {
                     ok: true,
                     content_type: "application/json",
-                    body: summary.into(),
+                    body: summary.body.into(),
                 },
                 Err(reason) => Answer {
                     ok: false,
@@ -169,14 +177,18 @@ impl Endpoints {
         let mut out = Encoder::new(format);
         match path {
             "/metrics/probes" => probes::write(&mut out),
-            "/metrics/resource" => resource::write(self.summary().await.as_ref(), &mut out),
+            "/metrics/resource" => {
+                let summary = self.summary().await;
+                let failed = summary.as_ref().is_none_or(|(_, incomplete)| *incomplete);
+                resource::write(summary.as_ref().map(|(it, _)| it), failed, &mut out);
+            }
             _ => {
                 kubelet::write(
                     &self.node_name,
                     self.source.runtime_counts().await,
                     &mut out,
                 );
-                if let Some(summary) = self.summary().await {
+                if let Some((summary, _)) = self.summary().await {
                     kubelet::write_volumes(&summary, &decode(pods), &mut out);
                 }
                 for collector in &self.collectors {
@@ -191,16 +203,17 @@ impl Endpoints {
         }
     }
 
-    async fn summary(&self) -> Option<Summary> {
-        let bytes = match self.source.summary().await {
-            Ok(bytes) => bytes,
+    /// The summary and whether it is incomplete.
+    async fn summary(&self) -> Option<(Summary, bool)> {
+        let document = match self.source.summary().await {
+            Ok(document) => document,
             Err(reason) => {
                 tracing::warn!(%reason, "metrics: no stats summary");
                 return None;
             }
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(summary) => Some(summary),
+        match serde_json::from_slice(&document.body) {
+            Ok(summary) => Some((summary, document.incomplete)),
             Err(error) => {
                 tracing::warn!(%error, "metrics: unreadable stats summary");
                 None

@@ -50,7 +50,8 @@ fn swap_limit(swap: Option<&Swap>) -> Option<(i64, u64)> {
     Some((swap.time, limit))
 }
 
-pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
+/// `failed` when `summary` is not all there is.
+pub(super) fn write(summary: Option<&Summary>, failed: bool, out: &mut Encoder) {
     if let Some(summary) = summary {
         let node = &summary.node;
         let mut rows: Vec<(Labels<'_>, &Container)> = Vec::new();
@@ -160,7 +161,7 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
                 .collect::<Vec<_>>(),
         );
     }
-    let failed = f64::from(u8::from(summary.is_none()));
+    let failed = f64::from(u8::from(failed));
     for name in ["resource_scrape_error", "scrape_error"] {
         out.family(
             name,

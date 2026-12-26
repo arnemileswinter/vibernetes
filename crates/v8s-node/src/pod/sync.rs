@@ -1132,7 +1132,7 @@ impl<R: Runtime> Syncer<R> {
     ) -> Result<(), StartError> {
         self.check_backoff(context.pod, container, kind, context.status)?;
         crate::metrics::container_starting(kind.label());
-        let started = self.start_new(context, container, kind, target).await;
+        let started = Box::pin(self.start_new(context, container, kind, target)).await;
         if let Err(error) = &started {
             crate::metrics::container_not_started(kind.label(), &error.failure.reason);
         }
@@ -1154,9 +1154,7 @@ impl<R: Runtime> Syncer<R> {
             volumes,
         } = *context;
         let object = pod_reference(pod, Some(kind.field_path(&container.name)));
-        let image = self
-            .images
-            .ensure(pod, container, &object, &sandbox.config)
+        let image = Box::pin(self.images.ensure(pod, container, &object, &sandbox.config))
             .await
             .map_err(|e| StartError::new(e.reason(), e.to_string()))?;
         // An image that names no user runs as root.
@@ -1318,16 +1316,15 @@ impl<R: Runtime> Syncer<R> {
         if let Some(handler) = post_start {
             // The hook has as long as it takes: the container counts as started only
             // once it returned.
-            let outcome = self
-                .run_handler(
-                    handler,
-                    container,
-                    &id,
-                    &sandbox.pod_ips,
-                    Duration::ZERO,
-                    Some(&object),
-                )
-                .await;
+            let hook = self.run_handler(
+                handler,
+                container,
+                &id,
+                &sandbox.pod_ips,
+                Duration::ZERO,
+                Some(&object),
+            );
+            let outcome = Box::pin(hook).await;
             if let Err(message) = outcome {
                 self.events.record(
                     &object,
@@ -1469,7 +1466,7 @@ impl<R: Runtime> Syncer<R> {
                 "Pod sandbox runs without the user namespace of `hostUsers: false`, it will \
                  be killed and re-created.",
             );
-            self.kill_pod(Some(pod), status, None).await?;
+            Box::pin(self.kill_pod(Some(pod), status, None)).await?;
             return Ok(Some(SANDBOX_RECREATE_DELAY));
         }
         // The runtime goes on reporting the address of a pod that has lost its link.
@@ -1481,7 +1478,7 @@ impl<R: Runtime> Syncer<R> {
                 "The network link of the pod was deleted, its sandbox will be killed and \
                  re-created.",
             );
-            self.kill_pod(Some(pod), status, None).await?;
+            Box::pin(self.kill_pod(Some(pod), status, None)).await?;
             return Ok(Some(SANDBOX_RECREATE_DELAY));
         }
         let mut plan = if restart_all {
@@ -1507,7 +1504,7 @@ impl<R: Runtime> Syncer<R> {
             );
         }
         if plan.kill_pod {
-            self.kill_pod(Some(pod), status, None).await?;
+            Box::pin(self.kill_pod(Some(pod), status, None)).await?;
             if plan.create_sandbox {
                 // A new sandbox runs the init containers again.
                 let log_dir = pod_log_dir(&self.config.pod_logs_dir, pod);
@@ -1590,8 +1587,8 @@ impl<R: Runtime> Syncer<R> {
             return Ok(held);
         }
         let mut sandbox = if plan.create_sandbox {
-            let sandbox =
-                crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?;
+            let creating = Box::pin(self.create_sandbox(pod, plan.attempt));
+            let sandbox = crate::metrics::pod_started(creating).await?;
             if let Some(ended) = ended {
                 self.backoff.next(&sandbox_backoff_key(pod), ended);
             }

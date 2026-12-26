@@ -380,7 +380,8 @@ impl Runtime for GrpcRuntime {
             timeout: whole_seconds(timeout),
         };
         if timeout.is_zero() {
-            return Ok(client.exec_sync(Request::new(message)).await?.into_inner());
+            let ended = Box::pin(client.exec_sync(Request::new(message))).await?;
+            return Ok(ended.into_inner());
         }
         call(message, REQUEST_TIMEOUT + timeout, async |r| {
             client.exec_sync(r).await
@@ -390,11 +391,9 @@ impl Runtime for GrpcRuntime {
 
     async fn container_events(&self) -> Result<ContainerEvents> {
         let mut client = self.runtime.clone();
-        let stream = client
-            .get_container_events(Request::new(v1::GetEventsRequest {}))
-            .await?
-            .into_inner();
-        Ok(Box::pin(Events(stream)))
+        let request = Request::new(v1::GetEventsRequest {});
+        let stream = Box::pin(client.get_container_events(request)).await?;
+        Ok(Box::pin(Events(stream.into_inner())))
     }
 
     async fn image_status(&self, image: v1::ImageSpec) -> Result<Option<v1::Image>> {
@@ -422,7 +421,8 @@ impl Runtime for GrpcRuntime {
             auth,
             sandbox_config,
         };
-        let response = client.pull_image(Request::new(request)).await?.into_inner();
+        let pulled = Box::pin(client.pull_image(Request::new(request))).await?;
+        let response = pulled.into_inner();
         if response.image_ref.is_empty() {
             return Err(RuntimeError::new(
                 ErrorKind::Other,

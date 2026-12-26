@@ -216,7 +216,10 @@ impl<R: Runtime> Worker<R> {
                 (PodUpdate::Removed(_), _) => "kill",
                 _ => std::mem::replace(&mut cause, "sync"),
             };
-            let wait = match crate::metrics::pod_worker(operation, self.step(&update)).await {
+            // Here and below the large steps are boxed: unboxed, each would have all that it
+            // leads to on the stack, down to the calls to the runtime.
+            let step = Box::pin(self.step(&update));
+            let wait = match crate::metrics::pod_worker(operation, step).await {
                 Next::Done => break,
                 Next::Again => continue,
                 Next::Wait(wait) => wait,
@@ -281,8 +284,7 @@ impl<R: Runtime> Worker<R> {
     async fn terminate(&mut self, pod: &Arc<Pod>, status: &RuntimePod) -> Option<bool> {
         let syncer = self.shared.syncer.clone();
         let grace = self.stopping_grace(pod);
-        let kill = syncer.kill_pod(Some(pod), status, grace);
-        tokio::pin!(kill);
+        let mut kill = Box::pin(syncer.kill_pod(Some(pod), status, grace));
         let overdue = tokio::time::sleep_until(self.kill_deadline.unwrap_or_else(Instant::now));
         tokio::pin!(overdue);
         let is_shorter = |new: Option<i64>| match (new, grace) {
@@ -354,7 +356,7 @@ impl<R: Runtime> Worker<R> {
         let shared = self.shared.clone();
         let syncer = &shared.syncer;
         let mut wait = RESYNC;
-        let set_up = syncer.volumes.set_up(pod).await;
+        let set_up = Box::pin(syncer.volumes.set_up(pod)).await;
         mounted.notify_one();
         match set_up {
             Ok(volumes) => {
@@ -376,16 +378,15 @@ impl<R: Runtime> Worker<R> {
                 let restart_all = restarting_all && !actions::all_containers_removed(pod, runtime);
                 let synced = match syncer.dra.prepare(pod).await {
                     Ok(()) => {
-                        syncer
-                            .sync(
-                                pod,
-                                runtime,
-                                &*shared.probes,
-                                &volumes,
-                                &mut self.failures,
-                                restart_all,
-                            )
-                            .await
+                        let sync = syncer.sync(
+                            pod,
+                            runtime,
+                            &*shared.probes,
+                            &volumes,
+                            &mut self.failures,
+                            restart_all,
+                        );
+                        Box::pin(sync).await
                     }
                     Err(error) => {
                         syncer.events.record(
@@ -452,10 +453,8 @@ impl<R: Runtime> Worker<R> {
         if matches!(update, PodUpdate::Removed(_)) {
             shared.probes.forget(pod_uid);
             if is_alive(&runtime) {
-                if let Err(error) = syncer
-                    .kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS))
-                    .await
-                {
+                let kill = syncer.kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS));
+                if let Err(error) = Box::pin(kill).await {
                     tracing::warn!(pod = %describe(pod), %error, "stopping removed pod failed");
                     return Next::Wait(RETRY);
                 }
@@ -469,7 +468,7 @@ impl<R: Runtime> Worker<R> {
                 return Next::Wait(RETRY);
             }
             let log_dir = pod_log_dir(&syncer.config.pod_logs_dir, pod);
-            syncer.remove_pod(pod_uid, &runtime, Some(&log_dir)).await;
+            Box::pin(syncer.remove_pod(pod_uid, &runtime, Some(&log_dir))).await;
             return Next::Done;
         }
 
@@ -531,10 +530,11 @@ impl<R: Runtime> Worker<R> {
                     mounted.notified().await;
                     told_to_stop(updates, &shared.pods, pod_uid).await;
                 };
+                let running = Box::pin(self.keep_running(pod, &runtime, restarting_all, &mounted));
                 tokio::select! {
                     biased;
                     () = stop => return Next::Again,
-                    next = self.keep_running(pod, &runtime, restarting_all, &mounted) => {
+                    next = running => {
                         wait = next;
                     }
                 }
@@ -550,7 +550,7 @@ impl<R: Runtime> Worker<R> {
                     true,
                     &self.poke,
                 );
-                match self.terminate(pod, &runtime).await {
+                match Box::pin(self.terminate(pod, &runtime)).await {
                     None => return Next::Again,
                     // Claims are let go of before the pod is reported as stopped: whoever
                     // waits for that may hand its devices to the next pod.
@@ -568,9 +568,8 @@ impl<R: Runtime> Worker<R> {
                 // The runtime may finish a sandbox or a container although the sync that asked
                 // for it was given up.
                 let stopped = if is_alive(&runtime) {
-                    syncer
-                        .kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS))
-                        .await
+                    let kill = syncer.kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS));
+                    Box::pin(kill).await
                 } else {
                     Ok(())
                 };

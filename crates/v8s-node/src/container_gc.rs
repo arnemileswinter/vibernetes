@@ -197,7 +197,10 @@ impl<R: Runtime> ContainerGc<R> {
             sandboxes.sort_by_key(|sandbox| std::cmp::Reverse(sandbox.created_at));
             let keep = usize::from(!self.is_removable(&uid, finished_too));
             for sandbox in sandboxes.iter().skip(keep) {
-                if sandbox.state == ready || holding.contains(sandbox.id.as_str()) {
+                if sandbox.state == ready
+                    || holding.contains(sandbox.id.as_str())
+                    || self.runtime.is_creating_in(&sandbox.id)
+                {
                     continue;
                 }
                 if self.runtime.stop_pod_sandbox(&sandbox.id).await.is_ok()

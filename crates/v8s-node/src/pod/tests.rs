@@ -1808,6 +1808,84 @@ async fn restarted_agent_removes_pods_deleted_meanwhile() {
     assert!(is_ready(&cluster.pod("stays").await.unwrap()));
 }
 
+#[tokio::test]
+async fn a_pod_deleted_while_its_container_is_made_leaves_no_container() {
+    let mut cluster = Cluster::start();
+    cluster.stop_agent().await;
+    let socket = cluster.root.join("runtime.sock");
+    crate::cri::socket::serve(&socket, cluster.runtime.clone());
+    let endpoint = format!("unix://{}", socket.display());
+    cluster.start_agent_with(Arc::new(GrpcRuntime::connect(&endpoint).unwrap()));
+    cluster
+        .runtime
+        .create_containers_in(Duration::from_millis(1500));
+    cluster
+        .create_pod("short", json!({"containers": [{"name": "a"}]}))
+        .await;
+    let is_made = || !cluster.calls_of("CreateContainer").is_empty();
+    cluster.wait_until("a container is made", is_made).await;
+    cluster.delete_pod("short", Some(1)).await;
+    cluster.wait_until_gone("short").await;
+    let is_clean = || {
+        cluster.runtime.sandbox_statuses().is_empty()
+            && !cluster.calls_of("RemovePodSandbox").is_empty()
+    };
+    cluster.wait_until("the sandbox is removed", is_clean).await;
+    // One that came late would be found by the next comparison with the runtime.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(cluster.runtime.containers_named("a").is_empty());
+    assert!(cluster.calls_of("StopContainer").is_empty());
+    assert!(cluster.calls_of("StartContainer").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_container_without_a_sandbox_is_removed_and_never_stopped() {
+    let cluster = Cluster::start();
+    let spec = json!({"containers": [{"name": "a"}]});
+    cluster.create_pod("stays", spec).await;
+    cluster.wait_for("stays", "ready", is_ready).await;
+    let labels = HashMap::from([(POD_UID_LABEL.to_owned(), "gone".to_owned())]);
+    let sandbox_config = v1::PodSandboxConfig {
+        labels: labels.clone(),
+        ..v1::PodSandboxConfig::default()
+    };
+    let made = cluster
+        .runtime
+        .run_pod_sandbox(sandbox_config.clone(), String::new())
+        .await
+        .unwrap();
+    let config = v1::ContainerConfig {
+        metadata: Some(v1::ContainerMetadata {
+            name: "created".to_owned(),
+            attempt: 0,
+        }),
+        image: Some(v1::ImageSpec {
+            image: "busybox:1".to_owned(),
+            ..v1::ImageSpec::default()
+        }),
+        labels,
+        ..v1::ContainerConfig::default()
+    };
+    cluster
+        .runtime
+        .create_container(&made, config, sandbox_config)
+        .await
+        .unwrap();
+    let (ran, _) = cluster.runtime.add_running("gone-too", "running");
+    for sandbox in [made, ran] {
+        cluster.runtime.forget_sandbox(&sandbox);
+    }
+    let is_clean = || {
+        let named = |name| cluster.runtime.containers_named(name);
+        named("created").is_empty() && named("running").is_empty()
+    };
+    cluster
+        .wait_until("the containers are removed", is_clean)
+        .await;
+    assert!(cluster.calls_of("StopContainer").is_empty());
+    assert!(is_ready(&cluster.pod("stays").await.unwrap()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pod_between_two_workers_is_no_orphan() {
     let cluster = Cluster::start();

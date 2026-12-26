@@ -1,6 +1,7 @@
 //! The container runtime as the agent drives it: the CRI calls it makes, over gRPC to a
 //! real runtime or against an in-memory model in tests.
 
+mod creations;
 #[cfg(test)]
 pub mod fake;
 mod grpc;
@@ -113,7 +114,8 @@ pub trait Runtime: Send + Sync + 'static {
     /// Idempotent: stopping a stopped or absent sandbox succeeds.
     fn stop_pod_sandbox(&self, sandbox_id: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// Idempotent. Removes the sandbox's containers with it.
+    /// Idempotent. Removes the sandbox's containers with it, those that are just being
+    /// made as well: it waits for them.
     fn remove_pod_sandbox(&self, sandbox_id: &str) -> impl Future<Output = Result<()>> + Send;
 
     fn pod_sandbox_status(
@@ -126,7 +128,8 @@ pub trait Runtime: Send + Sync + 'static {
         filter: Option<v1::PodSandboxFilter>,
     ) -> impl Future<Output = Result<Vec<v1::PodSandbox>>> + Send;
 
-    /// Returns the container id.
+    /// Returns the container id. The runtime finishes what it has begun even if the caller
+    /// does not wait for it.
     fn create_container(
         &self,
         sandbox_id: &str,
@@ -134,16 +137,22 @@ pub trait Runtime: Send + Sync + 'static {
         sandbox_config: v1::PodSandboxConfig,
     ) -> impl Future<Output = Result<String>> + Send;
 
+    /// Whether a container is being made in the sandbox, so that its removal has to wait.
+    fn is_creating_in(&self, _sandbox_id: &str) -> bool {
+        false
+    }
+
     fn start_container(&self, container_id: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// Asks the container to stop and kills it after `grace`. Idempotent.
+    /// Asks the container to stop and kills it after `grace`. Idempotent. Not for a
+    /// container whose sandbox is gone: containerd 2.4.1 dies of that.
     fn stop_container(
         &self,
         container_id: &str,
         grace: Duration,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Idempotent.
+    /// Idempotent. Kills the container if it runs.
     fn remove_container(&self, container_id: &str) -> impl Future<Output = Result<()>> + Send;
 
     fn list_containers(

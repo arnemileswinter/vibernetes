@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use super::creations::Creations;
 use super::v1::{ContainerEventType, ContainerState, NamespaceMode, PodSandboxState};
 use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
 use crate::Clock;
@@ -82,6 +83,7 @@ struct State {
     exit_plans: HashMap<String, VecDeque<i32>>,
     ignore_sigterm: Vec<String>,
     sandbox_stop_takes: Duration,
+    container_creation_takes: Duration,
     failures: HashMap<&'static str, VecDeque<RuntimeError>>,
     /// How many more calls of a method panic.
     panics: HashMap<&'static str, u32>,
@@ -102,6 +104,7 @@ pub struct FakeRuntime {
     state: Mutex<State>,
     exec: Mutex<Option<ExecHandler>>,
     sandbox_made: Mutex<Option<SandboxObserver>>,
+    creations: Arc<Creations>,
 }
 
 fn not_found(what: &str, id: &str) -> RuntimeError {
@@ -274,6 +277,7 @@ impl FakeRuntime {
             }),
             exec: Mutex::new(None),
             sandbox_made: Mutex::new(None),
+            creations: Arc::default(),
         })
     }
 
@@ -424,6 +428,17 @@ impl FakeRuntime {
     /// Stopping a sandbox takes so long from now on.
     pub fn stop_sandboxes_in(&self, takes: Duration) {
         self.state().sandbox_stop_takes = takes;
+    }
+
+    /// Making a container takes so long from now on. It is finished whatever becomes of its
+    /// sandbox meanwhile, as containerd does.
+    pub fn create_containers_in(&self, takes: Duration) {
+        self.state().container_creation_takes = takes;
+    }
+
+    /// The runtime knows the sandbox no more, and still its containers.
+    pub fn forget_sandbox(&self, sandbox_id: &str) {
+        self.state().sandboxes.remove(sandbox_id);
     }
 
     /// Containers named `name` do not react to the stop signal and are killed after the
@@ -743,30 +758,38 @@ impl Runtime for FakeRuntime {
         config: v1::ContainerConfig,
         _sandbox_config: v1::PodSandboxConfig,
     ) -> Result<String> {
+        let _creation = self.creations.begin(sandbox_id);
+        let (image_id, takes) = {
+            let mut state = self.state();
+            let name = config.metadata.as_ref().map(|m| m.name.clone());
+            state.enter("CreateContainer", name.as_deref().unwrap_or_default())?;
+            match state.sandboxes.get(sandbox_id) {
+                None => return Err(not_found("sandbox", sandbox_id)),
+                Some(sandbox) if sandbox.state != PodSandboxState::SandboxReady => {
+                    return Err(RuntimeError::new(
+                        ErrorKind::Other,
+                        format!("sandbox {sandbox_id:?} is not ready"),
+                    ));
+                }
+                Some(_) => {}
+            }
+            let image = config.image.as_ref().map(|spec| spec.image.clone());
+            let image = image.unwrap_or_default();
+            let Some(image_id) = state
+                .images
+                .iter()
+                .find(|(name, found)| **name == image || found.id == image)
+                .map(|(_, found)| found.id.clone())
+            else {
+                return Err(not_found("image", &image));
+            };
+            (image_id, state.container_creation_takes)
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let now = self.clock.unix_nanos();
         let mut state = self.state();
-        let name = config.metadata.as_ref().map(|m| m.name.clone());
-        state.enter("CreateContainer", name.as_deref().unwrap_or_default())?;
-        match state.sandboxes.get(sandbox_id) {
-            None => return Err(not_found("sandbox", sandbox_id)),
-            Some(sandbox) if sandbox.state != PodSandboxState::SandboxReady => {
-                return Err(RuntimeError::new(
-                    ErrorKind::Other,
-                    format!("sandbox {sandbox_id:?} is not ready"),
-                ));
-            }
-            Some(_) => {}
-        }
-        let image = config.image.as_ref().map(|spec| spec.image.clone());
-        let image = image.unwrap_or_default();
-        let Some(image_id) = state
-            .images
-            .iter()
-            .find(|(name, found)| **name == image || found.id == image)
-            .map(|(_, found)| found.id.clone())
-        else {
-            return Err(not_found("image", &image));
-        };
         let id = state.id("container");
         state.containers.insert(
             id.clone(),
@@ -790,6 +813,10 @@ impl Runtime for FakeRuntime {
             now,
         );
         Ok(id)
+    }
+
+    fn is_creating_in(&self, sandbox_id: &str) -> bool {
+        self.creations.are_under_way(sandbox_id)
     }
 
     async fn start_container(&self, container_id: &str) -> Result<()> {

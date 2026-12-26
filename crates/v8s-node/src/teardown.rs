@@ -3,7 +3,6 @@
 //! whatever became of the others, and a second run finds less to do, not an error.
 
 use std::path::Path;
-use std::time::Duration;
 
 use crate::Config;
 use crate::cri::{GrpcRuntime, Runtime};
@@ -46,13 +45,7 @@ async fn remove_pods<R: Runtime>(runtime: &R, report: &mut TeardownReport) {
     match runtime.list_containers(None).await {
         Ok(containers) => {
             for container in containers {
-                let removed = async {
-                    runtime
-                        .stop_container(&container.id, Duration::ZERO)
-                        .await?;
-                    runtime.remove_container(&container.id).await
-                };
-                match removed.await {
+                match runtime.remove_container(&container.id).await {
                     Ok(()) => report.containers_removed += 1,
                     Err(error) => report
                         .failures
@@ -224,6 +217,16 @@ mod tests {
         let mut again = TeardownReport::default();
         remove_pods(&*runtime, &mut again).await;
         assert_eq!(again, TeardownReport::default());
+
+        let (sandbox, _) = runtime.add_running("u", "left");
+        runtime.forget_sandbox(&sandbox);
+        remove_pods(&*runtime, &mut again).await;
+        assert_eq!(
+            (again.containers_removed, &again.failures),
+            (1, &Vec::new())
+        );
+        let calls = runtime.calls();
+        assert!(!calls.iter().any(|call| call.starts_with("StopContainer")));
     }
 
     #[test]

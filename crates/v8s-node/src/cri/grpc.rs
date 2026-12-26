@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
+use super::creations::Creations;
 use super::v1::image_service_client::ImageServiceClient;
 use super::v1::runtime_service_client::RuntimeServiceClient;
 use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
@@ -35,6 +37,7 @@ impl From<Status> for RuntimeError {
 pub struct GrpcRuntime {
     runtime: RuntimeServiceClient<Channel>,
     images: ImageServiceClient<Channel>,
+    creations: Arc<Creations>,
 }
 
 impl GrpcRuntime {
@@ -58,6 +61,7 @@ impl GrpcRuntime {
             runtime: RuntimeServiceClient::new(channel.clone())
                 .max_decoding_message_size(MAX_MESSAGE_BYTES),
             images: ImageServiceClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES),
+            creations: Arc::default(),
         })
     }
 }
@@ -201,6 +205,7 @@ impl Runtime for GrpcRuntime {
     }
 
     async fn remove_pod_sandbox(&self, sandbox_id: &str) -> Result<()> {
+        self.creations.are_over(sandbox_id).await;
         let mut client = self.runtime.clone();
         let request = v1::RemovePodSandboxRequest {
             pod_sandbox_id: sandbox_id.to_owned(),
@@ -252,11 +257,19 @@ impl Runtime for GrpcRuntime {
             config: Some(config),
             sandbox_config: Some(sandbox_config),
         };
-        let response = call(request, REQUEST_TIMEOUT, async |r| {
-            // The largest message there is, which each layer above would hold as well.
-            Box::pin(client.create_container(r)).await
-        })
-        .await?;
+        // containerd finishes the container whether or not the call is given up, so its end
+        // is waited for in any case.
+        let creation = self.creations.begin(sandbox_id);
+        let creating = tokio::spawn(async move {
+            let _creation = creation;
+            call(request, REQUEST_TIMEOUT, async |r| {
+                client.create_container(r).await
+            })
+            .await
+        });
+        let response = creating
+            .await
+            .map_err(|error| RuntimeError::new(ErrorKind::Other, error.to_string()))??;
         if response.container_id.is_empty() {
             return Err(RuntimeError::new(
                 ErrorKind::Other,
@@ -264,6 +277,10 @@ impl Runtime for GrpcRuntime {
             ));
         }
         Ok(response.container_id)
+    }
+
+    fn is_creating_in(&self, sandbox_id: &str) -> bool {
+        self.creations.are_under_way(sandbox_id)
     }
 
     async fn start_container(&self, container_id: &str) -> Result<()> {
@@ -554,6 +571,58 @@ impl crate::kubelet_api::StreamingRuntime for GrpcRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Clock;
+    use crate::cri::fake::FakeRuntime;
+
+    #[tokio::test]
+    async fn a_sandbox_is_removed_after_the_containers_that_are_made_in_it() {
+        let fake = FakeRuntime::new(Clock::starting_at(1_000));
+        fake.add_local_image("busybox:1");
+        fake.create_containers_in(Duration::from_millis(500));
+        let dir = std::env::temp_dir().join(format!("v8s-node-creations-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("runtime.sock");
+        crate::cri::socket::serve(&socket, fake.clone());
+        let runtime = GrpcRuntime::connect(&format!("unix://{}", socket.display())).unwrap();
+        let sandbox_config = v1::PodSandboxConfig::default();
+        let sandbox = runtime
+            .run_pod_sandbox(sandbox_config.clone(), String::new())
+            .await
+            .unwrap();
+        let config = v1::ContainerConfig {
+            metadata: Some(v1::ContainerMetadata {
+                name: "a".to_owned(),
+                attempt: 0,
+            }),
+            image: Some(v1::ImageSpec {
+                image: "busybox:1".to_owned(),
+                ..v1::ImageSpec::default()
+            }),
+            ..v1::ContainerConfig::default()
+        };
+        let creating = tokio::spawn({
+            let (runtime, sandbox) = (runtime.clone(), sandbox.clone());
+            async move {
+                runtime
+                    .create_container(&sandbox, config, sandbox_config)
+                    .await
+            }
+        });
+        while !fake.calls().iter().any(|call| call == "CreateContainer a") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        creating.abort();
+        assert!(creating.await.unwrap_err().is_cancelled());
+        assert!(runtime.is_creating_in(&sandbox));
+
+        runtime.stop_pod_sandbox(&sandbox).await.unwrap();
+        assert!(runtime.is_creating_in(&sandbox), "stopping does not wait");
+        runtime.remove_pod_sandbox(&sandbox).await.unwrap();
+        assert!(!runtime.is_creating_in(&sandbox));
+        assert!(runtime.list_containers(None).await.unwrap().is_empty());
+        assert!(runtime.list_pod_sandbox(None).await.unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn containerd_tells_where_it_looks_for_cni_plugins() {

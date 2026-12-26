@@ -288,3 +288,34 @@ async fn a_pass_the_runtime_does_not_answer_is_told() {
     assert_eq!(events[0].count, Some(1));
     assert!(events[0].message.as_ref().unwrap().contains("gone"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_sandbox_in_which_a_container_is_being_made_is_left_to_a_later_pass() {
+    let f = fixture();
+    let (busy, config) = f.sandbox("gone", 0).await;
+    let (idle, _) = f.sandbox("gone-too", 0).await;
+    f.runtime.create_containers_in(Duration::from_secs(60));
+    let creating = tokio::spawn({
+        let (runtime, busy) = (f.runtime.clone(), busy.clone());
+        async move {
+            let container = v1::ContainerConfig {
+                image: Some(v1::ImageSpec {
+                    image: "busybox:1".to_owned(),
+                    ..v1::ImageSpec::default()
+                }),
+                ..v1::ContainerConfig::default()
+            };
+            runtime.create_container(&busy, container, config).await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for sandbox in [&busy, &idle] {
+        f.runtime.stop_pod_sandbox(sandbox).await.unwrap();
+    }
+    f.gc().collect(false).await.unwrap();
+    assert_eq!(f.sandbox_ids().await, [busy]);
+    creating.await.unwrap().unwrap();
+    f.gc().collect(false).await.unwrap();
+    assert!(f.sandbox_ids().await.is_empty());
+    assert!(f.container_ids().await.is_empty());
+}

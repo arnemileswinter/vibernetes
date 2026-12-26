@@ -388,6 +388,13 @@ impl<R: Runtime> Syncer<R> {
         grace_override: Option<i64>,
         pod_ips: &[String],
     ) -> Result<(), RuntimeError> {
+        if record.sandbox_id.is_empty() {
+            tracing::info!(container = %record.id, "removing a container without a sandbox");
+            return match self.runtime.remove_container(&record.id).await {
+                Err(error) if !error.is_not_found() => Err(error),
+                _ => Ok(()),
+            };
+        }
         let spec = pod.and_then(|p| find_spec(p, &record.name));
         let mut grace = MINIMUM_GRACE_SECONDS;
         if let Some(pod) = pod {
@@ -621,7 +628,10 @@ impl<R: Runtime> Syncer<R> {
         }
         let ready = i32::from(v1::PodSandboxState::SandboxReady);
         for sandbox in status.sandboxes.iter().skip(1) {
-            if sandbox.state != ready && !kept_in.contains_key(sandbox.id.as_str()) {
+            if sandbox.state != ready
+                && !kept_in.contains_key(sandbox.id.as_str())
+                && !self.runtime.is_creating_in(&sandbox.id)
+            {
                 let _ = self.runtime.remove_pod_sandbox(&sandbox.id).await;
             }
         }

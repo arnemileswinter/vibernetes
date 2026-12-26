@@ -45,6 +45,7 @@ pub(crate) enum State {
 pub(crate) struct ContainerRecord {
     pub id: String,
     pub name: String,
+    /// Empty when the runtime has the sandbox no more.
     pub sandbox_id: String,
     pub state: State,
     /// Unix nanoseconds; zero when the container has not reached that point.
@@ -320,10 +321,12 @@ pub(crate) async fn fetch<R: Runtime>(runtime: &R, uid: &str) -> cri::Result<Run
         ..v1::ContainerFilter::default()
     };
     for container in runtime.list_containers(Some(filter)).await? {
+        let mut sandbox_id = container.pod_sandbox_id;
+        if !pod.sandboxes.iter().any(|s| s.id == sandbox_id) {
+            sandbox_id.clear();
+        }
         match runtime.container_status(&container.id).await {
-            Ok(status) => pod
-                .containers
-                .push(record(status, container.pod_sandbox_id)),
+            Ok(status) => pod.containers.push(record(status, sandbox_id)),
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(error),
         }

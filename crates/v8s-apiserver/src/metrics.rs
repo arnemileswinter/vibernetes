@@ -112,7 +112,7 @@ static AUDIT_ERRORS: CounterVec<1> = CounterVec::new(
     "apiserver_audit_error_total",
     "Counter of audit events that failed to be audited properly. Plugin identifies the plugin affected by the error.",
     ["plugin"],
-    1,
+    2,
     (),
 );
 static AUDIT_LEVELS: CounterVec<1> = CounterVec::new(
@@ -128,9 +128,9 @@ pub fn audit_event() {
     AUDIT_EVENTS.get().inc();
 }
 
-/// Counts an event that did not reach the audit log.
-pub fn audit_event_lost() {
-    AUDIT_ERRORS.with(&["log"]).inc();
+/// Counts events that did not reach the audit `backend`: `log` or `webhook`.
+pub fn audit_events_lost(backend: &str, events: usize) {
+    AUDIT_ERRORS.with(&[backend]).add(events as u64);
 }
 
 /// Counts a request the audit policy gave `level`.

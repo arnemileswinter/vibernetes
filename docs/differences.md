@@ -285,8 +285,10 @@ Upstream's own configuration files are read by `--authentication-config` and
 `--image-credential-provider-config`. In particular there is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
-- `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
-  batching and truncation flags (the policy, path and rotation flags exist)
+- `--audit-log-mode`, `--audit-log-format`, `--audit-webhook-mode`,
+  `--audit-webhook-version` and the audit batching, backoff and truncation flags:
+  the webhook works in batches with upstream's default bounds, one at a time
+  ([operations.md § Logs](operations.md#logs))
 - `--etcd-servers` and every other etcd flag
 - `--authorization-mode` (use `--authorization-config`), `--anonymous-auth`
 - `-v`, `--v` (the level is `--log-level`)

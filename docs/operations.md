@@ -595,6 +595,16 @@ The join token of control-plane servers is single-use and good for an hour;
   followed and warned about. Events are never waited for: those that do not fit
   the queue are lost and counted in `apiserver_audit_error_total`. What is queued
   when the server stops is written first.
+- Audit webhook: `--audit-webhook-config-file` names a kubeconfig, under
+  [the rules for webhooks](install.md#users-and-permissions-from-other-systems),
+  of a server that gets the same events besides the log, as
+  `audit.k8s.io/v1` EventLists by POST. A list goes when it has 400 events or
+  1 MiB, or after 30 s; one is on its way at a time. After any failure it is
+  sent again, up to five times in all with pauses from 10 s on, so an event can
+  arrive twice: `auditID` and `stage` tell. Up to 10,000 events or 16 MiB wait;
+  further ones, and lists that failed for good, are lost to the webhook and
+  counted in `apiserver_audit_error_total{plugin="webhook"}`, while the log has
+  them. A server that stops spends at most 5 s on what waits.
 - Container logs are under `/var/log/pods`, rotated at 10 MiB, 5 files per
   container.
 

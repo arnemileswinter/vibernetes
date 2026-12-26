@@ -27,6 +27,12 @@ const MAX_WAIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10
 const ATTEMPTS: u32 = 5;
 const FIRST_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 500 });
 
+/// When a call that failed is made again.
+pub(crate) struct Again {
+    pub first_pause: Duration,
+    pub after: fn(&CallError) -> bool,
+}
+
 /// The bearer token of a caller.
 pub(crate) enum Bearer {
     Token(HeaderValue),
@@ -225,10 +231,24 @@ impl Remote {
     /// The answer to a review. A failure that may pass is tried again with growing
     /// pauses; `timeout` is for each attempt, once it is made.
     pub async fn post(&self, body: Bytes, timeout: Duration) -> Result<Bytes, CallError> {
-        let mut pause = FIRST_PAUSE;
+        let again = Again {
+            first_pause: FIRST_PAUSE,
+            after: CallError::is_transient,
+        };
+        self.post_again(body, timeout, again).await
+    }
+
+    /// As [`Self::post`], with other pauses and for other failures.
+    pub async fn post_again(
+        &self,
+        body: Bytes,
+        timeout: Duration,
+        again: Again,
+    ) -> Result<Bytes, CallError> {
+        let mut pause = again.first_pause;
         for _ in 1..ATTEMPTS {
             match self.call(Some(body.clone()), timeout).await {
-                Err(error) if error.is_transient() => {
+                Err(error) if (again.after)(&error) => {
                     tracing::debug!(host = self.host, %error, "calling a webhook again");
                 }
                 result => return result,
@@ -236,6 +256,10 @@ impl Remote {
             tokio::time::sleep(pause).await;
             pause = pause * 3 / 2;
         }
+        self.post_once(body, timeout).await
+    }
+
+    pub async fn post_once(&self, body: Bytes, timeout: Duration) -> Result<Bytes, CallError> {
         self.call(Some(body), timeout).await
     }
 }

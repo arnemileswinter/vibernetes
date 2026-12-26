@@ -1,11 +1,11 @@
-//! `--audit-policy-file` and `--audit-log-*`: what the API server's audit log holds and
-//! where it goes.
+//! `--audit-policy-file`, `--audit-log-*` and `--audit-webhook-config-file`: what the API
+//! server's audit log holds and where it goes.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use tracing::warn;
-use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
+use v8s_apiserver::audit::{AuditConfig, AuditError, AuditLog, Policy};
 
 use crate::flags::{Flag, FlagError};
 use crate::{Error, exit};
@@ -18,7 +18,9 @@ pub const USAGE: &str = "
                                     the standard output
   --audit-log-maxsize=<MiB>         size at which the audit log is rotated (default 64)
   --audit-log-maxbackup=<n>         how many rotated files stay (default 3)
-  --audit-log-maxage=<days>         how long they stay at most (default 0: no limit)";
+  --audit-log-maxage=<days>         how long they stay at most (default 0: no limit)
+  --audit-webhook-config-file=<file>
+                                    kubeconfig of a webhook that gets the events besides";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -27,15 +29,17 @@ pub struct Flags {
     max_size: Option<NonZeroU32>,
     max_backup: Option<NonZeroU32>,
     max_age: u32,
+    webhook: Option<PathBuf>,
 }
 
 impl Flags {
-    pub const NAMES: [&str; 5] = [
+    pub const NAMES: [&str; 6] = [
         "audit-policy-file",
         "audit-log-path",
         "audit-log-maxsize",
         "audit-log-maxbackup",
         "audit-log-maxage",
+        "audit-webhook-config-file",
     ];
 
     /// Takes one of [`Self::NAMES`].
@@ -46,6 +50,7 @@ impl Flags {
             "audit-log-maxsize" => self.max_size = Some(flag.parse()?),
             "audit-log-maxbackup" => self.max_backup = Some(flag.parse()?),
             "audit-log-maxage" => self.max_age = flag.parse()?,
+            "audit-webhook-config-file" => self.webhook = Some(flag.value()?.into()),
             _ => return Err(flag.unknown()),
         }
         Ok(())
@@ -60,7 +65,7 @@ impl Flags {
             if !exposed.is_empty() {
                 warn!(
                     resources = exposed.join(", "),
-                    "the audit policy writes objects that hold credentials to the audit log"
+                    "the audit policy records objects that hold credentials"
                 );
             }
         }
@@ -71,12 +76,16 @@ impl Flags {
             config.max_backups = backups.get();
         }
         config.max_age_days = self.max_age;
+        config.webhook.clone_from(&self.webhook);
         Ok(config)
     }
 
     /// Opens the log, and what writes it out when it goes out of scope.
     pub fn open(&self, data_dir: &Path) -> Result<(AuditLog, Closing), Error> {
-        let log = AuditLog::open(&self.config(data_dir)?)?;
+        let log = AuditLog::open(&self.config(data_dir)?).map_err(|error| match error {
+            AuditError::Webhook(_) => exit::unusable(error),
+            error => error.into(),
+        })?;
         Ok((log.clone(), Closing(log)))
     }
 }
@@ -89,6 +98,13 @@ impl Drop for Closing {
         let lost = self.0.close();
         if lost > 0 {
             warn!(events = lost, "the audit log lacks events");
+        }
+        let not_sent = self.0.not_sent();
+        if not_sent > 0 {
+            warn!(
+                events = not_sent,
+                "the audit webhook did not get all events"
+            );
         }
     }
 }
@@ -122,11 +138,13 @@ mod tests {
             "--audit-log-maxsize=5",
             "--audit-log-maxbackup=9",
             "--audit-log-maxage=30",
+            "--audit-webhook-config-file=/etc/audit",
         ]);
         let config = flags.unwrap().config(Path::new("/data")).unwrap();
         assert_eq!(config.path, PathBuf::from("/var/log/a"));
         assert_eq!(config.max_file_bytes, 5 << 20);
         assert_eq!((config.max_backups, config.max_age_days), (9, 30));
+        assert_eq!(config.webhook, Some(PathBuf::from("/etc/audit")));
         for unbounded in ["--audit-log-maxsize=0", "--audit-log-maxbackup=0"] {
             assert!(parse(&[unbounded]).is_err(), "{unbounded}");
         }
@@ -137,5 +155,15 @@ mod tests {
         let flags = parse(&["--audit-policy-file=/nonexistent/policy"]).unwrap();
         let error = flags.config(Path::new("/data")).unwrap_err().to_string();
         assert!(error.contains("/nonexistent/policy"), "{error}");
+    }
+
+    #[test]
+    fn a_webhook_that_cannot_be_used_stops_the_server_for_good() {
+        let flags = parse(&["--audit-webhook-config-file=/nonexistent/webhook"]).unwrap();
+        let Err(error) = flags.open(Path::new("/nonexistent")) else {
+            panic!("opened")
+        };
+        assert_eq!(exit::code(&error), 2);
+        assert!(error.to_string().contains("/nonexistent/webhook"));
     }
 }

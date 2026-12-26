@@ -3,10 +3,12 @@
 //! What is recorded of a request is the [`Policy`]'s to say; without a policy file it is
 //! the metadata of every request and never a body, so no Secret or token content can
 //! reach the log. Recording never blocks a request: events go through a bounded queue to
-//! a writer thread, and what does not fit is dropped and counted.
+//! a writer thread, and what does not fit is dropped and counted. A webhook, if there is
+//! one, gets the same events through a queue of its own; neither waits for the other.
 
 mod policy;
 mod request;
+mod webhook;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -18,6 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -26,7 +29,10 @@ use v8s_api::time::MicroTime;
 pub(crate) use self::policy::PATCH_PREFIX;
 pub use self::policy::{Level, Policy, PolicyError};
 pub(crate) use self::request::{Audited, Origin, request_object, request_patch};
+use self::webhook::Webhook;
 use crate::authn::UserInfo;
+use crate::config_file::ConfigError;
+use crate::kubeconfig;
 
 /// How far a request had got when an event was recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -230,8 +236,11 @@ pub fn audit_id() -> Result<String, AuditError> {
 pub enum AuditError {
     #[error("audit log {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("audit log writer thread: {0}")]
+    #[error("audit writer thread: {0}")]
     Thread(io::Error),
+    /// The kubeconfig of the webhook cannot be used.
+    #[error("audit webhook: {0}")]
+    Webhook(ConfigError),
     #[error("random number generator failed")]
     Random,
 }
@@ -255,6 +264,8 @@ pub struct AuditConfig {
     pub queue_capacity: usize,
     /// Bytes of events that may wait for the writer; more are dropped.
     pub queue_bytes: usize,
+    /// The kubeconfig of a server that gets the events as well.
+    pub webhook: Option<PathBuf>,
 }
 
 impl AuditConfig {
@@ -267,6 +278,7 @@ impl AuditConfig {
             max_age_days: 0,
             queue_capacity: 1024,
             queue_bytes: 16 << 20,
+            webhook: None,
         }
     }
 }
@@ -275,19 +287,48 @@ impl AuditConfig {
 #[derive(Clone)]
 pub struct AuditLog {
     queue: SyncSender<Message>,
+    webhook: Option<Webhook>,
     shared: Arc<Shared>,
 }
 
 struct Shared {
     policy: Policy,
     dropped: AtomicU64,
-    /// Bytes of the events that wait for the writer.
-    waiting: AtomicUsize,
-    max_waiting: usize,
+    waiting: Waiting,
+}
+
+/// The bytes of the events in a queue, up to a bound.
+struct Waiting {
+    bytes: AtomicUsize,
+    max: usize,
+}
+
+impl Waiting {
+    const fn up_to(max: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Whether an event fits, which then counts until it is released. One event is taken
+    /// whatever its size.
+    fn take(&self, size: usize) -> bool {
+        let waiting = self.bytes.fetch_add(size, Ordering::Relaxed);
+        let fits = waiting == 0 || waiting.saturating_add(size) <= self.max;
+        if !fits {
+            self.release(size);
+        }
+        fits
+    }
+
+    fn release(&self, size: usize) {
+        self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
 }
 
 enum Message {
-    Event(Vec<u8>),
+    Event(Bytes),
     /// Everything sent before this is written once it is answered; nothing is after it.
     Close(SyncSender<()>),
 }
@@ -297,20 +338,27 @@ impl Shared {
         Arc::new(Self {
             policy: config.policy.clone(),
             dropped: AtomicU64::new(0),
-            waiting: AtomicUsize::new(0),
-            max_waiting: config.queue_bytes,
+            waiting: Waiting::up_to(config.queue_bytes),
         })
     }
 
     fn lost(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
-        crate::metrics::audit_event_lost();
+        crate::metrics::audit_events_lost("log", 1);
     }
 }
 
 impl AuditLog {
-    /// Opens (or creates, owner-only) the log file and starts its writer.
+    /// Opens (or creates, owner-only) the log file and starts what writes to it and to
+    /// the webhook.
     pub fn open(config: &AuditConfig) -> Result<Self, AuditError> {
+        let webhook = match &config.webhook {
+            Some(path) => {
+                let remote = kubeconfig::load(path).map_err(AuditError::Webhook)?;
+                Some(Webhook::start(remote)?)
+            }
+            None => None,
+        };
         let file = Rotating::open(config)?;
         let (queue, events) = sync_channel(config.queue_capacity);
         let shared = Shared::new(config);
@@ -321,7 +369,11 @@ impl AuditLog {
                 move || write_events(file, events, &shared)
             })
             .map_err(AuditError::Thread)?;
-        Ok(Self { queue, shared })
+        Ok(Self {
+            queue,
+            webhook,
+            shared,
+        })
     }
 
     #[must_use]
@@ -332,32 +384,44 @@ impl AuditLog {
     /// Queues an event. Never blocks; an event that cannot be queued is counted as dropped.
     pub fn record(&self, event: &Event<'_>) {
         crate::metrics::audit_event();
-        let Ok(line) = event.line() else {
+        let Ok(line) = event.line().map(Bytes::from) else {
             return self.shared.lost();
         };
+        if let Some(webhook) = &self.webhook {
+            webhook.record(line.clone());
+        }
         let size = line.len();
-        let waiting = self.shared.waiting.fetch_add(size, Ordering::Relaxed);
-        // One event is taken whatever its size.
-        let fits = waiting == 0 || waiting.saturating_add(size) <= self.shared.max_waiting;
-        if !fits || self.queue.try_send(Message::Event(line)).is_err() {
-            self.shared.waiting.fetch_sub(size, Ordering::Relaxed);
+        if !self.shared.waiting.take(size) {
+            self.shared.lost();
+        } else if self.queue.try_send(Message::Event(line)).is_err() {
+            self.shared.waiting.release(size);
             self.shared.lost();
         }
     }
 
-    /// Events lost so far: queue full, or the file could not be written.
+    /// Events the log lacks so far: queue full, or the file could not be written.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
-    /// Writes out what is queued and stops the writer, blocking until that is done.
-    /// Events recorded later are dropped. Returns the number of dropped events.
+    /// Events the webhook did not get so far.
+    #[must_use]
+    pub fn not_sent(&self) -> u64 {
+        self.webhook.as_ref().map_or(0, Webhook::dropped)
+    }
+
+    /// Writes out what is queued and stops the writers, blocking until that is done; the
+    /// webhook has a few seconds for it. Events recorded later are dropped. Returns the
+    /// number of events the log lacks.
     pub fn close(&self) -> u64 {
         let (done, written) = sync_channel(1);
         if self.queue.send(Message::Close(done)).is_ok() {
             // A writer that panicked has lost what was queued; nothing is left to wait for.
             let _ = written.recv();
+        }
+        if let Some(webhook) = &self.webhook {
+            webhook.close();
         }
         self.dropped()
     }
@@ -371,7 +435,7 @@ fn write_events(mut file: Rotating, events: Receiver<Message>, shared: &Shared) 
                     shared.lost();
                     tracing::error!(%error, "audit event not written");
                 }
-                shared.waiting.fetch_sub(line.len(), Ordering::Relaxed);
+                shared.waiting.release(line.len());
             }
             Message::Close(done) => {
                 events.try_iter().for_each(|_| shared.lost());
@@ -483,6 +547,7 @@ mod tests {
     use http::Method;
 
     use super::*;
+    use crate::remote::testing::Server;
     use crate::request_info::RequestInfo;
 
     struct TempDir(PathBuf);
@@ -644,7 +709,7 @@ mod tests {
         for index in 0..30 {
             record(&log, &request, &format!("/api/v1/pods?n={index:02}"));
             // Let the writer keep up: this test is about rotation, not about dropping.
-            while log.shared.waiting.load(Ordering::Relaxed) > 0 {
+            while log.shared.waiting.bytes.load(Ordering::Relaxed) > 0 {
                 std::thread::yield_now();
             }
         }
@@ -681,6 +746,7 @@ mod tests {
         let (queue, events) = sync_channel(config.queue_capacity);
         let log = AuditLog {
             queue,
+            webhook: None,
             shared: Shared::new(&config),
         };
         let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
@@ -704,6 +770,7 @@ mod tests {
         let (queue, events) = sync_channel(config.queue_capacity);
         let log = AuditLog {
             queue,
+            webhook: None,
             shared: Shared::new(&config),
         };
         let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
@@ -728,6 +795,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 200);
         record(&elsewhere, &request, "/api/v1/pods");
         assert_eq!((elsewhere.dropped(), log.close()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_log_has_what_the_webhook_does_not_take() {
+        let dir = TempDir::new("webhook");
+        let path = dir.0.join("audit.log");
+        for (status, not_sent) in [(200, 0), (500, 1)] {
+            let server = Server::start(move |_| (status, Value::Null)).await;
+            let config = AuditConfig {
+                webhook: Some(server.kubeconfig("/audit")),
+                ..AuditConfig::new(path.clone())
+            };
+            let log = AuditLog::open(&config).unwrap();
+            let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
+            record(&log, &request, "/api/v1/pods");
+            let closing = log.clone();
+            let lost = tokio::task::spawn_blocking(move || closing.close());
+            assert_eq!(lost.await.unwrap(), 0);
+            assert_eq!(log.not_sent(), not_sent);
+
+            let received = server.received();
+            assert_eq!(received[0].authorization.as_deref(), Some("Bearer caller"));
+            let written = fs::read_to_string(&path).unwrap();
+            let written: Value = serde_json::from_str(written.lines().last().unwrap()).unwrap();
+            assert_eq!(received[0].body["items"][0], written);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
     }
 
     #[test]

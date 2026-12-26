@@ -54,6 +54,7 @@ let
     ++ flag "audit-log-maxsize" cfg.audit.maxSize
     ++ flag "audit-log-maxbackup" cfg.audit.maxBackups
     ++ flag "audit-log-maxage" cfg.audit.maxAge
+    ++ flag "audit-webhook-config-file" cfg.audit.webhookConfigFile
     ++ public "authorization-config" cfg.authorizationConfig
     ++ flag "authentication-token-webhook-config-file" cfg.tokenWebhook.configFile
     ++ flag "authentication-token-webhook-cache-ttl" cfg.tokenWebhook.cacheTtl
@@ -84,6 +85,10 @@ in
       };
       maxAge = unset types.ints.unsigned {
         description = "How many days they stay at most; 0, the default, sets no limit.";
+      };
+      webhookConfigFile = unset types.path {
+        example = "/run/secrets/audit-webhook.kubeconfig";
+        description = "Kubeconfig of a webhook that gets the events besides the log. Keep it out of the Nix store.";
       };
     };
 

@@ -249,7 +249,8 @@ usage: vibernetes server [flags]
   --snapshot-dir=<dir>              where they go (default <data-dir>/snapshots)
   --disable-snapshots               save no snapshots on a schedule
   --log-level=<level>               error, warn, info, debug or trace (default: $V8S_LOG,
-                                    else info)";
+                                    else info)
+  --logging-format=<format>         text (default) or json, one object per line";
 
 /// From when on an authority's end is announced at every start and renewal.
 const AUTHORITY_WARNING: Duration = Duration::from_secs(180 * 86400);
@@ -293,6 +294,7 @@ struct Options {
     cluster_domain: String,
     node_ports: NodePorts,
     log_level: Option<String>,
+    logging_format: logging::Format,
     cluster_dns: Option<cluster_dns::Address>,
     coredns_image: String,
     disable_coredns: bool,
@@ -363,6 +365,7 @@ impl Options {
             cluster_domain: "cluster.local".to_owned(),
             node_ports: NodePorts::default(),
             log_level: None,
+            logging_format: logging::Format::default(),
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
@@ -450,6 +453,7 @@ impl Options {
                 "cluster-domain" => options.cluster_domain = flag.value()?,
                 "service-node-port-range" => options.node_ports = flag.parse()?,
                 "log-level" => options.log_level = Some(flag.value()?),
+                "logging-format" => options.logging_format = flag.parse()?,
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
@@ -1733,7 +1737,7 @@ pub fn usage() -> String {
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let options = Options::parse(args)?;
-    logging::init(options.log_level.as_deref())?;
+    logging::init(options.log_level.as_deref(), options.logging_format)?;
     vibernetes::panics::install();
     v8s_proxy::open_files::raise(node::OPEN_FILES);
     v8s_heap::keep_small()?;

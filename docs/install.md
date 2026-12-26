@@ -435,6 +435,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--scheduler-config` | none | a KubeSchedulerConfiguration (`kubescheduler.config.k8s.io/v1`), read at the start; every server of a control plane needs the same one ([differences](differences.md)) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>`; those the cluster itself uses are left out, see [Ports](#ports) |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
+| `--logging-format` | `text` | `json` writes the log as one JSON object per line |
 | `--admission-control-config-file` | none | configuration of admission plugins, see [Admission plugins](#admission-plugins) |
 | `--enable-admission-plugins`, `--disable-admission-plugins` | none | plugins to add to or take from the default chain, by name and separated by commas; repeatable |
 | `--manifests-dir` | `<data-dir>/server/manifests` | directory of manifests the server applies, repeatable; see [Manifests](#manifests) |

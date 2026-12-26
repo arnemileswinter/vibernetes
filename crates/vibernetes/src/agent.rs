@@ -103,6 +103,7 @@ usage: vibernetes agent [flags]
                              the cluster with, a user in the group system:node-networks
   --log-level=<level>        error, warn, info, debug or trace (default: $V8S_LOG, else
                              info)
+  --logging-format=<format>  text (default) or json, one object per line
 
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
 file that carries the hash. A node that has joined needs none of them again.
@@ -150,6 +151,7 @@ struct Options {
     swap_behavior: Option<v8s_node::SwapBehavior>,
     protect_kernel_defaults: bool,
     log_level: Option<String>,
+    logging_format: logging::Format,
     cluster_dns: Option<cluster_dns::Address>,
     cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
@@ -209,6 +211,7 @@ impl Options {
                 "swap-behavior" => options.swap_behavior = Some(flag.parse()?),
                 "protect-kernel-defaults" => options.protect_kernel_defaults = flag.switch()?,
                 "log-level" => options.log_level = Some(flag.value()?),
+                "logging-format" => options.logging_format = flag.parse()?,
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = Some(flag.value()?),
                 "kubeconfig" => options.kubeconfig = Some(flag.value()?.into()),
@@ -619,7 +622,7 @@ pub fn usage() -> String {
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let options = Options::parse(args)?;
-    logging::init(options.log_level.as_deref())?;
+    logging::init(options.log_level.as_deref(), options.logging_format)?;
     vibernetes::panics::install();
     v8s_proxy::open_files::raise(node::OPEN_FILES);
     v8s_heap::keep_small()?;

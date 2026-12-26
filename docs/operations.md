@@ -572,10 +572,13 @@ The join token of control-plane servers is single-use and good for an hour;
 ## Logs
 
 - Plain text on stderr, one line per event, without colour; under systemd
-  `journalctl -u vibernetes`.
+  `journalctl -u vibernetes`. With `--logging-format=json`, on `server` and
+  `agent`, each line is a JSON object with `timestamp`, `level`, `target` and
+  `fields`, the text of the event being `fields.message`. The error a process
+  ends with and the text of a panic stay plain.
 - `--log-level=<level>` on `server` and `agent` sets the level: `error`,
   `warn`, `info`, `debug` or `trace`. Without the flag the environment variable
-  `V8S_LOG` does; without both it is `info`. There is no JSON format.
+  `V8S_LOG` does; without both it is `info`.
 - Both also take `<target>=<level>` and several parts with commas between:
   `V8S_LOG=warn,v8s_store=debug,v8s_consensus::net=trace`. A target is a
   crate (`v8s_apiserver`, `v8s_store`, `v8s_consensus`, `v8s_controllers`,

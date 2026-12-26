@@ -356,7 +356,7 @@ impl Registry {
             ..Range::default()
         };
         let page = self.store().range(range).ok()?;
-        let watch = self.store().watch_reserved(prefix, page.revision).ok();
+        let watch = self.store().watch(prefix, page.revision).ok();
         for item in page.items {
             take(item.key, Some(&item.value.bytes));
         }
@@ -833,23 +833,6 @@ mod tests {
         }
         assert!(!registry.is_related("n1", NodeObject::Secret, "apps", "a"));
         assert!(registry.is_related("n1", NodeObject::Secret, "apps", "p4"));
-    }
-
-    #[tokio::test]
-    async fn the_index_follows_also_when_clients_have_taken_every_watch() {
-        let config = Config {
-            max_watchers: 0,
-            ..Config::default()
-        };
-        let registry = registry(config);
-        store(&registry, "pods", &pod("a", "n1")).await;
-        assert!(registry.is_related("n1", NodeObject::Secret, "apps", "a"));
-        store(&registry, "pods", &pod("b", "n1")).await;
-        DECODED.set(0);
-        assert!(registry.is_related("n1", NodeObject::Secret, "apps", "b"));
-        assert_eq!(DECODED.get(), 1);
-        remove(&registry, "pods", Some("apps"), "a").await;
-        assert!(!registry.is_related("n1", NodeObject::Secret, "apps", "a"));
     }
 
     #[tokio::test]

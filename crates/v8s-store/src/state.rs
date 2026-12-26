@@ -47,8 +47,6 @@ struct Snapshot {
 
 pub(crate) struct Watcher {
     pub prefix: Bytes,
-    /// Whether it takes one of the places for watches.
-    pub counted: bool,
     pub queue: mpsc::Sender<Arc<Event>>,
     pub lagged: Arc<AtomicBool>,
     /// The size of the events in the queue; the receiver takes off what it receives.

@@ -1425,7 +1425,12 @@ async fn the_watches_of_clients_leave_room_for_those_of_nodes_and_of_the_server(
         },
         ..limits::Config::default()
     });
-    let server = server_on(Box::new(Memory::new()), Config::default(), limits).await;
+    // The store has a place for each watch of a client and none to spare.
+    let config = Config {
+        max_watchers: 3,
+        ..Config::default()
+    };
+    let server = server_on(Box::new(Memory::new()), config, limits).await;
     let watch = format!("{CONFIGMAPS}?watch=true");
     let mut held = Vec::new();
     for _ in 0..2 {
@@ -1444,6 +1449,27 @@ async fn the_watches_of_clients_leave_room_for_those_of_nodes_and_of_the_server(
         .send(Method::GET, "/api/v1/services?watch=true", &[], "")
         .await;
     assert_eq!(services.status(), StatusCode::OK);
+
+    // The node authorizer follows the pods all the same.
+    let mut admin = server.admin().await;
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    for (name, seen) in [("a", 0), ("b", 1)] {
+        assert_eq!(server.store.watchers_of(b"/core/pods/default/a"), seen);
+        let pod = json!({
+            "metadata": {"name": name},
+            "spec": {
+                "nodeName": "n1",
+                "volumes": [{"name": "v", "secret": {"secretName": name}}],
+                "containers": [{"name": "c", "image": "web:1"}],
+            },
+        });
+        let made = admin.post("/api/v1/namespaces/default/pods", &pod).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+        let secret = format!("/api/v1/namespaces/default/secrets/{name}");
+        assert_eq!(node.get(&secret).await.status, StatusCode::NOT_FOUND);
+    }
 
     // More than a store takes by itself.
     let own: Vec<_> = (0..=Config::default().max_watchers)

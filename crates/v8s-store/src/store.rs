@@ -611,21 +611,6 @@ impl Store {
 
     /// Watches keys under `prefix` for every change after `revision`.
     pub fn watch(&self, prefix: Bytes, revision: Revision) -> Result<Watch, WatchError> {
-        self.open_watch(prefix, revision, true)
-    }
-
-    /// As [`Store::watch`], outside [`Config::max_watchers`]: for the server's own indexes,
-    /// each of which has a fixed number of watches, so that no client can take their places.
-    pub fn watch_reserved(&self, prefix: Bytes, revision: Revision) -> Result<Watch, WatchError> {
-        self.open_watch(prefix, revision, false)
-    }
-
-    fn open_watch(
-        &self,
-        prefix: Bytes,
-        revision: Revision,
-        counted: bool,
-    ) -> Result<Watch, WatchError> {
         let mut state = self
             .shared
             .state
@@ -643,8 +628,7 @@ impl Store {
             });
         }
         state.watchers.retain(|w| !w.queue.is_closed());
-        let taken = state.watchers.iter().filter(|w| w.counted).count();
-        if counted && taken >= self.shared.max_watchers {
+        if state.watchers.len() >= self.shared.max_watchers {
             return Err(WatchError::TooManyWatchers);
         }
         let replay = state.replay(&prefix, revision).into_iter();
@@ -654,7 +638,6 @@ impl Store {
         if !state.closed {
             state.watchers.push(Watcher {
                 prefix,
-                counted,
                 queue,
                 lagged: Arc::clone(&lagged),
                 pending: Arc::clone(&pending),

@@ -77,8 +77,9 @@ listed in [docs/install.md § Requirements](docs/install.md#requirements). This
 path is not tested.
 
 A release has a static binary for each architecture,
-`vibernetes-<tag>-<arch>-linux`, and `SHA256SUMS`. As root, on every machine,
-with [dist/vibernetes.service](dist/vibernetes.service) of the same tag:
+`vibernetes-<tag>-<arch>-linux`, the unit `vibernetes.service`
+([dist/vibernetes.service](dist/vibernetes.service)) and `SHA256SUMS`. As root,
+on every machine:
 
 ```sh
 install -m 0755 vibernetes-<tag>-x86_64-linux /usr/local/bin/vibernetes

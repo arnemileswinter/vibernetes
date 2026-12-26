@@ -264,6 +264,6 @@ Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and 
 
 - Dependencies are minimal and audited by cargo-deny: advisories, licences, bans, sources.
 - `Cargo.lock` and `flake.lock` are committed; every build is from locked inputs.
-- A release carries static binaries for x86-64 and aarch64, a CycloneDX SBOM per binary, `SHA256SUMS`, and build provenance attestations.
+- A release carries static binaries for x86-64 and aarch64, a CycloneDX SBOM per binary, `vibernetes.service`, `SHA256SUMS`, and build provenance attestations.
 - Vendored upstream inputs (Kubernetes OpenAPI and proto, CRI proto) are versioned directories, replaced wholesale on a Kubernetes bump.
 - The response process is in [security.md](security.md).

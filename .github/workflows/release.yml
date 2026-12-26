@@ -75,27 +75,27 @@ jobs:
       - name: Build the static binary
         run: |
           nix build .#vibernetes-static --print-build-logs
-          mkdir dist
-          install -m 0755 result/bin/vibernetes "dist/$NAME"
+          mkdir release
+          install -m 0755 result/bin/vibernetes "release/$NAME"
       - name: Generate the SBOM
         run: |
           nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-cyclonedx -c \
             cargo cyclonedx --all --format json --spec-version 1.5 \
               --target ${{ matrix.arch }}-unknown-linux-musl --override-filename sbom
-          mv crates/vibernetes/sbom.json "dist/$NAME.cdx.json"
+          mv crates/vibernetes/sbom.json "release/$NAME.cdx.json"
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/${{ env.NAME }}
+          subject-path: release/${{ env.NAME }}
       - name: Attest the SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/${{ env.NAME }}
-          sbom-path: dist/${{ env.NAME }}.cdx.json
+          subject-path: release/${{ env.NAME }}
+          sbom-path: release/${{ env.NAME }}.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.arch }}
-          path: dist/
+          path: release/
           if-no-files-found: error
 
   publish:
@@ -103,13 +103,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.tag }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
+          path: release
           merge-multiple: true
+      - run: install -m 0644 dist/vibernetes.service release/
+      - name: Attest the systemd unit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/vibernetes.service
       - run: |
-          cd dist
+          cd release
           sha256sum -- * > SHA256SUMS
           gh release upload "$TAG" -- *
         env:

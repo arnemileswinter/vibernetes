@@ -625,8 +625,13 @@ The unit restarts the process after 5 s, except after exit code 2: a mistake on
 this machine leaves the unit failed, in `systemctl --failed`, until somebody
 corrects it and runs `systemctl restart vibernetes`. A file that is missing at
 boot counts as such a mistake. The NixOS module starts the unit after the file
-systems its token files are on; with `dist/vibernetes.service`, add
-`RequiresMountsFor=<file>` when a file is on a mount of its own.
+systems its files and directories are on, and containerd after that of the state
+directory; with `dist/vibernetes.service`, add `RequiresMountsFor=<path>` when
+one is on a mount of its own. containerd needs it for the state directory: it
+does not find the pod network's configuration in a file system mounted later.
+The unit starts without the file systems of the audit log, the snapshots and the
+static pods if they cannot be mounted, and then writes to the disk below; the
+failed mount is in `systemctl --failed`.
 
 A machine that was turned away (3) goes on asking every 5 s, because what lets
 it in happens elsewhere: a server gets the token, or `vibernetes node allow` frees

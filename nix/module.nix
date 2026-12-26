@@ -1140,6 +1140,12 @@ in
       };
     };
 
+    # containerd watches cniConfDir from its start on. A filesystem mounted over it later,
+    # as one with `nofail` is, would hide what the agent writes there.
+    systemd.services.containerd = lib.mkIf (runsNode && !cfg.disablePodNetwork) {
+      unitConfig.RequiresMountsFor = [ cfg.dataDir ];
+    };
+
     systemd.services.vibernetes = {
       description = "Vibernetes ${cfg.role}";
       wantedBy = [ "multi-user.target" ];
@@ -1156,9 +1162,16 @@ in
       ++ scriptedAddresses
       ++ lib.optional runsNode "containerd.service";
       unitConfig = {
-        RequiresMountsFor = [ cfg.dataDir ];
+        RequiresMountsFor = [ cfg.dataDir ] ++ lib.optional runsNode "/var/lib/kubelet";
         # A file that is not there is a mistake in the configuration, not one that is late.
-        WantsMountsFor = map toString secretFiles;
+        WantsMountsFor = map toString (
+          secretFiles
+          ++ lib.filter (path: path != null && path != "-") [
+            cfg.podManifestPath
+            cfg.audit.logPath
+            cfg.snapshots.directory
+          ]
+        );
       };
       # nft programs the pod network and Services; mount attaches volumes, and the rest
       # brings in and formats disks of a storage network.

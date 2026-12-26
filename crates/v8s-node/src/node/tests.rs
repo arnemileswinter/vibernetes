@@ -1038,3 +1038,52 @@ async fn the_node_is_registered_with_what_the_first_check_found() {
     assert_eq!(asked.iter().filter(|call| *call == "Status").count(), 1);
     running.abort();
 }
+
+#[tokio::test]
+async fn an_agent_that_holds_its_thread_still_renews_the_lease() {
+    let mut f = fixture(|_| {});
+    f.register().await.unwrap();
+    let clock = f.lifecycle.clock;
+    let (_moving, moved) = watch::channel(Instant::now());
+    let mut lease = f.lease.while_moving(moved);
+    lease.set_period(Duration::from_millis(20));
+    let keeping = tokio::spawn(lease.keep_apart());
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_secs(1));
+    let age = lease_age(&f.client, clock).await;
+    assert!(age < 0.5, "{age}");
+
+    keeping.abort();
+    let _ = keeping.await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let age = lease_age(&f.client, clock).await;
+    assert!(age > 0.2, "renewed after the end: {age}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_is_stuck_is_not_vouched_for() {
+    let mut f = fixture(|_| {});
+    f.register().await.unwrap();
+    let clock = f.lifecycle.clock;
+    let (moving, moved) = watch::channel(Instant::now());
+    let mut lease = f.lease.while_moving(moved);
+    let keeping = tokio::spawn(async move { lease.keep().await });
+    tokio::time::sleep(Duration::from_secs(175)).await;
+    assert!(lease_age(&f.client, clock).await < 11.0);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(lease_age(&f.client, clock).await > 50.0);
+    moving.send_replace(Instant::now());
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(lease_age(&f.client, clock).await < 11.0);
+    keeping.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lease_of_an_agent_that_works_is_renewed_for_as_long_as_it_does() {
+    let f = fixture(|_| {});
+    let clock = f.lifecycle.clock;
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(lease_age(&f.client, clock).await < 11.0);
+    running.abort();
+}

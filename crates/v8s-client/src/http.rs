@@ -156,18 +156,23 @@ struct Connection {
     authority: Arc<str>,
 }
 
-struct Inner {
-    server: Server,
-    servers: Servers,
-    /// Answers of 503 in a row on the current connection.
-    unavailable: AtomicU32,
+/// What the client shows a server and what it wants to see of one.
+struct Identity {
     trust: Mutex<Arc<TrustBundle>>,
-    request_timeout: Duration,
-    user_agent: HeaderValue,
-    on_warning: WarningHook,
     credentials: Mutex<Arc<Credentials>>,
     /// Told of every answer of 401.
     unauthorized: tokio::sync::Notify,
+}
+
+struct Inner {
+    server: Server,
+    servers: Servers,
+    identity: Arc<Identity>,
+    /// Answers of 503 in a row on the current connection.
+    unavailable: AtomicU32,
+    request_timeout: Duration,
+    user_agent: HeaderValue,
+    on_warning: WarningHook,
     state: tokio::sync::Mutex<State>,
     watch_list_unsupported: AtomicBool,
 }
@@ -368,14 +373,16 @@ fn survives_delete(object: &Object) -> bool {
 
 impl Inner {
     fn credentials(&self) -> Arc<Credentials> {
-        self.credentials
+        self.identity
+            .credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     fn trust(&self) -> Arc<TrustBundle> {
-        self.trust
+        self.identity
+            .trust
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -540,7 +547,7 @@ impl Inner {
     /// the next one and tried last for a while: it accepts connections, and does not serve.
     async fn observe(&self, id: u64, status: StatusCode) {
         if status == StatusCode::UNAUTHORIZED {
-            self.unauthorized.notify_one();
+            self.identity.unauthorized.notify_one();
         }
         if status != StatusCode::SERVICE_UNAVAILABLE {
             self.unavailable.store(0, Ordering::Relaxed);
@@ -841,16 +848,40 @@ impl HttpClient {
                 servers: config.servers.unwrap_or_default(),
                 unavailable: AtomicU32::new(0),
                 server: config.server,
-                trust: Mutex::new(Arc::new(config.trust)),
+                identity: Arc::new(Identity {
+                    trust: Mutex::new(Arc::new(config.trust)),
+                    credentials: Mutex::new(Arc::new(config.credentials)),
+                    unauthorized: tokio::sync::Notify::new(),
+                }),
                 request_timeout: config.request_timeout,
                 user_agent,
                 on_warning,
-                credentials: Mutex::new(Arc::new(config.credentials)),
-                unauthorized: tokio::sync::Notify::new(),
                 state: tokio::sync::Mutex::new(State::default()),
                 watch_list_unsupported: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// A client of the same servers with the same identity, whatever that is replaced with
+    /// later, on a connection of its own: for a runtime that must not wait for the one this
+    /// client is used in.
+    #[must_use]
+    pub fn on_another_connection(&self) -> Self {
+        let inner = &*self.inner;
+        let has_no_watch_list = inner.watch_list_unsupported.load(Ordering::Relaxed);
+        Self {
+            inner: Arc::new(Inner {
+                server: inner.server.clone(),
+                servers: inner.servers.clone(),
+                identity: inner.identity.clone(),
+                unavailable: AtomicU32::new(0),
+                request_timeout: inner.request_timeout,
+                user_agent: inner.user_agent.clone(),
+                on_warning: inner.on_warning.clone(),
+                state: tokio::sync::Mutex::new(State::default()),
+                watch_list_unsupported: AtomicBool::new(has_no_watch_list),
+            }),
+        }
     }
 
     /// Replaces the identity. Requests from now on use a new connection; watches on the
@@ -858,6 +889,7 @@ impl HttpClient {
     pub fn set_credentials(&self, credentials: Credentials) {
         *self
             .inner
+            .identity
             .credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(credentials);
@@ -865,7 +897,7 @@ impl HttpClient {
 
     /// Resolves once a server did not take the credentials, those of now or of before.
     pub(crate) async fn unauthorized(&self) {
-        self.inner.unauthorized.notified().await;
+        self.inner.identity.unauthorized.notified().await;
     }
 
     #[must_use]
@@ -884,6 +916,7 @@ impl HttpClient {
     pub fn set_trust(&self, trust: TrustBundle) {
         *self
             .inner
+            .identity
             .trust
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(trust);

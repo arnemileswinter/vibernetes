@@ -422,10 +422,14 @@ where
 /// Pods and the rules in the kernel stay and are taken up again by the next start, unless
 /// the machine itself is going down: then the pods are stopped first.
 ///
+/// `lease_client` has the identity of `client` and must be answered also while the runtime
+/// this runs in does not get to its tasks.
+///
 /// # Errors
 /// When the node cannot be set up: no address, no runtime socket, unreadable machine.
 pub async fn run(
     client: Arc<dyn Client>,
+    lease_client: Arc<dyn Client>,
     network_client: Arc<dyn Client>,
     options: Options,
 ) -> Result<(), Error> {
@@ -550,7 +554,8 @@ pub async fn run(
     .with_pod_network(network.clone())
     .with_sha256(v8s_crypto::digest::sha256)
     .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod)
-    .with_kernel_log(kernel_log);
+    .with_kernel_log(kernel_log)
+    .with_lease_client(lease_client);
     if let Some(identity) = options.identity {
         agent = agent.with_identity(identity);
     }

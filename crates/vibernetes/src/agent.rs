@@ -419,6 +419,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Until the join has made the clients of the cluster, every call through them
     // fails as one to a cluster that cannot be reached.
     let client = Arc::new(Late::<HttpClient>::default());
+    let lease_client = Arc::new(Late::<HttpClient>::default());
     let network_client = Arc::new(Late::<HttpClient>::default());
     let (serving, kubelet_serving) = tokio::sync::oneshot::channel::<node::KubeletServing>();
     let (has_joined, joined) = tokio::sync::oneshot::channel::<()>();
@@ -437,6 +438,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             let given_network = HttpClient::new(load_kubeconfig(network, None)?)?;
             info!(node = node_name, server = %given.server(), "node agent starting");
             told_apart = Some((given.clone(), given_network.clone()));
+            lease_client.fill(given.on_another_connection());
             client.fill(given);
             network_client.fill(given_network);
             let _ = has_joined.send(());
@@ -458,6 +460,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 ca_file: options.ca_file.clone(),
             };
             let (client, network_client) = (client.clone(), network_client.clone());
+            let lease_client = lease_client.clone();
             let (node_name, dir) = (node_name.clone(), root_dir.join("agent"));
             let joining = async move {
                 let joined = join(&settings, &node_name, dir).await?;
@@ -475,6 +478,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                     }),
                 });
                 // The very clients of the join: the rotation renews their certificates.
+                lease_client.fill(joined.client.on_another_connection());
                 client.fill(joined.client);
                 network_client.fill(joined.network_client);
                 let _ = has_joined.send(());
@@ -535,6 +539,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let node = node::run(
         client,
+        lease_client,
         network_client,
         node::Options {
             node_name,

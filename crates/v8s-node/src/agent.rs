@@ -81,6 +81,7 @@ pub struct Agent<R> {
     volume_usage: Arc<VolumeUsage>,
     identity: Option<watch::Receiver<()>>,
     kernel_log: Option<OwnedFd>,
+    lease_client: Option<Arc<dyn Client>>,
 }
 
 /// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
@@ -118,6 +119,7 @@ impl<R: Runtime> Agent<R> {
             volume_usage: Arc::new(VolumeUsage::default()),
             identity: None,
             kernel_log: None,
+            lease_client: None,
         }
     }
 
@@ -199,6 +201,15 @@ impl<R: Runtime> Agent<R> {
     #[must_use]
     pub fn with_kernel_log(mut self, log: Option<OwnedFd>) -> Self {
         self.kernel_log = log;
+        self
+    }
+
+    /// Renews the node's lease through `client` on a thread of its own, so that nothing the
+    /// agent does for pods can hold that up. The client must not need the runtime the agent
+    /// runs in to be answered.
+    #[must_use]
+    pub fn with_lease_client(mut self, client: Arc<dyn Client>) -> Self {
+        self.lease_client = Some(client);
         self
     }
 
@@ -403,7 +414,8 @@ impl<R: Runtime> Agent<R> {
             events,
         )
         .with_volumes_in_use(volumes_in_use)
-        .with_devices(devices.clone());
+        .with_devices(devices.clone())
+        .with_lease_client(self.lease_client);
         let restartable = async {
             tokio::join!(
                 supervision::restarting("CSI plugin registration", || csi.run(&plugin_handlers)),

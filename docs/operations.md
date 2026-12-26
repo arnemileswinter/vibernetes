@@ -684,8 +684,8 @@ kubectl top nodes
   held to a share. When they are all taken, whoever has the most loses the
   newest one to a client that has fewer; the service accounts of a namespace
   count as one client. Who has the most itself is answered 429.
-  Every node has two clients, its agent and its network, so these numbers, which
-  are fixed, fit clusters of up to about 300 nodes.
+  Every node has three connections, its agent's, its lease's and its network's,
+  so these numbers, which are fixed, fit clusters of up to about 200 nodes.
 - A client certificate counts from the handshake on, a token from the first
   request that is authenticated with it. Until then the server holds 512
   connections, 256 per IPv4 address or IPv6 /64; one more closes the oldest of

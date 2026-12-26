@@ -875,7 +875,8 @@ key of the cluster:
   server it reaches.
 - How fast it turns: a server that refuses or closes connections is left at
   once. A server that has vanished without closing is left when the node's
-  status update or lease renewal gets no answer for 13 s; the other servers are
+  status update or lease renewal, each on a connection of its own, gets no
+  answer for 13 s; the other servers are
   then dialled together, each with 3 s to answer. The lease is renewed every
   10 s and lasts 40 s, so after the loss of a server the next renewal arrives
   at most 27 s after the last one (10 s to the next renewal, 13 s without an

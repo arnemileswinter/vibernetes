@@ -17,7 +17,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use v8s_api::client::{Client, Result, answered_within};
 use v8s_api::ident::{ResourceRef, ResourceScope};
@@ -462,6 +462,7 @@ pub struct NodeLifecycle<R> {
     last_report: Option<Instant>,
     volumes_in_use: Option<Arc<VolumesInUse>>,
     devices: Option<Arc<DeviceManager>>,
+    lease_client: Option<Arc<dyn Client>>,
 }
 
 impl<R: Runtime> NodeLifecycle<R> {
@@ -493,7 +494,16 @@ impl<R: Runtime> NodeLifecycle<R> {
             last_report: None,
             volumes_in_use: None,
             devices: None,
+            lease_client: None,
         }
+    }
+
+    /// Renews the lease through `client` on a thread of its own, if there is one. The
+    /// client must not need the runtime of [`Self::run`] to be answered.
+    #[must_use]
+    pub(crate) fn with_lease_client(mut self, client: Option<Arc<dyn Client>>) -> Self {
+        self.lease_client = client;
+        self
     }
 
     /// Reports the devices of these plugins as the node's capacity of their resources.
@@ -885,8 +895,32 @@ impl<R: Runtime> NodeLifecycle<R> {
     /// API that is slow to write holds up only what it is asked to write.
     pub async fn run(mut self) {
         let check = self.check.clone();
-        let mut lease = NodeLease::new(self.client.clone(), self.clock, &self.config.node_name);
-        tokio::join!(check.keep(), lease.keep(), self.keep_status());
+        let (moving, moved) = watch::channel(Instant::now());
+        let own = self.lease_client.take();
+        let is_apart = own.is_some();
+        let client = own.unwrap_or_else(|| self.client.clone());
+        let mut lease =
+            NodeLease::new(client, self.clock, &self.config.node_name).while_moving(moved);
+        let leasing = async move {
+            if is_apart {
+                lease.keep_apart().await;
+            } else {
+                lease.keep().await;
+            }
+        };
+        let telling = async {
+            let mut due = tokio::time::interval(UPDATE_PERIOD);
+            loop {
+                due.tick().await;
+                moving.send_replace(Instant::now());
+            }
+        };
+        tokio::select! {
+            () = leasing => {}
+            () = check.keep() => {}
+            () = self.keep_status() => {}
+            () = telling => {}
+        }
     }
 
     async fn keep_status(&mut self) {

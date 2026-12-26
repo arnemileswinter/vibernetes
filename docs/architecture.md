@@ -190,7 +190,7 @@ The registry is generic over tables and strategies. Adding a resource means addi
 3. Decoding happens for writes, conversion, table output and protobuf responses, and nowhere else.
 4. Discovery and OpenAPI documents are precomputed, compressed, and invalidated only by CRD and APIService changes.
 5. Every queue, cache, buffer and connection count has a bound stated in code.
-6. Tokio: a small fixed worker count, one OS thread for the store writer, a capped blocking pool.
+6. Tokio: a small fixed worker count, one OS thread for the store writer, one for the renewal of the node's lease, a capped blocking pool.
 
 ## Security model
 

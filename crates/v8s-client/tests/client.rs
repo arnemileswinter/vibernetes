@@ -482,13 +482,21 @@ async fn certificates_identify_the_client_and_are_replaced_without_restart() {
     let _ = client.get(&config_map("x")).await;
     assert_eq!(server.api.last().peer.as_deref(), Some("system:node:b"));
 
+    let connections = common::connections(&server);
+    let another = client.on_another_connection();
+    let _ = another.get(&config_map("x")).await;
+    assert_eq!(server.api.last().peer.as_deref(), Some("system:node:b"));
+    assert_eq!(common::connections(&server), connections + 1);
+
     client.set_credentials(token());
-    let _ = client.get(&config_map("x")).await;
-    assert_eq!(server.api.last().peer, None);
-    assert_eq!(
-        server.api.last().header("authorization"),
-        "Bearer abcdef.0123456789abcdef"
-    );
+    for client in [&client, &another] {
+        let _ = client.get(&config_map("x")).await;
+        assert_eq!(server.api.last().peer, None);
+        assert_eq!(
+            server.api.last().header("authorization"),
+            "Bearer abcdef.0123456789abcdef"
+        );
+    }
 }
 
 #[tokio::test]

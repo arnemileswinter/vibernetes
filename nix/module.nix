@@ -656,6 +656,17 @@ in
       '';
     };
 
+    protectKernelDefaults = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether the node refuses to start where kernel settings differ from
+        those it needs, and names them, instead of setting them. Of these
+        the module sets only vm.overcommit_memory; the others then belong in
+        boot.kernel.sysctl.
+      '';
+    };
+
     swapBehavior = lib.mkOption {
       type = lib.types.enum [
         "NoSwap"
@@ -1149,6 +1160,7 @@ in
           )
           ++ flag "resolv-conf" cfg.resolvConf
           ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"
+          ++ lib.optional cfg.protectKernelDefaults "--protect-kernel-defaults"
           ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
           ++ cfg.extraFlags
         );

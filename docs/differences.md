@@ -291,7 +291,8 @@ Upstream's own configuration files are read by `--authentication-config` and
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)
 - KubeletConfiguration files, and kubelet flags other than those for labels,
   taints, pod and process limits, eviction, image collection, container logs,
-  shutdown, reservations and the CPU, memory and topology managers
+  shutdown, swap, kernel settings, reservations and the CPU, memory and topology
+  managers
   ([install.md § Node registration and limits](install.md#node-registration-and-limits),
   [install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
 - kube-proxy flags, `--proxy-mode`; `--healthz-bind-address` is

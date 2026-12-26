@@ -89,6 +89,8 @@ usage: vibernetes agent [flags]
                              start, and warn)
   --swap-behavior=<name>     what pods get of the machine's swap: NoSwap (default) or
                              LimitedSwap
+  --protect-kernel-defaults  do not start where kernel settings differ from those the
+                             node needs, instead of setting them
   --cluster-dns=<ip>         address pods resolve names at, or none: they resolve as
                              the node does (default: what the cluster publishes)
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
@@ -144,6 +146,7 @@ struct Options {
     resolv_conf: Option<PathBuf>,
     fail_swap_on: Option<bool>,
     swap_behavior: Option<v8s_node::SwapBehavior>,
+    protect_kernel_defaults: bool,
     log_level: Option<String>,
     cluster_dns: Option<cluster_dns::Address>,
     cluster_domain: Option<String>,
@@ -202,6 +205,7 @@ impl Options {
                 "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
                 "fail-swap-on" => options.fail_swap_on = Some(flag.parse()?),
                 "swap-behavior" => options.swap_behavior = Some(flag.parse()?),
+                "protect-kernel-defaults" => options.protect_kernel_defaults = flag.switch()?,
                 "log-level" => options.log_level = Some(flag.value()?),
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = Some(flag.value()?),
@@ -557,6 +561,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             mtu: options.mtu,
             fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),
+            protect_kernel_defaults: options.protect_kernel_defaults,
             resolv_conf: options.resolv_conf,
             stop: Box::pin(node::terminated()),
             may_leave: Box::pin(std::future::ready(())),

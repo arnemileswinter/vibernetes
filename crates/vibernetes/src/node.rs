@@ -146,6 +146,9 @@ pub struct Options {
     /// of one it starts on.
     pub fail_swap_on: bool,
     pub swap_behavior: SwapBehavior,
+    /// Whether the node refuses a machine whose kernel settings differ from those it needs,
+    /// instead of setting them.
+    pub protect_kernel_defaults: bool,
     /// The directory of static pod manifests when it is not the default one; an empty
     /// path turns static pods off.
     pub pod_manifest_path: Option<PathBuf>,
@@ -593,7 +596,11 @@ pub async fn run(
         tokio::spawn(critical("node-announcement", announced));
     }
     agent.check_swap()?;
-    v8s_node::kernel_settings::apply();
+    if options.protect_kernel_defaults {
+        v8s_node::kernel_settings::check()?;
+    } else {
+        v8s_node::kernel_settings::apply();
+    }
     agent.check_cgroups().await?;
     let healthz_port = options.kubelet_healthz_port;
     let healthz = async move {

@@ -131,6 +131,8 @@ usage: vibernetes server [flags]
                                     (default false: start, and warn)
   --swap-behavior=<name>            what pods get of the machine's swap: NoSwap
                                     (default) or LimitedSwap
+  --protect-kernel-defaults         as a node, do not start where kernel settings differ
+                                    from those the node needs, instead of setting them
   --pod-manifest-path=<dir>         directory of static pod manifests (default
                                     <data-dir>/agent/pod-manifests); empty for none
   --image-credential-provider-config=<path>
@@ -270,6 +272,7 @@ struct Options {
     cri_socket: PathBuf,
     fail_swap_on: bool,
     swap_behavior: v8s_node::SwapBehavior,
+    protect_kernel_defaults: bool,
     pod_manifest_path: Option<PathBuf>,
     image_credential_provider_config: Option<PathBuf>,
     scheduler_config: Option<PathBuf>,
@@ -338,6 +341,7 @@ impl Options {
             cri_socket: node::DEFAULT_CRI_SOCKET.into(),
             fail_swap_on: false,
             swap_behavior: v8s_node::SwapBehavior::NoSwap,
+            protect_kernel_defaults: false,
             pod_manifest_path: None,
             image_credential_provider_config: None,
             scheduler_config: None,
@@ -407,6 +411,7 @@ impl Options {
                 "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
                 "fail-swap-on" => options.fail_swap_on = flag.parse()?,
                 "swap-behavior" => options.swap_behavior = flag.parse()?,
+                "protect-kernel-defaults" => options.protect_kernel_defaults = flag.switch()?,
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
                 "scheduler-config" => options.scheduler_config = Some(flag.value()?.into()),
                 "image-credential-provider-config" => {
@@ -892,6 +897,7 @@ async fn own_node(
             mtu: options.mtu,
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,
+            protect_kernel_defaults: options.protect_kernel_defaults,
             resolv_conf: options.resolv_conf.clone(),
             stop: Box::pin(stop),
             may_leave: Box::pin(async move {

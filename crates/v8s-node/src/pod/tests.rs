@@ -1,5 +1,6 @@
 //! The pod lifecycle end to end, against the in-memory runtime and API.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,8 @@ pub(crate) struct Api {
     token_requests: Mutex<Vec<(String, Value)>>,
     fail_token_requests: AtomicBool,
     withhold_config_maps: AtomicBool,
+    /// How often a ConfigMap was asked for while they are withheld.
+    withheld_reads: AtomicU32,
     claim_reads: AtomicU32,
     /// The pod to delete as soon as a ResourceClaim is read.
     delete_at_claim_read: Mutex<Option<ResourceRef>>,
@@ -66,6 +69,7 @@ impl Api {
             token_requests: Mutex::new(Vec::new()),
             fail_token_requests: AtomicBool::new(false),
             withhold_config_maps: AtomicBool::new(false),
+            withheld_reads: AtomicU32::new(0),
             claim_reads: AtomicU32::new(0),
             delete_at_claim_read: Mutex::new(None),
             fail_at_pod_read: AtomicBool::new(false),
@@ -86,6 +90,7 @@ impl Api {
 impl Client for Api {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         if target.gvr == CONFIGMAPS && self.withhold_config_maps.load(Ordering::Relaxed) {
+            self.withheld_reads.fetch_add(1, Ordering::Relaxed);
             return Box::pin(std::future::pending());
         }
         if target.gvr == PODS && self.fail_at_pod_read.swap(false, Ordering::Relaxed) {
@@ -2547,26 +2552,27 @@ async fn slices_go_with_their_pods() {
 async fn slice_and_volumes_of_a_completed_pod_go_before_the_pod() {
     let cluster = Cluster::start();
     let spec = |medium: &str| {
-        json!({"restartPolicy": "Never", "containers": [{"name": medium.to_lowercase() + "c"}],
+        let mounts = json!([{"name": "v", "mountPath": "/v"}]);
+        json!({"restartPolicy": "Never",
+            "containers": [{"name": medium.to_lowercase() + "c", "volumeMounts": mounts}],
             "volumes": [{"name": "v", "emptyDir": {"medium": medium}}]})
     };
     let on_disk = cluster.create_pod("disk", spec("")).await;
     let in_memory = cluster.create_pod("memory", spec("Memory")).await;
+    let pods = cluster.config.root_dir.join("pods");
+    let volumes = |pod: &Pod| {
+        pods.join(pod.metadata.uid.as_deref().unwrap())
+            .join("volumes")
+    };
     for (name, container) in [("disk", "c"), ("memory", "memoryc")] {
-        cluster.wait_for(name, "ready", is_ready).await;
+        let pod = cluster.wait_for(name, "ready", is_ready).await;
+        assert!(volumes(&pod).exists());
         cluster.runtime.exit_container(container, 0);
         cluster.wait_for_phase(name, "Succeeded").await;
     }
     for pod in [on_disk, in_memory] {
         wait_for_slice(&cgroup_dir(&cluster, &pod), false).await;
-        let uid = pod.metadata.uid.as_deref().unwrap();
-        let volumes = cluster
-            .config
-            .root_dir
-            .join("pods")
-            .join(uid)
-            .join("volumes");
-        assert!(!volumes.exists());
+        assert!(!volumes(&pod).exists());
     }
     assert!(cluster.pod("memory").await.is_some());
 }
@@ -3271,7 +3277,9 @@ async fn a_pod_stops_also_while_its_sync_waits_for_the_api() {
     let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "settings", "namespace": "default"}});
     cluster.create(CONFIGMAPS, settings).await;
-    let spec = json!({"terminationGracePeriodSeconds": 2, "containers": [{"name": "a"}],
+    let mounts = json!([{"name": "settings", "mountPath": "/settings"}]);
+    let spec = json!({"terminationGracePeriodSeconds": 2,
+        "containers": [{"name": "a", "volumeMounts": mounts}],
         "volumes": [{"name": "settings", "configMap": {"name": "settings"}}]});
     let created = cluster.create_pod("running", spec.clone()).await;
     cluster.wait_for("running", "ready", is_ready).await;
@@ -3281,6 +3289,8 @@ async fn a_pod_stops_also_while_its_sync_waits_for_the_api() {
     cluster.create_pod("starting", spec).await;
     // The running pod is looked at again meanwhile.
     tokio::time::sleep(Duration::from_secs(90)).await;
+    let asked = cluster.api.withheld_reads.load(Ordering::Relaxed);
+    assert!(asked >= 2, "both pods wait for the ConfigMap: {asked}");
     let began = tokio::time::Instant::now();
     let order = Termination {
         reason: "Evicted".to_owned(),
@@ -4255,7 +4265,8 @@ async fn a_pod_without_a_sandbox_gives_up_its_address_before_its_volumes_are_the
     let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": "settings", "namespace": "default"}});
     cluster.create(CONFIGMAPS, settings).await;
-    let spec = json!({"containers": [{"name": "a"}],
+    let mounts = json!([{"name": "settings", "mountPath": "/settings"}]);
+    let spec = json!({"containers": [{"name": "a", "volumeMounts": mounts}],
         "volumes": [{"name": "settings", "configMap": {"name": "settings"}}]});
     cluster.create_pod("web", spec.clone()).await;
     let pod = cluster.wait_for("web", "ready", is_ready).await;
@@ -4275,6 +4286,8 @@ async fn a_pod_without_a_sandbox_gives_up_its_address_before_its_volumes_are_the
         .await;
     assert!(!is_ready(&pod));
     tokio::time::sleep(Duration::from_secs(60)).await;
+    let asked = cluster.api.withheld_reads.load(Ordering::Relaxed);
+    assert!(asked >= 2, "both pods wait for the ConfigMap: {asked}");
     assert_eq!(cluster.calls_of("RunPodSandbox"), Vec::<String>::new());
     let written = |pod: &Pod| pod.metadata.resource_version.clone();
     let pods = [&pod, &new].map(written);
@@ -4297,12 +4310,12 @@ async fn the_address_of_a_new_sandbox_is_told_before_a_container_starts() {
     assert!(!is_ready(&pod));
     assert_eq!(phase(&pod), "Pending");
 
-    // The first write gets no answer, the second is refused.
+    // The first write gets no answer, the second is refused. The hook holds the second back.
     cluster.runtime.clear_calls();
     cluster.api.lost_statuses.store(2, Ordering::Relaxed);
-    cluster
-        .create_pod("web", json!({"containers": [{"name": "b"}]}))
-        .await;
+    let hook = json!({"postStart": {"sleep": {"seconds": 5}}});
+    let spec = json!({"containers": [{"name": "b", "lifecycle": hook}]});
+    cluster.create_pod("web", spec).await;
     let made = || !cluster.calls_of("RunPodSandbox").is_empty();
     cluster.wait_until("a sandbox", made).await;
     tokio::time::sleep(Duration::from_secs(1)).await;

@@ -157,7 +157,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `dataDir` | both | `--data-dir`, default `/var/lib/vibernetes` |
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; an agent needs it to join; keep it out of the Nix store |
-| `clusterDns` | both | `--cluster-dns` |
+| `clusterDns`, `clusterDomain` | both | `--cluster-dns`, `--cluster-domain` |
 | `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
 | `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
@@ -174,6 +174,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
 | `agentTokenFile`, `agentTokenExpires`, `serverCaFile` | server | `--agent-token-file`, `--agent-token-expires`, `--server-ca-file`; see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
+| `securePort` | server | `--secure-port`, default 6443; firewall |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
 | `admissionControlConfigFile` | server | `--admission-control-config-file` |
@@ -185,15 +186,21 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `protectKernelDefaults` | both | `--protect-kernel-defaults`; refuse to start where the kernel settings under [Requirements](#requirements) differ, and name them, instead of setting them (default: set them). Higher key limits are no difference |
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `registries`, `preloadImages` | both | where containerd gets images, see [Registries and images](#registries-and-images) |
-| `nodeLabels`, `nodeTaints`, `nodeExternalIps`, `maxPods`, `podMaxPids`, `allowedUnsafeSysctls` | both | `--node-label`, `--node-taint`, `--node-external-ip`, `--max-pods`, `--pod-max-pids`, `--allowed-unsafe-sysctls` |
+| `nodeName`, `nodeLabels`, `nodeTaints`, `nodeExternalIps`, `maxPods`, `podMaxPids`, `allowedUnsafeSysctls` | both | `--node-name`, `--node-label`, `--node-taint`, `--node-external-ip`, `--max-pods`, `--pod-max-pids`, `--allowed-unsafe-sysctls` |
 | `eviction.{hard,soft,softGracePeriod,minimumReclaim,maxPodGracePeriod,pressureTransitionPeriod}` | both | `--eviction-*`; `hard` replaces all defaults |
 | `imageGc.{highThreshold,lowThreshold,minimumAge,maximumAge}` | both | `--image-gc-high-threshold`, `--image-gc-low-threshold`, `--minimum-image-ttl-duration`, `--maximum-image-ttl-duration` |
 | `containerLogMaxSize`, `containerLogMaxFiles` | both | `--container-log-max-size`, `--container-log-max-files` |
 | `shutdownGracePeriod`, `shutdownGracePeriodCriticalPods` | both | `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods`, in seconds; the unit's `TimeoutStopSec` follows |
 | `audit.{policyFile,logPath,maxSize,maxBackups,maxAge,webhookConfigFile}` | server | `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`, `--audit-log-maxbackup`, `--audit-log-maxage`, `--audit-webhook-config-file` |
+| `authenticationConfig` | server | `--authentication-config`; excludes `oidc`, see [Users and permissions from other systems](#users-and-permissions-from-other-systems) |
+| `oidc.{issuerUrl,clientId,caFile,usernameClaim,usernamePrefix,groupsClaim,groupsPrefix,signingAlgs,requiredClaims}` | server | `--oidc-*`; `issuerUrl` and `clientId` both or neither |
+| `anonymousHealthChecks` | server | `--anonymous-health-checks` |
+| `encryption.{configFile,automaticReload}` | server | `--encryption-provider-config`, `--encryption-provider-config-automatic-reload`; keep the file out of the Nix store, see [operations.md § Encryption at rest](operations.md#encryption-at-rest) |
+| `maxRequestsInflight`, `maxMutatingRequestsInflight` | server | `--max-requests-inflight`, `--max-mutating-requests-inflight` |
 | `authorizationConfig`, `tokenWebhook.{configFile,cacheTtl}` | server | `--authorization-config`, `--authentication-token-webhook-*` |
 | `defaultNotReadyTolerationSeconds`, `defaultUnreachableTolerationSeconds` | server | `--default-not-ready-toleration-seconds`, `--default-unreachable-toleration-seconds` |
 | `manifests`, `disableManifests` | server | objects the cluster is to have, as files or Nix values, in `/etc/vibernetes/manifests`; `--manifests-dir`, `--disable-manifests`. No Secrets: the Nix store is readable by every user |
+| `logLevel`, `loggingFormat` | both | `--log-level`, `--logging-format` |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens, for IPv4 and IPv6 alike:
@@ -201,7 +208,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 - UDP `wireguardPort`;
 - TCP 10250, not from pods unless `podsReachKubelet`;
 - TCP and UDP 30000-32767, the node ports and their health checks;
-- on a server TCP 6443;
+- on a server TCP `securePort`;
 - on a server TCP `clusterPort`, not from pods, and from the addresses in
   `controlPlanePeers` only when that list is set.
 

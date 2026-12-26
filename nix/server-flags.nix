@@ -48,6 +48,21 @@ let
   };
   given = lib.filterAttrs (_: value: !isFile value) (lib.defaultTo { } cfg.manifests);
 
+  oidcFlags =
+    flag "oidc-issuer-url" cfg.oidc.issuerUrl
+    ++ flag "oidc-client-id" cfg.oidc.clientId
+    ++ public "oidc-ca-file" cfg.oidc.caFile
+    ++ flag "oidc-username-claim" cfg.oidc.usernameClaim
+    ++ flag "oidc-username-prefix" cfg.oidc.usernamePrefix
+    ++ flag "oidc-groups-claim" cfg.oidc.groupsClaim
+    ++ flag "oidc-groups-prefix" cfg.oidc.groupsPrefix
+    ++ lib.optional (
+      cfg.oidc.signingAlgs != [ ]
+    ) "--oidc-signing-algs=${lib.concatStringsSep "," cfg.oidc.signingAlgs}"
+    ++ lib.mapAttrsToList (
+      claim: value: "--oidc-required-claim=${claim}=${value}"
+    ) cfg.oidc.requiredClaims;
+
   flags =
     public "audit-policy-file" cfg.audit.policyFile
     ++ flag "audit-log-path" cfg.audit.logPath
@@ -55,9 +70,16 @@ let
     ++ flag "audit-log-maxbackup" cfg.audit.maxBackups
     ++ flag "audit-log-maxage" cfg.audit.maxAge
     ++ flag "audit-webhook-config-file" cfg.audit.webhookConfigFile
+    ++ public "authentication-config" cfg.authenticationConfig
+    ++ oidcFlags
     ++ public "authorization-config" cfg.authorizationConfig
     ++ flag "authentication-token-webhook-config-file" cfg.tokenWebhook.configFile
     ++ flag "authentication-token-webhook-cache-ttl" cfg.tokenWebhook.cacheTtl
+    ++ lib.optional cfg.anonymousHealthChecks "--anonymous-health-checks"
+    ++ flag "encryption-provider-config" cfg.encryption.configFile
+    ++ lib.optional cfg.encryption.automaticReload "--encryption-provider-config-automatic-reload"
+    ++ flag "max-requests-inflight" cfg.maxRequestsInflight
+    ++ flag "max-mutating-requests-inflight" cfg.maxMutatingRequestsInflight
     ++ flag "default-not-ready-toleration-seconds" cfg.defaultNotReadyTolerationSeconds
     ++ flag "default-unreachable-toleration-seconds" cfg.defaultUnreachableTolerationSeconds
     ++ lib.optional cfg.disableManifests "--disable-manifests"
@@ -90,6 +112,104 @@ in
         example = "/run/secrets/audit-webhook.kubeconfig";
         description = "Kubeconfig of a webhook that gets the events besides the log. Keep it out of the Nix store.";
       };
+    };
+
+    authenticationConfig = unset types.path {
+      example = lib.literalExpression "./authentication.yaml";
+      description = ''
+        An AuthenticationConfiguration: the issuers whose JSON Web Tokens the
+        API server accepts. Excludes `oidc`. A file named as a string is read
+        again when it changes; a Nix path changes with the configuration.
+      '';
+    };
+
+    oidc = {
+      issuerUrl = unset types.str {
+        example = "https://login.example.com";
+        description = "One OpenID Connect issuer whose tokens the API server accepts. Needs `clientId`.";
+      };
+      clientId = unset types.str {
+        example = "vibernetes";
+        description = "The audience its tokens have to name.";
+      };
+      caFile = unset types.path {
+        example = lib.literalExpression "./login-ca.pem";
+        description = "Certificate authorities of the issuer, those of the system by default.";
+      };
+      usernameClaim = unset types.str {
+        example = "email";
+        description = "The claim that names the user, `sub` by default.";
+      };
+      usernamePrefix = unset types.str {
+        example = "oidc:";
+        description = "Put before user names: `<issuerUrl>#` by default, nothing for the claim `email`; `-` for nothing.";
+      };
+      groupsClaim = unset types.str {
+        example = "groups";
+        description = "The claim that lists the user's groups; none by default.";
+      };
+      groupsPrefix = unset types.str {
+        example = "oidc:";
+        description = ''
+          Put before group names, nothing by default: the issuer then decides
+          who is in any group that a binding of the cluster names.
+        '';
+      };
+      signingAlgs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "ES256" ];
+        description = "Algorithms its tokens may be signed with. Empty, `RS256`.";
+      };
+      requiredClaims = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        example = {
+          hd = "example.com";
+        };
+        description = "Claims with the values that a token has to have.";
+      };
+    };
+
+    anonymousHealthChecks = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Answer `/healthz`, `/livez`, `/readyz` and `/version` without
+        credentials, for a load balancer that has none.
+      '';
+    };
+
+    encryption = {
+      configFile = unset types.path {
+        example = "/run/secrets/encryption.yaml";
+        description = ''
+          An EncryptionConfiguration: what stored objects are encrypted with.
+          Unset, Secrets are, with the server's own key. The same on every
+          server. It holds or guards keys: of root, mode 0600, and out of the
+          Nix store. The unit of a KMS plugin it names goes before
+          `vibernetes.service`; with disableAgent, root has to be able to
+          write to the plugin's socket by its owner and mode, and the socket
+          cannot be below `/tmp` or `/home`.
+        '';
+      };
+      automaticReload = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Take up changes of that file within a minute, without a restart.";
+      };
+    };
+
+    maxRequestsInflight = unset types.ints.unsigned {
+      description = ''
+        With maxMutatingRequestsInflight, how many requests the API server
+        serves at once: the sum of both, 400 and 200 by default. Both 0 lift
+        the bound.
+      '';
+    };
+
+    maxMutatingRequestsInflight = unset types.ints.unsigned {
+      description = "See maxRequestsInflight.";
     };
 
     authorizationConfig = unset types.path {
@@ -161,7 +281,19 @@ in
     assertions = [
       {
         assertion = cfg.role == "server" || flags == [ ];
-        message = "services.vibernetes: audit, authorizationConfig, tokenWebhook, defaultNotReadyTolerationSeconds, defaultUnreachableTolerationSeconds, manifests and disableManifests are for role server.";
+        message = "services.vibernetes: audit, authenticationConfig, oidc, authorizationConfig, tokenWebhook, anonymousHealthChecks, encryption, maxRequestsInflight, maxMutatingRequestsInflight, defaultNotReadyTolerationSeconds, defaultUnreachableTolerationSeconds, manifests and disableManifests are for role server.";
+      }
+      {
+        assertion = cfg.authenticationConfig == null || oidcFlags == [ ];
+        message = "services.vibernetes: authenticationConfig and oidc exclude each other.";
+      }
+      {
+        assertion = oidcFlags == [ ] || (cfg.oidc.issuerUrl != null && cfg.oidc.clientId != null);
+        message = "services.vibernetes.oidc needs both issuerUrl and clientId.";
+      }
+      {
+        assertion = cfg.encryption.automaticReload -> cfg.encryption.configFile != null;
+        message = "services.vibernetes.encryption.automaticReload needs configFile.";
       }
       {
         assertion = !(cfg.disableManifests && cfg.manifests != null);

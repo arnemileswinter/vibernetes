@@ -120,6 +120,7 @@ let
     cfg.serverCaFile
     cfg.joinTokenFile
     cfg.tokenWebhook.configFile
+    cfg.encryption.configFile
   ];
 in
 {
@@ -392,6 +393,13 @@ in
       '';
     };
 
+    clusterDomain = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "k8s.example.org";
+      description = "DNS domain of the cluster, `cluster.local` by default. The same on every machine.";
+    };
+
     systemReserved = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -579,6 +587,12 @@ in
       '';
     };
 
+    securePort = lib.mkOption {
+      type = lib.types.port;
+      default = 6443;
+      description = "TCP port of the Kubernetes API on a server. Agents name it in serverUrl.";
+    };
+
     clusterPort = lib.mkOption {
       type = lib.types.port;
       default = 6444;
@@ -631,7 +645,7 @@ in
         - TCP 10250: the kubelet API, not from pods unless podsReachKubelet
         - TCP and UDP nodePortRange (30000-32767): NodePort services and
           their health checks
-        - on a server, TCP 6443: the Kubernetes API
+        - on a server, TCP securePort (6443): the Kubernetes API
         - on a server, TCP clusterPort (6444): the other servers of the
           control plane, see controlPlanePeers; not from pods
 
@@ -853,6 +867,27 @@ in
       };
     };
 
+    logLevel = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "warn,v8s_store=debug";
+      description = ''
+        `error`, `warn`, `info`, `debug` or `trace`, `info` by default; for a
+        part of the program as `<target>=<level>`, with commas between several.
+      '';
+    };
+
+    loggingFormat = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "text"
+          "json"
+        ]
+      );
+      default = null;
+      description = "How the log is written, `text` by default; `json` is one object per line.";
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -994,7 +1029,7 @@ in
     networking.firewall = lib.mkIf cfg.openFirewall (
       {
         allowedUDPPorts = lib.optional (runsNode && !cfg.disablePodNetwork) cfg.wireguardPort;
-        allowedTCPPorts = lib.optional (cfg.role == "server") 6443;
+        allowedTCPPorts = lib.optional (cfg.role == "server") cfg.securePort;
         # A node port with endpoints is forwarded and never meets the input rules;
         # these admit the health check ports, which the agent itself listens on, and
         # let a node port without endpoints be refused instead of dropped.
@@ -1144,6 +1179,7 @@ in
           ++ flag "node-ip" cfg.nodeIp
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
+          ++ flag "cluster-domain" cfg.clusterDomain
           ++ flag "pod-manifest-path" cfg.podManifestPath
           ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
@@ -1177,6 +1213,7 @@ in
           ++ flag "mtu" cfg.mtu
           ++ lib.optionals (cfg.role == "server") (
             [
+              "--secure-port=${toString cfg.securePort}"
               "--cluster-port=${toString cfg.clusterPort}"
               "--service-node-port-range=${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}"
             ]
@@ -1212,6 +1249,8 @@ in
           ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"
           ++ lib.optional cfg.protectKernelDefaults "--protect-kernel-defaults"
           ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
+          ++ flag "log-level" cfg.logLevel
+          ++ flag "logging-format" cfg.loggingFormat
           ++ cfg.extraFlags
         );
         # Up once the role says so: a server when /readyz passes, an agent

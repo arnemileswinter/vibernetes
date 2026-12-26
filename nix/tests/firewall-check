@@ -1,0 +1,352 @@
+#!/usr/bin/env -S python3 -B
+"""The cluster behind the NixOS firewall, on the machines of `nix/tests/vm up --firewall iptables|nftables`.
+
+Shows that the firewall is on, sends traffic along every path of the cluster,
+and does so again after the firewall was restarted, after every table of the
+kernel was flushed and after a switch to a changed configuration. Prints one
+row per step and exits non-zero at the first that fails. See docs/testing.md.
+"""
+
+import re
+import subprocess
+import time
+
+from harness import Failed, Kubectl, main, nodes, vm, wait
+
+NAMESPACE = "firewall-check"
+IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.53"
+UNIT = "vibernetes.service"
+# Nothing opens the first; the second is open in `rebuilt` of nix/tests/cluster.nix alone.
+CLOSED, OF_REBUILD = 8088, 8099
+# On the network of the nodes, for machines that are none.
+OUTSIDE = "192.168.1.6"
+OURS = ("inet v8s-policy", "ip v8s-node", "ip v8s-proxy")
+RECOVERIES = "vibernetes_nftables_table_recoveries_total"
+REBUILT = "/run/booted-system/specialisation/rebuilt"
+
+kubectl = Kubectl()
+NODES = nodes()
+address = {}
+
+
+def other(node):
+    return next(name for name in NODES if name != node)
+
+
+def pod(kind, node, *ports, labels=None, host_network=False):
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": f"{kind}-{node}", "namespace": NAMESPACE, "labels": {"app": kind, "on": node, **(labels or {})}},
+        "spec": {
+            "nodeName": node,
+            "hostNetwork": host_network,
+            "tolerations": [{"operator": "Exists"}],
+            "terminationGracePeriodSeconds": 1,
+            "containers": [
+                {
+                    "name": f"port-{port}",
+                    "image": IMAGE,
+                    "args": ["netexec", f"--http-port={port}", "--udp-port=-1"],
+                    "readinessProbe": {"httpGet": {"path": "/hostname", "port": port}, "periodSeconds": 2},
+                }
+                for port in ports
+            ],
+        },
+    }
+
+
+def service(name, selector, **spec):
+    return {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "spec": {"type": "NodePort", "selector": selector, "ports": [{"port": 80, "targetPort": 8080}], **spec},
+    }
+
+
+def fetch(url):
+    return f"curl -sgk --noproxy '*' --connect-timeout 3 --max-time 5 {url}"
+
+
+def from_pod(name, command):
+    argv = ("-n", NAMESPACE, "exec", name, "-c", "port-8080", "--", "sh", "-c", command)
+    return lambda: kubectl(*argv, timeout=30).strip()
+
+
+def from_node(node, command):
+    return lambda: vm(node, command, timeout=30).strip()
+
+
+def from_outside(node, command):
+    return from_node(node, f"ip netns exec outside {command}")
+
+
+def unit():
+    return "nftables.service" if vm(NODES[0], "nft list tables").count("inet nixos-fw") else "firewall.service"
+
+
+def recoveries():
+    found = {}
+    for node in NODES:
+        metrics = kubectl("get", "--raw", f"/api/v1/nodes/{node}/proxy/metrics")
+        found[node] = sum(int(float(n)) for n in re.findall(rf"^{RECOVERIES}{{.*}} (\S+)$", metrics, re.M))
+    return found
+
+
+def passes(what, attempt, answer, patience):
+    def answered():
+        said = attempt()
+        if not re.fullmatch(answer, said):
+            raise Failed(f"answer {said[:200]!r}, not {answer!r}")
+        return True
+
+    wait(what, answered, patience, 1)
+
+
+def refused(what, attempt):
+    """curl's 7 is a refused connection and 28 is none within the time; any other end proves nothing."""
+    said = attempt()
+    if said not in ("curl 7", "curl 28"):
+        raise Failed(f"{what}: got through or failed for another reason: {said[:200]!r}")
+
+
+def blocked(url):
+    return f"{fetch(url)} -o /dev/null; echo curl $?"
+
+
+def firewall_is_on():
+    """The unit of the firewall runs, and a port that listens and is not opened answers to its own machine alone."""
+    for node in NODES:
+        vm(node, f"systemctl is-active {unit()}")
+        if unit() == "nftables.service":
+            chains = vm(node, "nft list table inet nixos-fw")
+            wanted = ("chain rpfilter", "hook input", "policy drop")
+        else:
+            chains = vm(node, "iptables-save")
+            wanted = ("-A PREROUTING -j nixos-fw-rpfilter", "-A INPUT -j nixos-fw", "-A nixos-fw -j nixos-fw-log-refuse")
+        missing = [text for text in wanted if text not in chains]
+        if missing:
+            raise Failed(f"{node}: the firewall lacks {missing}")
+        passes(f"{node}: port {CLOSED} answers to itself", from_node(node, fetch(f"http://127.0.0.1:{CLOSED}/hostname")), node, 10)
+        closed = f"http://{address[node]}:{CLOSED}/"
+        refused(f"{other(node)} to the closed port of {node}", from_node(other(node), blocked(closed)))
+        refused(f"outside to the closed port of {node}", from_outside(other(node), blocked(closed)))
+        refused(f"pod to the closed port of its node {node}", from_pod(f"web-{node}", blocked(closed)))
+    return unit()
+
+
+def workload():
+    """Both machines are nodes, and the pods and Services of this check are there."""
+
+    def joined():
+        items = kubectl.get("nodes")["items"]
+        ready = [
+            item
+            for item in items
+            if any(c["type"] == "Ready" and c["status"] == "True" for c in item["status"]["conditions"])
+        ]
+        return len(ready) == len(NODES) and ready
+
+    for item in wait("every node has joined and is ready", joined):
+        address[item["metadata"]["name"]] = next(
+            a["address"] for a in item["status"]["addresses"] if a["type"] == "InternalIP"
+        )
+    objects = [
+        service("web", {"app": "web"}),
+        {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "guarded", "namespace": NAMESPACE},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": "guarded"}},
+                "policyTypes": ["Ingress"],
+                "ingress": [{"from": [{"podSelector": {"matchLabels": {"access": "yes"}}}]}],
+            },
+        },
+    ]
+    for node in NODES:
+        objects += [
+            pod("web", node, 8080),
+            pod("friend", node, 8080, labels={"access": "yes"}),
+            pod("guarded", node, 8080),
+            pod("host", node, CLOSED, OF_REBUILD, host_network=True),
+            service(f"web-{node}", {"app": "web", "on": node}),
+            service(f"local-{node}", {"app": "web", "on": node}, externalTrafficPolicy="Local"),
+        ]
+    level = {"pod-security.kubernetes.io/enforce": "privileged"}
+    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE, "labels": level}})
+    wait("the namespace has its service account", lambda: kubectl("-n", NAMESPACE, "get", "serviceaccount", "default"), 30)
+    kubectl.apply(*objects)
+    kubectl("-n", NAMESPACE, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=300s", timeout=310)
+    # An address behind a device of its own, so that nothing of it is local to the machine.
+    for number, node in enumerate(NODES):
+        vm(
+            node,
+            f"ip netns del outside 2>/dev/null; set -e; "
+            f"link=$(ip -o -4 addr show | awk '$4 ~ \"^{address[node]}/\" {{ print $2 }}'); "
+            "ip netns add outside; ip link add link $link name outside0 netns outside type macvlan mode bridge; "
+            f"ip -n outside addr add {OUTSIDE}{number}/24 dev outside0; ip -n outside link set outside0 up; ip -n outside link set lo up",
+        )
+    return f"{len(NODES)} nodes, " + ", ".join(f"{node} {ip}" for node, ip in address.items())
+
+
+def traffic(patience=30, outside=True):
+    """`outside`: whether a machine that is no node may reach the cluster."""
+    pods = kubectl.get("-n", NAMESPACE, "pods")["items"]
+    ip = {item["metadata"]["name"]: item["status"]["podIP"] for item in pods}
+    services = {item["metadata"]["name"]: item["spec"] for item in kubectl.get("-n", NAMESPACE, "services")["items"]}
+    port = {name: spec["ports"][0]["nodePort"] for name, spec in services.items()}
+    api = kubectl.get("-n", "default", "service", "kubernetes")["spec"]["clusterIP"]
+    controller = next(node for node in NODES if node.startswith("server"))
+    code = "-o /dev/null -w '%{http_code}'"
+    # An answer of the API server, whatever it lets a caller without a name do.
+    served = "200|401|403"
+
+    ways, walls = [], []
+    for node in NODES:
+        far = other(node)
+        client = f"web-{node}"
+        near_name, far_name = f"web-{node}", f"web-{far}"
+        ways += [
+            (f"{client} to a pod of {far}", from_pod(client, fetch(f"http://{ip[far_name]}:8080/hostname")), far_name),
+            (f"{client} to a pod of its node", from_pod(client, fetch(f"http://{ip[f'friend-{node}']}:8080/hostname")), f"friend-{node}"),
+            (f"{node} to its pod", from_node(node, fetch(f"http://{ip[near_name]}:8080/hostname")), near_name),
+            (f"{node} to a pod of {far}", from_node(node, fetch(f"http://{ip[far_name]}:8080/hostname")), far_name),
+            (f"{client} to a Service with its endpoint on {far}", from_pod(client, fetch(f"http://{services[far_name]['clusterIP']}/hostname")), far_name),
+            (f"{client} to itself through a Service", from_pod(client, fetch(f"http://{services[near_name]['clusterIP']}/hostname")), near_name),
+            (f"{node} to a Service with its endpoint on {far}", from_node(node, fetch(f"http://{services[far_name]['clusterIP']}/hostname")), far_name),
+            (f"{client} by the name of a Service", from_pod(client, fetch(f"http://web.{NAMESPACE}.svc.cluster.local/hostname")), "web-.*"),
+            (f"{client} asks DNS over TCP", from_pod(client, "dig +tcp +short +time=3 +tries=1 kubernetes.default.svc.cluster.local"), re.escape(api)),
+            (f"{client} to the API server by its Service", from_pod(client, fetch(f"{code} https://{api}/version")), served),
+            (f"{client} to the API server on {controller}", from_pod(client, fetch(f"{code} https://{address[controller]}:6443/version")), served),
+            (f"{client} to a node port of its own node", from_pod(client, fetch(f"http://{address[node]}:{port[far_name]}/hostname")), far_name),
+            (f"{client} to a node port of {far}", from_pod(client, fetch(f"http://{address[far]}:{port[near_name]}/hostname")), near_name),
+            (f"{node} to a node port of {far}, endpoint there", from_node(node, fetch(f"http://{address[far]}:{port[far_name]}/hostname")), far_name),
+            (f"{node} to a node port of {far}, endpoint here", from_node(node, fetch(f"http://{address[far]}:{port[near_name]}/hostname")), near_name),
+            (f"friend-{node} past the policy on {far}", from_pod(f"friend-{node}", fetch(f"http://{ip[f'guarded-{far}']}:8080/hostname")), f"guarded-{far}"),
+            (f"friend-{node} past the policy on its node", from_pod(f"friend-{node}", fetch(f"http://{ip[f'guarded-{node}']}:8080/hostname")), f"guarded-{node}"),
+            (f"the log of {client}", lambda name=client: str("server" in kubectl("-n", NAMESPACE, "logs", name).lower()), "True"),
+        ]
+        at = f"http://{address[far]}"
+        others = [
+            (f"outside to a node port of {far}, endpoint there", f"{at}:{port[far_name]}/hostname", far_name),
+            (f"outside to a node port of {far}, endpoint elsewhere", f"{at}:{port[near_name]}/hostname", near_name),
+            (f"outside with its own address at {far}", f"{at}:{port[f'local-{far}']}/clientip", rf"{re.escape(OUTSIDE)}\d:\d+"),
+        ]
+        if far == controller:
+            others.append((f"outside to the API server on {far}", f"{code} https://{address[far]}:6443/version", served))
+        if outside:
+            ways += [(what, from_outside(node, fetch(url)), answer) for what, url, answer in others]
+        else:
+            walls += [(what, from_outside(node, blocked(url.removeprefix(code)))) for what, url, _ in others]
+    for what, attempt, answer in ways:
+        passes(what, attempt, answer, patience)
+
+    for node in NODES:
+        far = other(node)
+        client = f"web-{node}"
+        for place in NODES:
+            walls.append((f"{client} to what the policy guards on {place}", from_pod(client, blocked(f"http://{ip[f'guarded-{place}']}:8080/"))))
+            walls.append((f"{client} to the kubelet port of {place}", from_pod(client, blocked(f"https://{address[place]}:10250/"))))
+        walls.append((f"outside to the closed port of {far}", from_outside(node, blocked(f"http://{address[far]}:{CLOSED}/"))))
+    for what, attempt in walls:
+        refused(what, attempt)
+    return f"{len(ways)} ways pass, {len(walls)} are closed"
+
+
+def first_traffic():
+    return traffic(60)
+
+
+def disturbed(command, while_open=False, outside=True):
+    """Runs `command` on every machine; an open stream through each has to outlive it."""
+    before = recoveries()
+    program = [kubectl.program, f"--kubeconfig={kubectl.config}", "-n", NAMESPACE, "exec"]
+    streams = {
+        node: subprocess.Popen(
+            [*program, f"web-{node}", "--", "sh", "-c", "rm -f /tmp/over; echo open; until [ -e /tmp/over ]; do sleep 1; done; echo still"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for node in NODES
+        if while_open
+    }
+    for stream in streams.values():
+        if stream.stdout.readline() != "open\n":
+            raise Failed("a stream did not open")
+    began = time.monotonic()
+    for node in NODES:
+        vm(node, command)
+    for node in NODES:
+        for table in OURS:
+            wait(f"{node} has the table {table}", lambda n=node, t=table: vm(n, f"nft list table {t}"), 20, 0.5)
+    back = time.monotonic() - began
+    for node, stream in streams.items():
+        from_pod(f"web-{node}", "touch /tmp/over")()
+        said, _ = stream.communicate(timeout=60)
+        if "still" not in said:
+            raise Failed(f"a stream to {node} broke: {said[-200:]!r}")
+    note = traffic(outside=outside)
+    after = recoveries()
+    again = {node: after[node] - before[node] for node in NODES}
+    return f"{note}; all tables there within {back:.0f} s, written again: {again}", again
+
+
+def undisturbed(command, outside=True):
+    note, again = disturbed(command, while_open=True, outside=outside)
+    if any(again.values()):
+        raise Failed(f"the firewall took tables of the node away: {again}")
+    return note
+
+
+def firewall_restarts():
+    return undisturbed(f"systemctl restart {unit()}")
+
+
+def firewall_reloads():
+    return undisturbed(f"systemctl reload {unit()}")
+
+
+def everything_flushed():
+    """What a firewall does that begins with `flush ruleset`."""
+    note, again = disturbed(f"nft flush ruleset; systemctl restart {unit()}")
+    if not all(again.values()):
+        raise Failed(f"no table was written again, so none was gone: {again}")
+    return f"{note}; {firewall_is_on()} on"
+
+
+def port_of_rebuild(expected):
+    for node in NODES:
+        url = f"http://{address[node]}:{OF_REBUILD}/hostname"
+        if expected:
+            passes(f"port {OF_REBUILD} of {node} is open", from_node(other(node), fetch(url)), node, 20)
+        else:
+            refused(f"port {OF_REBUILD} of {node}", from_node(other(node), blocked(url)))
+
+
+def rebuild():
+    """A switch to a configuration that opens a port more and limits who reaches the cluster, and back."""
+    port_of_rebuild(False)
+    started = {node: vm(node, f"systemctl show -P MainPID {UNIT}") for node in NODES}
+    note = undisturbed(f"{REBUILT}/bin/switch-to-configuration test", outside=False)
+    port_of_rebuild(True)
+    kept = [node for node in NODES if vm(node, f"systemctl show -P MainPID {UNIT}") == started[node]]
+    undisturbed("/run/booted-system/bin/switch-to-configuration test")
+    port_of_rebuild(False)
+    return f"{note}; {UNIT} kept running on {kept}; {firewall_is_on()} on"
+
+
+def cleanup():
+    for node in NODES:
+        vm(node, "ip netns del outside 2>/dev/null || true")
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=120s", timeout=130)
+
+
+if __name__ == "__main__":
+    main(
+        __doc__.splitlines()[0],
+        [workload, firewall_is_on, first_traffic, firewall_restarts, firewall_reloads, everything_flushed, rebuild],
+        cleanup,
+    )

@@ -25,6 +25,20 @@ let
   storageNetwork = dev && !replicated && !emulated;
   joiners = map (n: "server${toString n}") (lib.range 2 servers);
 
+  # The machines of `dev` have the firewall off, since the suites that run on them
+  # have pods listen on arbitrary host ports. V8S_FIREWALL (impure) turns it on,
+  # as an install has it, with the backend it names: iptables or nftables.
+  firewall = if dev then builtins.getEnv "V8S_FIREWALL" else "iptables";
+  # What nix/tests/firewall-check switches the machines to: a port more is open, and
+  # only the nodes and the host reach the cluster.
+  rebuilt = {
+    networking.firewall.allowedTCPPorts = [ 8099 ];
+    services.vibernetes.openFirewallFrom = [
+      "192.168.1.0/29"
+      "10.0.2.0/24"
+    ];
+  };
+
   # nix/tests/vm knows these numbers.
   hostPorts = {
     api = {
@@ -203,9 +217,11 @@ let
         };
       };
 
-      # The dev loop runs suites whose pods listen on arbitrary host ports;
-      # V8S_FIREWALL=1 (impure) keeps the firewall of a real install on.
-      networking.firewall.enable = !dev || builtins.getEnv "V8S_FIREWALL" == "1";
+      networking.firewall.enable = firewall != "";
+      networking.nftables.enable = firewall == "nftables";
+      specialisation = lib.mkIf (dev && firewall != "") {
+        rebuilt.configuration = rebuilt;
+      };
 
       environment.systemPackages = [
         pkgs.cri-tools

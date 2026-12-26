@@ -42,6 +42,8 @@ struct Entry {
     grace: Option<i64>,
     /// Its containers have stopped for good and its volumes are gone.
     settled: bool,
+    /// The API knows how it ended.
+    reported: bool,
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ impl PodDirectory {
                         given: Arc::default(),
                         grace: None,
                         settled: false,
+                        reported: false,
                     },
                 );
             }
@@ -120,6 +123,18 @@ impl PodDirectory {
     pub(crate) fn stopping(&self, uid: &str) -> Option<i64> {
         let entries = self.lock();
         entries.get(uid).filter(|e| !e.settled)?.grace
+    }
+
+    /// The API was told how the pod ended, or does not have it any more.
+    pub(crate) fn report(&self, uid: &str) {
+        if let Some(entry) = self.lock().get_mut(uid) {
+            entry.reported = true;
+        }
+    }
+
+    /// Whether the pod has settled and there is nothing left to tell the API of it.
+    pub(crate) fn is_over(&self, uid: &str) -> bool {
+        self.lock().get(uid).is_none_or(|e| e.settled && e.reported)
     }
 
     /// Whether the node knows the pod whose uid is spelled like this in slice names.
@@ -229,7 +244,11 @@ mod tests {
         directory.settle("u1");
         assert_eq!(directory.stopping("u1"), None);
         assert!(directory.unfinished().is_empty());
+        assert!(!directory.is_over("u1"));
+        directory.report("u1");
+        assert!(directory.is_over("u1"));
         directory.remove("u1");
+        assert!(directory.is_over("u1"));
         assert_eq!(directory.is_finished("u1"), None);
     }
 

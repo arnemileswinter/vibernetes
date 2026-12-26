@@ -53,6 +53,8 @@ pub(crate) struct Api {
     delete_at_claim_read: Mutex<Option<ResourceRef>>,
     /// Mark the next pod that is read as failed right before.
     fail_at_pod_read: AtomicBool,
+    /// So many updates of a pod's status fail from now on; every other gets no answer.
+    lost_statuses: AtomicU32,
 }
 
 impl Api {
@@ -66,6 +68,7 @@ impl Api {
             claim_reads: AtomicU32::new(0),
             delete_at_claim_read: Mutex::new(None),
             fail_at_pod_read: AtomicBool::new(false),
+            lost_statuses: AtomicU32::new(0),
         }
     }
 
@@ -160,6 +163,17 @@ impl Client for Api {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
+        let is_status = target.gvr == PODS && target.subresource.as_deref() == Some("status");
+        let one_less = |left: u32| left.checked_sub(1);
+        let order = Ordering::Relaxed;
+        if is_status && let Ok(left) = self.lost_statuses.try_update(order, order, one_less) {
+            return Box::pin(async move {
+                if left.is_multiple_of(2) {
+                    std::future::pending::<()>().await;
+                }
+                Err(Status::internal_error("the store takes no writes"))
+            });
+        }
         self.inner.update(target, body, options)
     }
     fn patch<'a>(
@@ -3331,6 +3345,38 @@ async fn shutdown_stops_critical_pods_last_and_turns_new_ones_away() {
         rejected.status.unwrap().reason.as_deref(),
         Some("NodeShutdown")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_tells_the_api_until_it_listens_and_the_time_is_up() {
+    for (lost, seconds) in [(0, 0..=1), (2, 3..=5), (u32::MAX, 35..=36)] {
+        let cluster = Cluster::start();
+        for (name, priority) in [("app", 0), ("dns", 2_000_001_000_i64)] {
+            let spec = json!({"priority": priority, "containers": [{"name": name}]});
+            cluster.create_pod(name, spec).await;
+            cluster.wait_for(name, "ready", is_ready).await;
+        }
+        cluster.runtime.clear_calls();
+        cluster.api.lost_statuses.store(lost, Ordering::Relaxed);
+        let shutdown = crate::shutdown::NodeShutdown::new(
+            cluster.pods.clone(),
+            cluster.alerts.clone(),
+            &cluster.config,
+        );
+        let began = tokio::time::Instant::now();
+        let ((), stopped) = tokio::join!(shutdown.terminate_pods(), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cluster.calls_of("StopContainer").len()
+        });
+        // The critical pod waits for the end of the other, not for the API.
+        assert_eq!(stopped, 2, "{lost}");
+        let took = began.elapsed().as_secs();
+        assert!(seconds.contains(&took), "{lost}: {took} s");
+        for name in ["app", "dns"] {
+            let told = phase(&cluster.pod(name).await.unwrap()) == "Failed";
+            assert_eq!(told, lost != u32::MAX, "{lost}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

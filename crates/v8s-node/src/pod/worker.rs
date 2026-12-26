@@ -8,6 +8,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
+use v8s_api::status::Status;
 
 use super::actions;
 use super::admission::Rejection;
@@ -30,6 +31,10 @@ use crate::volume::may_be_abandoned;
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
+/// How long the API may take to answer, and when it is told again, on a machine that is
+/// going down and has no time for more.
+const LAST_REPORT_WITHIN: Duration = Duration::from_secs(3);
+const LAST_REPORT_RETRY: Duration = Duration::from_secs(1);
 /// How long after the API was seen to say something else than the agent reported that is put
 /// right. The news may be older than the last write, whose own is then on the way.
 const SETTLING: Duration = Duration::from_secs(1);
@@ -543,7 +548,6 @@ impl<R: Runtime> Worker<R> {
         let restarting_all = self.phase == Phase::Syncing
             && actions::should_restart_all(pod, &runtime, &self.last_status);
         let mut wait = RESYNC;
-        let mut settled = false;
         match self.phase {
             Phase::Syncing => {
                 tokio::select! {
@@ -587,7 +591,13 @@ impl<R: Runtime> Worker<R> {
                     // Claims are let go of before the pod is reported as stopped: whoever
                     // waits for that may hand its devices to the next pod.
                     Some(true) => match syncer.dra.unprepare(pod).await {
-                        Ok(()) => self.phase = Phase::Terminated,
+                        Ok(()) => {
+                            self.phase = Phase::Terminated;
+                            // The pods that are stopped after this one do not wait for the API.
+                            if shared.alerts.is_shutting_down() {
+                                return Next::Again;
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(pod = %describe(pod), %error, "stopped pod keeps its claims");
                             wait = RETRY;
@@ -617,7 +627,7 @@ impl<R: Runtime> Worker<R> {
                     tracing::warn!(pod = %describe(pod), %error, "removing the pod's slice failed");
                     wait = RETRY;
                 } else {
-                    settled = true;
+                    shared.pods.settle(pod_uid);
                 }
             }
         }
@@ -712,11 +722,18 @@ impl<R: Runtime> Worker<R> {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
         if is_new || correcting {
+            let publishing = async {
+                let publishing = publish::publish(&*syncer.client, pod, &self.last_status, refuted);
+                if !shared.alerts.is_shutting_down() {
+                    return publishing.await;
+                }
+                tokio::time::timeout(LAST_REPORT_WITHIN, publishing)
+                    .await
+                    .unwrap_or_else(|_| Err(Status::timeout("the API does not answer", 1)))
+            };
             let published = tokio::select! {
                 biased;
-                published = publish::publish(&*syncer.client, pod, &self.last_status, refuted) => {
-                    published
-                }
+                published = publishing => published,
                 () = told_to_stop(self.updates.clone(), &shared.pods, pod_uid),
                     if self.phase == Phase::Syncing => return Next::Again,
             };
@@ -733,7 +750,7 @@ impl<R: Runtime> Worker<R> {
                     }
                 }
                 // The removal arrives as an update of its own.
-                Ok(Published::Gone) => {}
+                Ok(Published::Gone) => shared.pods.report(pod_uid),
                 // The pod this pass works on is older than that. The next one stops it.
                 Ok(Published::Ended(end)) => {
                     self.last_status.phase = Some(end.phase);
@@ -743,12 +760,16 @@ impl<R: Runtime> Worker<R> {
                 }
                 Err(error) => {
                     tracing::debug!(pod = %describe(pod), %error, "publishing pod status failed");
-                    wait = wait.min(RETRY);
+                    wait = wait.min(if shared.alerts.is_shutting_down() {
+                        LAST_REPORT_RETRY
+                    } else {
+                        RETRY
+                    });
                 }
             }
         }
-        if settled {
-            shared.pods.settle(pod_uid);
+        if ended && self.published.as_deref() == Some(&self.last_status) {
+            shared.pods.report(pod_uid);
         }
         if self.phase == Phase::Syncing && is_terminal(self.last_status.phase.as_deref()) {
             return Next::Again;

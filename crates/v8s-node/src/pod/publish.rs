@@ -37,13 +37,37 @@ const OWNED_FIELDS: [&str; 16] = [
     "allocatedResources",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a pod ended by the word of its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct End {
+    pub phase: String,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Published {
     Written,
     /// The API had it already.
     UpToDate,
     /// The pod is gone from the API, or another pod took its name.
     Gone,
+    /// Nothing was written: somebody else has ended the pod, and that is final.
+    Ended(End),
+}
+
+pub(crate) fn is_terminal(phase: Option<&str>) -> bool {
+    matches!(phase, Some("Succeeded" | "Failed"))
+}
+
+fn end(status: &Value) -> Option<End> {
+    let field = |field: &str| text(status, field).map(str::to_owned);
+    let phase = field("phase").filter(|phase| is_terminal(Some(phase)))?;
+    Some(End {
+        phase,
+        reason: field("reason"),
+        message: field("message"),
+    })
 }
 
 /// `DisruptionTarget` belongs to whoever disrupts the pod; the agent writes it only when
@@ -76,8 +100,8 @@ pub(crate) fn evaluation_outlived(pod: &Pod, status: &PodStatus) -> bool {
             .any(|c| c.type_ == "PodResizePending" && c.reason.as_deref() == Some("Deferred"))
 }
 
-fn text<'a>(condition: &'a Value, field: &str) -> Option<&'a str> {
-    condition.get(field).and_then(Value::as_str)
+fn text<'a>(object: &'a Value, field: &str) -> Option<&'a str> {
+    object.get(field).and_then(Value::as_str)
 }
 
 fn is_resize_deferred(status: &Map<String, Value>) -> bool {
@@ -235,6 +259,13 @@ pub(crate) async fn publish(
             return Ok(Published::Gone);
         }
         let before = object.get("status").cloned();
+        // A mirror pod decides nothing: its static pod runs on.
+        if !static_pods::is_static(pod)
+            && !is_terminal(status.phase.as_deref())
+            && let Some(end) = before.as_ref().and_then(end)
+        {
+            return Ok(Published::Ended(end));
+        }
         set_status(&mut object, status, refuted)
             .map_err(|e| Status::bad_request(format!("encoding pod status: {e}")))?;
         if object.get("status") == before.as_ref() {
@@ -449,6 +480,27 @@ mod tests {
         ));
         let theirs = shown(disruption("PreemptionByScheduler"));
         assert!(!is_contradicted(&theirs, &status(json!({}))));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_pod_is_not_undone() {
+        let client = FakeClient::new();
+        let pod = create_pod(&client).await;
+        let failed = status(json!({"phase": "Failed", "reason": "Marked"}));
+        let written = publish(&client, &pod, &failed, false).await.unwrap();
+        assert_eq!(written, Published::Written);
+        let revision = client.revision();
+        let running = status(json!({"phase": "Running"}));
+        let end = End {
+            phase: "Failed".to_owned(),
+            reason: Some("Marked".to_owned()),
+            message: None,
+        };
+        assert_eq!(
+            publish(&client, &pod, &running, false).await.unwrap(),
+            Published::Ended(end)
+        );
+        assert_eq!(client.revision(), revision);
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use super::directory::{PodDirectory, TERMINATION_BY_KUBELET, Termination, time_t
 use super::generate::pod_log_dir;
 use super::host::PodView;
 use super::probe::ProbeManager;
-use super::publish::{self, Published};
+use super::publish::{self, Published, is_terminal};
 use super::runtime_pod::{self, RuntimePod, State, describe, uid};
 use super::static_pods;
 use super::status::{self, Inputs, StartFailure, is_owned_condition};
@@ -109,10 +109,6 @@ fn is_alive(runtime: &RuntimePod) -> bool {
     runtime.containers.iter().any(|c| c.state != State::Exited) || runtime.has_ready_sandbox()
 }
 
-fn is_terminal(phase: Option<&str>) -> bool {
-    matches!(phase, Some("Succeeded" | "Failed"))
-}
-
 /// Whether the pod changed in something the node acts on. Writes of the status the
 /// agent itself reports come back as updates and are none.
 fn calls_for_sync(old: &PodUpdate, new: &PodUpdate) -> bool {
@@ -164,7 +160,8 @@ pub(crate) struct Worker<R> {
     /// The status generated last; before the first, the one found in the API.
     last_status: PodStatus,
     published: Option<Arc<PodStatus>>,
-    /// When the published status was last written again because the API had another one.
+    /// When the agent last tried to write the published status again because the API had
+    /// another one.
     corrected: Option<Instant>,
     /// Why the agent failed the pod, if it did.
     failed: Option<(String, String)>,
@@ -723,7 +720,7 @@ impl<R: Runtime> Worker<R> {
                 () = told_to_stop(self.updates.clone(), &shared.pods, pod_uid),
                     if self.phase == Phase::Syncing => return Next::Again,
             };
-            if correcting && matches!(published, Ok(Published::Written)) {
+            if correcting && matches!(published, Ok(Published::Written) | Err(_)) {
                 self.corrected = Some(Instant::now());
             }
             match published {
@@ -737,6 +734,13 @@ impl<R: Runtime> Worker<R> {
                 }
                 // The removal arrives as an update of its own.
                 Ok(Published::Gone) => {}
+                // The pod this pass works on is older than that. The next one stops it.
+                Ok(Published::Ended(end)) => {
+                    self.last_status.phase = Some(end.phase);
+                    self.last_status.reason = end.reason;
+                    self.last_status.message = end.message;
+                    return Next::Again;
+                }
                 Err(error) => {
                     tracing::debug!(pod = %describe(pod), %error, "publishing pod status failed");
                     wait = wait.min(RETRY);

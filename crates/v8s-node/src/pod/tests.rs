@@ -51,6 +51,8 @@ pub(crate) struct Api {
     claim_reads: AtomicU32,
     /// The pod to delete as soon as a ResourceClaim is read.
     delete_at_claim_read: Mutex<Option<ResourceRef>>,
+    /// Mark the next pod that is read as failed right before.
+    fail_at_pod_read: AtomicBool,
 }
 
 impl Api {
@@ -63,6 +65,7 @@ impl Api {
             withhold_config_maps: AtomicBool::new(false),
             claim_reads: AtomicU32::new(0),
             delete_at_claim_read: Mutex::new(None),
+            fail_at_pod_read: AtomicBool::new(false),
         }
     }
 
@@ -80,6 +83,17 @@ impl Client for Api {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         if target.gvr == CONFIGMAPS && self.withhold_config_maps.load(Ordering::Relaxed) {
             return Box::pin(std::future::pending());
+        }
+        if target.gvr == PODS && self.fail_at_pod_read.swap(false, Ordering::Relaxed) {
+            return Box::pin(async move {
+                let mut pod: Value = self.inner.get(target).await?.decode().unwrap();
+                pod["status"]["phase"] = json!("Failed");
+                pod["status"]["reason"] = json!("Marked");
+                let body = Bytes::from(pod.to_string());
+                let status = target.clone().subresource("status");
+                let options = WriteOptions::default();
+                self.inner.update(&status, body, &options).await
+            });
         }
         if target.gvr == RESOURCE_CLAIMS {
             self.claim_reads.fetch_add(1, Ordering::Relaxed);
@@ -3761,6 +3775,34 @@ async fn the_agent_does_not_race_with_a_writer_that_insists() {
     // Once the other one is content, the pod is ready again.
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(is_ready(&cluster.pod("web").await.unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_is_marked_as_failed_during_a_pass_ends() {
+    let cluster = Cluster::start();
+    let spec = json!({"terminationGracePeriodSeconds": 1,
+        "containers": [{"name": "main"}, {"name": "other"}]});
+    cluster.create_pod("web", spec).await;
+    cluster.wait_for("web", "ready", is_ready).await;
+
+    // The pass that reports this exit began before the mark.
+    let mark = &cluster.api.fail_at_pod_read;
+    mark.store(true, Ordering::Relaxed);
+    cluster.runtime.exit_container("other", 1);
+    let marked = || !mark.load(Ordering::Relaxed);
+    cluster.wait_until("the mark", marked).await;
+    for _ in 0..600 {
+        let pod = cluster.pod("web").await.unwrap();
+        assert_eq!(phase(&pod), "Failed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pod = cluster.pod("web").await.unwrap();
+    assert_eq!(pod.status.unwrap().reason.as_deref(), Some("Marked"));
+    let running = v1::ContainerState::ContainerRunning as i32;
+    for name in ["main", "other"] {
+        let containers = cluster.runtime.containers_named(name);
+        assert!(containers.iter().all(|c| c.state != running), "{name}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

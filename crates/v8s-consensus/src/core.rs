@@ -2403,12 +2403,12 @@ mod tests {
         let last = raft.last().1;
         for (from, index) in [(2, last), (3, last - 1)] {
             sent(&mut raft, now, |raft, out| {
-                raft.step(now, from, holds(index), out)
+                raft.step(now, from, holds(index), out);
             });
         }
         assert_eq!(raft.heir(), Some(2));
         let next = sent(&mut raft, now, |raft, out| {
-            raft.transfer(now, 3, out).unwrap()
+            raft.transfer(now, 3, out).unwrap();
         });
         assert!(!told(next));
         let refused = raft.propose(now, 2, Bytes::from_static(b"x"), &mut Vec::new());

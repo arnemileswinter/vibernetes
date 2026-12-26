@@ -360,7 +360,7 @@ fn decode_change(frame: Bytes) -> Result<Change, WireError> {
     Ok(change)
 }
 
-const REJECTED: [Rejected; 12] = [
+const REJECTED: [Rejected; 13] = [
     Rejected::Busy,
     Rejected::TooLarge,
     Rejected::Transferring,
@@ -373,6 +373,7 @@ const REJECTED: [Rejected; 12] = [
     Rejected::IsLeader,
     Rejected::NotVoter,
     Rejected::Removed,
+    Rejected::NoMajority,
 ];
 
 fn encode_reply(reply: &Reply) -> Vec<u8> {

@@ -1118,3 +1118,22 @@ async fn a_server_on_a_disk_from_before_ends_and_says_so() {
     assert!(cluster.node(old).status().await.unwrap().failed);
     cluster.put("since", "2").await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_leaves_no_majority_is_refused() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let mut others = cluster.servers.keys().copied().filter(|id| *id != leader);
+    let (down, up) = (others.next().unwrap(), others.next().unwrap());
+    drop(others);
+    cluster.stop(down).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let node = cluster.node(cluster.leader().await).clone();
+    let refused = node.remove(up).await;
+    let unmade = matches!(refused, Err(ChangeError::Rejected(Rejected::NoMajority)));
+    assert!(unmade, "{refused:?}");
+    cluster.put("still", "agreed").await;
+    node.remove(down).await.unwrap();
+    node.remove(up).await.unwrap();
+    cluster.put("alone", "agreed").await;
+}

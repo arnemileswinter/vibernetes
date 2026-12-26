@@ -222,6 +222,11 @@ pub enum Rejected {
     IsLeader,
     #[error("not a voter")]
     NotVoter,
+    #[error(
+        "without it too few of the voters that are left answer to agree on anything; bring those \
+         back or remove them first"
+    )]
+    NoMajority,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -724,6 +729,14 @@ impl Raft {
                     return Err(Rejected::UnknownMember);
                 }
                 next.removed.insert(id);
+                let answers = |id: &NodeId| {
+                    let peer = lead.peers.get(id);
+                    peer.is_some_and(|p| now.saturating_sub(p.last_ack) < self.cfg.election_min_ms)
+                };
+                let left = next.voters().filter(|id| *id == self.cfg.id || answers(id));
+                if left.count() < next.quorum() {
+                    return Err(Rejected::NoMajority);
+                }
             }
         }
         let position = self.append_new(Payload::Membership(next));

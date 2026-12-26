@@ -34,6 +34,9 @@ pub(crate) const POD_LINKS: u32 = 0x7638;
 /// What the table holds for one address family.
 pub(crate) struct Ruleset<'a> {
     pub family: Family,
+    /// Whether pods have the links this node makes. Without them pods are known by their
+    /// source addresses alone, and host ports and the way out are not this table's.
+    pub own_links: bool,
     /// This node's pod ranges.
     pub pod_cidrs: &'a [Cidr],
     pub cluster_cidrs: &'a [Cidr],
@@ -185,10 +188,18 @@ impl Ruleset<'_> {
             Family::V4 => "",
             Family::V6 => "ip6 saddr != :: ",
         };
-        line(format_args!(
-            "add rule {table} guard iifgroup {POD_LINKS} {specified}fib saddr . iif oif \
-             missing drop"
-        ));
+        if self.own_links {
+            line(format_args!(
+                "add rule {table} guard iifgroup {POD_LINKS} {specified}fib saddr . iif oif \
+                 missing drop"
+            ));
+        }
+        let from_pods: Vec<String> = if self.own_links {
+            vec![format!("iifgroup {POD_LINKS}")]
+        } else {
+            let ranges = self.cluster_cidrs.iter().filter(in_family);
+            ranges.map(|cidr| format!("{ip} saddr {cidr}")).collect()
+        };
         let closed: Vec<String> = self.closed_to_pods.iter().map(u16::to_string).collect();
         let closed = closed.join(", ");
         for cidr in self.cluster_cidrs.iter().filter(in_family) {
@@ -197,10 +208,12 @@ impl Ruleset<'_> {
                     "add rule {table} pod-input {ip} saddr {cidr} tcp dport {{ {closed} }} drop"
                 ));
             }
-            line(format_args!(
-                "add rule {table} pod-input {ip} saddr {cidr} udp dport {} drop",
-                self.wireguard_port
-            ));
+            if self.own_links {
+                line(format_args!(
+                    "add rule {table} pod-input {ip} saddr {cidr} udp dport {} drop",
+                    self.wireguard_port
+                ));
+            }
         }
         // A pod's packet to another node leaves with this node's address, so that node
         // cannot tell it from this node's own: what pods may not ask of a node is refused
@@ -221,17 +234,18 @@ impl Ruleset<'_> {
                 nodes.join(", ")
             ));
         }
-        if !closed.is_empty() {
+        for from_pods in &from_pods {
+            if !closed.is_empty() {
+                line(format_args!(
+                    "add rule {table} pod-forward {from_pods} {ip} daddr @nodes tcp dport \
+                     {{ {closed} }} drop"
+                ));
+            }
             line(format_args!(
-                "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr @nodes tcp \
-                 dport {{ {closed} }} drop"
+                "add rule {table} pod-forward {from_pods} {ip} daddr @nodes udp dport {} drop",
+                self.wireguard_port
             ));
         }
-        line(format_args!(
-            "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr @nodes udp dport \
-             {} drop",
-            self.wireguard_port
-        ));
         // The same for the ports nodes and servers name themselves, which need not be this
         // node's own numbers.
         for (protocol, pairs) in [("tcp", self.control_tcp), ("udp", self.control_udp)] {
@@ -250,17 +264,24 @@ impl Ruleset<'_> {
                     pairs.join(", ")
                 ));
             }
-            line(format_args!(
-                "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr . {protocol} \
-                 dport @control-{protocol} drop"
-            ));
+            for from_pods in &from_pods {
+                line(format_args!(
+                    "add rule {table} pod-forward {from_pods} {ip} daddr . {protocol} dport \
+                     @control-{protocol} drop"
+                ));
+            }
         }
-        if self.family == Family::V6 {
+        if self.family == Family::V6 && self.own_links {
             // Link-local addresses are in no policy set; pods need them for neighbour
             // discovery only.
             line(format_args!(
                 "add rule {table} pod-input iifgroup {POD_LINKS} ip6 saddr fe80::/10 \
                  meta l4proto != ipv6-icmp drop"
+            ));
+        } else if self.family == Family::V6 && !closed.is_empty() {
+            // Nodes and servers do not reach each other at link-local addresses.
+            line(format_args!(
+                "add rule {table} pod-input ip6 saddr fe80::/10 tcp dport {{ {closed} }} drop"
             ));
         }
         if let Some(listener) = self.runtime_streams
@@ -270,6 +291,11 @@ impl Ruleset<'_> {
                 "add rule {table} output {}",
                 stay_at(listener)
             ));
+        }
+        if !self.own_links {
+            line(format_args!("flush chain {table} host-ports"));
+            line(format_args!("flush chain {table} host-port-hairpin"));
+            return out;
         }
         for chain in ["prerouting", "output"] {
             line(format_args!(
@@ -634,6 +660,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
         let nodes = nodes();
         let ruleset = Ruleset {
             family: Family::V4,
+            own_links: true,
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: None,
@@ -682,6 +709,59 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
     }
 
     #[test]
+    fn over_links_of_others_only_what_is_closed_to_pods_stays() {
+        let cluster = cidrs(&["10.42.0.0/16", "fd00:42::/48"]);
+        let host_ports = BTreeMap::from([(
+            "aaa1".to_owned(),
+            sandbox(&["10.42.3.5"], &[(Protocol::Tcp, None, 8080, 80)]),
+        )]);
+        let rules = |family| {
+            Ruleset {
+                family,
+                own_links: false,
+                pod_cidrs: &cidrs(&["10.42.3.0/24", "fd00:42:0:3::/64"]),
+                cluster_cidrs: &cluster,
+                host_ports: Some(&host_ports),
+                node_addresses: &nodes(),
+                closed_to_pods: &[6444, 10250],
+                control_tcp: &control_tcp(),
+                control_udp: &control_udp(),
+                wireguard_port: 51820,
+                runtime_streams: Some("127.0.0.1:40001".parse().unwrap()),
+            }
+            .render()
+            .lines()
+            .filter_map(|line| line.strip_prefix("add rule "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rules(Family::V4),
+            [
+                "ip v8s-node guard iifname != \"lo\" ip daddr 127.0.0.0/8 drop",
+                "ip v8s-node pod-input ip saddr 10.42.0.0/16 tcp dport { 6444, 10250 } drop",
+                "ip v8s-node pod-forward ip saddr 10.42.0.0/16 ip daddr @nodes tcp dport { 6444, 10250 } drop",
+                "ip v8s-node pod-forward ip saddr 10.42.0.0/16 ip daddr @nodes udp dport 51820 drop",
+                "ip v8s-node pod-forward ip saddr 10.42.0.0/16 ip daddr . tcp dport @control-tcp drop",
+                "ip v8s-node pod-forward ip saddr 10.42.0.0/16 ip daddr . udp dport @control-udp drop",
+                "ip v8s-node output ip daddr 127.0.0.1 tcp dport 40001 dnat to 127.0.0.1:40001",
+            ]
+        );
+        assert_eq!(
+            rules(Family::V6),
+            [
+                "ip6 v8s-node guard iifname != \"lo\" ip6 daddr ::1/128 drop",
+                "ip6 v8s-node pod-input ip6 saddr fd00:42::/48 tcp dport { 6444, 10250 } drop",
+                "ip6 v8s-node pod-forward ip6 saddr fd00:42::/48 ip6 daddr @nodes tcp dport { 6444, 10250 } drop",
+                "ip6 v8s-node pod-forward ip6 saddr fd00:42::/48 ip6 daddr @nodes udp dport 51820 drop",
+                "ip6 v8s-node pod-forward ip6 saddr fd00:42::/48 ip6 daddr . tcp dport @control-tcp drop",
+                "ip6 v8s-node pod-forward ip6 saddr fd00:42::/48 ip6 daddr . udp dport @control-udp drop",
+                "ip6 v8s-node pod-input ip6 saddr fe80::/10 tcp dport { 6444, 10250 } drop",
+            ]
+        );
+    }
+
+    #[test]
     fn forwards_host_ports_with_specific_addresses_first() {
         let pod = cidrs(&["10.42.3.0/24"]);
         let cluster = cidrs(&["10.42.0.0/16"]);
@@ -716,6 +796,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
         ]);
         let ruleset = Ruleset {
             family: Family::V4,
+            own_links: true,
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: Some(&host_ports),
@@ -765,6 +846,7 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
         let rules = |family, listener: &str| {
             Ruleset {
                 family,
+                own_links: true,
                 pod_cidrs: &[],
                 cluster_cidrs: &[],
                 host_ports: Some(&host_ports),
@@ -828,6 +910,7 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             .collect();
         let script = Ruleset {
             family: Family::V4,
+            own_links: true,
             pod_cidrs: &pod,
             cluster_cidrs: &[],
             host_ports: Some(&host_ports),

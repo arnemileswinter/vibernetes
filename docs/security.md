@@ -45,6 +45,7 @@ The node agent's own nftables rules decide this, on every node and for IPv4 and 
 - **The API (6443):** reachable from pods; it authenticates and authorizes every request.
 - **Pods in the host network** are the node and are not filtered.
 - A pod sends only from the addresses assigned to it; anything else is dropped at its interface.
+- **With `--disable-pod-network`** the last point is up to the CNI plugin in use, and pods are told by a source address in `--cluster-cidr` alone. A forged address passes the rules above unless the plugin drops it; 10250 and the consensus port authenticate every caller all the same ([install.md § Another pod network](install.md#another-pod-network)).
 
 ## What a node can read
 

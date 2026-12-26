@@ -1,5 +1,6 @@
-//! The pod ranges of the cluster, published where nodes read them. A node is told its
-//! own by a flag, before it knows a cluster; one that was told others routes and filters
+//! What every node has to be told alike, published where nodes read it: the pod ranges of
+//! the cluster, and the parts of the pod network that are turned off. A node is told its
+//! own by flags, before it knows a cluster; one that was told otherwise routes and filters
 //! its pods' traffic wrongly and says so.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,11 +14,13 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::time::MicroTime;
 
 use crate::Error;
+use crate::pod_network::Disabled;
 
 const MANAGER: &str = "vibernetes-cluster-cidr";
 const NAMESPACE: &str = "kube-system";
 const SETTINGS: &str = "kubelet-config";
 const KEY: &str = "cluster-cidr";
+const DISABLED_KEY: &str = "pod-network-disabled";
 /// How often a node compares, and repeats that it differs.
 const COMPARE: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_secs(30);
@@ -35,33 +38,38 @@ fn text(ranges: &[Cidr]) -> String {
     ranges.join(",")
 }
 
-fn settings(ranges: &[Cidr]) -> Value {
+fn settings(ranges: &[Cidr], disabled: Disabled) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {"name": SETTINGS, "namespace": NAMESPACE},
-        "data": {KEY: text(ranges)},
+        "data": {KEY: text(ranges), DISABLED_KEY: disabled.to_string()},
     })
 }
 
-/// Tells the nodes the pod ranges the controllers of this server give out.
+/// Tells the nodes the pod ranges the controllers of this server give out, and what it was
+/// told to turn off.
 ///
 /// # Errors
 /// When the API refuses it.
-pub async fn publish(client: &dyn Client, ranges: &[Cidr]) -> Result<(), Error> {
+pub async fn publish(
+    client: &dyn Client,
+    ranges: &[Cidr],
+    disabled: Disabled,
+) -> Result<(), Error> {
     let options = WriteOptions {
         field_manager: Some(MANAGER.to_owned()),
         ..WriteOptions::default()
     };
     let patch = Patch {
         patch_type: PatchType::Apply,
-        body: Bytes::from(settings(ranges).to_string()),
+        body: Bytes::from(settings(ranges, disabled).to_string()),
         force: true,
     };
     let published = client.patch(&target(), patch, &options).await;
     published
         .map(drop)
-        .map_err(|status| format!("the pod ranges for the nodes: {status}").into())
+        .map_err(|status| format!("the settings for the nodes: {status}").into())
 }
 
 /// The ranges the cluster publishes when they are others than `own`, in whatever order.
@@ -76,7 +84,13 @@ fn differing(config_map: &Value, own: &[Cidr]) -> Option<String> {
     (!same).then(|| published.to_owned())
 }
 
-async fn report(client: &dyn Client, node: &str, note: &str) {
+/// What the cluster turned off when it is not `own`.
+fn differently_disabled(config_map: &Value, own: Disabled) -> Option<String> {
+    let published = config_map["data"][DISABLED_KEY].as_str()?;
+    (published != own.to_string()).then(|| published.to_owned())
+}
+
+async fn report(client: &dyn Client, node: &str, reason: &str, note: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -94,7 +108,7 @@ async fn report(client: &dyn Client, node: &str, note: &str) {
         },
         "regarding": {"apiVersion": "v1", "kind": "Node", "name": node},
         "type": "Warning",
-        "reason": "ClusterCIDRMismatch",
+        "reason": reason,
         "action": "Starting",
         "note": note,
         "eventTime": time.to_string(),
@@ -110,14 +124,16 @@ async fn report(client: &dyn Client, node: &str, note: &str) {
         )
         .await;
     if let Err(status) = created {
-        warn!(%status, "the difference of the pod ranges is not recorded as an event");
+        warn!(%status, "the difference from the cluster is not recorded as an event");
     }
 }
 
-/// Compares the pod ranges `own` this node was started with to the cluster's and reports
-/// a difference in the log and as an event about the node. Never returns.
-pub async fn compare(client: &dyn Client, node: &str, own: &[Cidr]) {
+/// Compares the pod ranges `own` this node was started with, and what it was told to turn
+/// off, to the cluster's and reports a difference in the log and as an event about the
+/// node. Never returns.
+pub async fn compare(client: &dyn Client, node: &str, own: &[Cidr], disabled: Disabled) {
     let mut reported = None;
+    let mut reported_disabled = None;
     loop {
         let Ok(object) = client.get(&target()).await else {
             tokio::time::sleep(RETRY).await;
@@ -134,10 +150,24 @@ pub async fn compare(client: &dyn Client, node: &str, own: &[Cidr]) {
             );
             error!("{note}");
             if reported != differs {
-                report(client, node, &note).await;
+                report(client, node, "ClusterCIDRMismatch", &note).await;
             }
         }
         reported = differs;
+        let differs = differently_disabled(&config_map, disabled);
+        if let Some(cluster) = &differs {
+            let note = format!(
+                "Of --disable-pod-network, --disable-network-policy and --disable-service-proxy \
+                 this node has {disabled} and the cluster {cluster}: pods of this node and of \
+                 others may not reach each other, and network policies may not be enforced \
+                 here. Start every node and server with the same."
+            );
+            error!("{note}");
+            if reported_disabled != differs {
+                report(client, node, "PodNetworkMismatch", &note).await;
+            }
+        }
+        reported_disabled = differs;
         tokio::time::sleep(COMPARE).await;
     }
 }
@@ -155,7 +185,10 @@ mod tests {
 
     #[test]
     fn only_other_ranges_differ() {
-        let cluster = settings(&ranges(&["10.42.0.0/16", "fd00:42::/48"]));
+        let cluster = settings(
+            &ranges(&["10.42.0.0/16", "fd00:42::/48"]),
+            Disabled::default(),
+        );
         let same = ranges(&["fd00:42::/48", "10.42.0.0/16"]);
         assert_eq!(differing(&cluster, &same), None);
         for other in [
@@ -172,17 +205,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_node_with_other_ranges_says_so_once_where_an_operator_looks() {
+    async fn a_node_told_otherwise_says_so_once_where_an_operator_looks() {
         let client = FakeClient::new();
         let scope = ResourceScope::namespaced(target().gvr, NAMESPACE);
-        let body = Bytes::from(settings(&ranges(&["10.42.0.0/16"])).to_string());
+        let cluster = settings(&ranges(&["10.42.0.0/16"]), Disabled::default());
+        let body = Bytes::from(cluster.to_string());
         client
             .create(&scope, body, &WriteOptions::default())
             .await
             .unwrap();
-        let events = async |own: &[&str]| {
+        let events = async |own: &[&str], disabled: Disabled| {
             let own = ranges(own);
-            let compared = compare(&client, "n1", &own);
+            let compared = compare(&client, "n1", &own, disabled);
             let _ = tokio::time::timeout(COMPARE * 3, compared).await;
             let scope = ResourceScope::namespaced(EVENTS.clone(), "default");
             let listed = client.list(&scope, &ListOptions::default()).await.unwrap();
@@ -192,11 +226,27 @@ mod tests {
                 .map(|event| event.decode::<Value>().unwrap())
                 .collect::<Vec<_>>()
         };
-        assert!(events(&["10.42.0.0/16"]).await.is_empty());
-        let said = events(&["10.0.0.0/8"]).await;
+        let nothing = Disabled::default();
+        assert!(events(&["10.42.0.0/16"], nothing).await.is_empty());
+        let said = events(&["10.0.0.0/8"], nothing).await;
         assert_eq!(said.len(), 1);
         assert_eq!(said[0]["regarding"]["name"], "n1");
         let note = said[0]["note"].as_str().unwrap();
         assert!(note.contains("--cluster-cidr=10.42.0.0/16"), "{note}");
+
+        let disabled = Disabled {
+            service_proxy: true,
+            ..nothing
+        };
+        let said = events(&["10.42.0.0/16"], disabled).await;
+        assert_eq!(said.len(), 2);
+        let of_parts = said
+            .iter()
+            .find(|event| event["reason"] == "PodNetworkMismatch");
+        let note = of_parts.unwrap()["note"].as_str().unwrap();
+        assert!(
+            note.contains("this node has disable-service-proxy and the cluster none"),
+            "{note}"
+        );
     }
 }

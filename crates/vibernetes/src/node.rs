@@ -29,6 +29,7 @@ use v8s_proxy::ProxyConfig;
 use vibernetes::panics::critical;
 
 use crate::flags::{Flag, FlagError};
+use crate::pod_network::Disabled;
 use crate::{Error, cluster_dns, exit};
 
 /// The name the unit passes the opened device of the kernel log under.
@@ -119,6 +120,7 @@ pub struct Options {
     pub cri_socket: PathBuf,
     /// The ranges of all pods of the cluster.
     pub cluster_cidrs: Vec<Cidr>,
+    pub disabled: Disabled,
     pub wireguard_port: Option<u16>,
     /// The consensus port, when this machine has one other than the default.
     pub cluster_port: Option<u16>,
@@ -460,6 +462,8 @@ pub async fn run(
     ))?);
 
     let mut network = NetworkConfig::new(&options.node_name, node_ip, options.cluster_cidrs);
+    network.provider = options.disabled.provider()?;
+    network.services = !options.disabled.service_proxy;
     network.cni_conf_dir = options.state_dir.join("cni/net.d");
     network.key_file = options.state_dir.join("network/wireguard.key");
     network.ipam_position_dir = options.state_dir.join("network/addresses");
@@ -479,7 +483,9 @@ pub async fn run(
     let proxy_healthz = options
         .proxy_healthz
         .map_or_else(|| v8s_proxy::local_healthz(node_ip), |given| given.0);
-    network.reserved_host_ports.push(proxy_healthz.port());
+    if network.services {
+        network.reserved_host_ports.push(proxy_healthz.port());
+    }
     network
         .reserved_host_ports
         .extend(options.reserved_host_ports);
@@ -582,7 +588,10 @@ pub async fn run(
     proxy.tables = tables;
     proxy.listeners = listeners;
     proxy.healthz_address = Some(proxy_healthz);
-    metrics.add_shared(proxy.status.clone());
+    let runs_proxy = !options.disabled.service_proxy;
+    if runs_proxy {
+        metrics.add_shared(proxy.status.clone());
+    }
     metrics.add(v8s_client::collect_metrics);
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = watch::channel(false);
@@ -643,11 +652,18 @@ pub async fn run(
         }
         std::future::pending::<Result<(), Error>>().await
     };
+    let services = async {
+        if runs_proxy {
+            v8s_proxy::run(network_client, proxy, shutdown).await
+        } else {
+            std::future::pending().await
+        }
+    };
     let running = async {
         tokio::select! {
             stopped = agent.run() => Err(Error::from(stopped)),
             // Neither ends while the node runs: an end without an error is one too.
-            proxy = v8s_proxy::run(network_client, proxy, shutdown) => {
+            proxy = services => {
                 proxy?;
                 Err(Error::from("the service proxy ended"))
             }

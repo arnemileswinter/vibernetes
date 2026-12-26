@@ -22,8 +22,9 @@ use v8s_node::{NodeFlags, Policies, Reserved};
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
+use crate::pod_network::{self, Disabled};
 use crate::{
-    Error, address, children, cluster_cidr, cluster_dns, config_file, exit, logging, node,
+    Error, address, children, cluster_dns, cluster_settings, config_file, exit, logging, node,
 };
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
@@ -140,6 +141,7 @@ struct Options {
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     cluster_cidrs: Vec<Cidr>,
+    disabled: Disabled,
     wireguard_port: Option<u16>,
     allow_pods_to_kubelet: bool,
     mtu: Option<u32>,
@@ -221,6 +223,7 @@ impl Options {
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
+                name if Disabled::FLAGS.contains(&name) => options.disabled.take(flag)?,
                 _ => return Err(flag.unknown()),
             }
             Ok(())
@@ -536,10 +539,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
             std::future::pending::<()>().await;
         }
     };
+    let disabled = options.disabled;
     let compared = (client.clone(), node_name.clone(), cluster_cidrs.clone());
     let comparing = async move {
         let (client, node_name, cluster_cidrs) = compared;
-        cluster_cidr::compare(&*client, &node_name, &cluster_cidrs).await;
+        cluster_settings::compare(&*client, &node_name, &cluster_cidrs, disabled).await;
     };
     let node = node::run(
         client,
@@ -553,6 +557,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 .cri_socket
                 .unwrap_or_else(|| PathBuf::from(node::DEFAULT_CRI_SOCKET)),
             cluster_cidrs,
+            disabled,
             wireguard_port: options.wireguard_port,
             cluster_port: None,
             api_port,
@@ -605,7 +610,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
 }
 
 pub fn usage() -> String {
-    format!("{USAGE}\n{PLACEMENT}")
+    format!("{USAGE}\n{}\n{PLACEMENT}", pod_network::USAGE)
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {

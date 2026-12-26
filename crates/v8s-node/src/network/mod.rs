@@ -16,6 +16,7 @@ mod mesh;
 mod mtu;
 mod netlink;
 mod nft;
+mod parts;
 mod peers;
 mod plugins;
 mod policy;
@@ -50,6 +51,7 @@ use self::hostport::SandboxPorts;
 pub use self::hostport::{HostPort, Protocol, UdpFlows};
 use self::mesh::{Desired, Kernel, LinuxKernel};
 use self::nft::{Nft, NftCommand, Ruleset};
+pub use self::parts::Provider;
 use self::peers::{ENDPOINT_ANNOTATION, NodeInfo, Own, PUBLIC_KEY_ANNOTATION};
 use self::policy::{Policies, Sandbox};
 pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
@@ -86,6 +88,9 @@ pub struct NetworkConfig {
     pub node_ip: IpAddr,
     /// The pod ranges of the whole cluster, at most one per address family.
     pub cluster_cidrs: Vec<Cidr>,
+    pub provider: Provider,
+    /// Whether this node runs the service proxy. If not, its rules are taken away.
+    pub services: bool,
     /// The directory the runtime reads CNI configuration from.
     pub cni_conf_dir: PathBuf,
     /// Where pod address leases are recorded; must not survive a boot.
@@ -124,6 +129,8 @@ impl NetworkConfig {
             node_name: node_name.to_owned(),
             node_ip,
             cluster_cidrs,
+            provider: Provider::Node,
+            services: true,
             cni_conf_dir: PathBuf::from("/var/lib/vibernetes/cni/net.d"),
             ipam_dir: PathBuf::from("/run/vibernetes/cni/networks"),
             ipam_position_dir: PathBuf::from("/var/lib/vibernetes/network/addresses"),
@@ -186,6 +193,8 @@ pub enum NetworkError {
     Policy(String),
     #[error("the node's nftables table is gone and the network policies are not back yet")]
     TableLost,
+    #[error("removing {0}, which is of a part of the pod network that is turned off: {1}")]
+    Leftover(String, std::io::Error),
     #[error("{0}")]
     PresharedSecret(String),
     #[error("{0}")]
@@ -283,7 +292,8 @@ pub struct PodNetwork {
     control_ports: Mutex<Option<BTreeSet<(IpAddr, u16)>>>,
     /// By sandbox.
     pod_links: Mutex<HashMap<String, PodLink>>,
-    policies: Policies,
+    /// `None` when they are not the node's to enforce.
+    policies: Option<Policies>,
     tables: Arc<Tables>,
     listeners: Arc<Listeners>,
     owner: Owner,
@@ -319,11 +329,15 @@ impl PodNetwork {
             .into_iter()
             .flatten()
             .copied()
-            .chain([config.wireguard_port])
+            .chain(config.provider.has_links().then_some(config.wireguard_port))
             .collect();
+        let policies = config
+            .provider
+            .has_policies()
+            .then(|| Policies::new(&config.node_name, families, tables.owner(Stage::Policy)));
         Self {
             cluster: None,
-            policies: Policies::new(&config.node_name, families, tables.owner(Stage::Policy)),
+            policies,
             owner: tables.owner(Stage::Node),
             tables,
             listeners: Arc::new(Listeners::new(own_ports)),
@@ -375,7 +389,12 @@ impl PodNetwork {
 
     #[cfg(test)]
     pub(crate) async fn is_under_policies(&self, ip: &str) -> bool {
-        self.policies.is_isolated(ip.parse().unwrap()).await
+        let policies = self.policies.as_ref().unwrap();
+        policies.is_isolated(ip.parse().unwrap()).await
+    }
+
+    fn kernel(&self) -> std::sync::MutexGuard<'_, Box<dyn Kernel>> {
+        self.kernel.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
@@ -428,6 +447,9 @@ impl PodNetwork {
         pod: &Pod,
         pod_ips: &[IpAddr],
     ) -> Result<(), NetworkError> {
+        if !self.config.provider.has_links() {
+            return Ok(());
+        }
         let spec = pod.spec.as_ref();
         if !spec.is_some_and(|spec| spec.host_network == Some(true)) {
             if pod_ips.is_empty() {
@@ -436,10 +458,12 @@ impl PodNetwork {
             }
             self.mark_links_to(pod_ips)?;
         }
-        self.policies
-            .announce(&*self.nft, sandbox_id, pod, pod_ips)
-            .await
-            .map_err(|error| NetworkError::Policy(error.to_string()))?;
+        if let Some(policies) = &self.policies {
+            policies
+                .announce(&*self.nft, sandbox_id, pod, pod_ips)
+                .await
+                .map_err(|error| NetworkError::Policy(error.to_string()))?;
+        }
         let ports = spec.map(HostPort::of_pod).unwrap_or_default();
         self.set_host_ports(sandbox_id, pod_ips, ports).await
     }
@@ -447,14 +471,9 @@ impl PodNetwork {
     /// Has the rules for what pods send apply to the links that lead to `pod_ips`.
     fn mark_links_to(&self, pod_ips: &[IpAddr]) -> Result<(), NetworkError> {
         let hosts: Vec<Cidr> = pod_ips.iter().copied().map(Cidr::host).collect();
-        let marked = self
-            .kernel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .mark_pod_links(&hosts)
-            .map_err(|error| {
-                NetworkError::Policy(format!("the pod's link cannot be marked: {error}"))
-            })?;
+        let marked = self.kernel().mark_pod_links(&hosts).map_err(|error| {
+            NetworkError::Policy(format!("the pod's link cannot be marked: {error}"))
+        })?;
         let is_marked = |ip: &IpAddr| marked.iter().any(|(marked, _)| marked == ip);
         match pod_ips.iter().find(|ip| !is_marked(ip)) {
             None => Ok(()),
@@ -469,7 +488,8 @@ impl PodNetwork {
     /// the link missing that an earlier one saw, and nothing in doubt between them.
     pub(crate) fn has_lost_link(&self, sandbox_id: &str, pod: &Pod, pod_ips: &[IpAddr]) -> bool {
         let spec = pod.spec.as_ref();
-        if spec.is_some_and(|spec| spec.host_network == Some(true)) {
+        let is_host_network = spec.is_some_and(|spec| spec.host_network == Some(true));
+        if is_host_network || !self.config.provider.has_links() {
             return false;
         }
         let is_leased = |ip| conflist::is_leased_to(&self.config.ipam_dir, ip, sandbox_id);
@@ -479,7 +499,7 @@ impl PodNetwork {
             .pod_links
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kernel = self.kernel();
         if let Some(link) = links.get_mut(sandbox_id) {
             if !is_judged || !matches!(kernel.has_link(link.index), Ok(false)) {
                 link.missing_since = None;
@@ -532,7 +552,9 @@ impl PodNetwork {
 
     /// Takes a sandbox in which nothing runs any more out of the network policies.
     pub async fn sandbox_stopped(&self, sandbox_id: &str) {
-        self.policies.withdraw(sandbox_id).await;
+        if let Some(policies) = &self.policies {
+            policies.withdraw(sandbox_id).await;
+        }
     }
 
     /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
@@ -681,6 +703,7 @@ impl PodNetwork {
             .map(|family| {
                 Ruleset {
                     family: *family,
+                    own_links: self.config.provider.has_links(),
                     pod_cidrs: &dataplane.pod_cidrs,
                     cluster_cidrs: &self.config.cluster_cidrs,
                     node_addresses: &dataplane.node_addresses,
@@ -790,10 +813,10 @@ impl PodNetwork {
     }
 
     /// Tells the policies which sandboxes are there already, and which addresses they have.
-    async fn adopt_sandboxes<R: Runtime>(&self, runtime: &R) {
+    async fn adopt_sandboxes<R: Runtime>(policies: &Policies, runtime: &R) {
         loop {
             match Self::sandboxes_to_adopt(runtime).await {
-                Ok(running) => return self.policies.adopt(running).await,
+                Ok(running) => return policies.adopt(running).await,
                 Err(error) => {
                     tracing::warn!(%error, "the running sandboxes are not known to the network policies");
                     tokio::time::sleep(RETRY_AFTER).await;
@@ -939,18 +962,20 @@ impl PodNetwork {
         &self,
         client: &dyn Client,
         runtime: &R,
-        private_key: &PrivateKey,
-        public_key: &PublicKey,
+        keys: Option<&(PrivateKey, PublicKey)>,
         nodes: &BTreeMap<String, NodeInfo>,
     ) -> Result<(), NetworkError> {
         let own = nodes
             .get(&self.config.node_name)
             .ok_or(NetworkError::NotRegistered)?;
+        let Some((private_key, public_key)) = keys else {
+            return self.reconcile_foreign(client, runtime, own, nodes).await;
+        };
         self.publish(client, own, public_key).await?;
         let pod_cidrs = self.own_pod_cidrs(own)?;
 
         let mtu = {
-            let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kernel = self.kernel();
             for cidr in &pod_cidrs {
                 kernel
                     .enable_forwarding(cidr.family())
@@ -970,26 +995,7 @@ impl PodNetwork {
                 .map_err(|error| NetworkError::Mtu(error.to_string()))?
         };
 
-        {
-            let mut dataplane = self.dataplane.lock().await;
-            if !dataplane.host_ports_complete {
-                let mut running = self.running_host_ports(client, runtime).await?;
-                // What was set since this agent started is newer than what was found.
-                running.append(&mut dataplane.host_ports);
-                dataplane.host_ports = running;
-                dataplane.host_ports_complete = true;
-            }
-            dataplane.pod_cidrs.clone_from(&pod_cidrs);
-            dataplane.node_addresses = nodes
-                .values()
-                .flat_map(NodeInfo::node_addresses)
-                .chain(self.servers().values().flatten().copied())
-                .chain(self.config.api_servers.iter().copied())
-                .collect();
-            dataplane.control_udp = nodes.values().filter_map(NodeInfo::tunnel).collect();
-            dataplane.control_tcp = self.control_ports().clone().unwrap_or_default();
-            self.load(&mut dataplane, true).await?;
-        }
+        self.load_pass(client, runtime, nodes, &pod_cidrs).await?;
 
         let position_dir = &self.config.ipam_position_dir;
         conflist::keep_position(&self.config.ipam_dir, position_dir, pod_cidrs.len())
@@ -1045,7 +1051,7 @@ impl PodNetwork {
         }
         let addresses: Vec<IpAddr> = pod_cidrs.iter().map(Cidr::gateway).collect();
         let states = {
-            let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kernel = self.kernel();
             mesh::reconcile(
                 &mut **kernel,
                 &Desired {
@@ -1082,6 +1088,36 @@ impl PodNetwork {
         Self::check_plugins(runtime).await
     }
 
+    /// Loads the node's table with what a pass found out.
+    async fn load_pass<R: Runtime>(
+        &self,
+        client: &dyn Client,
+        runtime: &R,
+        nodes: &BTreeMap<String, NodeInfo>,
+        pod_cidrs: &[Cidr],
+    ) -> Result<(), NetworkError> {
+        let mut dataplane = self.dataplane.lock().await;
+        if !dataplane.host_ports_complete {
+            if self.config.provider.has_links() {
+                let mut running = self.running_host_ports(client, runtime).await?;
+                // What was set since this agent started is newer than what was found.
+                running.append(&mut dataplane.host_ports);
+                dataplane.host_ports = running;
+            }
+            dataplane.host_ports_complete = true;
+        }
+        dataplane.pod_cidrs = pod_cidrs.to_vec();
+        dataplane.node_addresses = nodes
+            .values()
+            .flat_map(NodeInfo::node_addresses)
+            .chain(self.servers().values().flatten().copied())
+            .chain(self.config.api_servers.iter().copied())
+            .collect();
+        dataplane.control_udp = nodes.values().filter_map(NodeInfo::tunnel).collect();
+        dataplane.control_tcp = self.control_ports().clone().unwrap_or_default();
+        self.load(&mut dataplane, true).await
+    }
+
     /// Fails when no pod could get its interfaces for want of a CNI plugin. A runtime that
     /// does not answer is not ready for that reason already.
     async fn check_plugins<R: Runtime>(runtime: &R) -> Result<(), NetworkError> {
@@ -1101,12 +1137,10 @@ impl PodNetwork {
         &self,
         client: &dyn Client,
         runtime: &R,
-        keys: &(PrivateKey, PublicKey),
+        keys: Option<&(PrivateKey, PublicKey)>,
         nodes: &BTreeMap<String, NodeInfo>,
     ) -> bool {
-        let result = self
-            .reconcile(client, runtime, &keys.0, &keys.1, nodes)
-            .await;
+        let result = self.reconcile(client, runtime, keys, nodes).await;
         let not_ready = result.err().map(|error| error.to_string());
         let mut status = self.status();
         if status.not_ready != not_ready {
@@ -1210,17 +1244,25 @@ impl PodNetwork {
         self
     }
 
-    /// Builds the pod network and keeps it in line with the cluster until the returned
-    /// future is dropped. What it built stays in the kernel and serves the pods that keep
-    /// running.
+    /// Builds the pod network, as far as it is the node's, and keeps it in line with the
+    /// cluster until the returned future is dropped. What it built stays in the kernel and
+    /// serves the pods that keep running.
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
         let cluster = self.cluster.clone().unwrap_or_else(|| client.clone());
+        self.leave_parts().await;
+        let policies = async {
+            if let Some(policies) = &self.policies {
+                tokio::join!(
+                    Self::adopt_sandboxes(policies, &*runtime),
+                    policies.run(cluster.clone(), &*self.nft),
+                );
+            }
+        };
         tokio::join!(
             self.take_over(),
             self.tables.follow(),
             self.keep_table(),
-            self.adopt_sandboxes(&*runtime),
-            self.policies.run(cluster.clone(), &*self.nft),
+            policies,
             self.follow_nodes(client, cluster, runtime.clone()),
         );
     }
@@ -1232,8 +1274,11 @@ impl PodNetwork {
         runtime: Arc<R>,
     ) {
         let keys = loop {
+            if !self.config.provider.has_links() {
+                break None;
+            }
             match self.keys() {
-                Ok(keys) => break keys,
+                Ok(keys) => break Some(keys),
                 Err(error) => {
                     tracing::error!(%error, "pod network cannot start");
                     self.status().not_ready = Some(error.to_string());
@@ -1350,7 +1395,7 @@ impl PodNetwork {
             }
             let ports_known = self.control_ports().is_some();
             if changed && listed && servers_listed && ports_known {
-                ready = self.sync(&*client, &*runtime, &keys, &nodes).await;
+                ready = self.sync(&*client, &*runtime, keys.as_ref(), &nodes).await;
             }
         }
     }

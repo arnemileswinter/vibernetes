@@ -9,28 +9,26 @@ use super::netlink::RouteSocket;
 use super::nft::{self, MESH_INTERFACE, Nft, NftCommand, delete_table};
 use super::{NetworkConfig, conflist, policy};
 
+pub(super) fn service_tables() -> [String; 2] {
+    ["ip", "ip6"].map(|family| format!("{family} {}", v8s_proxy::TABLE))
+}
+
 /// The nftables tables of the node, the policy engine and the service proxy.
-fn tables() -> [String; 5] {
+fn tables() -> impl Iterator<Item = String> {
     [
         nft::table(Family::V4),
         nft::table(Family::V6),
         policy::TABLE.to_owned(),
-        format!("ip {}", v8s_proxy::TABLE),
-        format!("ip6 {}", v8s_proxy::TABLE),
     ]
+    .into_iter()
+    .chain(service_tables())
 }
 
 fn remove_mesh_link() -> io::Result<()> {
-    let mut routes = RouteSocket::open()?;
-    for link in routes.links()? {
-        if link.name == MESH_INTERFACE {
-            routes.delete_link(link.index)?;
-        }
-    }
-    Ok(())
+    RouteSocket::open()?.delete_links_named(MESH_INTERFACE)
 }
 
-fn absent(removed: io::Result<()>) -> io::Result<()> {
+pub(super) fn absent(removed: io::Result<()>) -> io::Result<()> {
     match removed {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -67,7 +65,7 @@ mod tests {
     #[test]
     fn every_table_of_the_node_is_deleted_whether_it_is_there_or_not() {
         assert_eq!(
-            tables(),
+            tables().collect::<Vec<_>>(),
             [
                 "ip v8s-node",
                 "ip6 v8s-node",

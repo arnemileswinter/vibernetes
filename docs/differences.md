@@ -12,8 +12,9 @@ meets that is not as in a kubeadm cluster:
 - Controllers and scheduler run on the server that leads the store; there is no
   separate leader election for them.
 - The pod network (routed `ptp` links, a WireGuard mesh, NetworkPolicy) is part
-  of the node agent. No CNI plugin is installed into the cluster and none can
-  be chosen.
+  of the node agent and needs nothing installed into the cluster. It can be
+  turned off for another CNI plugin
+  ([install.md § Another pod network](install.md#another-pod-network)).
 - `/version` reports `gitVersion` `v1.38.0`, compiler `rustc`, an empty
   `goVersion` and, in `gitCommit`, the commit of this distribution.
 

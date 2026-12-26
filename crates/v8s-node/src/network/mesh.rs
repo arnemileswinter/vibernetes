@@ -27,6 +27,8 @@ pub(crate) trait Kernel: Send {
     /// it.
     fn has_link(&mut self, link: u32) -> io::Result<bool>;
     fn add_wireguard_link(&mut self, name: &str) -> io::Result<()>;
+    /// Removes the link of that name if there is one.
+    fn remove_link(&mut self, name: &str) -> io::Result<()>;
     fn set_link_up(&mut self, link: u32, mtu: u32) -> io::Result<()>;
     fn add_address(&mut self, link: u32, address: &IpAddr) -> io::Result<()>;
     fn replace_route(&mut self, to: &Cidr, link: u32, source: Option<&IpAddr>) -> io::Result<()>;
@@ -319,6 +321,10 @@ impl Kernel for LinuxKernel {
         self.routes.add_wireguard_link(name)
     }
 
+    fn remove_link(&mut self, name: &str) -> io::Result<()> {
+        self.routes.delete_links_named(name)
+    }
+
     fn set_link_up(&mut self, link: u32, mtu: u32) -> io::Result<()> {
         self.routes.set_link_up(link, mtu)
     }
@@ -429,6 +435,11 @@ pub(crate) mod fake {
                 .filter(|cidr| !state.pods_unrouted && cidr.prefix() == cidr.family().bits())
                 .map(|cidr| (cidr.address(), 9))
                 .collect())
+        }
+
+        fn remove_link(&mut self, name: &str) -> io::Result<()> {
+            self.state().link.take_if(|link| link.name == name);
+            Ok(())
         }
 
         fn add_wireguard_link(&mut self, name: &str) -> io::Result<()> {

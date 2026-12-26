@@ -443,6 +443,15 @@ impl RouteSocket {
         self.0.request(request).map(drop)
     }
 
+    pub(crate) fn delete_links_named(&mut self, name: &str) -> io::Result<()> {
+        for link in self.links()? {
+            if link.name == name {
+                self.delete_link(link.index)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_link_up(&mut self, index: u32, mtu: u32) -> io::Result<()> {
         let mut request = Request::new(RTM_NEWLINK, NLM_F_ACK, &link_header(index, IFF_UP, IFF_UP));
         request.attribute(IFLA_MTU, &mtu.to_ne_bytes());

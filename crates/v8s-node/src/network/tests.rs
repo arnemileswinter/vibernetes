@@ -6,6 +6,8 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::client::fake::FakeClient;
 
 use super::mesh::fake::FakeKernel;
+use super::netlink::Link;
+use super::nft::MESH_INTERFACE;
 use super::nft::fake::Recorded;
 use super::*;
 use crate::Clock;
@@ -121,8 +123,10 @@ impl Fixture {
 
     async fn sync(&self) -> bool {
         let nodes = self.nodes().await;
+        let has_links = self.network.config.provider.has_links();
+        let keys = has_links.then_some(&self.keys);
         self.network
-            .sync(&*self.client, &*self.runtime, &self.keys, &nodes)
+            .sync(&*self.client, &*self.runtime, keys, &nodes)
             .await
     }
 
@@ -832,6 +836,119 @@ async fn host_ports_of_the_node_itself_are_refused() {
         );
     }
     assert_eq!(f.network.reserved_host_port(&[port(8080, None)]), None);
+}
+
+#[tokio::test]
+async fn a_node_left_to_a_foreign_cni_keeps_nothing_but_what_is_closed_to_pods() {
+    let f = fixture("foreign", |config| {
+        config.provider = Provider::Foreign;
+        config.services = false;
+    });
+    f.node("n1", Some("10.42.0.0/24"), Some(1)).await;
+    f.kernel.state().link = Some(Link {
+        index: 7,
+        name: MESH_INTERFACE.to_owned(),
+        mtu: 1440,
+        up: true,
+        group: 0,
+    });
+    let conflist = f.dir.join("cni/net.d").join(conflist::FILE_NAME);
+    std::fs::create_dir_all(conflist.parent().unwrap()).unwrap();
+    std::fs::write(&conflist, "{}").unwrap();
+    let left = [
+        policy::TABLE,
+        "ip v8s-proxy",
+        "ip6 v8s-proxy",
+        "ip v8s-node",
+    ];
+    for table in left {
+        f.nft.apply(&format!("add table {table}\n")).await.unwrap();
+    }
+
+    f.nft.fail.store(true, Ordering::Relaxed);
+    assert!(f.network.remove_left_parts().await.is_err());
+    f.nft.fail.store(false, Ordering::Relaxed);
+    f.network.remove_left_parts().await.unwrap();
+    for table in &left[..3] {
+        assert_eq!(f.nft.table(table), TableId::Absent, "{table}");
+    }
+    assert!(!conflist.exists());
+    assert_eq!(f.kernel.state().link, None);
+
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let own = &f.nodes().await["n1"];
+    assert_eq!((&own.public_key, &own.endpoint), (&None, &None));
+    assert_eq!(f.network.pod_cidrs(), ["10.42.0.0/24".parse().unwrap()]);
+    let script = f.last_script();
+    assert!(script.contains("pod-input ip saddr 10.42.0.0/16 tcp dport { 6444, 10250 } drop"));
+    for none in ["masquerade", "iifgroup", "jump"] {
+        assert!(!script.contains(none), "{script}");
+    }
+    assert!(!conflist.exists());
+    assert_eq!(f.kernel.state().link, None);
+    assert!(f.kernel.state().marked.is_empty());
+
+    // A link the node did not make is neither marked nor missed.
+    let ports = json!([{"containerPort": 80, "hostPort": 8080}]);
+    let (sandbox, ip) = f.pod_with_sandbox("web", ports).await;
+    let pod = Pod::default();
+    f.kernel.state().pods_unrouted = true;
+    f.network
+        .admit_sandbox(&sandbox, &pod, &[ip])
+        .await
+        .unwrap();
+    assert!(!f.network.has_lost_link(&sandbox, &pod, &[ip]));
+    assert!(!f.last_script().contains("8080"));
+}
+
+#[tokio::test]
+async fn policies_that_are_turned_off_leave_no_table_and_hold_no_pod_back() {
+    let f = fixture("without-policies", |config| {
+        config.provider = Provider::NodeWithoutPolicies;
+    });
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    for table in [policy::TABLE, "ip v8s-proxy"] {
+        f.nft.apply(&format!("add table {table}\n")).await.unwrap();
+    }
+    f.network.remove_left_parts().await.unwrap();
+    assert_eq!(f.nft.table(policy::TABLE), TableId::Absent);
+    assert_ne!(f.nft.table("ip v8s-proxy"), TableId::Absent);
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    assert!(f.conflist().is_some());
+    assert!(f.last_script().contains("guard iifgroup"));
+    let ip = "10.42.0.5".parse().unwrap();
+    let admitted = f.network.admit_sandbox("s1", &Pod::default(), &[ip]).await;
+    admitted.unwrap();
+    assert_eq!(f.nft.table(policy::TABLE), TableId::Absent);
+}
+
+#[tokio::test]
+async fn a_foreign_cni_is_not_told_of_host_ports_of_the_node_itself() {
+    let pod: Pod = serde_json::from_value(json!({"spec": {"containers": [{"name": "c", "ports": [
+        {"containerPort": 80, "hostPort": 8080}, {"containerPort": 81, "hostPort": 10250},
+    ]}]}}))
+    .unwrap();
+    let mappings = || {
+        [8080, 10250].map(|host_port| v1::PortMapping {
+            host_port,
+            ..v1::PortMapping::default()
+        })
+    };
+    let host_ports = |f: &Fixture, pod: &Pod| {
+        let mut mappings = mappings();
+        let refused = f.network.withhold_host_ports(pod, &mut mappings).is_err();
+        (refused, mappings.map(|mapping| mapping.host_port))
+    };
+    let foreign = fixture("foreign-hostports", |config| {
+        config.provider = Provider::Foreign;
+    });
+    assert_eq!(host_ports(&foreign, &pod), (true, [0, 0]));
+    assert_eq!(
+        host_ports(&foreign, &Pod::default()),
+        (false, [8080, 10250])
+    );
+    let own = fixture("own-hostports", |_| {});
+    assert_eq!(host_ports(&own, &pod), (false, [8080, 10250]));
 }
 
 #[tokio::test]

@@ -32,9 +32,10 @@ tested is what the nixpkgs revision pinned in `flake.nix` ships. runc in place
 of crun is not tested.
 
 containerd reads the CNI configuration from a directory the agent writes to,
-`<state directory>/cni/net.d`. The module configures containerd like this. On
-another distribution write it into `/etc/containerd/config.toml`, with the
-directories its packages use, and restart containerd. Every containerd 2 reads
+`<state directory>/cni/net.d` ([another one](#another-pod-network) for a pod
+network of your own). The module configures containerd like this. On another
+distribution write it into `/etc/containerd/config.toml`, with the directories
+its packages use, and restart containerd. Every containerd 2 reads
 `version = 3`; 1.7 does not, see [Debian 13](#debian-13):
 
 ```toml
@@ -160,6 +161,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
 | `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
+| `disablePodNetwork`, `disableNetworkPolicy`, `disableServiceProxy` | both | `--disable-pod-network`, `--disable-network-policy`, `--disable-service-proxy`, see [Another pod network](#another-pod-network) |
 | `podsReachKubelet` | both | `--allow-pods-to-kubelet`; see [security](security.md#what-pods-reach-on-nodes) |
 | `proxyHealthzBindAddress` | both | `--proxy-healthz-bind-address`; `openFirewall` does not open its port |
 | `reservedHostPorts` | both | `--reserved-host-ports` |
@@ -1187,7 +1189,8 @@ the node with the status the agent gives them, whether or not a server answers.
 ## NetworkPolicy
 
 `networking.k8s.io/v1` NetworkPolicy is enforced by every node in the nftables
-table `v8s-policy`; nothing is installed or enabled. Traffic that another node
+table `v8s-policy`, unless `--disable-network-policy` is given; nothing is
+installed or enabled. Traffic that another node
 forwards to a pod through a node port arrives from that node's mesh address and
 matches no pod or namespace selector; only an `ipBlock` rule admits it.
 What a node cannot read of a policy, such as a field of a later API server,
@@ -1209,8 +1212,56 @@ Every node also keeps pods away from its own services, in the table
   without its host ports and gets the event `FailedHostPorts`.
 
 Traffic between pods on different nodes travels the WireGuard mesh `v8s-wg` and
-is always encrypted. There is no flag to turn the built-in pod network off or
-to use another CNI plugin.
+is always encrypted.
+
+## Another pod network
+
+Three switches, off by default, leave a part to a program you install. Each has
+to be the same on every server and agent; a node that differs from the cluster
+says so in its log and gets the event `PodNetworkMismatch`.
+
+| Flag | The node then | k3s has |
+| --- | --- | --- |
+| `--disable-pod-network` | writes no CNI configuration, builds no mesh, forwards no host ports, masquerades nothing | `--flannel-backend=none` |
+| `--disable-network-policy` | enforces no NetworkPolicy | `--disable-network-policy` |
+| `--disable-service-proxy` | programs no Services | `--disable-kube-proxy` |
+
+`--disable-pod-network` alone is refused: some CNI plugins carry packets past
+the kernel's packet filter, where this node enforces policies, and it cannot
+tell which do. The service proxy works over the links of others and stays on
+unless it is disabled too, as for Cilium in place of kube-proxy.
+
+With the pod network off:
+
+- containerd's `conf_dir` has to be the directory the plugin writes its
+  configuration to, usually `/etc/cni/net.d`, and `bin_dirs` has to name the one
+  it installs its programs in, usually `/opt/cni/bin`. The NixOS module sets both
+  with `disablePodNetwork`.
+- A node is NotReady, with the runtime's reason, until the plugin is installed.
+  Pods in the host's network run before that, so the plugin can be a DaemonSet
+  that tolerates `node.kubernetes.io/not-ready`. Without the service proxy it has
+  to be told the address of the API server.
+- Every node still gets a pod CIDR. Have the plugin take pod addresses from it,
+  or at least from `--cluster-cidr`: the service proxy and the rules below know
+  pods by these ranges.
+- If the plugin connects pods with a bridge and the service proxy stays on, load
+  `br_netfilter` and set `net.bridge.bridge-nf-call-iptables=1` and
+  `net.bridge.bridge-nf-call-ip6tables=1`. The module does.
+- Encryption between nodes, NetworkPolicy, host ports (the `portmap` plugin) and
+  the way out of the cluster are the plugin's, and so are the ports and
+  forwarding rules it needs in the host's firewall. A plugin that enforces no
+  policies leaves every pod open, whatever NetworkPolicy objects exist.
+- Pods still get no answer on 10250 and the server-to-server port of any node,
+  but the rules know them by source address only: a pod that forges its address
+  passes unless the plugin drops such packets, and so does one with an address
+  outside `--cluster-cidr` or with a plugin that goes past the packet filter.
+  Both ports authenticate in any case.
+
+To switch a node over, drain it, change the flags and containerd's
+configuration, and reboot it. When it starts, the agent removes the tables of
+what is off, the mesh interface and its own CNI configuration. Pods that were not
+drained keep links nobody looks after and are under no policy. Nodes of the two
+kinds do not reach each other's pods, so switch a cluster over in one go.
 
 ## Data directories
 

@@ -7,6 +7,9 @@
 let
   cfg = config.services.vibernetes;
   cniConfDir = "${cfg.dataDir}/cni/net.d";
+  # What a bridge passes between pods of one node meets the rules of the service proxy
+  # only like this.
+  bridgesPassFilter = runsNode && cfg.disablePodNetwork && !cfg.disableServiceProxy;
   isIpv6 = lib.hasInfix ":";
   # One range, or one of each IP family; none leaves the binary's default.
   onePerFamily =
@@ -503,6 +506,28 @@ in
       '';
     };
 
+    disablePodNetwork = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Leave the pod network to a CNI plugin that installs itself: containerd
+        reads /etc/cni/net.d and looks for plugins in /opt/cni/bin as well.
+        Needs disableNetworkPolicy. The same on every machine.
+      '';
+    };
+
+    disableNetworkPolicy = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Enforce no NetworkPolicy. The same on every machine.";
+    };
+
+    disableServiceProxy = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Program no Services. The same on every machine.";
+    };
+
     disableCoredns = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -855,6 +880,14 @@ in
         message = "services.vibernetes.routerAdvertisementsOn is for a node with an IPv6 pod range: clusterCidr names none.";
       }
       {
+        assertion = cfg.disablePodNetwork -> cfg.disableNetworkPolicy;
+        message = "services.vibernetes.disablePodNetwork needs disableNetworkPolicy: the node cannot enforce policies over links that are not its own.";
+      }
+      {
+        assertion = cfg.disablePodNetwork -> cfg.podHostPorts == [ ];
+        message = "services.vibernetes.podHostPorts knows pods by the links of the built-in pod network; with disablePodNetwork open the ports in networking.firewall.";
+      }
+      {
         assertion = !(cfg.clusterInit && cfg.join != null);
         message = "services.vibernetes: clusterInit and join exclude each other.";
       }
@@ -915,6 +948,10 @@ in
       "d ${cfg.dataDir}/cni 0700 root root -"
       "d ${cniConfDir} 0700 root root -"
       "d /var/lib/kubelet 0700 root root -"
+    ]
+    ++ lib.optionals (runsNode && cfg.disablePodNetwork) [
+      "d /etc/cni/net.d 0755 root root -"
+      "d /opt/cni/bin 0755 root root -"
     ];
 
     systemd.slices.vibernetes = lib.mkIf cfg.slice.enable {
@@ -926,19 +963,26 @@ in
       };
     };
 
-    boot.kernelModules = lib.mkIf runsNode [
-      "overlay"
-      "nf_tables"
-      "nf_conntrack"
-      "nf_nat"
-      "wireguard"
-      "veth"
-    ];
+    boot.kernelModules = lib.mkIf runsNode (
+      [
+        "overlay"
+        "nf_tables"
+        "nf_conntrack"
+        "nf_nat"
+        "wireguard"
+        "veth"
+      ]
+      ++ lib.optional bridgesPassFilter "br_netfilter"
+    );
 
     boot.kernel.sysctl =
       lib.optionalAttrs runsNode {
         "net.ipv4.ip_forward" = 1;
         "vm.overcommit_memory" = 1;
+      }
+      // lib.optionalAttrs bridgesPassFilter {
+        "net.bridge.bridge-nf-call-iptables" = 1;
+        "net.bridge.bridge-nf-call-ip6tables" = 1;
       }
       // lib.listToAttrs (
         map (interface: {
@@ -949,7 +993,7 @@ in
 
     networking.firewall = lib.mkIf cfg.openFirewall (
       {
-        allowedUDPPorts = lib.optional runsNode cfg.wireguardPort;
+        allowedUDPPorts = lib.optional (runsNode && !cfg.disablePodNetwork) cfg.wireguardPort;
         allowedTCPPorts = lib.optional (cfg.role == "server") 6443;
         # A node port with endpoints is forwarded and never meets the input rules;
         # these admit the health check ports, which the agent itself listens on, and
@@ -1048,8 +1092,11 @@ in
             };
           };
           cni = {
-            bin_dirs = [ "${pkgs.cni-plugins}/bin" ];
-            conf_dir = cniConfDir;
+            bin_dirs = [
+              "${pkgs.cni-plugins}/bin"
+            ]
+            ++ lib.optional cfg.disablePodNetwork "/opt/cni/bin";
+            conf_dir = if cfg.disablePodNetwork then "/etc/cni/net.d" else cniConfDir;
           };
           # containerd leaves the huge page limits of containers out by default.
           disable_hugetlb_controller = false;
@@ -1122,6 +1169,9 @@ in
           ++ flag "reserved-cpus" cfg.reservedCpus
           ++ map (reserved: "--reserved-memory=${reserved}") cfg.reservedMemory
           ++ map (range: "--cluster-cidr=${range}") cfg.clusterCidr
+          ++ lib.optional cfg.disablePodNetwork "--disable-pod-network"
+          ++ lib.optional cfg.disableNetworkPolicy "--disable-network-policy"
+          ++ lib.optional cfg.disableServiceProxy "--disable-service-proxy"
           ++ lib.optional cfg.podsReachKubelet "--allow-pods-to-kubelet"
           ++ [ "--wireguard-port=${toString cfg.wireguardPort}" ]
           ++ flag "mtu" cfg.mtu

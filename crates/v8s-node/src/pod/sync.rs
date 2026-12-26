@@ -856,6 +856,11 @@ impl<R: Runtime> Syncer<R> {
         if let Some(user_namespace) = &user_namespace {
             userns::apply_to_sandbox(&mut config, user_namespace);
         }
+        if let Some(network) = &self.pod_network
+            && let Err(error) = network.withhold_host_ports(pod, &mut config.port_mappings)
+        {
+            self.host_ports_failed(pod, &error);
+        }
         Place::of(&self.config.pod_logs_dir, Path::new(&config.log_directory))
             .and_then(|dir| dir.create_dirs())
             .map_err(|e| failed(e.to_string()))?;
@@ -925,17 +930,18 @@ impl<R: Runtime> Syncer<R> {
                 }
                 return Err(SyncError(message));
             }
-            Err(error) => {
-                let message = format!("Failed to forward host ports: {error}");
-                self.events.record(
-                    &pod_reference(pod, None),
-                    WARNING,
-                    "FailedHostPorts",
-                    &*message,
-                );
-            }
+            Err(error) => self.host_ports_failed(pod, &error),
         }
         Ok(())
+    }
+
+    fn host_ports_failed(&self, pod: &Pod, error: &NetworkError) {
+        self.events.record(
+            &pod_reference(pod, None),
+            WARNING,
+            "FailedHostPorts",
+            format!("Failed to forward host ports: {error}"),
+        );
     }
 
     /// Writes the pod's hosts file and returns its path.

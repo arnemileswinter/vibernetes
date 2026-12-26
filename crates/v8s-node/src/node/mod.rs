@@ -217,8 +217,15 @@ impl RuntimeHealth {
 
     pub(crate) fn network_error(&self) -> Option<String> {
         let runtime = self.lock().network_error.clone();
+        let pod_network = self.pod_network.as_ref();
         runtime
-            .or_else(|| self.pod_network.as_ref()?.not_ready())
+            .map(
+                |error| match pod_network.and_then(|network| network.awaits()) {
+                    Some(awaited) => format!("{error}; {awaited}"),
+                    None => error,
+                },
+            )
+            .or_else(|| pod_network?.not_ready())
             .or_else(|| {
                 let unknown = self.cluster_dns.known().is_none();
                 unknown.then(|| "the cluster's DNS settings are not known yet".to_owned())

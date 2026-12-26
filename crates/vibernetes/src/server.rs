@@ -70,11 +70,12 @@ use crate::access::{self, Access};
 use crate::address::PerFamily;
 use crate::agent_token::{self, AgentTokenFile, GUESSABLE};
 use crate::flags::{self, FlagError};
+use crate::pod_network::{self, Disabled};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
-    address, admission, audit_log, children, cluster_cidr, cluster_dns, config_file, controllers,
-    exit, logging, manifests, memory, node, private, scheduling, server_label, token,
+    address, admission, audit_log, children, cluster_dns, cluster_settings, config_file,
+    controllers, exit, logging, manifests, memory, node, private, scheduling, server_label, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -288,6 +289,7 @@ struct Options {
     disable_agent: bool,
     service_cidrs: Vec<Cidr>,
     cluster_cidrs: Vec<Cidr>,
+    disabled: Disabled,
     cluster_domain: String,
     node_ports: NodePorts,
     log_level: Option<String>,
@@ -357,6 +359,7 @@ impl Options {
             disable_agent: false,
             service_cidrs: Vec::new(),
             cluster_cidrs: Vec::new(),
+            disabled: Disabled::default(),
             cluster_domain: "cluster.local".to_owned(),
             node_ports: NodePorts::default(),
             log_level: None,
@@ -492,6 +495,7 @@ impl Options {
                 "disable-snapshots" => options.disable_snapshots = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
+                name if Disabled::FLAGS.contains(&name) => options.disabled.take(flag)?,
                 name if Access::FLAGS.contains(&name) => options.access.take(flag)?,
                 name if NodeFlags::FLAGS.contains(&name) => {
                     node::node_flag(&mut options.node_flags, flag)?;
@@ -875,6 +879,7 @@ async fn own_node(
     );
     let network_client = Arc::new(InProcess::node_network(registry.clone(), &node_name));
     let client = Arc::new(InProcess::node(registry, &node_name));
+    let reader = client.clone();
     info!(node = node_name, "this server is a node");
     let run = node::run(
         client.clone(),
@@ -889,6 +894,7 @@ async fn own_node(
                 .iter()
                 .map(|range| range.to_string().parse())
                 .collect::<Result<_, _>>()?,
+            disabled: options.disabled,
             wireguard_port: options.wireguard_port,
             cluster_port: Some(options.cluster_port),
             api_port: options.secure_port,
@@ -930,9 +936,12 @@ async fn own_node(
             flags: options.node_flags.clone(),
         },
     );
+    // Another server may have been told otherwise since.
+    let compare = cluster_settings::compare(&*reader, &name, cluster_cidrs, options.disabled);
     let ended = tokio::select! {
         ended = run => ended,
         () = renew => Ok(()),
+        () = compare => Ok(()),
     };
     ended.map_err(|error| {
         format!("this machine cannot be a node: {error}; --disable-agent runs without one").into()
@@ -1047,6 +1056,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     let service_cidrs = options.service_cidrs().map_err(exit::unusable)?;
     let cluster_cidrs = options.cluster_cidrs().map_err(exit::unusable)?;
+    options.disabled.provider()?;
     // The `kubernetes` Service and cluster DNS have their address in the primary range.
     let service_cidr = service_cidrs[0];
     // The first address of the range is the `kubernetes` Service.
@@ -1227,7 +1237,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .await?;
     let addons = InProcess::user(registry.clone(), "vibernetes:addons");
     cluster_dns::deploy(&addons, &dns, image).await?;
-    cluster_cidr::publish(&addons, &cluster_cidrs).await?;
+    cluster_settings::publish(&addons, &cluster_cidrs, options.disabled).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
     let chain = admission::chain(
         &registry,
@@ -1712,7 +1722,10 @@ const MAX_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 64;
 
 pub fn usage() -> String {
-    format!("{USAGE}\n{ACCESS}\n{PLACEMENT}{AUDITING}")
+    format!(
+        "{USAGE}\n{ACCESS}\n{}\n{PLACEMENT}{AUDITING}",
+        pod_network::USAGE
+    )
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {

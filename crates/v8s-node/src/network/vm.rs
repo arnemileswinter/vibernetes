@@ -94,11 +94,12 @@ async fn enforce(network: &PodNetwork, client: &Arc<FakeClient>, file: &str) {
             sandboxes.push((sandbox.id.clone(), Sandbox::found(sandbox, ips.collect())));
         }
     }
-    network.policies.adopt(sandboxes).await;
+    let policies = network.policies.as_ref().unwrap();
+    policies.adopt(sandboxes).await;
     let started = std::time::Instant::now();
     let api: Arc<dyn Client> = client.clone();
-    let running = network.policies.run(api, &*network.nft);
-    let loaded = network.policies.loaded();
+    let running = policies.run(api, &*network.nft);
+    let loaded = policies.loaded();
     tokio::select! {
         () = running => unreachable!(),
         () = loaded => {}
@@ -178,7 +179,7 @@ async fn node() {
             .collect();
         *network.control_ports() = Some(ports);
     }
-    let synced = network.sync(&*client, &*runtime, &keys, &infos).await;
+    let synced = network.sync(&*client, &*runtime, Some(&keys), &infos).await;
     if let Ok(expected) = env::var("V8S_VM_EXPECT_NOT_READY") {
         let reason = network.not_ready().expect("the network is ready");
         assert!(reason.contains(&expected), "{reason}");
@@ -205,7 +206,7 @@ async fn node() {
         network.keep(address.parse().unwrap()).await.unwrap();
     }
     // The second pass must find everything in place.
-    assert!(network.sync(&*client, &*runtime, &keys, &infos).await);
+    assert!(network.sync(&*client, &*runtime, Some(&keys), &infos).await);
     if let Ok(seconds) = env::var("V8S_VM_RELEASE_AFTER") {
         tokio::time::sleep(Duration::from_secs(seconds.parse().unwrap())).await;
         let forwarded = host_ports(&env::var("V8S_VM_HOST_PORTS").unwrap_or_default());

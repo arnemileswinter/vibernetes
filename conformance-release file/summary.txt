@@ -1,0 +1,1 @@
+PASS rung=full server=v1.38.0+b41efdc content-type=protobuf expected=467 passed=467 failed=0 skipped=0 suite-failures=0 seconds=2362 out=/home/runner/work/vibernetes/vibernetes/results

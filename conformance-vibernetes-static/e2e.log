@@ -1,0 +1,407 @@
+$ nix/tests/rung full --parallel 4 --kubeconfig /home/runner/work/vibernetes/vibernetes/cluster/kubeconfig --out results
+server: v1.38.0+ed0c415
+
+$ /home/runner/work/vibernetes/vibernetes/tools/bin/ginkgo --procs=4 --no-color --timeout=24h --label-filter=!Serial --focus=\[Conformance\] /home/runner/work/vibernetes/vibernetes/tools/bin/e2e.test -- --kubeconfig=/home/runner/work/vibernetes/vibernetes/cluster/kubeconfig --provider=skeleton --kubectl-path=/home/runner/work/vibernetes/vibernetes/tools/bin/kubectl --disable-log-dump --report-dir=/home/runner/work/vibernetes/vibernetes/results
+Running Suite: Kubernetes e2e suite - /home/runner/work/vibernetes/vibernetes/tools/bin
+=======================================================================================
+Random Seed: 1798324962 - will randomize all specs
+
+Will run 438 of 3303 specs
+Running in parallel across 4 processes
+SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS•SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS•SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS•SSS•SSSSSSS•SSSS•SSSSSSSSSSS•S•SSSSSSSSSS•SSSS•SSS•SSSSSSSSSSS•SSS••SSS•SSSSS•SSSSSSSSSSSSSSSSSSSSSSSSS••SS•SS•SSSSSSSSSSS•SSSS••••SS•S•SSSS•SS•SSSSSSS••SSSS•SS•SSSSS•SSSS•SS••SSSSSSSSSSS•SS•SSSSSS•SSSSSSSSSSS•SSSSSSSSSSSSS•SSSS•SSS•S•SSSSSSS•SSSSSSSSSSSSSS•SSSSSS•SSSSS•SSS•SSSSS•SSSSSSSSSS••SSS•SSSS•••SSSSSS•SSS•S••SSSSSSSS••SSSS•S•SSSSSSSSSSSSSSS•SS•••S•SSSS••S•SSSSS•SSSSS•SSSSSSSSSSSS••SSSSSSSS•SSSSS•SSSS•SSS••SSS•S•SSSSSSSSSSSSSSSSSSSSS•S•SSSSSSSSSSSSS•SS•SSSSSSSSSSSS•S••SSSSS••SSS•S•SS•S•S•SSS•SSSSSS•SSS•SSSSSSSSS••SSS•SSSSSSSS•SSSS•S•S•SSSSSSS•SS•S•S•SSS•SS•S••SSSS•S••S••S•SSSSSSSSSSSS•SSS•S•S•SS•S•SSSS•SSSSSS•SSSSSS••SSS•SSS•SSSSSS••SSSSS•SSS•SSSSS••SSSSSSSSSSS•SSSSSS•SSSSS•SS•S•S•SSSSSSS•SSSSSSS•SSS•••SSS•SSSSSSSSS
+------------------------------
+• [FAILED] [82.380 seconds]
+[sig-node] Probing container [It] should *not* be restarted with a GRPC liveness probe [Conformance] [NodeConformance] [sig-node, NodeConformance, Conformance]
+k8s.io/kubernetes/test/e2e/common/node/container_probe.go:674
+
+  Timeline >>
+  STEP: Creating a kubernetes client @ 12/26/26 22:50:13.903
+  I1226 22:50:13.903402   14902 util.go:414] >>> kubeConfig: /home/runner/work/vibernetes/vibernetes/cluster/kubeconfig
+  STEP: Building a namespace api object, basename container-probe @ 12/26/26 22:50:13.904
+  STEP: Waiting for a default service account to be provisioned in namespace @ 12/26/26 22:50:13.947
+  STEP: Waiting for kube-root-ca.crt to be provisioned in namespace @ 12/26/26 22:50:13.95
+  STEP: Creating pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242 @ 12/26/26 22:50:13.954
+  STEP: checking the pod's current state and verifying that restartCount is present @ 12/26/26 22:50:15.976
+  I1226 22:50:16.003075   14902 container_probe.go:2106] Initial restart count of pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 is 0
+  I1226 22:50:16.007601   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:18.025253   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:20.039242   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:22.046402   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:24.051753   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:26.055001   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:28.076905   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:30.083911   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:32.086567   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:34.092160   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:36.097043   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:38.105585   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:40.116522   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:42.120215   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:44.123616   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:46.133621   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:48.139742   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:50.143690   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:52.149872   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:54.154366   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:56.157226   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:50:58.163809   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:00.171543   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:02.182349   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:04.187169   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:06.198956   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:08.205863   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:10.211530   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:12.219401   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:14.235490   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:16.238553   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:18.242522   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:20.246436   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:22.255283   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:24.257614   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:26.261475   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:28.270640   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:30.273180   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:32.276453   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:34.279504   14902 container_probe.go:2116] Get pod test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78 in namespace container-probe-1242
+  I1226 22:51:36.280398   14902 container_probe.go:2116] Get pod  in namespace container-probe-1242
+  I1226 22:51:36.280477   14902 container_probe.go:2117] Unexpected error: getting pod : 
+      <*url.Error | 0x2b7118b5ee40>: 
+      Get "https://127.0.0.1:16443/api/v1/namespaces/container-probe-1242/pods/test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78": dial tcp 127.0.0.1:16443: connect: connection refused
+      {
+          Op: "Get",
+          URL: "https://127.0.0.1:16443/api/v1/namespaces/container-probe-1242/pods/test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78",
+          Err: <*net.OpError | 0x2b711824b360>{
+              Op: "dial",
+              Net: "tcp",
+              Source: nil,
+              Addr: <*net.TCPAddr | 0x2b7118b5edb0>{
+                  IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+                  Port: 16443,
+                  Zone: "",
+              },
+              Err: <*os.SyscallError | 0x2b7118524b60>{
+                  Syscall: "connect",
+                  Err: <syscall.Errno>0x6f,
+              },
+          },
+      }
+  [FAILED] in [It] - k8s.io/kubernetes/test/e2e/common/node/container_probe.go:2117 @ 12/26/26 22:51:36.28
+  STEP: deleting the pod @ 12/26/26 22:51:36.28
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/common/node/container_probe.go:2081 @ 12/26/26 22:51:36.28
+  I1226 22:51:36.281349   14902 helper.go:127] Waiting up to 7m0s for all (but 0) nodes to be ready
+  I1226 22:51:36.281610   14902 init.go:35] Unexpected error: 
+      <*fmt.wrapError | 0x2b71185251c0>: 
+      checking for ready nodes: Get "https://127.0.0.1:16443/api/v1/nodes": dial tcp 127.0.0.1:16443: connect: connection refused
+      {
+          msg: "checking for ready nodes: Get \"https://127.0.0.1:16443/api/v1/nodes\": dial tcp 127.0.0.1:16443: connect: connection refused",
+          err: <*url.Error | 0x2b7118b5fce0>{
+              Op: "Get",
+              URL: "https://127.0.0.1:16443/api/v1/nodes",
+              Err: <*net.OpError | 0x2b711824bb30>{
+                  Op: "dial",
+                  Net: "tcp",
+                  Source: nil,
+                  Addr: <*net.TCPAddr | 0x2b7118b5fc20>{
+                      IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+                      Port: 16443,
+                      Zone: "",
+                  },
+                  Err: <*os.SyscallError | 0x2b7118525180>{
+                      Syscall: "connect",
+                      Err: <syscall.Errno>0x6f,
+                  },
+              },
+          },
+      }
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/node/init/init.go:35 @ 12/26/26 22:51:36.281
+  STEP: dump namespace information after failure @ 12/26/26 22:51:36.281
+  STEP: Collecting events from namespace "container-probe-1242". @ 12/26/26 22:51:36.281
+  I1226 22:51:36.282151   14902 dump.go:44] Unexpected error: failed to list events in namespace "container-probe-1242": 
+      <*url.Error | 0x2b7118a7a600>: 
+      Get "https://127.0.0.1:16443/api/v1/namespaces/container-probe-1242/events": dial tcp 127.0.0.1:16443: connect: connection refused
+      {
+          Op: "Get",
+          URL: "https://127.0.0.1:16443/api/v1/namespaces/container-probe-1242/events",
+          Err: <*net.OpError | 0x2b71193f80a0>{
+              Op: "dial",
+              Net: "tcp",
+              Source: nil,
+              Addr: <*net.TCPAddr | 0x2b7118a7a570>{
+                  IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+                  Port: 16443,
+                  Zone: "",
+              },
+              Err: <*os.SyscallError | 0x2b71185256c0>{
+                  Syscall: "connect",
+                  Err: <syscall.Errno>0x6f,
+              },
+          },
+      }
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/debug/dump.go:44 @ 12/26/26 22:51:36.282
+  STEP: Destroying namespace "container-probe-1242" for this suite. @ 12/26/26 22:51:36.282
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/framework.go:504 @ 12/26/26 22:51:36.282
+  << Timeline
+
+  [FAILED] getting pod : Get "https://127.0.0.1:16443/api/v1/namespaces/container-probe-1242/pods/test-grpc-4ef2fec0-b67f-4246-aea6-1bacdc1b2c78": dial tcp 127.0.0.1:16443: connect: connection refused
+  In [It] at: k8s.io/kubernetes/test/e2e/common/node/container_probe.go:2117 @ 12/26/26 22:51:36.28
+
+  There were additional failures detected.  To view them in detail run ginkgo -vv
+------------------------------
+SSSSSSS
+------------------------------
+• [FAILED] [2.063 seconds]
+[sig-storage] ConfigMap [It] binary data should be reflected in volume [Conformance] [NodeConformance] [sig-storage, NodeConformance, Conformance]
+k8s.io/kubernetes/test/e2e/common/storage/configmap_volume.go:190
+
+  Timeline >>
+  STEP: Creating a kubernetes client @ 12/26/26 22:51:35.042
+  I1226 22:51:35.042282   14900 util.go:414] >>> kubeConfig: /home/runner/work/vibernetes/vibernetes/cluster/kubeconfig
+  STEP: Building a namespace api object, basename configmap @ 12/26/26 22:51:35.042
+  STEP: Waiting for a default service account to be provisioned in namespace @ 12/26/26 22:51:35.054
+  STEP: Waiting for kube-root-ca.crt to be provisioned in namespace @ 12/26/26 22:51:35.061
+  STEP: Creating configMap with name configmap-test-upd-29c4df3e-5b1d-4271-87be-0096e4f88bfb @ 12/26/26 22:51:35.074
+  STEP: Creating the pod @ 12/26/26 22:51:35.079
+  I1226 22:51:37.102670   14900 configmap_volume.go:235] Failed inside E2E framework:
+      k8s.io/kubernetes/test/e2e/framework/pod.WaitTimeoutForPodRunningInNamespace({0x72fdf08, 0x1c8caa5dc900}, {0x732b4f0?, 0x1c8ca96d0978?}, {0x1c8caa326dc0, 0x33}, {0x1c8ca9a61500, 0xe}, 0x45d964b800)
+      	k8s.io/kubernetes/test/e2e/framework/pod/wait.go:596 +0x4f8
+      k8s.io/kubernetes/test/e2e/framework/pod.WaitForPodNameRunningInNamespace(...)
+      	k8s.io/kubernetes/test/e2e/framework/pod/wait.go:580
+      k8s.io/kubernetes/test/e2e/common/storage.init.func5.13({0x72fdf08, 0x1c8caa5dc900})
+      	k8s.io/kubernetes/test/e2e/common/storage/configmap_volume.go:235 +0x8c5
+  [FAILED] in [It] - k8s.io/kubernetes/test/e2e/common/storage/configmap_volume.go:235 @ 12/26/26 22:51:37.102
+  I1226 22:51:37.103241   14900 helper.go:127] Waiting up to 7m0s for all (but 0) nodes to be ready
+  I1226 22:51:37.103540   14900 init.go:35] Unexpected error: 
+      <*fmt.wrapError | 0x1c8cac540c00>: 
+      checking for ready nodes: Get "https://127.0.0.1:16443/api/v1/nodes": dial tcp 127.0.0.1:16443: connect: connection refused
+      {
+          msg: "checking for ready nodes: Get \"https://127.0.0.1:16443/api/v1/nodes\": dial tcp 127.0.0.1:16443: connect: connection refused",
+          err: <*url.Error | 0x1c8cac65f950>{
+              Op: "Get",
+              URL: "https://127.0.0.1:16443/api/v1/nodes",
+              Err: <*net.OpError | 0x1c8ca8d1fa90>{
+                  Op: "dial",
+                  Net: "tcp",
+                  Source: nil,
+                  Addr: <*net.TCPAddr | 0x1c8cac65f8f0>{
+                      IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+                      Port: 16443,
+                      Zone: "",
+                  },
+                  Err: <*os.SyscallError | 0x1c8cac540bc0>{
+                      Syscall: "connect",
+                      Err: <syscall.Errno>0x6f,
+                  },
+              },
+          },
+      }
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/node/init/init.go:35 @ 12/26/26 22:51:37.103
+  STEP: dump namespace information after failure @ 12/26/26 22:51:37.103
+  STEP: Collecting events from namespace "configmap-4006". @ 12/26/26 22:51:37.103
+  I1226 22:51:37.104162   14900 dump.go:44] Unexpected error: failed to list events in namespace "configmap-4006": 
+      <*url.Error | 0x1c8cad00a210>: 
+      Get "https://127.0.0.1:16443/api/v1/namespaces/configmap-4006/events": dial tcp 127.0.0.1:16443: connect: connection refused
+      {
+          Op: "Get",
+          URL: "https://127.0.0.1:16443/api/v1/namespaces/configmap-4006/events",
+          Err: <*net.OpError | 0x1c8ca8c48000>{
+              Op: "dial",
+              Net: "tcp",
+              Source: nil,
+              Addr: <*net.TCPAddr | 0x1c8cad00a120>{
+                  IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1],
+                  Port: 16443,
+                  Zone: "",
+              },
+              Err: <*os.SyscallError | 0x1c8cac540fa0>{
+                  Syscall: "connect",
+                  Err: <syscall.Errno>0x6f,
+              },
+          },
+      }
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/debug/dump.go:44 @ 12/26/26 22:51:37.104
+  STEP: Destroying namespace "configmap-4006" for this suite. @ 12/26/26 22:51:37.104
+  [FAILED] in [DeferCleanup (Each)] - k8s.io/kubernetes/test/e2e/framework/framework.go:504 @ 12/26/26 22:51:37.104
+  << Timeline
+
+  [FAILED] wait for Pod "pod-configmaps-dc418a72-d2a2-43d2-9765-3fbd7e7b0b4e" in namespace "configmap-4006" to run: Told to stop trying after 2.003s.
+  Unexpected final error while getting *v1.Pod: Get "https://127.0.0.1:16443/api/v1/namespaces/configmap-4006/pods/pod-configmaps-dc418a72-d2a2-43d2-9765-3fbd7e7b0b4e": dial tcp 127.0.0.1:16443: connect: connection refused
+  At one point, however, the function did return successfully.
+  Yet, Eventually failed because the matcher was not satisfied:
+  Expected Pod to be in <v1.PodPhase>: Running
+  Got instead:
+      <*v1.Pod | 0x1c8caa9e6008>: 
+          metadata:
+            creationTimestamp: "2026-12-26T22:51:33Z"
+            generation: 1
+            managedFields:
+            - apiVersion: v1
+              fieldsType: FieldsV1
+              fieldsV1:
+                f:spec:
+                  f:containers:
+                    .: {}
+                    k:{"name":"agnhost-container"}:
+                      .: {}
+                      f:args: {}
+                      f:image: {}
+                      f:imagePullPolicy: {}
+                      f:name: {}
+                      f:resources: {}
+                      f:securityContext: {}
+                      f:terminationMessagePath: {}
+                      f:terminationMessagePolicy: {}
+                      f:volumeMounts:
+                        .: {}
+                        k:{"mountPath":"/etc/configmap-volume"}:
+                          .: {}
+                          f:mountPath: {}
+                          f:name: {}
+                          f:readOnly: {}
+                        k:{"mountPath":"/var/run/secrets/kubernetes.io/serviceaccount"}:
+                          .: {}
+                          f:mountPath: {}
+                          f:name: {}
+                          f:readOnly: {}
+                    k:{"name":"configmap-volume-binary-test"}:
+                      .: {}
+                      f:command: {}
+                      f:image: {}
+                      f:imagePullPolicy: {}
+                      f:name: {}
+                      f:resources: {}
+                      f:terminationMessagePath: {}
+                      f:terminationMessagePolicy: {}
+                      f:volumeMounts:
+                        .: {}
+                        k:{"mountPath":"/etc/configmap-volume"}:
+                          .: {}
+                          f:mountPath: {}
+                          f:name: {}
+                          f:readOnly: {}
+                        k:{"mountPath":"/var/run/secrets/kubernetes.io/serviceaccount"}:
+                          .: {}
+                          f:mountPath: {}
+                          f:name: {}
+                          f:readOnly: {}
+                  f:dnsPolicy: {}
+                  f:enableServiceLinks: {}
+                  f:preemptionPolicy: {}
+                  f:priority: {}
+                  f:restartPolicy: {}
+                  f:schedulerName: {}
+                  f:securityContext: {}
+                  f:serviceAccount: {}
+                  f:serviceAccountName: {}
+                  f:terminationGracePeriodSeconds: {}
+                  f:tolerations: {}
+                  f:volumes:
+                    .: {}
+                    k:{"name":"configmap-volume"}:
+                      .: {}
+                      f:configMap:
+                        .: {}
+                        f:defaultMode: {}
+                        f:name: {}
+                      f:name: {}
+                    k:{"name":"kube-api-access-2cc6n"}:
+                      .: {}
+                      f:name: {}
+                      f:projected:
+                        .: {}
+                        f:defaultMode: {}
+                        f:sources: {}
+              manager: e2e.test
+              operation: Update
+              time: "2026-12-26T22:51:33Z"
+            name: pod-configmaps-dc418a72-d2a2-43d2-9765-3fbd7e7b0b4e
+            namespace: configmap-4006
+            resourceVersion: "7947"
+            uid: 3eff8d54-a29f-4ac6-aae0-574f2c372553
+          spec:
+            containers:
+            - args:
+              - mounttest
+              - --break_on_expected_content=false
+              - --retry_time=240
+              - --file_content_in_loop=/etc/configmap-volume/data-1
+              image: registry.k8s.io/e2e-test-images/agnhost:2.68.0
+              imagePullPolicy: IfNotPresent
+              name: agnhost-container
+              resources: {}
+              securityContext: {}
+              terminationMessagePath: /dev/termination-log
+              terminationMessagePolicy: File
+              volumeMounts:
+              - mountPath: /etc/configmap-volume
+                name: configmap-volume
+                readOnly: true
+              - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                name: kube-api-access-2cc6n
+                readOnly: true
+            - command:
+              - hexdump
+              - -C
+              - /etc/configmap-volume/dump.bin
+              image: registry.k8s.io/e2e-test-images/busybox:1.38.0-1
+              imagePullPolicy: IfNotPresent
+              name: configmap-volume-binary-test
+              resources: {}
+              terminationMessagePath: /dev/termination-log
+              terminationMessagePolicy: File
+              volumeMounts:
+              - mountPath: /etc/configmap-volume
+                name: configmap-volume
+                readOnly: true
+              - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                name: kube-api-access-2cc6n
+                readOnly: true
+            dnsPolicy: ClusterFirst
+            enableServiceLinks: true
+            preemptionPolicy: PreemptLowerPriority
+            priority: 0
+            restartPolicy: Never
+            schedulerName: default-scheduler
+            securityContext: {}
+            serviceAccount: default
+            serviceAccountName: default
+            terminationGracePeriodSeconds: 0
+            tolerations:
+            - effect: NoExecute
+              key: node.kubernetes.io/not-ready
+              operator: Exists
+              tolerationSeconds: 300
+            - effect: NoExecute
+              key: node.kubernetes.io/unreachable
+              operator: Exists
+              tolerationSeconds: 300
+            volumes:
+            - configMap:
+                defaultMode: 420
+                name: configmap-test-upd-29c4df3e-5b1d-4271-87be-0096e4f88bfb
+              name: configmap-volume
+            - name: kube-api-access-2cc6n
+              projected:
+                defaultMode: 420
+                sources:
+                - serviceAccountToken:
+                    expirationSeconds: 3607
+                    path: token
+                - configMap:
+                    items:
+                    - key: ca.crt
+                      path: ca.crt
+                    name: kube-root-ca.crt
+                - downwardAPI:
+                    items:
+                    - fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
+                      path: namespace
+          status:
+            phase: Pending
+            qosClass: BestEffort
+  In [It] at: k8s.io/kubernetes/test/e2e/common/storage/configmap_volume.go:235 @ 12/26/26 22:51:37.102
+
+  There were additional failures detected.  To view them in detail run ginkgo -vv
+------------------------------
+SS

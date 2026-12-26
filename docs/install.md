@@ -1019,8 +1019,9 @@ running pods keep running.
   ([operations.md § Backup and restore](operations.md#backup-and-restore)).
   Or make a surviving server the first of a new control plane with the state it
   holds: [operations.md § Most servers lost](operations.md#most-servers-lost).
-  Whether `snapshot save` answers on a server without a majority is not tested;
-  rely on snapshots taken before.
+  `snapshot save` also answers on a server without a majority. The snapshot holds
+  what that server had when it lost the others; a write that was acknowledged and
+  had not reached it yet is missing.
 
 ## Cluster DNS
 

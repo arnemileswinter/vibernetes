@@ -7,7 +7,7 @@ The threat model and the defaults are in [architecture.md § Security model](arc
 1. **Intake.** Reports arrive through GitHub private vulnerability reporting ([SECURITY.md](../SECURITY.md)).
 2. **Triage.** A maintainer confirms the report in the draft security advisory and sets severity and affected versions.
 3. **Fix.** The fix lands on `main` as `fix(scope): ...`; for an embargoed issue it is prepared in the advisory's private fork.
-4. **Release.** The maintainer merges the release-please pull request, and the fixed version is installed from the flake. The release workflow, which does not run yet, publishes binaries, SBOMs, the systemd unit, `SHA256SUMS` and attestations.
+4. **Release.** The maintainer merges the release-please pull request and pushes a signed tag `v<version>` on the merge commit. The release workflow, which does not run yet, publishes binaries, SBOMs, the systemd unit, `SHA256SUMS` and attestations.
 5. **Disclosure.** The maintainer requests a CVE from GitHub (the CNA) in the advisory and publishes it with the release.
 
 Automated:
@@ -18,7 +18,7 @@ Automated:
 - Weekly: a pull request moving the nixpkgs pin to the head of its channel.
 - Merged `fix(deps)` commits appear in the release pull request.
 
-Needs a human: triage, every dependency update, the nixpkgs pull request, merging the release pull request, publishing the advisory. To release dependency fixes without a human, enable auto-merge on the release pull request; this is off.
+Needs a human: triage, every dependency update, the nixpkgs pull request, merging the release pull request, signing the tag, publishing the advisory.
 
 Verify a file that the release workflow published: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
@@ -503,7 +503,7 @@ rejoin a replicated server, restore a single one from a snapshot.
 The workflows depend on these and cannot set them:
 
 - Code security: private vulnerability reporting, Dependabot alerts, Dependabot security updates, grouped security updates, secret scanning with push protection. CodeQL default setup stays off (`codeql.yml` is the advanced setup).
-- Branch protection on `main`: required status checks `check`, `deny`, `workflows`, `analyze (rust)`, `analyze (actions)`; linear history.
-- General: allow squash merging; delete head branches. Immutable releases stay off: assets are attached after release-please creates the release.
+- Branch protection on `main`: required status checks `check`, `deny`, `workflows`, `conformance-passed`, `analyze (rust)`, `analyze (actions)`; linear history.
+- General: allow squash merging; delete head branches.
 - Secret `RELEASE_PLEASE_TOKEN`, as an Actions secret: a GitHub App installation token or fine-grained token with contents and pull-requests write. Pull requests opened with the default workflow token do not start CI; with this secret the release and nixpkgs pull requests do. Without it, close and reopen such a pull request to run CI.
 - Scheduled workflows stop after 60 days without repository activity; re-enable them under Actions.

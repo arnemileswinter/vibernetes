@@ -3,31 +3,32 @@ name: release
 on:
   push:
     branches: [main]
+    tags: ["v*"]
 
 permissions: {}
 
 concurrency:
-  group: release
+  group: release-${{ github.ref_type }}
   cancel-in-progress: false
 
 jobs:
-  # Maintains the release pull request; merging it creates tag and release.
+  # Maintains the release pull request. A maintainer signs the tag on its merge commit;
+  # the tag starts the build.
   # Pull requests opened with the workflow token do not start CI, so a
   # RELEASE_PLEASE_TOKEN secret (GitHub App or fine-grained token) is used
   # when it is set.
   release-please:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
-    outputs:
-      released: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - id: release
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          skip-github-release: true
 
       # release-please bumps [workspace.package] version in Cargo.toml; the
       # workspace crates' entries in Cargo.lock have to follow.
@@ -50,8 +51,7 @@ jobs:
           fi
 
   build:
-    needs: release-please
-    if: needs.release-please.outputs.released == 'true'
+    if: github.ref_type == 'tag'
     strategy:
       matrix:
         include:
@@ -65,11 +65,10 @@ jobs:
       id-token: write
       attestations: write
     env:
-      NAME: vibernetes-${{ needs.release-please.outputs.tag }}-${{ matrix.arch }}-linux
+      NAME: vibernetes-${{ github.ref_name }}-${{ matrix.arch }}-linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.tag }}
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Build the static binary
@@ -99,16 +98,16 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [release-please, build]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write # the label
       id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.tag }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -120,10 +119,18 @@ jobs:
         with:
           subject-path: release/vibernetes.service
       - run: |
+          version=${TAG#v}
+          awk -v start="## [$version]" 'index($0, "## [") == 1 { on = index($0, start) == 1 } on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "CHANGELOG.md has no $version" >&2; exit 1; }
           cd release
           sha256sum -- * > SHA256SUMS
-          gh release upload "$TAG" -- *
+          case $version in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$TAG" --verify-tag "$kind" --title "$TAG" --notes-file ../notes.md -- *
+          # Without this release-please waits for the release.
+          for pr in $(gh pr list --state merged --label "autorelease: pending" --json number --jq '.[].number'); do
+            gh pr edit "$pr" --remove-label "autorelease: pending" --add-label "autorelease: tagged"
+          done
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release-please.outputs.tag }}
+          TAG: ${{ github.ref_name }}

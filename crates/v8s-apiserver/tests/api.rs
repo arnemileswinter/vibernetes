@@ -225,6 +225,37 @@ async fn server() -> Server {
     server_with(Config::default()).await
 }
 
+/// The threads of a real server have a stack of twice this size.
+#[test]
+fn requests_leave_half_of_the_stack_free() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(1 << 20)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = server().await;
+        let mut client = server.admin().await;
+        let created = client
+            .post(CONFIGMAPS, &json!({"metadata": {"name": "a"}}))
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        let path = format!("{CONFIGMAPS}/a");
+        let merge = [("content-type", "application/merge-patch+json")];
+        let patch = r#"{"data": {"k": "v"}}"#;
+        let patched = client.call(Method::PATCH, &path, &merge, patch).await;
+        assert_eq!(patched.status, StatusCode::OK);
+        let apply = [("content-type", "application/apply-patch+yaml")];
+        let path = format!("{path}?fieldManager=m&force=true");
+        let body = r#"{"apiVersion": "v1", "kind": "ConfigMap", "data": {"k": "w"}}"#;
+        let applied = client.call(Method::PATCH, &path, &apply, body).await;
+        assert_eq!(applied.status, StatusCode::OK);
+        let listed = client.get(CONFIGMAPS).await;
+        assert_eq!(listed.json()["items"][0]["data"]["k"], "w");
+    });
+}
+
 #[tokio::test]
 async fn a_connection_is_proven_by_the_first_request_that_is_authenticated() {
     let mut listening = Limits {

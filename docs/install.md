@@ -268,11 +268,24 @@ services.vibernetes.registries = {
 
 `preloadImages` is a list of image archives (`docker save` or OCI layout, plain
 or `.gz` or `.zst`), for example from `pkgs.dockerTools.pullImage`.
-`vibernetes-images.service` imports them before the node starts, so that a
-machine without a registry can run them, and pins them, so that image collection
-leaves them. For a machine that never reaches one,
-include the pause image containerd names (`containerd config default | grep
-sandbox`) and CoreDNS.
+`vibernetes-images.service` imports them, so that a machine without a registry
+can run them, and pins them, so that image collection leaves them. An archive
+whose images containerd still has, with the same digests, is not imported again.
+For a machine that never reaches a registry, include the pause image containerd
+names (`containerd config default | grep sandbox`) and CoreDNS.
+
+Neither the API nor pods wait for the import:
+
+- Give new content a new tag. Under a tag that containerd already has, a pod
+  that starts before the import is done gets the old image and keeps it until it
+  is restarted.
+- With `imagePullPolicy: Never`, a pod that comes before its image is tried again
+  every 10 s. With `IfNotPresent` the node asks the registry first, and takes the
+  imported image once that pull has failed.
+- If such a pull succeeds with a secret, the image counts as pulled, and pods
+  without that secret cannot use it. `Never` on the pods avoids the pull.
+- `Always`, also the default for `:latest` and for no tag, asks a registry
+  before every start, and a pod does not start without its answer.
 
 On other distributions write `hosts.toml` files and name their directory in
 containerd's `config_path`, and import images with `ctr -n k8s.io images import`.

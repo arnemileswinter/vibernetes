@@ -157,6 +157,30 @@ let
     }
   );
 
+  early = pkgs.writeText "early.json" (
+    builtins.toJSON {
+      apiVersion = "v1";
+      kind = "Pod";
+      metadata.name = "early";
+      spec = {
+        nodeName = "agent";
+        containers = [
+          {
+            name = "early";
+            image = "localhost/probe:1";
+            imagePullPolicy = "Never";
+            command = [
+              "/bin/httpd"
+              "-f"
+              "-p"
+              "8080"
+            ];
+          }
+        ];
+      };
+    }
+  );
+
   hermetic = {
     services.vibernetes = {
       preloadImages = [
@@ -434,6 +458,10 @@ in
               )
               m.fail(f"{pins} | grep -x localhost/unlisted:1")
 
+          with subtest(f"{m.name}: an image is imported once, and nothing waits for it"):
+              m.succeed("test $(journalctl -u vibernetes-images.service | grep -c 'importing /nix/store') = 2")
+              m.fail("systemctl show -P After vibernetes.service | grep -w vibernetes-images.service")
+
       kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
 
       with subtest("a pod runs on every node, with its volumes and its network"):
@@ -489,6 +517,22 @@ in
               assert int(bounding, 16) == held, f"CapBnd is {bounding}"
               m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
               m.succeed(f"ls -l /proc/{pid}/fd | grep -q /dev/kmsg")
+
+      with subtest("a pod that comes before its image runs soon after the import"):
+          agent.succeed("${pkgs.containerd}/bin/ctr --namespace k8s.io images rm localhost/probe:1")
+          server.succeed(f"{kubectl} apply -f ${early}")
+          reason = "jsonpath={.status.containerStatuses[0].state.waiting.reason}"
+          server.wait_until_succeeds(f"{kubectl} get pod early -o '{reason}' | grep -x ErrImageNeverPull", timeout=60)
+          agent.succeed("systemctl restart vibernetes-images.service")
+          server.wait_until_succeeds(f"{kubectl} wait --for=condition=Ready --timeout=1s pod/early", timeout=60)
+
+      with subtest("the second boot imports nothing"):
+          agent.shutdown()
+          agent.start()
+          agent.wait_for_unit("vibernetes-images.service")
+          told = agent.succeed("journalctl --sync && journalctl -b -u vibernetes-images.service")
+          assert told.count(" is there") == 2 and "importing" not in told, told
+          agent.wait_until_succeeds("crictl ps --name probe --quiet | grep .", timeout=300)
     ''
     + ''
 

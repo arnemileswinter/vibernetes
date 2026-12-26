@@ -28,7 +28,8 @@ The topology exists twice:
   machine, with a memory and a disk volume and an `fsGroup`, and the pods reach
   each other; the kubelet's metrics and `kubectl top` tell what it uses; the unit
   holds the capabilities of `nix/module.nix` and nothing it asked for was
-  refused. CI runs it. Do not build it locally; it builds the Rust package in the
+  refused; a pod that came before its preloaded image runs after the import, and
+  a second boot imports nothing. CI runs it. Do not build it locally; it builds the Rust package in the
   Nix store.
 - `vm-cluster` is the dev loop below.
 

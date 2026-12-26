@@ -16,7 +16,10 @@ let
   runtimeDirectory = "vibernetes-registries";
   hostsDir = "/run/${runtimeDirectory}/hosts";
 
-  pinLabel = "vibernetes.io/preloaded";
+  # Labels of a preloaded image in containerd: the archive it is from, and the names and
+  # digests of all that came with it.
+  archiveLabel = "vibernetes.io/preloaded";
+  contentLabel = "vibernetes.io/preloaded-content";
 
   # Options of one address images are pulled from.
   source = {
@@ -159,10 +162,13 @@ in
       '';
       description = ''
         Image archives, plain or compressed with gzip or zstd, imported into
-        containerd at every start before pods run. A pod finds them unless its
-        imagePullPolicy is Always. They are pinned: a full disk does not remove
-        them. An image that leaves the list loses its pin at the next start and
-        is then like one that was pulled.
+        containerd at start unless it has them already. The control plane does
+        not wait for that. A pod finds them unless its imagePullPolicy is
+        Always; one that comes before its image is tried again. New content
+        needs a new tag, or pods that start before the import run the old. They
+        are pinned: a full disk does not remove them. An image that leaves the
+        list loses its pin at the next start and is then like one that was
+        pulled.
       '';
     };
   };
@@ -242,11 +248,11 @@ in
       };
     };
 
-    # There with an empty list too: it takes the pins of what was listed before.
+    # There with an empty list too: it takes the pins of what was listed before. Nothing
+    # waits for it: a pod whose image is not there yet is tried again.
     systemd.services.vibernetes-images = {
       description = "Images of Vibernetes from the Nix store";
       wantedBy = [ "vibernetes.service" ];
-      before = [ "vibernetes.service" ];
       requires = [ "containerd.service" ];
       after = [ "containerd.service" ];
       path = [
@@ -255,26 +261,66 @@ in
         pkgs.zstd
       ];
       script = ''
+        archives=(${lib.escapeShellArgs (map (image: "${image}") cfg.preloadImages)})
+        archive_label='labels."${archiveLabel}"'
+        content_label='labels."${contentLabel}"'
         failed=0
         images() {
           ctr --namespace k8s.io images "$@"
         }
-        # The first label tells these pins from those that containerd or others set.
-        pinned=$(images ls --quiet 'labels."${pinLabel}"==true') || failed=1
+        hash() {
+          sha256sum | cut -d ' ' -f 1
+        }
+        # The names and digests of what containerd has from an archive.
+        content() {
+          images ls "$archive_label==$1" | tail -n +2 | tr -s ' ' | cut -d ' ' -f 1,3 | sort
+        }
+        # Whether containerd has all that came with an archive, pinned and unpacked.
+        is_there() {
+          local content ready
+          content=$(content "$1")
+          ready=$(images check --quiet \
+            "$content_label==$(hash <<<"$content"),labels.\"io.cri-containerd.pinned\"==pinned" | sort)
+          [ -n "$content" ] && [ "$ready" = "$(cut -d ' ' -f 1 <<<"$content")" ]
+        }
+
+        keys=()
+        unlisted="$archive_label~=\".\""
+        for archive in "''${archives[@]}"; do
+          key=$(stat --dereference --format '%n %s %Y' "$archive" | hash)
+          keys+=("$key")
+          unlisted+=",$archive_label!=$key"
+        done
+        # Only what has the label: containerd and others pin images too.
+        pinned=$(images ls --quiet "$unlisted") || failed=1
         while read -r image; do
-          [ -z "$image" ] || images label "$image" ${pinLabel}= io.cri-containerd.pinned= >/dev/null || failed=1
+          [ -z "$image" ] ||
+            images label "$image" ${archiveLabel}= ${contentLabel}= io.cri-containerd.pinned= >/dev/null ||
+            failed=1
         done <<<"$pinned"
-        for image in ${lib.escapeShellArgs (map (image: "${image}") cfg.preloadImages)}; do
-          case $image in
+
+        for i in "''${!archives[@]}"; do
+          archive=''${archives[i]} key=''${keys[i]}
+          if is_there "$key"; then
+            echo "$archive is there"
+            continue
+          fi
+          case $archive in
             *.gz | *.tgz) unpack="gzip -dc" ;;
             *.zst) unpack="zstd -dc" ;;
             *) unpack=cat ;;
           esac
+          echo "importing $archive"
           # One bad archive keeps no other out.
-          $unpack "$image" | images import --label ${pinLabel}=true --label io.cri-containerd.pinned=pinned - || {
-            echo "<3>$image is not imported" >&2
+          if $unpack "$archive" | images import --label ${archiveLabel}="$key" --label io.cri-containerd.pinned=pinned -; then
+            content=$(content "$key")
+            while read -r image _; do
+              images label "$image" ${contentLabel}="$(hash <<<"$content")" >/dev/null || failed=1
+            done <<<"$content"
+          else
+            echo "<3>$archive is not imported" >&2
             failed=1
-          }
+          fi
         done
         exit "$failed"
       '';

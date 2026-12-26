@@ -18,7 +18,7 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -998,6 +998,125 @@ async fn only_a_watch_list_is_compressed() {
         let found = reply.headers.get("content-encoding");
         assert_eq!(found.map(|v| v.to_str().unwrap()), encoding, "{path}");
     }
+}
+
+/// Reads a compressed stream as Go does: data is returned at a flush, or once the header of
+/// the next member follows the end of its own.
+struct AsGo {
+    body: Incoming,
+    unread: Vec<u8>,
+    withheld: Vec<u8>,
+    returned: Vec<u8>,
+    in_member: bool,
+}
+
+impl AsGo {
+    /// Takes `len` bytes of the response.
+    async fn read(&mut self, len: usize) -> Vec<u8> {
+        while self.unread.len() < len {
+            let frame = self.body.frame().await.unwrap().unwrap();
+            self.unread.extend(frame.into_data().unwrap());
+        }
+        self.unread.drain(..len).collect()
+    }
+
+    /// The next event, which has to be returned although nothing follows it.
+    async fn next(&mut self) -> Value {
+        let next = async {
+            loop {
+                if let Some(end) = self.returned.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = self.returned.drain(..=end).collect();
+                    return serde_json::from_slice(&line).unwrap();
+                }
+                self.step().await;
+            }
+        };
+        let late = "an event is held back until the next one";
+        timeout(Duration::from_millis(100), next).await.expect(late)
+    }
+
+    async fn step(&mut self) {
+        if !self.in_member {
+            assert_eq!(self.read(10).await[..3], [0x1f, 0x8b, 8]);
+            self.in_member = true;
+            self.returned.append(&mut self.withheld);
+        }
+        let kind = self.read(1).await[0];
+        if kind == 3 {
+            assert_eq!(self.read(1).await, [0]);
+        } else {
+            // Events as short as these are stored.
+            assert!(kind < 2, "a compressed block");
+            let sizes = self.read(4).await;
+            let len = usize::from(u16::from_le_bytes([sizes[0], sizes[1]]));
+            let data = self.read(len).await;
+            self.withheld.extend(data);
+            if kind == 0 && len == 0 {
+                self.returned.append(&mut self.withheld);
+            }
+        }
+        if kind & 1 == 1 {
+            self.read(8).await;
+            self.in_member = false;
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_event_of_a_compressed_watch_list_waits_for_the_next() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    client.create_configmap("a", &json!({})).await;
+    let mut other = server.admin().await;
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let others = tokio::spawn(async move {
+        for n in 0.. {
+            if stopped.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+                return;
+            }
+            other
+                .create_configmap(&format!("other-{n}"), &json!({}))
+                .await;
+        }
+    });
+
+    let identity = server.identity("admin", "system:masters");
+    let config = client_config(&server.pki, Some(&identity), &["h2"]);
+    let stream = connect(server.address, config).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let address = server.address;
+    let request = Request::get(format!(
+        "https://{address}{CONFIGMAPS}?watch=1&timeoutSeconds=60&allowWatchBookmarks=true\
+         &sendInitialEvents=true&resourceVersionMatch=NotOlderThan\
+         &fieldSelector=metadata.name%3Da"
+    ))
+    .header("accept-encoding", "gzip")
+    .body(Full::<Bytes>::default())
+    .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.headers()["content-encoding"], "gzip");
+    let mut events = AsGo {
+        body: response.into_body(),
+        unread: Vec::new(),
+        withheld: Vec::new(),
+        returned: Vec::new(),
+        in_member: false,
+    };
+    assert_eq!(events.next().await["type"], "ADDED");
+    let bookmark = events.next().await;
+    assert_eq!(bookmark["type"], "BOOKMARK");
+    let end = &bookmark["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"];
+    assert_eq!(end, "true");
+    client.delete(&format!("{CONFIGMAPS}/a")).await;
+    let deleted = events.next().await;
+    assert_eq!(deleted["type"], "DELETED");
+    assert_eq!(deleted["object"]["metadata"]["name"], "a");
+    drop(stop);
+    others.await.unwrap();
 }
 
 #[tokio::test]

@@ -59,7 +59,13 @@ impl Gzipper {
             let step = deflate(&mut self.compressor, input, &mut self.scratch, flush);
             input = &input[step.bytes_consumed..];
             out.extend_from_slice(&self.scratch[..step.bytes_written]);
-            let fed = flush == MZFlush::None && input.is_empty();
+            let fed = input.is_empty()
+                && match flush {
+                    MZFlush::None => true,
+                    // A flush that filled the scratch may have more to write.
+                    MZFlush::Sync => step.bytes_written < self.scratch.len(),
+                    _ => false,
+                };
             match step.status {
                 Ok(MZStatus::StreamEnd) => return Ok(()),
                 Ok(_) if fed => return Ok(()),
@@ -171,22 +177,31 @@ const BATCH: usize = 64 * 1024;
 /// Shorter batches are not worth setting up a compressor for.
 const STORED: usize = 4 * 1024;
 
-/// `data` as a gzip member of its own.
+/// The empty block that ends a flush.
+const SYNC: [u8; 5] = [0, 0, 0, 0xff, 0xff];
+/// An empty block that is the last of its stream.
+const LAST: [u8; 2] = [3, 0];
+
+/// `data` as a gzip member of its own, flushed before it ends. The reader of Go returns
+/// what ends together with a member only once it has read the header of the next one.
 fn member(data: &[u8]) -> Result<Bytes, BoxError> {
     if data.len() > STORED {
         let mut gzip = Gzipper::new();
         let mut out = Vec::with_capacity(data.len() / 4);
         gzip.push(data, &mut out)?;
+        gzip.feed(&[], MZFlush::Sync, &mut out)?;
         gzip.finish(&mut out)?;
         return Ok(out.into());
     }
-    // One stored block, the last of its stream.
     let len = u16::try_from(data.len())?;
-    let mut out = Vec::with_capacity(data.len() + 23);
-    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1]);
+    let mut out = Vec::with_capacity(data.len() + 30);
+    // The header, and the beginning of a stored block.
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0]);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&(!len).to_le_bytes());
     out.extend_from_slice(data);
+    out.extend_from_slice(&SYNC);
+    out.extend_from_slice(&LAST);
     out.extend_from_slice(&(!crc32_step(!0, data)).to_le_bytes());
     out.extend_from_slice(&u32::from(len).to_le_bytes());
     Ok(out.into())
@@ -300,7 +315,11 @@ pub(crate) async fn compressed(headers: &HeaderMap, response: Response<Body>) ->
 #[cfg(test)]
 mod tests {
     use http::header::ACCEPT_ENCODING;
-    use miniz_oxide::inflate::decompress_to_vec;
+    use miniz_oxide::inflate::core::inflate_flags::{
+        TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    };
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
+    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec};
 
     use super::*;
     use crate::serve::full;
@@ -372,9 +391,26 @@ mod tests {
         }
     }
 
+    /// What Go's reader returns of a gzip member before it asks for more.
+    fn returned_at_once(member: &[u8]) -> Vec<u8> {
+        let deflated = &member[10..member.len() - 8];
+        let flushed = deflated.strip_suffix(&LAST).unwrap();
+        assert!(flushed.ends_with(&SYNC[1..]));
+        let mut out = vec![0; BATCH * 4];
+        let flags = TINFL_FLAG_HAS_MORE_INPUT | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let (status, read, written) =
+            decompress(&mut DecompressorOxide::new(), flushed, &mut out, 0, flags);
+        assert_eq!((status, read), (TINFLStatus::NeedsMoreInput, flushed.len()));
+        out.truncate(written);
+        out
+    }
+
     async fn next(body: &mut Body) -> Option<Vec<u8>> {
         let frame = body.frame().await?.unwrap();
-        Some(gunzip(&frame.into_data().unwrap()))
+        let member = frame.into_data().unwrap();
+        let content = gunzip(&member);
+        assert_eq!(returned_at_once(&member), content);
+        Some(content)
     }
 
     #[tokio::test]
@@ -392,6 +428,19 @@ mod tests {
             sender.send(event.clone()).await.unwrap();
         }
         assert_eq!(next(&mut body).await.unwrap(), event.repeat(3));
+        // From one that is only stored to one that fills the scratch more than once.
+        let mut state = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_be_bytes()[0]
+        })
+        .take(SCRATCH * 2)
+        .collect();
+        for size in (STORED - 1..STORED + 2).chain(SCRATCH - 64..SCRATCH + 64) {
+            let event = Bytes::copy_from_slice(&noise[..size]);
+            sender.send(event.clone()).await.unwrap();
+            assert_eq!(next(&mut body).await.unwrap(), event);
+        }
         let large: Vec<u8> = (0..BATCH * 2).map(|i| b"abcdefg, "[i % 9]).collect();
         sender.send(large.clone().into()).await.unwrap();
         assert_eq!(next(&mut body).await.unwrap(), large);

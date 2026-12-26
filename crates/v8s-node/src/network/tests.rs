@@ -576,9 +576,44 @@ async fn a_pod_is_admitted_once_the_rules_apply_to_its_link() {
         refused.to_string(),
         "no link of the node leads to the pod address 10.42.0.5"
     );
+    let refused = f.network.admit_sandbox("sandbox", &pod, &[]).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "the runtime gave the pod no address"
+    );
     pod.spec.as_mut().unwrap().host_network = Some(true);
     admit(&pod, "192.168.1.1".parse().unwrap()).await.unwrap();
+    f.network.admit_sandbox("sandbox", &pod, &[]).await.unwrap();
     task.abort();
+}
+
+#[tokio::test]
+async fn dead_sandboxes_with_addresses_are_adopted_before_the_running_ones() {
+    let f = fixture("adopted", |_| {});
+    let (live, live_ip) = f.pod_with_sandbox("live", json!([])).await;
+    let (dead, dead_ip) = f.pod_with_sandbox("dead", json!([])).await;
+    let (stopped, _) = f.pod_with_sandbox("stopped", json!([])).await;
+    f.runtime.lose_sandbox(&dead);
+    f.runtime.stop_pod_sandbox(&stopped).await.unwrap();
+    let adopted = async || {
+        let found = PodNetwork::sandboxes_to_adopt(&*f.runtime).await?;
+        let found = found.into_iter().map(|(id, sandbox)| (id, sandbox.ips));
+        Ok::<Vec<_>, NetworkError>(found.collect())
+    };
+    let dead = (dead, vec![dead_ip]);
+    let live = (live, vec![live_ip]);
+    assert_eq!(adopted().await.unwrap(), [dead, live.clone()]);
+
+    let fail = |kind| {
+        let error = cri::RuntimeError::new(kind, "no answer");
+        f.runtime.fail_next("PodSandboxStatus", error);
+    };
+    // Two of the three are dead; one that cannot be read does not hold up the others.
+    fail(cri::ErrorKind::Other);
+    fail(cri::ErrorKind::Other);
+    assert_eq!(adopted().await.unwrap(), [live]);
+    fail(cri::ErrorKind::Unavailable);
+    assert!(adopted().await.is_err());
 }
 
 const LINKED: &str = "10.42.0.5";

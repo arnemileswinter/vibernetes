@@ -56,7 +56,7 @@ pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
 pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
 use crate::api::{CONFIGMAPS, ENDPOINT_SLICES, NODES, PODS};
-use crate::cri::{self, Runtime, v1};
+use crate::cri::{self, ErrorKind, Runtime, v1};
 use crate::kubelet_api::RuntimeRoute;
 
 /// The kernel is compared with the wanted state this often even when no Node changed.
@@ -430,6 +430,10 @@ impl PodNetwork {
     ) -> Result<(), NetworkError> {
         let spec = pod.spec.as_ref();
         if !spec.is_some_and(|spec| spec.host_network == Some(true)) {
+            if pod_ips.is_empty() {
+                let message = "the runtime gave the pod no address".to_owned();
+                return Err(NetworkError::Policy(message));
+            }
             self.mark_links_to(pod_ips)?;
         }
         self.policies
@@ -785,7 +789,7 @@ impl PodNetwork {
             .collect())
     }
 
-    /// Tells the policies which sandboxes run already, and which addresses they have.
+    /// Tells the policies which sandboxes are there already, and which addresses they have.
     async fn adopt_sandboxes<R: Runtime>(&self, runtime: &R) {
         loop {
             match Self::sandboxes_to_adopt(runtime).await {
@@ -798,12 +802,26 @@ impl PodNetwork {
         }
     }
 
+    /// The sandboxes with addresses, those last that have the better claim to them.
+    /// Containers may still run in one that is not ready.
     async fn sandboxes_to_adopt<R: Runtime>(
         runtime: &R,
     ) -> Result<Vec<(String, Sandbox)>, NetworkError> {
+        let mut sandboxes = runtime.list_pod_sandbox(None).await?;
+        sandboxes.sort_by_key(|sandbox| (sandbox.state == SANDBOX_READY, sandbox.created_at));
         let mut running = Vec::new();
-        for sandbox in Self::running_sandboxes(runtime).await? {
-            let ips = Self::sandbox_ips(runtime, &sandbox.id).await?;
+        for sandbox in sandboxes {
+            let ips = match Self::sandbox_ips(runtime, &sandbox.id).await {
+                Ok(ips) => ips,
+                // The runtime may never answer for what is left of a dead one.
+                Err(NetworkError::Runtime(error))
+                    if sandbox.state != SANDBOX_READY && error.kind == ErrorKind::Other =>
+                {
+                    tracing::warn!(sandbox = %sandbox.id, %error, "the addresses of a dead sandbox are not known");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if !ips.is_empty() {
                 running.push((sandbox.id.clone(), Sandbox::found(sandbox, ips)));
             }

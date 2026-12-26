@@ -464,6 +464,13 @@ impl FakeRuntime {
         }
     }
 
+    /// Has the sandbox lose the process that holds it, and nothing else.
+    pub fn lose_sandbox(&self, sandbox_id: &str) {
+        if let Some(sandbox) = self.state().sandboxes.get_mut(sandbox_id) {
+            sandbox.state = PodSandboxState::SandboxNotready;
+        }
+    }
+
     /// Drops every event subscription, as a restarting runtime does.
     pub fn close_event_streams(&self) {
         self.state().subscribers.clear();

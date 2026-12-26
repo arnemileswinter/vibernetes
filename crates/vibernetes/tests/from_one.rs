@@ -232,7 +232,9 @@ async fn several_servers_become_one_and_that_one_the_first_of_three() {
     fill(&leader.store, "several").await;
     let second = joined(&first, &gone).await;
     let id = second.node.status().await.unwrap().id;
-    leader.node.remove(id).await.unwrap();
+    v8s_consensus::cluster::remove(&leader.node, id, Duration::from_secs(30))
+        .await
+        .unwrap();
     second.shutdown().await;
     // One member is a control plane that needs nobody else.
     let newest = put(&leader.store, "things/one-member").await;
@@ -359,7 +361,14 @@ async fn a_member_without_the_state_does_not_start_and_the_other_goes_on_without
             let start = Member::start(prepared, &resume, file(&two.0), config(), now).await;
             let refused = start.err().unwrap().to_string();
             assert!(refused.contains("Keep the data directory"), "{refused}");
-            let refused = member::reset(&two.0, true).unwrap_err().to_string();
+            let refused = loop {
+                // What the start had open is closed a moment after it was refused.
+                let refused = member::reset(&two.0, true).unwrap_err().to_string();
+                if !refused.contains("already open") {
+                    break refused;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
             assert!(refused.contains("Keep the data directory"), "{refused}");
         }
     }

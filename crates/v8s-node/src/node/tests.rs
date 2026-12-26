@@ -220,6 +220,8 @@ async fn adopts_an_existing_node_and_restores_its_labels() {
     assert_eq!(labels["keep"], "me");
     assert_eq!(labels["topology.kubernetes.io/zone"], "a");
     assert!(!labels.contains_key("role"), "set at registration only");
+    let annotations = node.metadata.annotations.as_ref().unwrap();
+    assert_eq!(annotations[CONTROLLER_ATTACHES], "true");
     assert_eq!(node.spec.unwrap().pod_cidr.as_deref(), Some("10.1.0.0/24"));
 }
 

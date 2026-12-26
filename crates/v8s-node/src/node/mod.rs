@@ -61,6 +61,8 @@ const COMPARISON_OVERDUE_AFTER: Duration = Duration::from_secs(180);
 /// less.
 const SYSTEMD_DOWN_AFTER: Duration = RUNTIME_DOWN_AFTER;
 const STATUS_UPDATE_RETRIES: usize = 5;
+/// Says that the attach/detach controller, not the agent, attaches volumes to the node.
+const CONTROLLER_ATTACHES: &str = "volumes.kubernetes.io/controller-managed-attach-detach";
 
 /// What the last runtime status checks found, shared with everything that must not start
 /// work on a runtime that is not ready.
@@ -716,8 +718,9 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 
     /// Creates the Node object, or adopts the existing one of this name after restoring the
-    /// well-known labels. Other configured labels and the taints are set only on a new
-    /// node: on one that exists they belong to whoever administers it.
+    /// well-known labels and the word on who attaches volumes. Other configured labels and
+    /// the taints are set only on a new node: on one that exists they belong to whoever
+    /// administers it.
     ///
     /// # Errors
     /// The `Status` of the request that failed; the caller retries.
@@ -738,7 +741,7 @@ impl<R: Runtime> NodeLifecycle<R> {
                 name: Some(self.config.node_name.clone()),
                 labels: Some(self.default_labels()),
                 annotations: Some(BTreeMap::from([(
-                    "volumes.kubernetes.io/controller-managed-attach-detach".to_owned(),
+                    CONTROLLER_ATTACHES.to_owned(),
                     "true".to_owned(),
                 )])),
                 ..ObjectMeta::default()
@@ -766,6 +769,11 @@ impl<R: Runtime> NodeLifecycle<R> {
                         labels[key] = Value::String(want);
                         changed = true;
                     }
+                }
+                let annotations = &mut value["metadata"]["annotations"];
+                if annotations.get(CONTROLLER_ATTACHES).and_then(Value::as_str) != Some("true") {
+                    annotations[CONTROLLER_ATTACHES] = "true".into();
+                    changed = true;
                 }
                 if changed {
                     api::update(&*self.client, &self.node_ref(), &value).await?;

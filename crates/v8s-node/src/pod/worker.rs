@@ -50,7 +50,7 @@ impl<R: Runtime> Shared<R> {
     /// only be looked at again later.
     async fn fetch(&self, pod: &Pod) -> Option<RuntimePod> {
         let syncer = &self.syncer;
-        match runtime_pod::fetch(&*syncer.runtime, uid(pod)).await {
+        match Box::pin(runtime_pod::fetch(&*syncer.runtime, uid(pod))).await {
             Ok(runtime) => Some(runtime),
             Err(error) => {
                 // A runtime that is gone is a matter of the node, not of each of its pods.
@@ -578,7 +578,7 @@ impl<R: Runtime> Worker<R> {
                 if let Err(error) = stopped {
                     tracing::warn!(pod = %describe(pod), %error, "stopping an ended pod failed");
                     wait = RETRY;
-                } else if let Err(error) = syncer.volumes.release(pod_uid).await {
+                } else if let Err(error) = Box::pin(syncer.volumes.release(pod_uid)).await {
                     tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
                     wait = RETRY;
                 } else if let Err(error) = syncer.release_slice(pod_uid).await {

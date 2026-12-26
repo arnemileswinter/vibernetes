@@ -176,7 +176,7 @@ impl Runtime for GrpcRuntime {
             runtime_handler,
         };
         let response = call(request, SANDBOX_TIMEOUT, async |r| {
-            client.run_pod_sandbox(r).await
+            Box::pin(client.run_pod_sandbox(r)).await
         })
         .await?;
         if response.pod_sandbox_id.is_empty() {
@@ -253,7 +253,8 @@ impl Runtime for GrpcRuntime {
             sandbox_config: Some(sandbox_config),
         };
         let response = call(request, REQUEST_TIMEOUT, async |r| {
-            client.create_container(r).await
+            // The largest message there is, which each layer above would hold as well.
+            Box::pin(client.create_container(r)).await
         })
         .await?;
         if response.container_id.is_empty() {

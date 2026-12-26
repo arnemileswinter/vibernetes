@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
 //! Whole nodes over an in-memory transport: the driver, its workers and the
-//! public API, on tokio's paused clock.
+//! public API. Most run on tokio's paused clock, which also moves on while the thread
+//! of a log saves: a test that a jump past a timeout would fail runs on the real one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -532,7 +533,7 @@ async fn a_read_whose_question_was_lost_does_not_wait_until_it_gives_up() {
 
 /// An answer can wait longer in a queue than the process that asked lives,
 /// and its successor counts its questions anew.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_answer_to_an_earlier_process_confirms_no_read() {
     let mut cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
@@ -784,7 +785,7 @@ async fn the_server_that_holds_the_state_follows_no_leader_without_it() {
 
 /// Whoever is asked: the leader itself, which hands over and passes the
 /// question on, or a follower, for which the leader hands over.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_leader_is_removed_by_asking_any_member_once() {
     for of_the_leader in [true, false] {
         let mut cluster = Cluster::new(3).await;

@@ -281,6 +281,7 @@ def deploy():
             "data": {"prometheus.json": json.dumps(configuration()), "rules.json": json.dumps(rules())},
         },
         service("kube-state-metrics", MONITORING, 8080),
+        service("prometheus", MONITORING, 9090),
         deployment("kube-state-metrics", MONITORING, state_metrics),
         deployment("prometheus", MONITORING, prometheus),
         *workload(),
@@ -294,10 +295,10 @@ def pod_of(app, namespace):
 
 
 def ask(path, **parameters):
-    """Asks Prometheus by way of the API server's pod proxy."""
+    """Asks Prometheus by way of the API server's service proxy."""
     query = urllib.parse.urlencode(parameters)
-    pod = pod_of("prometheus", MONITORING)
-    answer = json.loads(kubectl("get", "--raw", f"/api/v1/namespaces/{MONITORING}/pods/{pod}:9090/proxy/api/v1/{path}?{query}"))
+    service = f"/api/v1/namespaces/{MONITORING}/services/prometheus:9090"
+    answer = json.loads(kubectl("get", "--raw", f"{service}/proxy/api/v1/{path}?{query}"))
     if answer["status"] != "success":
         raise Failed(f"{path}: {answer.get('error')}")
     return answer["data"]
@@ -389,7 +390,8 @@ def dashboards():
         return not [e for e in waiting if not any(re.search(known, e) for known in EXPECTED_EMPTY)]
 
     try:
-        wait("every query has data", answered, patience=420, pause=20)
+        # A round of all queries takes minutes, and the first ones are asked before their rules have results.
+        wait("every query has data", answered, patience=1200, pause=20)
     except Failed:
         unexpected = [
             f"  {place}: {' '.join(expression.split())}"

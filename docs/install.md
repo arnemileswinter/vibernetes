@@ -32,11 +32,13 @@ tested is what the nixpkgs revision pinned in `flake.nix` ships. runc in place
 of crun is not tested.
 
 containerd reads the CNI configuration from a directory the agent writes to,
-`<state directory>/cni/net.d`. The module configures containerd like this
-(config `version = 4`); on another distribution write the equivalent:
+`<state directory>/cni/net.d`. The module configures containerd like this. On
+another distribution write it into `/etc/containerd/config.toml`, with the
+directories its packages use, and restart containerd. Every containerd 2 reads
+`version = 3`; 1.7 does not, see [Debian 13](#debian-13):
 
 ```toml
-version = 4
+version = 3
 
 [plugins."io.containerd.cri.v1.runtime"]
 disable_hugetlb_controller = false
@@ -61,6 +63,16 @@ use more than it asks for. With `disable_hugetlb_controller = false` it sets
 them, and only logs a warning for each container where the kernel has no
 `hugetlb` controller.
 
+Load the kernel modules and set the sysctls at every boot, the modules in
+`/etc/modules-load.d/vibernetes.conf`, one name in a line, and the sysctls in
+`/etc/sysctl.d/90-vibernetes.conf`; `systemctl restart systemd-modules-load` and
+`sysctl --system` apply both at once.
+
+Leave a service off that empties the whole nftables ruleset when it starts or
+reloads, as `nftables.service` does where `/etc/nftables.conf` has `flush
+ruleset`. The agent puts its tables back, but until then no NetworkPolicy and no
+Service holds.
+
 The agent removes every pod slice below `kubepods.slice` that belongs to no pod
 it or its runtime knows, and kills what runs there. Stop and clean up a k3s or
 kubelet on the machine before the first start.
@@ -73,6 +85,36 @@ private mount namespace (`ProtectSystem`, `ProtectHome`, `PrivateTmp`,
 containerd must see and sets the setgid bit on volume directories. For a server
 with `--disable-agent`, which does neither, `dist/server-only.conf` adds them.
 What the unit may do is in [security.md § The systemd unit](security.md#the-systemd-unit).
+
+### Debian 13
+
+```sh
+apt-get install containerd crun containernetworking-plugins nftables
+```
+
+These are containerd 1.7, which knows `version = 2` and other names, and the CNI
+plugins in `/usr/lib/cni`. `/etc/containerd/config.toml`:
+
+```toml
+version = 2
+
+[plugins."io.containerd.grpc.v1.cri"]
+disable_hugetlb_controller = false
+
+[plugins."io.containerd.grpc.v1.cri".containerd]
+default_runtime_name = "crun"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun]
+runtime_type = "io.containerd.runc.v2"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun.options]
+BinaryName = "/usr/bin/crun"
+SystemdCgroup = true
+
+[plugins."io.containerd.grpc.v1.cri".cni]
+bin_dir = "/usr/lib/cni"
+conf_dir = "/var/lib/vibernetes/cni/net.d"
+```
 
 ### systemd before 253
 

@@ -76,10 +76,17 @@ Needs containerd with crun, the CNI plugins, `nft` and the kernel features
 listed in [docs/install.md § Requirements](docs/install.md#requirements). This
 path is not tested.
 
-Install the binary at `/usr/local/bin/vibernetes` and
-[dist/vibernetes.service](dist/vibernetes.service) at
-`/etc/systemd/system/vibernetes.service`. The unit reads role and flags from
-`/etc/vibernetes/env`. On the server:
+A release has a static binary for each architecture,
+`vibernetes-<tag>-<arch>-linux`, and `SHA256SUMS`. As root, on every machine,
+with [dist/vibernetes.service](dist/vibernetes.service) of the same tag:
+
+```sh
+install -m 0755 vibernetes-<tag>-x86_64-linux /usr/local/bin/vibernetes
+install -m 0644 vibernetes.service /etc/systemd/system/vibernetes.service
+install -d /etc/vibernetes
+```
+
+The unit reads role and flags from `/etc/vibernetes/env`. On the server:
 
 ```sh
 V8S_ROLE=server
@@ -93,11 +100,20 @@ kubectl get nodes
 vibernetes token create --out=/root/node.token
 ```
 
-On the agent, after copying the token file:
+[kubectl](https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/) is not
+part of the release; use 1.37 to 1.39, distributions often have older ones.
+
+On the agent, make the state directory with `install -d -m 0700
+/var/lib/vibernetes` and copy the token file into it, mode 0600 and owned by
+root. Its `/etc/vibernetes/env`:
 
 ```sh
 V8S_ROLE=agent
 V8S_FLAGS=--data-dir=/var/lib/vibernetes --server=https://192.0.2.10:6443 --node-ip=192.0.2.11 --token-file=/var/lib/vibernetes/node.token
+```
+
+```sh
+systemctl enable --now vibernetes
 ```
 
 ## Documentation

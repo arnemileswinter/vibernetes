@@ -392,7 +392,11 @@ mod tests {
         let config = Config::new("n1", vec![ip]);
         let pods = Arc::new(PodDirectory::default());
         let systemd = FakeSystemd::new(root.clone());
-        let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+        let slices = Arc::new(Slices::managed_by(
+            root.clone(),
+            root.join("units"),
+            systemd.clone(),
+        ));
         let clock = crate::Clock::starting_at(1_000);
         let (events, _) = EventRecorder::new(Arc::new(FakeClient::new()), clock, "n1");
         let cgroup = PodsCgroup::new(slices, pods.clone(), events, &config, &machine());
@@ -529,7 +533,11 @@ mod tests {
             pods.put(name, burstable(name, cpu), &Arc::new(Notify::new()));
         }
         let systemd = FakeSystemd::new(root.clone());
-        let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+        let slices = Arc::new(Slices::managed_by(
+            root.clone(),
+            root.join("units"),
+            systemd.clone(),
+        ));
         let client = Arc::new(FakeClient::new());
         let clock = crate::Clock::starting_at(1_000);
         let (events, write_events) = EventRecorder::new(client.clone(), clock, "n1");

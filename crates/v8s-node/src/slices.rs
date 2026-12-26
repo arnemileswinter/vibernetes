@@ -302,9 +302,21 @@ async fn remove_cgroups(dir: &Path) -> Result<(), SliceError> {
     }
 }
 
+/// Where systemd looks for units made at run time.
+const RUNTIME_UNITS: &str = "/run/systemd/system";
+/// The drop-in directories for `kubepods.slice` and for every slice below it.
+const DROP_INS: [&str; 2] = ["kubepods.slice.d", "kubepods-.slice.d"];
+const DROP_IN: &str = "10-vibernetes.conf";
+/// systemd gives a slice its default dependencies when it first hears the name, before it
+/// is told that it shall have none, and one of them ends the slice, and all that runs in
+/// it, at the start of a shutdown. A drop-in is read in time.
+const OUTLASTS_SHUTDOWN: &str = "[Unit]\nDefaultDependencies=no\n";
+
 /// The slices below the cgroup hierarchy at `root`. Paths are relative to it.
 pub(crate) struct Slices {
     root: PathBuf,
+    /// The directory of units that the drop-ins go to.
+    units: PathBuf,
     systemd: Arc<dyn ServiceManager>,
     /// Since when systemd has answered no call, and why.
     unanswered: Mutex<Option<(Instant, String)>>,
@@ -313,12 +325,17 @@ pub(crate) struct Slices {
 
 impl Slices {
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self::managed_by(root, Arc::new(Systemd::new()))
+        Self::managed_by(root, PathBuf::from(RUNTIME_UNITS), Arc::new(Systemd::new()))
     }
 
-    pub(crate) fn managed_by(root: PathBuf, systemd: Arc<dyn ServiceManager>) -> Self {
+    pub(crate) fn managed_by(
+        root: PathBuf,
+        units: PathBuf,
+        systemd: Arc<dyn ServiceManager>,
+    ) -> Self {
         Self {
             root,
+            units,
             systemd,
             unanswered: Mutex::default(),
             fell_silent: Notify::new(),
@@ -353,6 +370,47 @@ impl Slices {
             _ => *unanswered = None,
         }
         called
+    }
+
+    /// Has the slices made from now on outlast the start of a shutdown, so that it is the
+    /// agent that stops the pods in them.
+    fn outlast_shutdown(&self) -> io::Result<()> {
+        for dir in DROP_INS {
+            let dir = self.units.join(dir);
+            let file = dir.join(DROP_IN);
+            if std::fs::read_to_string(&file).is_ok_and(|text| text == OUTLASTS_SHUTDOWN) {
+                continue;
+            }
+            std::fs::create_dir_all(&dir)?;
+            // systemd reads no file of this name.
+            let new = file.with_extension("new");
+            std::fs::write(&new, OUTLASTS_SHUTDOWN)?;
+            std::fs::rename(&new, &file)?;
+        }
+        Ok(())
+    }
+
+    /// Takes back what [`Self::outlast_shutdown`] wrote, and nothing of anybody else's.
+    fn forget_drop_ins(&self) -> io::Result<()> {
+        for dir in DROP_INS {
+            let dir = self.units.join(dir);
+            match std::fs::remove_file(dir.join(DROP_IN)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            match std::fs::remove_dir(&dir) {
+                Err(error)
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn has(&self, path: &Path, limits: &Limits) -> bool {
@@ -425,6 +483,14 @@ impl Slices {
             Some(parent) if parent != Path::new("") => unit_of(parent)?,
             _ => ROOT_SLICE,
         };
+        if let Err(error) = self.outlast_shutdown() {
+            tracing::warn!(
+                %error,
+                units = %self.units.display(),
+                "a shutdown of the machine will not wait for pods: systemd cannot be told to \
+                 keep their slices"
+            );
+        }
         let limiting = limits.properties();
         let parents = [parent];
         let mut properties = vec![
@@ -514,7 +580,8 @@ impl Slices {
         Ok(())
     }
 
-    /// Removes the slices of all pods and those above them; returns what went wrong.
+    /// Removes the slices of all pods and those above them, and what systemd was told of
+    /// them; returns what went wrong.
     pub(crate) async fn remove_all(&self) -> Vec<String> {
         let mut failures = Vec::new();
         let pods = self.of_pods().into_iter().map(|slice| slice.path);
@@ -523,6 +590,12 @@ impl Slices {
             if let Err(error) = self.remove(&path).await {
                 failures.push(format!("removing the slice {}: {error}", path.display()));
             }
+        }
+        if let Err(error) = self.forget_drop_ins() {
+            let units = self.units.display();
+            failures.push(format!(
+                "removing the drop-ins of slices in {units}: {error}"
+            ));
         }
         failures
     }
@@ -538,7 +611,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let systemd = FakeSystemd::new(root.clone());
-        let slices = Slices::managed_by(root.clone(), systemd.clone());
+        let slices = Slices::managed_by(root.clone(), root.join("units"), systemd.clone());
         (root, systemd, slices)
     }
 
@@ -772,7 +845,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_controller_may_come_late_but_not_never() {
         let (root, _, _) = slices("late");
-        let slices = Slices::managed_by(root.clone(), Arc::new(Idle));
+        let slices = Slices::managed_by(root.clone(), root.join("units"), Arc::new(Idle));
         let path = pod_path("a");
         let dir = root.join(&path);
         let limits = Limits {
@@ -821,10 +894,60 @@ mod tests {
         slices.remove(&path).await.unwrap();
 
         // A cgroup systemd knows nothing of goes as well.
-        let slices = Slices::managed_by(root.clone(), Arc::new(Idle));
+        let slices = Slices::managed_by(root.clone(), root.join("units"), Arc::new(Idle));
         std::fs::create_dir_all(dir.join("cri-containerd-1.scope")).unwrap();
         slices.remove(&path).await.unwrap();
         assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slices_are_told_to_outlast_the_start_of_a_shutdown_before_they_are_made() {
+        let (root, systemd, slices) = slices("shutdown");
+        let units = root.join("units");
+        let files = || {
+            let mut found: Vec<String> = Vec::new();
+            for dir in std::fs::read_dir(&units).unwrap() {
+                let dir = dir.unwrap();
+                for file in std::fs::read_dir(dir.path()).unwrap() {
+                    let (dir, file) = (dir.file_name(), file.unwrap().file_name());
+                    found.push(format!("{}/{}", dir.display(), file.display()));
+                }
+            }
+            found.sort();
+            found
+        };
+        let ours = [
+            "kubepods-.slice.d/10-vibernetes.conf",
+            "kubepods.slice.d/10-vibernetes.conf",
+        ];
+        systemd.refuse(true);
+        slices
+            .apply(&pod_path("a"), &some_limits())
+            .await
+            .unwrap_err();
+        assert_eq!(files(), ours);
+        for file in ours {
+            let text = std::fs::read_to_string(units.join(file)).unwrap();
+            assert_eq!(text, "[Unit]\nDefaultDependencies=no\n");
+        }
+
+        // One that is not as it should be is put right with the next slice.
+        std::fs::write(units.join(ours[0]), "").unwrap();
+        systemd.refuse(false);
+        slices.apply(&pod_path("a"), &some_limits()).await.unwrap();
+        assert_eq!(files(), ours);
+        assert_ne!(std::fs::read_to_string(units.join(ours[0])).unwrap(), "");
+
+        std::fs::write(units.join("kubepods.slice.d/50-other.conf"), "").unwrap();
+        assert_eq!(slices.remove_all().await, Vec::<String>::new());
+        assert_eq!(files(), ["kubepods.slice.d/50-other.conf"]);
+        assert!(!units.join("kubepods-.slice.d").exists());
+
+        // Pods run where the drop-ins cannot be written, too.
+        std::fs::remove_dir_all(&units).unwrap();
+        std::fs::write(&units, "").unwrap();
+        slices.apply(&pod_path("b"), &some_limits()).await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

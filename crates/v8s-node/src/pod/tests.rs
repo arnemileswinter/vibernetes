@@ -304,6 +304,7 @@ impl Cluster {
         syncer.static_pod_check = Some(crate::pod::static_pods::fixture::check);
         syncer.slices = Arc::new(Slices::managed_by(
             self.config.cgroup_root.clone(),
+            self.config.root_dir.join("units"),
             self.systemd.clone(),
         ));
         let syncer = Arc::new(syncer);

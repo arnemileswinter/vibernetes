@@ -668,7 +668,11 @@ fn what_keeps_the_node_from_being_fit_for_pods_is_named() {
 async fn only_a_systemd_that_stays_silent_makes_the_node_not_ready() {
     let root = std::env::temp_dir().join(format!("v8s-node-silent-{}", std::process::id()));
     let systemd = FakeSystemd::new(root.clone());
-    let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+    let slices = Arc::new(Slices::managed_by(
+        root.clone(),
+        root.join("units"),
+        systemd.clone(),
+    ));
     let health = RuntimeHealth::default();
     health.depend_on(slices.clone());
     let limits = Limits {

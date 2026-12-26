@@ -336,6 +336,10 @@ fn encode_change(change: &Change) -> Vec<u8> {
             w.u8(2);
             w.u64(*id);
         }
+        Change::MayRemove { id } => {
+            w.u8(3);
+            w.u64(*id);
+        }
     }
     w.0
 }
@@ -354,13 +358,14 @@ fn decode_change(frame: Bytes) -> Result<Change, WireError> {
         },
         1 => Change::Promote { id: r.u64()? },
         2 => Change::Remove { id: r.u64()? },
+        3 => Change::MayRemove { id: r.u64()? },
         _ => return Err(WireError::Invalid("change")),
     };
     r.end()?;
     Ok(change)
 }
 
-const REJECTED: [Rejected; 13] = [
+const REJECTED: [Rejected; 12] = [
     Rejected::Busy,
     Rejected::TooLarge,
     Rejected::Transferring,
@@ -373,7 +378,6 @@ const REJECTED: [Rejected; 13] = [
     Rejected::IsLeader,
     Rejected::NotVoter,
     Rejected::Removed,
-    Rejected::NoMajority,
 ];
 
 fn encode_reply(reply: &Reply) -> Vec<u8> {
@@ -392,6 +396,13 @@ fn encode_reply(reply: &Reply) -> Vec<u8> {
             w.u8(1);
             w.u64(leader.unwrap_or(0));
             w.bytes(b"");
+        }
+        Reply::Refused(Rejected::NoMajority { silent }) => {
+            w.u8(4);
+            w.u8(u8::try_from(silent.len()).unwrap_or(u8::MAX));
+            for id in silent.iter().take(usize::from(u8::MAX)) {
+                w.u64(*id);
+            }
         }
         Reply::Refused(rejected) => {
             w.u8(2);
@@ -426,6 +437,11 @@ fn decode_reply(frame: Bytes) -> Result<Reply, WireError> {
             )
         }
         3 => Reply::Unknown,
+        4 => {
+            let count = r.u8()?;
+            let silent = (0..count).map(|_| r.u64()).collect::<Result<_, _>>()?;
+            Reply::Refused(Rejected::NoMajority { silent })
+        }
         _ => return Err(WireError::Invalid("reply")),
     };
     r.end()?;
@@ -961,7 +977,7 @@ async fn serve<C: Channel>(
                 let own = match &change {
                     Change::AddLearner { id, key, .. } => *id == peer.node && *key == peer.key,
                     Change::Promote { id } => *id == peer.node,
-                    Change::Remove { .. } => false,
+                    Change::Remove { .. } | Change::MayRemove { .. } => false,
                 };
                 let allowed = member
                     || (own && standing == Standing::Admitted && services.stands_by(peer).await);
@@ -1186,6 +1202,7 @@ mod tests {
             },
             Change::Promote { id: 7 },
             Change::Remove { id: u64::MAX },
+            Change::MayRemove { id: 4 },
         ];
         for change in changes {
             assert_eq!(decode_change(encode_change(&change).into()), Ok(change));

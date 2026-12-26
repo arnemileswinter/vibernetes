@@ -258,9 +258,21 @@ pub async fn join<T: Transport>(
 /// for that reason or another, nothing was removed yet and the question is
 /// put again, for as long as `patience`.
 pub async fn remove(node: &Node, id: NodeId, patience: Duration) -> Result<(), ChangeError> {
+    settled(|| node.remove(id), patience).await
+}
+
+/// Whether [`remove`] would be refused, asked in the same way.
+pub async fn may_remove(node: &Node, id: NodeId, patience: Duration) -> Result<(), ChangeError> {
+    settled(|| node.may_remove(id), patience).await
+}
+
+async fn settled<F>(ask: impl Fn() -> F, patience: Duration) -> Result<(), ChangeError>
+where
+    F: Future<Output = Result<(), ChangeError>>,
+{
     let deadline = tokio::time::Instant::now() + patience;
     loop {
-        match node.remove(id).await {
+        match ask().await {
             Err(
                 ChangeError::NotLeader { .. }
                 | ChangeError::Lost

@@ -83,7 +83,7 @@ const MAX_TOKENS: usize = 16;
 const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
 const JOINING: &str = "joining";
-/// There once the leader knew that this directory is one from before.
+/// Holds the id of the member whose disk the leader knew to be one from before.
 const SET_BACK: &str = "set-back";
 /// Is there from a reset or a restore until the word of every token from before it has
 /// ended.
@@ -598,16 +598,17 @@ fn vacant(dir: &Path) -> Result<(), Error> {
 /// directory: a joining server receives them here.
 pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, Error> {
     let dir = &settings.dir;
-    if dir.join(SET_BACK).exists() {
-        // It would vote again until the leader tells it once more.
-        return Err(RecoverError::SetBack.into());
-    }
     if matches!(settings.mode, Mode::Join { .. }) && !is_member(dir) {
         // Before the log is there, which would make the directory a member's.
         vacant(dir)?;
     }
     let mut log = Redb::open(&dir.join(LOG))?;
     if let Some(identity) = log.identity()? {
+        let set_back = std::fs::read_to_string(dir.join(SET_BACK));
+        if set_back.is_ok_and(|id| id == format!("{:016x}", identity.node)) {
+            // It would vote again until the leader tells it once more.
+            return Err(RecoverError::SetBack.into());
+        }
         let peers = Peers::load(dir)?;
         // A server that stopped before it was made a voter asks again;
         // asking is harmless once it is one.
@@ -1089,6 +1090,17 @@ async fn list(node: &Node) -> Result<String, String> {
     Ok(out)
 }
 
+fn not_removed(id: NodeId, silent: &[NodeId]) -> String {
+    let silent: Vec<_> = silent.iter().map(|id| format!("{id:016x}")).collect();
+    format!(
+        "{id:016x} was not removed: without it too few servers answer to agree on anything. These \
+         do not answer: {}. Bring them back, or remove them first if they are gone for good. As \
+         the last way, when no majority is left, `vibernetes member reset` makes one server a \
+         control plane of its own.",
+        silent.join(", ")
+    )
+}
+
 async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
     if request == "token" {
         let token = Token::issue(node, store, dir).await;
@@ -1101,6 +1113,12 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
         .strip_prefix("remove ")
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
+    // A removal that is refused leaves the join tokens good.
+    if let Err(ChangeError::Rejected(Rejected::NoMajority { silent })) =
+        cluster::may_remove(node, id, REMOVE_PATIENCE).await
+    {
+        return Err(not_removed(id, &silent));
+    }
     // Whoever has the removed server may have made tokens on it and had others let in: no
     // token made before this lets a server in, and no server, whatever it remembers, lets
     // one that was let in ask to be added.
@@ -1130,6 +1148,10 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
                 )),
             }
         }
+        Err(ChangeError::Rejected(Rejected::NoMajority { silent })) => Err(format!(
+            "{} The join tokens made until now have ended.",
+            not_removed(id, &silent)
+        )),
         Err(ChangeError::NotLeader { .. }) => {
             Err("leadership is moving to another server; ask again".to_owned())
         }
@@ -1406,7 +1428,7 @@ impl Member {
             replica::drive(driver, node.clone(), proposals),
         ));
         let (failing, stored) = (node.clone(), store.clone());
-        let set_back = settings.dir.join(SET_BACK);
+        let (set_back, own_id) = (settings.dir.join(SET_BACK), identity.node);
         let mut tasks = vec![
             control(&settings.dir, node.clone(), store.clone())?,
             // Without it the other servers do not reach this one.
@@ -1420,7 +1442,8 @@ impl Member {
             fatal("consensus", &stopping, async move {
                 let failure = failing.failed().await;
                 if failure.part == Part::SetBack
-                    && let Err(error) = write_private(&set_back, failure.why.as_bytes())
+                    && let Err(error) =
+                        write_private(&set_back, format!("{own_id:016x}").as_bytes())
                 {
                     warn!(%error, "cannot keep this server from starting again");
                 }

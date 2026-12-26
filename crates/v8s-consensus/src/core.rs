@@ -223,10 +223,15 @@ pub enum Rejected {
     #[error("not a voter")]
     NotVoter,
     #[error(
-        "without it too few of the voters that are left answer to agree on anything; bring those \
-         back or remove them first"
+        "without it no majority of the voters that are left answers; silent: {}",
+        hex(silent)
     )]
-    NoMajority,
+    NoMajority { silent: Vec<NodeId> },
+}
+
+fn hex(ids: &[NodeId]) -> String {
+    let ids: Vec<_> = ids.iter().map(|id| format!("{id:016x}")).collect();
+    ids.join(", ")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +246,10 @@ pub enum Change {
         id: NodeId,
     },
     Remove {
+        id: NodeId,
+    },
+    /// Changes nothing, and is refused where the removal would be.
+    MayRemove {
         id: NodeId,
     },
 }
@@ -684,7 +693,7 @@ impl Raft {
             return Err(Rejected::ChangeInProgress);
         }
         let mut next = self.membership.clone();
-        match change {
+        match change.clone() {
             Change::AddLearner { id, address, key } => {
                 if next.members.contains_key(&id) {
                     return Err(Rejected::AlreadyMember);
@@ -721,21 +730,33 @@ impl Raft {
                 }
                 member.voter = true;
             }
-            Change::Remove { id } => {
-                if id == self.cfg.id {
-                    return Err(Rejected::IsLeader);
-                }
+            Change::Remove { id } | Change::MayRemove { id } => {
                 if next.members.remove(&id).is_none() {
                     return Err(Rejected::UnknownMember);
                 }
                 next.removed.insert(id);
                 let answers = |id: &NodeId| {
                     let peer = lead.peers.get(id);
-                    peer.is_some_and(|p| now.saturating_sub(p.last_ack) < self.cfg.election_min_ms)
+                    peer.is_some_and(|p| {
+                        p.heard && now.saturating_sub(p.last_ack) < self.cfg.election_min_ms
+                    })
                 };
-                let left = next.voters().filter(|id| *id == self.cfg.id || answers(id));
-                if left.count() < next.quorum() {
-                    return Err(Rejected::NoMajority);
+                let left = next.voters().filter(|id| *id != self.cfg.id);
+                let silent: Vec<_> = left.filter(|id| !answers(id)).collect();
+                if next.voters().count() - silent.len() < next.quorum() {
+                    // A new leader does not know yet who answers.
+                    let new = now.saturating_sub(lead.since) < self.cfg.election_min_ms;
+                    return Err(if new {
+                        Rejected::NotReady
+                    } else {
+                        Rejected::NoMajority { silent }
+                    });
+                }
+                if matches!(change, Change::MayRemove { .. }) {
+                    return Ok((self.commit, self.term));
+                }
+                if id == self.cfg.id {
+                    return Err(Rejected::IsLeader);
                 }
             }
         }
@@ -1247,6 +1268,7 @@ impl Raft {
                 .map(|id| (*id, Progress::new(next, self.now)))
                 .collect(),
             first_index: next,
+            since: self.now,
             seq: 0,
             heartbeat_due: 0,
             quorum_due: self.now.saturating_add(self.cfg.election_min_ms),
@@ -1677,7 +1699,7 @@ impl Raft {
         let Some(progress) = lead.peers.get_mut(&from) else {
             return;
         };
-        progress.last_ack = now;
+        progress.hear(now);
         if success {
             if index > last {
                 return;
@@ -1715,7 +1737,7 @@ impl Raft {
         let Some(progress) = lead.peers.get_mut(&from) else {
             return;
         };
-        progress.last_ack = now;
+        progress.hear(now);
         progress.acked_seq = progress.acked_seq.max(seq);
         if let Flow::Probe { paused } = &mut progress.flow {
             *paused = false;
@@ -1815,7 +1837,7 @@ impl Raft {
         else {
             return;
         };
-        progress.last_ack = now;
+        progress.hear(now);
         let abort = match &progress.flow {
             Flow::Snapshot(Snap::Sent {
                 meta,
@@ -2157,5 +2179,107 @@ impl Raft {
             ),
             None => out.push(Effect::ReadFailed { id: read.id }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATE: Digest = Digest([1; 16]);
+
+    /// The first of `voters` servers, none of which has done anything since
+    /// entry 5 of term 1.
+    fn server(voters: NodeId) -> Raft {
+        let mut membership = Membership::default();
+        for id in 1..=voters {
+            let member = Membership::single(id, String::new(), KeyPin([id as u8; 48]));
+            membership.members.extend(member.members);
+        }
+        let floor = SnapshotMeta {
+            index: 5,
+            term: 1,
+            state: STATE,
+            membership,
+            ..SnapshotMeta::default()
+        };
+        let recovered = Recovered {
+            hard: HardState {
+                term: 1,
+                vote: None,
+            },
+            floor,
+            entries: Vec::new(),
+            memberships: Vec::new(),
+            intent: None,
+        };
+        Raft::new(Config::new(1, 1), recovered, (5, STATE), 0).unwrap()
+    }
+
+    /// Does `call`, lets the disk take what it is given, and returns what is
+    /// sent.
+    fn sent(
+        raft: &mut Raft,
+        now: u64,
+        call: impl FnOnce(&mut Raft, &mut Vec<Effect>),
+    ) -> Vec<Message> {
+        let mut out = Vec::new();
+        call(raft, &mut out);
+        let mut messages = Vec::new();
+        while !out.is_empty() {
+            for effect in std::mem::take(&mut out) {
+                match effect {
+                    Effect::Send { message, .. } => messages.push(message),
+                    Effect::Save(save) => raft.saved(now, save.generation, &mut out),
+                    Effect::Apply(entries) => {
+                        let last = entries.last().unwrap().index;
+                        raft.applied(now, last, &mut out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        messages
+    }
+
+    /// Who leads anew has heard of nobody: a voter that only has not answered
+    /// yet is not called silent, and one that is silent not alive.
+    #[test]
+    fn a_new_leader_waits_before_it_says_who_is_silent() {
+        let mut raft = server(3);
+        let from = |raft: &mut Raft, now, message| {
+            sent(raft, now, |raft, out| raft.step(now, 2, message, out));
+        };
+        let began = 5000;
+        sent(&mut raft, began, |raft, out| raft.tick(began, out));
+        for pre in [true, false] {
+            let term = 2;
+            let granted = true;
+            from(&mut raft, began, Message::VoteReply { term, granted, pre });
+        }
+        assert_eq!(raft.status().role, Role::Leader);
+        let reply = Message::AppendReply {
+            term: 2,
+            success: true,
+            index: 6,
+            hint: 0,
+        };
+        from(&mut raft, began, reply);
+        let remove = |raft: &mut Raft, now| {
+            let mut out = Vec::new();
+            raft.change_membership(now, Change::MayRemove { id: 2 }, &mut out)
+        };
+        assert_eq!(remove(&mut raft, began + 1), Err(Rejected::NotReady));
+        let later = began + 2500;
+        let silent = vec![3];
+        assert_eq!(
+            remove(&mut raft, later),
+            Err(Rejected::NoMajority { silent })
+        );
+        let heard = Message::HeartbeatReply { term: 2, seq: 1 };
+        sent(&mut raft, later, |raft, out| {
+            raft.step(later, 3, heard, out)
+        });
+        assert!(remove(&mut raft, later).is_ok());
     }
 }

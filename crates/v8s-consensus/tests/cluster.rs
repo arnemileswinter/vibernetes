@@ -1119,21 +1119,71 @@ async fn a_server_on_a_disk_from_before_ends_and_says_so() {
     cluster.put("since", "2").await;
 }
 
+/// Whether a removal is refused because `silent` does not answer. One that is
+/// taken all the same is never agreed on, and nobody answers.
+async fn is_refused(
+    removal: impl Future<Output = Result<(), ChangeError>>,
+    silent: NodeId,
+) -> bool {
+    let answer = tokio::time::timeout(Duration::from_secs(120), removal).await;
+    matches!(answer, Ok(Err(ChangeError::Rejected(Rejected::NoMajority { silent: named }))) if named == [silent])
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_removal_that_leaves_no_majority_is_refused() {
     let mut cluster = Cluster::new(3).await;
-    let leader = cluster.leader().await;
-    let mut others = cluster.servers.keys().copied().filter(|id| *id != leader);
+    let first = cluster.leader().await;
+    let mut others = cluster.servers.keys().copied().filter(|id| *id != first);
     let (down, up) = (others.next().unwrap(), others.next().unwrap());
     drop(others);
     cluster.stop(down).await;
+    let patience = Duration::from_secs(60);
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let node = cluster.node(cluster.leader().await).clone();
-    let refused = node.remove(up).await;
-    let unmade = matches!(refused, Err(ChangeError::Rejected(Rejected::NoMajority)));
-    assert!(unmade, "{refused:?}");
-    cluster.put("still", "agreed").await;
-    node.remove(down).await.unwrap();
-    node.remove(up).await.unwrap();
+    for id in [up, first] {
+        for asked in [up, first] {
+            let node = cluster.node(asked);
+            let asked = cluster::may_remove(node, id, patience);
+            assert!(is_refused(asked, down).await);
+            let asked = cluster::remove(node, id, patience);
+            assert!(is_refused(asked, down).await);
+        }
+    }
+    // One that has just begun to lead does not take the silent one for alive.
+    let node = cluster.node(cluster.leader().await);
+    let (old, new) = if node.id() == first {
+        (first, up)
+    } else {
+        (up, first)
+    };
+    node.transfer_leadership(Some(new)).await.unwrap();
+    let asked = cluster::remove(cluster.node(new), old, patience);
+    assert!(is_refused(asked, down).await);
+
+    let node = cluster.node(up);
+    cluster::may_remove(node, down, patience).await.unwrap();
+    let status = node.status().await.unwrap();
+    assert!(status.membership.members.contains_key(&down));
+    cluster::remove(node, down, patience).await.unwrap();
+    cluster::remove(node, first, patience).await.unwrap();
+    cluster.stop(first).await;
     cluster.put("alone", "agreed").await;
+}
+
+/// Two of five are gone for good: they can be taken out, one after the other.
+#[tokio::test(start_paused = true)]
+async fn the_dead_are_removed_while_a_majority_lives() {
+    let mut cluster = Cluster::new(5).await;
+    for down in [4, 5] {
+        cluster.stop(down).await;
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for down in [4, 5] {
+        let patience = Duration::from_secs(60);
+        cluster::remove(cluster.node(1), down, patience)
+            .await
+            .unwrap();
+        cluster.put("gone", &down.to_string()).await;
+    }
+    let status = cluster.node(1).status().await.unwrap();
+    assert_eq!(status.membership.voters().collect::<Vec<_>>(), [1, 2, 3]);
 }

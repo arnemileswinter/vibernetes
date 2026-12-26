@@ -1174,7 +1174,10 @@ async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
         }],
     };
     let store = open();
-    store.replay(batch(1, "plain/a", b("x")), at(1)).await.unwrap();
+    store
+        .replay(batch(1, "plain/a", b("x")), at(1))
+        .await
+        .unwrap();
     let envelope = ToySealer { active: 1 }.seal(b"secrets/a", &b("x")).unwrap();
     let secret = batch(2, "secrets/a", envelope);
     for _ in 0..2 {

@@ -7,6 +7,8 @@ pub(super) struct Leader {
     pub peers: BTreeMap<NodeId, Progress>,
     /// The entry this leader wrote on election; its commit commits all before.
     pub first_index: Index,
+    /// When it began to lead.
+    pub since: u64,
     /// Heartbeat round. A quorum answering a round proves leadership at the
     /// time the round was sent.
     pub seq: u64,
@@ -68,6 +70,9 @@ pub(super) struct Progress {
     pub inflight_bytes: usize,
     pub acked_seq: u64,
     pub last_ack: u64,
+    /// Whether it answered this leader at all: `last_ack` begins with the
+    /// leadership.
+    pub heard: bool,
 }
 
 impl Progress {
@@ -80,7 +85,13 @@ impl Progress {
             inflight_bytes: 0,
             acked_seq: 0,
             last_ack: now,
+            heard: false,
         }
+    }
+
+    pub fn hear(&mut self, now: u64) {
+        self.last_ack = now;
+        self.heard = true;
     }
 
     pub fn acknowledge(&mut self, index: Index) {

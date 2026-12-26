@@ -934,7 +934,8 @@ vibernetes member remove <id> --data-dir=/var/lib/vibernetes
 address of every server. `remove` takes a server out for good, so that it no
 longer counts for the majority, and prints `removed <id>`. It refuses while too
 few of the voters that would be left answer to be a majority: with one of three
-servers down, only that one can be removed. After an error it can be repeated. If the id was no member, because it was removed before or is
+servers down, only that one can be removed. The answer names the silent ones,
+and the join tokens stay good. After an error it can be repeated. If the id was no member, because it was removed before or is
 mistyped, the answer begins with `nothing removed:` and lists the members; the
 exit code is 0 then too, so scripts look at the answer. The removed server's
 data directory must not be started again; a replacement joins with an empty one.

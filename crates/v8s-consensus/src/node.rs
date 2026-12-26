@@ -487,6 +487,11 @@ impl Node {
         self.removal(id, true).await
     }
 
+    /// Whether the leader would refuse now to remove `id`. Changes nothing.
+    pub async fn may_remove(&self, id: NodeId) -> Result<(), ChangeError> {
+        self.change(Change::MayRemove { id }, true).await
+    }
+
     async fn removal(&self, id: NodeId, forward: bool) -> Result<(), ChangeError> {
         match self.change(Change::Remove { id }, forward).await {
             Err(ChangeError::Rejected(Rejected::IsLeader)) => {
@@ -1028,6 +1033,9 @@ impl<T: Transport> Driver<T> {
                 forward,
                 reply,
             } => match self.raft.change_membership(now, change.clone(), out) {
+                Ok(_) if matches!(change, Change::MayRemove { .. }) => {
+                    let _ = reply.send(Ok(()));
+                }
                 Ok((index, term)) => {
                     self.waiters.insert(index, (term, Waiter::Change(reply)));
                 }

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_apiserver::pki::write_private;
+use v8s_consensus::LogStore;
 use v8s_consensus::core::RecoverError;
 use v8s_store::{Config, Expect, Op, Redb, Store, TxnError};
 use vibernetes::member::{self, Member, Mode, Settings};
@@ -658,8 +659,14 @@ async fn a_directory_that_was_set_back_does_not_start_again() {
     let founder = start(&settings(&dir.0, Mode::Init)).await;
     founder.settled().await;
     founder.shutdown().await;
-    std::fs::write(dir.0.join("set-back"), "").unwrap();
+    let mut log = v8s_consensus::Redb::open(&dir.0.join("consensus.redb")).unwrap();
+    let node = log.identity().unwrap().unwrap().node;
+    drop(log);
     let again = settings(&dir.0, Mode::Resume);
+    // Another server had the directory before.
+    std::fs::write(dir.0.join("set-back"), format!("{:016x}", !node)).unwrap();
+    drop(member::prepare(&again, SystemTime::now()).await.unwrap());
+    std::fs::write(dir.0.join("set-back"), format!("{node:016x}")).unwrap();
     let refused = member::prepare(&again, SystemTime::now()).await;
     let refused = refused.err().unwrap().downcast::<RecoverError>().unwrap();
     assert_eq!(*refused, RecoverError::SetBack);

@@ -185,7 +185,7 @@ exception for objects already stored.
   verified: against `tlsConfig.caFile` or `caData`, else against the authorities
   the system trusts. An `http://` URL and `tlsConfig.insecure` are refused at the
   start. Upstream does not verify an extender that `enableHTTPS` is set for
-  without an authority. Keys are PKCS#8. While a pod is placed, all extenders
+  without an authority. While a pod is placed, all extenders
   together get 30 seconds, or the longest `httpTimeout` if that is longer. At
   most 256 pods are being bound at a time.
 - A user who has 256 undecided CertificateSigningRequests, or 8192 in all, is

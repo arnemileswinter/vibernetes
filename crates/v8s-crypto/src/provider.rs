@@ -20,8 +20,10 @@ use aws_lc_rs::signature::{
 use aws_lc_rs::{agreement, digest, hkdf, hmac, rsa};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+use rustls_pki_types::PrivateKeyDer;
 
 use crate::alg::{KeyExchange, KeyType, RequestKeyType, TokenAlgorithm};
+use crate::der::{self, DerError, Reader};
 
 /// The operation failed, or the library cannot handle the key type.
 pub(crate) struct Failed;
@@ -104,6 +106,36 @@ pub(crate) fn generate(key_type: KeyType) -> Result<Vec<u8>, Failed> {
         KeyType::MlDsa65 | KeyType::MlDsa87 => return Err(Failed),
     };
     pkcs8.map_err(|_| Failed)
+}
+
+/// A key as PKCS#8, whichever of the encodings it is in. SEC1 may leave out the curve, and
+/// the library takes a scalar of any length for any curve: the length tells which it is.
+pub(crate) fn to_pkcs8(key: &PrivateKeyDer<'_>) -> Result<Vec<u8>, Failed> {
+    match key {
+        PrivateKeyDer::Pkcs8(key) => Ok(key.secret_pkcs8_der().to_vec()),
+        PrivateKeyDer::Pkcs1(key) => {
+            let pair = RsaKeyPair::from_der(key.secret_pkcs1_der()).map_err(|_| Failed)?;
+            let der: Pkcs8V1Der<'_> = pair.as_der().map_err(|_| Failed)?;
+            Ok(der.as_ref().to_vec())
+        }
+        PrivateKeyDer::Sec1(key) => {
+            let der = key.secret_sec1_der();
+            let curve = match sec1_scalar(der).map_err(|_| Failed)?.len() {
+                ..=32 => &ECDSA_P256_SHA256_FIXED_SIGNING,
+                _ => &ECDSA_P384_SHA384_FIXED_SIGNING,
+            };
+            let pair = EcdsaKeyPair::from_private_key_der(curve, der).map_err(|_| Failed)?;
+            let pkcs8 = pair.to_pkcs8v1().map_err(|_| Failed)?;
+            Ok(pkcs8.as_ref().to_vec())
+        }
+        _ => Err(Failed),
+    }
+}
+
+fn sec1_scalar(der: &[u8]) -> Result<&[u8], DerError> {
+    let mut fields = Reader::new(Reader::new(der).expect(der::SEQUENCE)?);
+    fields.expect(der::INTEGER)?;
+    fields.expect(der::OCTET_STRING)
 }
 
 /// Loads a PKCS#8 key of `key_type`; returns it with its public key bits,

@@ -8,8 +8,8 @@ use std::time::SystemTime;
 use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
 use v8s_crypto::cert::{TrustBundle, inspect};
 use v8s_crypto::key::PrivateKey;
@@ -24,7 +24,7 @@ pub enum TlsError {
     Read(#[from] SecretFileError),
     #[error("{0} does not hold a PEM certificate chain")]
     Certificate(PathBuf),
-    #[error("{0} does not hold a PEM PKCS#8 private key")]
+    #[error("{0} does not hold a PEM private key")]
     Key(PathBuf),
     #[error(transparent)]
     Policy(#[from] v8s_crypto::tls::TlsError),
@@ -55,9 +55,7 @@ fn load(certificate: &Path, key: &Path) -> Result<Loaded, TlsError> {
     if chain.is_empty() {
         return Err(TlsError::Certificate(certificate.to_owned()));
     }
-    let key_der = PrivatePkcs8KeyDer::from_pem_slice(&secret::read_file(key)?)
-        .map_err(|_| TlsError::Key(key.to_owned()))?;
-    let private = PrivateKey::from_pkcs8(key_der.secret_pkcs8_der())
+    let private = PrivateKey::from_pem(&secret::read_file(key)?)
         .map_err(|_| TlsError::Key(key.to_owned()))?;
     let certified = certified_key(chain, &private)?;
     // A pair caught halfway through its replacement does not match.

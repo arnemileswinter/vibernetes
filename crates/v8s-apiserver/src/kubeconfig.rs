@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -218,10 +218,7 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
     let identity = match (chain, key) {
         (None, None) => None,
         (Some(chain), Some(key)) => {
-            let der = PrivatePkcs8KeyDer::from_pem_slice(&key)
-                .map_err(|_| "client-key is not a PEM PKCS#8 private key".to_owned())?;
-            let key = PrivateKey::from_pkcs8(der.secret_pkcs8_der())
-                .map_err(|e| format!("client-key: {e}"))?;
+            let key = PrivateKey::from_pem(&key).map_err(|e| format!("client-key: {e}"))?;
             Some((certificates("client-certificate", &chain)?, key))
         }
         _ => return Err("client-certificate and client-key go together".to_owned()),

@@ -8,7 +8,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rustls_pki_types::PrivatePkcs8KeyDer;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::alg::{KeyType, SignatureAlgorithm};
 use crate::der::{self, Reader};
@@ -16,6 +17,8 @@ use crate::provider::{self, Signer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
+    #[error("not a PEM private key, as PKCS#8, PKCS#1 (RSA) or SEC1 (EC)")]
+    NotPem,
     #[error("malformed key encoding")]
     Malformed,
     #[error("key algorithm is not supported")]
@@ -59,6 +62,24 @@ impl PrivateKey {
             pkcs8: PrivatePkcs8KeyDer::from(der.to_vec()),
             public: PublicKey::from_parts(key_type, algorithm, &bits),
         })
+    }
+
+    /// Loads the first private key of a PEM document, in any of the encodings that
+    /// Kubernetes' own tools and OpenSSL write.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, KeyError> {
+        let der = PrivateKeyDer::from_pem_slice(pem).map_err(|_| KeyError::NotPem)?;
+        Self::from_der(&der)
+    }
+
+    /// Loads all private keys of a PEM document, as [`PrivateKey::from_pem`] does the first.
+    pub fn all_from_pem(pem: &[u8]) -> Result<Vec<Self>, KeyError> {
+        PrivateKeyDer::pem_slice_iter(pem)
+            .map(|der| Self::from_der(&der.map_err(|_| KeyError::NotPem)?))
+            .collect()
+    }
+
+    fn from_der(der: &PrivateKeyDer<'_>) -> Result<Self, KeyError> {
+        Self::from_pkcs8(&provider::to_pkcs8(der).map_err(|_| KeyError::Rejected)?)
     }
 
     pub fn key_type(&self) -> KeyType {
@@ -388,6 +409,77 @@ mod tests {
         assert!(
             matches!(ed.public_key().jwk(), Some(Jwk::Okp { crv: "Ed25519", x }) if x.len() == 32)
         );
+    }
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        let text = base64::engine::general_purpose::STANDARD.encode(der);
+        let lines: Vec<_> = text.as_bytes().chunks(64).map(str::from_utf8).collect();
+        let lines: Vec<_> = lines.into_iter().map(Result::unwrap).collect();
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            lines.join("\n")
+        )
+    }
+
+    #[test]
+    fn keys_are_read_in_each_encoding() {
+        let key = |key_type| PrivateKey::generate(key_type).unwrap();
+        let (rsa, p256, p384) = (
+            key(KeyType::Rsa2048),
+            key(KeyType::EcdsaP256),
+            key(KeyType::EcdsaP384),
+        );
+        let same = |text: &str, key: &PrivateKey| {
+            let read = PrivateKey::from_pem(text.as_bytes()).unwrap();
+            assert_eq!(read.public_key(), key.public_key());
+            let signature = read.sign(b"message").unwrap();
+            assert!(key.public_key().verify(b"message", &signature));
+        };
+        let mut all = String::new();
+        for (key, label) in [
+            (&rsa, "RSA PRIVATE KEY"),
+            (&p256, "EC PRIVATE KEY"),
+            (&p384, "EC PRIVATE KEY"),
+        ] {
+            let pkcs8 = key.pkcs8().secret_pkcs8_der();
+            same(&pem("PRIVATE KEY", pkcs8), key);
+            // PKCS#8 wraps what the older encodings hold.
+            let (algorithm, inner) = der::parse_pkcs8(pkcs8).unwrap();
+            same(&pem(label, inner), key);
+            all += &pem(label, inner);
+            if label == "EC PRIVATE KEY" {
+                // As OpenSSL writes it: after its parameters, and with the curve inside.
+                let mut fields = Reader::new(inner);
+                let body = fields.expect(der::SEQUENCE).unwrap();
+                let (_, curve) = algorithm.split_at(9);
+                let scalar_ends = 3 + 2 + usize::from(body[4]);
+                let (scalar, public) = body.split_at(scalar_ends);
+                // With neither the curve nor the public key.
+                same(&pem(label, &der::encode(der::SEQUENCE, scalar)), key);
+                let named = [scalar, &der::encode(0xa0, curve), public].concat();
+                let named = pem(label, &der::encode(der::SEQUENCE, &named));
+                same(&(pem("EC PARAMETERS", curve) + &named), key);
+            }
+        }
+        let read = PrivateKey::all_from_pem(all.as_bytes()).unwrap();
+        let types: Vec<_> = read.iter().map(PrivateKey::key_type).collect();
+        assert_eq!(
+            types,
+            [KeyType::Rsa2048, KeyType::EcdsaP256, KeyType::EcdsaP384]
+        );
+    }
+
+    #[test]
+    fn what_is_no_usable_key_in_pem_is_refused() {
+        let refused = |text: &str| PrivateKey::from_pem(text.as_bytes()).err();
+        assert_eq!(refused(""), Some(KeyError::NotPem));
+        assert_eq!(refused(&pem("CERTIFICATE", b"x")), Some(KeyError::NotPem));
+        let encrypted = pem("ENCRYPTED PRIVATE KEY", b"x");
+        assert_eq!(refused(&encrypted), Some(KeyError::NotPem));
+        for label in ["RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+            assert_eq!(refused(&pem(label, b"x")), Some(KeyError::Rejected));
+        }
+        assert!(PrivateKey::all_from_pem(b"").unwrap().is_empty());
     }
 
     #[test]

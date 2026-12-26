@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+use rustls_pki_types::{CertificateDer, ServerName};
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::secret::{self, SecretFileError};
@@ -294,11 +294,9 @@ pub fn certificates_from_pem(
     Ok(certificates)
 }
 
-/// Reads the one PKCS#8 private key of a PEM document.
+/// Reads the private key of a PEM document; `origin` names it in errors.
 pub fn private_key_from_pem(pem: &[u8], origin: &Path) -> Result<PrivateKey, Error> {
-    let der = PrivatePkcs8KeyDer::from_pem_slice(pem)
-        .map_err(|_| invalid(origin, "not a PEM PKCS#8 private key"))?;
-    Ok(PrivateKey::from_pkcs8(der.secret_pkcs8_der())?)
+    PrivateKey::from_pem(pem).map_err(|error| invalid(origin, &error.to_string()))
 }
 
 /// Reads a file holding one token, surrounded by nothing but whitespace.

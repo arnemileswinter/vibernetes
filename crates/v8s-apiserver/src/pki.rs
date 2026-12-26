@@ -15,7 +15,7 @@
 //! - `server-ca.crt`, `kubelet-ca.crt`, `client-ca.crt`, `front-proxy-ca.crt`:
 //!   every trusted authority certificate. The one belonging to the key issues;
 //!   the others are still (or already) trusted while an authority is replaced.
-//! - `sa.key`: PKCS#8 service-account keys. The first signs tokens; all verify.
+//! - `sa.key`: service-account keys. The first signs tokens; all verify.
 //! - `retired`: digests, not PEM; see [`retired`].
 //!
 //! PKCS#8 names the algorithm of each key, so the files stay readable when
@@ -37,8 +37,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertError, CertificateAuthority, TrustBundle, Validity};
@@ -579,18 +579,10 @@ pub fn private_key_pem(key: &PrivateKey) -> String {
 }
 
 fn read_keys(path: &Path, pem: &[u8]) -> Result<Vec<PrivateKey>, PkiError> {
-    PrivatePkcs8KeyDer::pem_slice_iter(pem)
-        .map(|der| {
-            let der = der.map_err(|_| PkiError::Invalid {
-                path: path.into(),
-                reason: "not PKCS#8 PEM private keys",
-            })?;
-            PrivateKey::from_pkcs8(der.secret_pkcs8_der()).map_err(|source| PkiError::Key {
-                path: path.into(),
-                source,
-            })
-        })
-        .collect()
+    PrivateKey::all_from_pem(pem).map_err(|source| PkiError::Key {
+        path: path.into(),
+        source,
+    })
 }
 
 fn unix(time: SystemTime) -> i64 {

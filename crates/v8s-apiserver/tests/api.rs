@@ -654,7 +654,7 @@ async fn field_validation_and_dry_run() {
 #[tokio::test]
 async fn lists_select_and_page() {
     let server = server_with(Config {
-        snapshot_ttl: Duration::from_millis(50),
+        snapshot_ttl: Duration::from_secs(2),
         ..Config::default()
     })
     .await;
@@ -738,7 +738,7 @@ async fn lists_select_and_page() {
     );
 
     // The snapshot behind the token expires; the answer carries a token that still works.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     for index in 0..3 {
         client
             .create_configmap(&format!("later-{index}"), &json!({}))

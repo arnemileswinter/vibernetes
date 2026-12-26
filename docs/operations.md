@@ -945,7 +945,8 @@ good one there if that has ended.
 control plane runs, the server is no node. Find out who joined
 (`kubectl get node <name> -o wide`): with a machine you know, change one of the
 names; otherwise replace the join tokens. `vibernetes node allow <name>` gives the
-name to the server, within 5 s.
+name to the server, within 5 s. After an agent was made a server this is
+expected: the other machine is the agent it was.
 
 **Agent ends with `the server cannot be authenticated`.** No pin and no
 `--ca-file`: the token file lacks the `sha384:` word.

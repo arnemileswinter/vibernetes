@@ -995,6 +995,15 @@ as before every change of this kind.
   it with `--cluster-init` again: it starts over from the same state. Without
   the flag it does not start, and says so.
 
+An agent can become one of the servers on the data directory it has. Give it the
+role `server` with `--join` and `--join-token-file` in place of the agent's
+options. It joins and serves the API, but its machine's name still belongs to the
+agent it was: the node stays NotReady, and the log says that another machine has
+joined under the name. Run `vibernetes node allow <name>` on a server; the node is
+Ready some seconds later. Its pods keep running throughout. Their tokens are
+replaced, so for some seconds the API refuses them. Do this for one machine at a
+time.
+
 Back to one server: `member remove <id>` for every other server
 ([Members](#members)). The one that is left is a control plane with a single
 member, which needs no other server to accept writes, and others can join it at

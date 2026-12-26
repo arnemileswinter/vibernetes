@@ -480,3 +480,24 @@ impl Channel for Tls {
         *self.known.lock().unwrap_or_else(PoisonError::into_inner) = known;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_addresses_of_one_network_share_their_turns() {
+        let sources = Sources::default();
+        let take = |from: &str| Turn::take(&sources, from.parse().unwrap());
+        let mut held: Vec<_> = (0..HANDSHAKES_PER_STRANGER)
+            .map(|n| take(&format!("2001:db8:0:1::{n}")).unwrap())
+            .collect();
+        assert!(take("2001:db8:0:1:ffff::1").is_none());
+        assert!(take("2001:db8:0:2::1").is_some());
+        held.pop();
+        assert!(take("2001:db8:0:1:ffff::1").is_some());
+        held.extend((0..HANDSHAKES_PER_STRANGER).map(|_| take("::ffff:192.0.2.1").unwrap()));
+        assert!(take("192.0.2.1").is_none());
+        assert!(take("192.0.2.2").is_some());
+    }
+}

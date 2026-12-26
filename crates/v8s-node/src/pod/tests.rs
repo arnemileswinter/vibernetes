@@ -1845,10 +1845,12 @@ async fn a_pod_deleted_while_its_container_is_made_leaves_no_container() {
 
 #[tokio::test]
 async fn a_pod_deleted_while_it_is_started_leaves_nothing() {
+    type SlowDown<'a> = &'a dyn Fn(&FakeRuntime);
+
     let slow = Duration::from_millis(1500);
     let slow_sandbox = |runtime: &FakeRuntime| runtime.create_sandboxes_in(slow);
     let slow_start = |runtime: &FakeRuntime| runtime.start_containers_in(slow);
-    let cases: [(&str, &dyn Fn(&FakeRuntime)); 2] = [
+    let cases: [(&str, SlowDown); 2] = [
         ("RunPodSandbox", &slow_sandbox),
         ("StartContainer", &slow_start),
     ];

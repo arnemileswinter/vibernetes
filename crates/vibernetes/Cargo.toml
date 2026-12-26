@@ -25,6 +25,7 @@ v8s-client = { path = "../v8s-client" }
 v8s-consensus = { path = "../v8s-consensus" }
 v8s-controllers = { path = "../v8s-controllers" }
 v8s-crypto = { path = "../v8s-crypto" }
+v8s-heap = { path = "../v8s-heap" }
 v8s-node = { path = "../v8s-node" }
 v8s-proxy = { path = "../v8s-proxy" }
 v8s-scheduler = { path = "../v8s-scheduler" }

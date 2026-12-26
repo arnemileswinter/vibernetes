@@ -2000,6 +2000,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "v8s-heap"
+version = "0.0.0"
+
+[[package]]
 name = "v8s-metrics"
 version = "0.0.0"
 dependencies = [
@@ -2103,6 +2107,7 @@ dependencies = [
  "v8s-consensus",
  "v8s-controllers",
  "v8s-crypto",
+ "v8s-heap",
  "v8s-node",
  "v8s-proxy",
  "v8s-scheduler",

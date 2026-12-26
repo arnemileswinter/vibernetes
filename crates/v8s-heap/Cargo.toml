@@ -1,0 +1,25 @@
+[package]
+name = "v8s-heap"
+description = "Gives memory that is free inside the heaps of glibc back to the kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Those of the workspace, but for `unsafe`: glibc is asked about its heaps by foreign calls.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+uninlined_format_args = "warn"
+unwrap_used = "warn"

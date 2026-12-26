@@ -132,6 +132,7 @@ commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 | `crates/v8s-store` | embedded revisioned key-value store with watches |
 | `crates/v8s-consensus` | Raft replication of the store's log between servers |
 | `crates/v8s-metrics` | metric families and the Prometheus text formats |
+| `crates/v8s-heap` | gives memory that is free inside the heaps of glibc back |
 | `crates/v8s-api` | API machinery: schemas, object metadata, selectors, patch, server-side apply |
 | `crates/v8s-cel` | CEL for admission policies, CRD validation and device selection |
 | `crates/v8s-apiserver` | HTTP API server: authn, authz, admission, registry, CRDs, aggregation |

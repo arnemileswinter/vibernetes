@@ -1667,6 +1667,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
     v8s_proxy::open_files::raise(node::OPEN_FILES);
+    v8s_heap::keep_small()?;
     // More than one worker, so that a task stuck in a slow system call (the node role
     // works on mounts and on files of pods) does not stop the API from being served;
     // few of them, because the smallest machines have little memory to give to stacks.

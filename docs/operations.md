@@ -713,9 +713,13 @@ kubectl top nodes
 The units set `MALLOC_TRIM_THRESHOLD_=131072`, which makes glibc return freed
 memory to the kernel (on the CRD conformance rung 20.5 MiB of anonymous memory
 instead of 55.7 MiB, for 3 % more CPU); set it yourself when you start a
-glibc-linked binary without them. The static package is linked against musl
-and uses its allocator, which does not read the variable; its memory has not
-been measured.
+glibc-linked binary without them. That returns only the end of a heap. A server
+or an agent therefore looks every 5 s whether 16 MiB or more lie unused
+anywhere in its heaps, and gives them back: a server that a burst of large
+writes had grown to 353 MiB of anonymous memory was back at 15 MiB within 5 s.
+When that frees less than 8 MiB, it waits a minute, or until 16 MiB more lie
+unused. The static package is linked against musl and uses its allocator, which
+does not read the variable and is left alone; its memory has not been measured.
 
 ## Version
 

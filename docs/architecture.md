@@ -42,6 +42,7 @@ In-process callers use the same `registry` entry point as HTTP requests, each wi
 | `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, certificate issuance and trust bundles, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
 | `v8s-metrics` | Metric families of `prometheus-client` with a fixed number of series, a reader of the text format | Depend on another crate of the tree |
+| `v8s-heap` | Giving memory that is free inside the heaps of glibc back to the kernel; the only crate with `unsafe` | Depend on another crate of the tree |
 | `v8s-consensus` | Raft over the store's log: core, driver, transport, log store | Depend on a crate of the tree other than `v8s-crypto` |
 | `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf; which connections a listener keeps | Do I/O |
 | `v8s-cel` | CEL: parsing, checking, cost, evaluation | Depend on a crate of the tree other than `v8s-api` |
@@ -67,7 +68,7 @@ In-process callers use the same `registry` entry point as HTTP requests, each wi
 
 | Crate | Depends on |
 |---|---|
-| `v8s-store`, `v8s-crypto`, `v8s-api`, `v8s-metrics` | nothing of the tree |
+| `v8s-store`, `v8s-crypto`, `v8s-api`, `v8s-metrics`, `v8s-heap` | nothing of the tree |
 | `v8s-consensus` | `v8s-crypto` |
 | `v8s-cel` | `v8s-api` |
 | `v8s-apiserver` | `v8s-api`, `v8s-cel`, `v8s-crypto`, `v8s-metrics`, `v8s-store` |

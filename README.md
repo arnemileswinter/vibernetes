@@ -20,7 +20,7 @@ change. What is measured:
   the Raft core through loss, reordering, partitions, crashes and membership
   changes and checks linearizability.
 
-Not measured: the static binary, which is the one a release carries, the
+Not measured: the static binary, which releases carry from 1.0.0 on, the
 plain-Linux install path below, and aarch64 (built, never run in a cluster
 test). The NixOS module, whose binary is linked against glibc, is the tested
 install. What is missing against upstream is in
@@ -79,10 +79,12 @@ Needs containerd with crun, the CNI plugins, `nft` and the kernel features
 listed in [docs/install.md § Requirements](docs/install.md#requirements). This
 path is not tested.
 
-A release has a static binary for each architecture,
-`vibernetes-<tag>-<arch>-linux`, the unit `vibernetes.service`
-([dist/vibernetes.service](dist/vibernetes.service)) and `SHA256SUMS`. As root,
-on every machine:
+A release candidate has no files to download: build the static binary at its tag
+with `nix build .#vibernetes-static`, which makes `result/bin/vibernetes`, and
+take the unit from [dist/vibernetes.service](dist/vibernetes.service). From 1.0.0
+on a release has a static binary for each architecture,
+`vibernetes-<tag>-<arch>-linux`, the unit `vibernetes.service` and `SHA256SUMS`.
+As root, on every machine:
 
 ```sh
 install -m 0755 vibernetes-<tag>-x86_64-linux /usr/local/bin/vibernetes

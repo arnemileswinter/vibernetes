@@ -267,6 +267,7 @@ mod tests {
         std::fs::write(dir.join("fresh.making"), [0; 4096]).unwrap();
         let fresh = dir.join("fresh.redb");
         drop(Redb::open(&fresh).unwrap());
+        assert!(!dir.join("fresh.making").exists());
         drop(Redb::open(&fresh).unwrap());
 
         let earlier = dir.join("earlier");

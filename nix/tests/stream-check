@@ -101,6 +101,8 @@ def expect_streams():
         raise Failed(f"kubectl exec reached {said!r}")
     with Session("attach", TARGET) as attached:
         said = attached.line()
+        while said.startswith(("All commands and output from this session will be recorded", "If you don't see a command prompt,")):
+            said = attached.line()
         if said != TARGET:
             raise Failed(f"kubectl attach reached {said!r}")
     with Session("port-forward", f"pod/{TARGET}", ":8080") as forwarded:

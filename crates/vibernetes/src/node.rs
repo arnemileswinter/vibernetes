@@ -459,6 +459,7 @@ pub async fn run(
     let mut network = NetworkConfig::new(&options.node_name, node_ip, options.cluster_cidrs);
     network.cni_conf_dir = options.state_dir.join("cni/net.d");
     network.key_file = options.state_dir.join("network/wireguard.key");
+    network.ipam_position_dir = options.state_dir.join("network/addresses");
     if let Some(port) = options.wireguard_port {
         network.wireguard_port = port;
     }

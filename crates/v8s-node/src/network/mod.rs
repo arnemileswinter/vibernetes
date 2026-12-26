@@ -90,6 +90,8 @@ pub struct NetworkConfig {
     pub cni_conf_dir: PathBuf,
     /// Where pod address leases are recorded; must not survive a boot.
     pub ipam_dir: PathBuf,
+    /// Where it is kept across boots which address was given out last.
+    pub ipam_position_dir: PathBuf,
     /// The WireGuard private key is created here on the first start.
     pub key_file: PathBuf,
     pub wireguard_port: u16,
@@ -124,6 +126,7 @@ impl NetworkConfig {
             cluster_cidrs,
             cni_conf_dir: PathBuf::from("/var/lib/vibernetes/cni/net.d"),
             ipam_dir: PathBuf::from("/run/vibernetes/cni/networks"),
+            ipam_position_dir: PathBuf::from("/var/lib/vibernetes/network/addresses"),
             key_file: PathBuf::from("/var/lib/vibernetes/network/wireguard.key"),
             wireguard_port: WIREGUARD_PORT,
             persistent_keepalive_seconds: 0,
@@ -169,6 +172,8 @@ pub enum NetworkError {
     MissingPlugins(String),
     #[error("writing the CNI configuration: {0}")]
     Conflist(std::io::Error),
+    #[error("keeping the last pod address: {0}")]
+    AddressPosition(std::io::Error),
     #[error("listing pod sandboxes: {0}")]
     Runtime(#[from] cri::RuntimeError),
     #[error("listing the node's pods: {0}")]
@@ -360,6 +365,7 @@ impl PodNetwork {
         );
         config.cni_conf_dir = dir.join("cni/net.d");
         config.ipam_dir = dir.join("ipam");
+        config.ipam_position_dir = dir.join("network/addresses");
         config.key_file = dir.join("network/wireguard.key");
         config.udp_flows = None;
         let nft = Arc::new(nft::fake::Recorded::default());
@@ -967,6 +973,9 @@ impl PodNetwork {
             self.load(&mut dataplane, true).await?;
         }
 
+        let position_dir = &self.config.ipam_position_dir;
+        conflist::keep_position(&self.config.ipam_dir, position_dir, pod_cidrs.len())
+            .map_err(NetworkError::AddressPosition)?;
         let conflist = Conflist {
             pod_cidrs: &pod_cidrs,
             cluster_cidrs: &self.config.cluster_cidrs,

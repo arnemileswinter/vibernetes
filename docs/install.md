@@ -1226,7 +1226,7 @@ Server, under `--data-dir`:
 | `audit.log` | audit log and up to 3 rotated files of 64 MiB each, unless the `--audit-log-*` flags say otherwise |
 | `control/` | sockets `snapshot` and `member` talk to; owner only |
 | `consensus.redb`, `peer/` | replicated control plane only: log, server-to-server authority (`ca.crt`, `ca.key`) and this server's own key for the other servers (`server.key`) |
-| `agent/`, `cni/net.d/`, `network/wireguard.key` | the server's own node, as on an agent |
+| `agent/`, `cni/net.d/`, `network/` | the server's own node, as on an agent |
 
 Agent, under `--data-dir`:
 
@@ -1235,6 +1235,7 @@ Agent, under `--data-dir`:
 | `agent/` | `ca.crt` (the server authorities), `client-ca.crt` (the client authorities), the node's keys and certificates; owner only |
 | `cni/net.d/` | CNI configuration, written once the node has its pod CIDR |
 | `network/wireguard.key` | private key of the mesh |
+| `network/addresses/` | the pod address given out last, where the next one follows after a boot |
 
 Every node, at fixed paths outside the state directory:
 

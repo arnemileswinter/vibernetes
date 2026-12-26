@@ -56,6 +56,7 @@ fn fixture(name: &str, configure: impl FnOnce(&mut NetworkConfig)) -> Fixture {
     );
     config.cni_conf_dir = dir.join("cni/net.d");
     config.ipam_dir = dir.join("ipam");
+    config.ipam_position_dir = dir.join("network/addresses");
     config.key_file = dir.join("network/wireguard.key");
     config.udp_flows = None;
     configure(&mut config);
@@ -188,6 +189,11 @@ async fn builds_the_network_of_a_node_with_a_peer() {
     assert_eq!(own.public_key, Some(f.keys.1.to_base64()));
     assert_eq!(own.endpoint.as_deref(), Some("192.168.1.1:51820"));
 
+    assert!(
+        f.dir
+            .join("ipam/vibernetes/last_reserved_ip.0")
+            .is_symlink()
+    );
     let conflist = f.conflist().unwrap();
     assert_eq!(conflist["plugins"][0]["mtu"], 1440);
     assert_eq!(

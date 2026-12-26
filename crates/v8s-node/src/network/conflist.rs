@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -79,6 +79,30 @@ pub(crate) fn is_leased_to(ipam_dir: &Path, address: &IpAddr, sandbox_id: &str) 
     let lease = ipam_dir.join(NETWORK_NAME).join(address.to_string());
     // The sandbox, and on the next line the interface in it.
     fs::read_to_string(lease).is_ok_and(|lease| lease.lines().next() == Some(sandbox_id))
+}
+
+/// Has `host-local` note the address it gave out last in each of `ranges` in `position_dir`.
+/// After a boot the leases are gone, but the next address is still the one behind that: the
+/// addresses from before the boot, which other nodes may still take for those of their pods
+/// of then, come last.
+pub(crate) fn keep_position(ipam_dir: &Path, position_dir: &Path, ranges: usize) -> io::Result<()> {
+    let leases = ipam_dir.join(NETWORK_NAME);
+    fs::create_dir_all(&leases)?;
+    fs::create_dir_all(position_dir)?;
+    for range in 0..ranges {
+        let file = format!("last_reserved_ip.{range}");
+        let (kept, noted) = (position_dir.join(&file), leases.join(&file));
+        if fs::symlink_metadata(&noted).is_ok_and(|noted| noted.is_file()) {
+            fs::copy(&noted, &kept)?;
+            fs::remove_file(&noted)?;
+        }
+        // The plugin writes and reads through the link.
+        match symlink(kept, noted) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Puts `content` at `dir/FILE_NAME` unless it is there already. The runtime sees either
@@ -228,5 +252,29 @@ mod tests {
             .collect();
         assert_eq!(names, [FILE_NAME]);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn the_position_of_the_plugin_outlives_its_leases() {
+        let dir = std::env::temp_dir().join(format!("v8s-position-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (ipam, kept) = (dir.join("run/networks"), dir.join("lib/addresses"));
+        let last = ipam.join("vibernetes/last_reserved_ip.1");
+        for before in [None, Some("fd00::7")] {
+            keep_position(&ipam, &kept, 2).unwrap();
+            keep_position(&ipam, &kept, 2).unwrap();
+            assert_eq!(fs::read_to_string(&last).ok().as_deref(), before);
+            fs::write(&last, "fd00::7").unwrap();
+            fs::remove_dir_all(&ipam).unwrap();
+        }
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
+
+        // One that the plugin made before there was a link is taken over.
+        fs::create_dir_all(last.parent().unwrap()).unwrap();
+        fs::write(&last, "fd00::9").unwrap();
+        keep_position(&ipam, &kept, 2).unwrap();
+        assert!(last.is_symlink());
+        assert_eq!(fs::read_to_string(&last).unwrap(), "fd00::9");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

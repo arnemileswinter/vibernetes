@@ -6,6 +6,7 @@
 //! would have sent: 503 when the server cannot be reached, 504 when it does not answer in
 //! time.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,6 +18,7 @@ use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::Deserialize;
+use tokio::task::JoinSet;
 use tokio_rustls::rustls::ClientConfig;
 use v8s_api::client::{
     BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
@@ -31,7 +33,7 @@ use crate::config::{
     Config, Credentials, Error, Server, Servers, WarningHook, certificates_from_pem,
     private_key_from_pem, read, read_secret, read_token,
 };
-use crate::connection::{Dials, Sender, backoff, dial_any, jitter};
+use crate::connection::{Dialed, Dials, Sender, backoff, dial_any, jitter};
 use crate::request::{self, Target};
 use crate::watch::Events;
 
@@ -119,6 +121,7 @@ fn stamp(certificate: &Path, key: &Path) -> Stamp {
 struct Live {
     id: u64,
     sender: Sender,
+    address: SocketAddr,
     bearer: Option<HeaderValue>,
     authority: Arc<str>,
     credentials: Arc<Credentials>,
@@ -158,15 +161,18 @@ enum Failure {
 /// A connection that is not in use yet.
 struct Opened {
     sender: Sender,
+    address: SocketAddr,
     bearer: Option<HeaderValue>,
     server: Server,
     credentials: Arc<Credentials>,
     stamp: Option<Stamp>,
 }
 
+#[derive(Clone)]
 struct Connection {
     id: u64,
     sender: Sender,
+    address: SocketAddr,
     bearer: Option<HeaderValue>,
     /// `host[:port]` of the server at the other end.
     authority: Arc<str>,
@@ -292,6 +298,15 @@ fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
         .parse()
         .ok()?;
     Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER_WAIT))
+}
+
+/// The head of the answer.
+async fn sent(
+    mut sender: Sender,
+    request: Request<Full<Bytes>>,
+) -> hyper::Result<Response<Incoming>> {
+    sender.ready().await?;
+    sender.send_request(request).await
 }
 
 async fn collect(mut body: Incoming) -> Result<Bytes> {
@@ -497,6 +512,7 @@ impl Inner {
                 return Ok(Connection {
                     id: live.id,
                     sender: live.sender.clone(),
+                    address: live.address,
                     bearer: live.bearer.clone(),
                     authority: live.authority.clone(),
                 });
@@ -526,11 +542,12 @@ impl Inner {
     async fn open(&self, servers: Vec<Server>, credentials: Arc<Credentials>) -> Result<Opened> {
         let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
         let bearer = Self::bearer(&credentials).map_err(unavailable)?;
-        let (sender, server) = dial_any(servers, &tls, &self.dials)
+        let (Dialed { sender, address }, server) = dial_any(servers, &tls, &self.dials)
             .await
             .map_err(unavailable)?;
         Ok(Opened {
             sender,
+            address,
             bearer,
             server,
             credentials,
@@ -542,6 +559,7 @@ impl Inner {
     fn install(&self, state: &mut State, opened: Opened) -> Connection {
         let Opened {
             sender,
+            address,
             bearer,
             server,
             credentials,
@@ -560,12 +578,14 @@ impl Inner {
         let connection = Connection {
             id: state.next_id,
             sender,
+            address,
             bearer,
             authority,
         };
         state.live = Some(Live {
             id: connection.id,
             sender: connection.sender.clone(),
+            address,
             bearer: connection.bearer.clone(),
             authority: connection.authority.clone(),
             credentials,
@@ -651,18 +671,12 @@ impl Inner {
         call: &Call,
         connection: Connection,
     ) -> Result<Response<Incoming>, Failure> {
-        let Connection {
-            mut sender,
-            bearer,
-            authority,
-            ..
-        } = connection;
         let request = self
-            .request(call, bearer, &authority)
+            .request(call, connection.bearer, &connection.authority)
             .map_err(Failure::Status)?;
-        let broken = |e| Failure::Broken(Broken::Transport(e));
-        sender.ready().await.map_err(broken)?;
-        sender.send_request(request).await.map_err(broken)
+        sent(connection.sender, request)
+            .await
+            .map_err(|e| Failure::Broken(Broken::Transport(e)))
     }
 
     /// One attempt, with the id of the connection the answer came on.
@@ -672,18 +686,19 @@ impl Inner {
         connection: Connection,
     ) -> Result<(Reply, HeaderMap, u64), Failure> {
         let mut id = connection.id;
-        let mut asked = std::pin::pin!(self.ask(call, connection));
         // Only for callers that asked: a request may rightly wait in a server's queue.
-        let response = match answer_limit() {
+        let limited = answer_limit().map(|limit| (limit, connection.clone()));
+        let mut asked = std::pin::pin!(self.ask(call, connection));
+        let response = match limited {
             None => asked.await?,
-            Some(limit) => match tokio::time::timeout(limit, &mut asked).await {
+            Some((limit, waited_at)) => match tokio::time::timeout(limit, &mut asked).await {
                 Ok(answered) => answered?,
                 // One that is slow and one that is gone look alike from here. The request
                 // stays where it is, and whoever answers first is the server from then on.
                 Err(_) => tokio::select! {
                     biased;
                     answered = &mut asked => answered?,
-                    (opened, response) = self.ask_beside(call, limit) => {
+                    (opened, response) = self.ask_beside(call, limit, waited_at) => {
                         id = self.replace(id, opened).await;
                         // A write is where it was sent: whether it was carried out is open.
                         response.ok_or(Failure::Broken(Broken::Silent(limit)))?
@@ -707,31 +722,53 @@ impl Inner {
     /// Asks one server after the other until one answers, each on a new connection: a read
     /// is asked for itself, instead of a write whether the server is ready. Only the answer
     /// to a read is handed on.
+    ///
+    /// A write is not given up for the server that has it. That is one at the address of
+    /// `waited_at`, whatever its name, which answers there on that connection too: behind
+    /// an address there may also be another machine, in the place of one that is gone.
     async fn ask_beside(
         &self,
         call: &Call,
         limit: Duration,
+        waited_at: Connection,
     ) -> (Opened, Option<Response<Incoming>>) {
         let ready = Call::new(Method::GET, format!("{}/readyz", self.server.base_path));
         let reads = call.method == Method::GET;
         let asked = if reads { call } else { &ready };
+        let mut there = JoinSet::new();
+        if !reads && let Ok(request) = self.request(&ready, waited_at.bearer, &waited_at.authority)
+        {
+            there.spawn(sent(waited_at.sender, request));
+        }
+        let mut there_is_ready = false;
+        let mut has_the_write = Vec::new();
         let mut left = Vec::new();
         let mut failures = 0;
         loop {
             if left.is_empty() {
                 let state = self.state.lock().await;
                 left = self.candidates(&state, true);
+                left.retain(|server| !has_the_write.contains(server));
+            }
+            if left.is_empty() {
+                return std::future::pending().await;
             }
             if let Ok(opened) = self.open(left.clone(), self.credentials()).await {
                 left.retain(|server| *server != opened.server);
                 let connection = Connection {
                     id: 0,
                     sender: opened.sender.clone(),
+                    address: opened.address,
                     bearer: opened.bearer.clone(),
                     authority: opened.server.authority.as_str().into(),
                 };
                 let answer = tokio::time::timeout(limit, self.ask(asked, connection)).await;
-                if let Ok(Ok(response)) = answer
+                if let Some(Ok(Ok(answer))) = there.try_join_next() {
+                    there_is_ready = !answer.status().is_server_error();
+                }
+                if there_is_ready && opened.address == waited_at.address {
+                    has_the_write.push(opened.server);
+                } else if let Ok(Ok(response)) = answer
                     && !response.status().is_server_error()
                 {
                     return (opened, reads.then_some(response));

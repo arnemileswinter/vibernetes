@@ -256,6 +256,61 @@ async fn a_slow_server_is_waited_for_and_keeps_its_connection() {
 }
 
 #[tokio::test]
+async fn a_slow_write_is_waited_for_while_its_server_is_ready() {
+    let slow = TestServer::start().await;
+    let (names, _) = short_of_cpu(&slow, Duration::ZERO).await;
+    let mut config = slow.config(Credentials::Anonymous);
+    config.servers = Some(Servers::new(names));
+    let client = HttpClient::new(config).unwrap();
+    create(&client, "a").await;
+
+    // As on a slow disk: neither of the two names is another server.
+    for name in ["b", "c", "d"] {
+        slow.api
+            .fault(Fault::Late(LIMIT + Duration::from_millis(1500)));
+        answered_within(LIMIT, create(&client, name)).await;
+    }
+    assert_eq!(slow.api.seen().len(), 4);
+    assert_eq!(common::connections(&slow), 1);
+}
+
+#[tokio::test]
+async fn a_machine_in_the_place_of_one_that_is_gone_is_turned_to() {
+    let server = TestServer::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shared = Server::at(listener.local_addr().unwrap()).unwrap();
+    let (gone, target) = (Arc::new(tokio::sync::Notify::new()), server.addr);
+    let first_gone = gone.clone();
+    tokio::spawn(async move {
+        let mut place = 0;
+        while let Ok((mut client, _)) = listener.accept().await {
+            place += 1;
+            let (first, gone) = (place == 1, first_gone.clone());
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(target).await.unwrap();
+                tokio::select! {
+                    _ = copy_bidirectional(&mut client, &mut server) => {}
+                    // Silent from now on, and not closed.
+                    () = gone.notified(), if first => std::future::pending().await,
+                }
+            });
+        }
+    });
+    let client = impatient(&server, vec![shared]);
+    create(&client, "a").await;
+    gone.notify_one();
+    let begun = Instant::now();
+    let body = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "b"}});
+    let (scope, options) = (config_maps(), WriteOptions::default());
+    let write = client.create(&scope, Bytes::from(body.to_string()), &options);
+    assert!(answered_within(LIMIT, write).await.is_err());
+    answered_within(LIMIT, create(&client, "c")).await;
+    let took = begun.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert_eq!(common::connections(&server), 2);
+}
+
+#[tokio::test]
 async fn a_server_that_is_not_ready_is_not_turned_to() {
     let first = TestServer::start().await;
     let second = first.replica().await;

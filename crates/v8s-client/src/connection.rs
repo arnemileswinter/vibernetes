@@ -74,6 +74,12 @@ impl Dials {
     }
 }
 
+/// An open connection, and where it leads.
+pub(crate) struct Dialed {
+    pub sender: Sender,
+    pub address: SocketAddr,
+}
+
 /// Connects to the first of `servers` that completes the handshake. They are tried at
 /// once, each a moment after the one before it, so that one that does not answer costs
 /// the others nothing.
@@ -81,7 +87,7 @@ pub(crate) async fn dial_any(
     servers: Vec<Server>,
     tls: &Arc<ClientConfig>,
     dials: &Arc<Dials>,
-) -> Result<(Sender, Server), DialError> {
+) -> Result<(Dialed, Server), DialError> {
     let mut attempts = tokio::task::JoinSet::new();
     for (place, server) in servers.into_iter().enumerate() {
         let (tls, dials) = (tls.clone(), dials.clone());
@@ -97,9 +103,9 @@ pub(crate) async fn dial_any(
     while let Some(attempt) = attempts.join_next().await {
         match attempt {
             // The turn ends after the attempts that wait for it.
-            Ok((server, _, Ok((sender, _turn)))) => {
+            Ok((server, _, Ok((dialed, _turn)))) => {
                 attempts.abort_all();
-                return Ok((sender, server));
+                return Ok((dialed, server));
             }
             Ok((_, took, Err(error))) => {
                 tracing::info!(%error, ?took, "API server not reached");
@@ -115,7 +121,7 @@ async fn dial(
     server: &Server,
     tls: Arc<ClientConfig>,
     dials: &Dials,
-) -> Result<(Sender, OwnedMutexGuard<()>), DialError> {
+) -> Result<(Dialed, OwnedMutexGuard<()>), DialError> {
     let step = Mutex::new("resolving its name");
     let at = |now| *step.lock().unwrap_or_else(PoisonError::into_inner) = now;
     let refused = |error| DialError::Connect(server.authority.clone(), error);
@@ -132,7 +138,7 @@ async fn dial(
                 Ok(tcp) => {
                     at("in the TLS handshake");
                     let sender = shake_hands(server, tls, tcp).await?;
-                    return Ok((sender, turn));
+                    return Ok((Dialed { sender, address }, turn));
                 }
                 Err(error) => last = error,
             }

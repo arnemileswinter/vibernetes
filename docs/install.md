@@ -925,7 +925,9 @@ key of the cluster:
   servers are then dialled together, a quarter of a second apart and each with
   10 s for it, and the first that is ready takes over, unless the answer comes
   sooner. So a slow server is not left for a dead one, and keeps its nodes when
-  there is no other. The lease is renewed every 10 s and lasts 40 s; after the
+  there is no other. A renewal that waits for a slow disk is not given up as long
+  as the server says that it is ready and no server at another address does; it
+  has up to 32 s then. The lease is renewed every 10 s and lasts 40 s; after the
   loss of a server the next renewal arrives about 24 s after the last one (10 s
   to the next renewal, 13 s without an answer, a moment to connect and repeat
   it) and at most 34 s after it where the next server needs all of its 10 s to

@@ -1,6 +1,8 @@
 //! The Node object of this machine: registration, status, and the lease heartbeat.
 
+mod lease;
 mod machine;
+mod runtime;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,24 +10,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{
     ContainerImage, DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
-    NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus,
-    NodeSwapStatus, NodeSystemInfo, Taint,
+    NodeSpec, NodeStatus, NodeSwapStatus, NodeSystemInfo, Taint,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
-use serde_json::{Map, Value, json};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use serde_json::Value;
 use tokio::sync::Notify;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use v8s_api::client::{Client, Result, answered_within};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
+use self::lease::NodeLease;
 pub use self::machine::{Machine, architecture};
+use self::runtime::RuntimeCheck;
 use crate::Clock;
-use crate::api::{self, LEASES, NODES};
+use crate::api::{self, NODES};
 use crate::cluster_dns::SharedClusterDns;
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
@@ -41,9 +43,11 @@ use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
 const UPDATE_PERIOD: Duration = Duration::from_secs(10);
-/// How long a server has to begin its answer to a status update or a lease renewal: a
-/// server that is gone must cost one period, not the lease.
-const HEARTBEAT_ANSWER: Duration = UPDATE_PERIOD;
+/// How long a server has to begin its answer to a status update or a lease renewal. Longer
+/// than an admission webhook that hangs may take by default, 10 s, or no renewal would
+/// ever count as done; and so short that the lease outlives, at the pace of such writes, a
+/// server that is gone: one write, this limit, 3 s to turn to another server, one write.
+const HEARTBEAT_ANSWER: Duration = Duration::from_secs(13);
 /// An unchanged status is still posted this often.
 const REPORT_PERIOD: Duration = Duration::from_secs(300);
 /// How often the runtime is asked for its status.
@@ -53,8 +57,6 @@ const RUNTIME_DOWN_AFTER: Duration = Duration::from_secs(30);
 /// So is a systemd that has answered no call for this long. It starts itself anew in
 /// less.
 const SYSTEMD_DOWN_AFTER: Duration = RUNTIME_DOWN_AFTER;
-const LEASE_DURATION_SECONDS: i32 = 40;
-const LEASE_NAMESPACE: &str = "kube-node-lease";
 const STATUS_UPDATE_RETRIES: usize = 5;
 
 /// What the last runtime status checks found, shared with everything that must not start
@@ -71,6 +73,8 @@ pub(crate) struct RuntimeHealth {
 #[derive(Debug, Default)]
 struct Health {
     last_answer: Option<Instant>,
+    /// Since when a check waits for its answer.
+    asked: Option<Instant>,
     /// Why the last check got no answer, if it got none.
     unanswered: Option<String>,
     runtime_error: Option<String>,
@@ -123,8 +127,14 @@ impl RuntimeHealth {
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Notes that the runtime is being asked; [`Self::observe`] takes the answer.
+    pub(crate) fn asked(&self) {
+        self.lock().asked.get_or_insert_with(Instant::now);
+    }
+
     pub(crate) fn observe(&self, status: &cri::Result<v1::RuntimeStatus>) {
         let mut health = self.lock();
+        health.asked = None;
         let status = match status {
             Ok(status) => status,
             Err(error) => {
@@ -140,9 +150,12 @@ impl RuntimeHealth {
 
     pub(crate) fn runtime_error(&self) -> Option<String> {
         let health = self.lock();
+        let is_overdue = |since: Instant| since.elapsed() >= RUNTIME_DOWN_AFTER;
+        // A runtime that nobody asked owes no answer.
+        let owes_answer = health.unanswered.is_some() || health.asked.is_some_and(is_overdue);
         match health.last_answer {
             None => Some("container runtime status check may not have completed yet".to_owned()),
-            Some(at) if at.elapsed() >= RUNTIME_DOWN_AFTER => {
+            Some(at) if owes_answer && is_overdue(at) => {
                 Some("container runtime is down".to_owned())
             }
             Some(_) => health
@@ -171,6 +184,10 @@ impl RuntimeHealth {
                 let unknown = self.cluster_dns.known().is_none();
                 unknown.then(|| "the cluster's DNS settings are not known yet".to_owned())
             })
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.runtime_error().is_none() && self.network_error().is_none()
     }
 
     /// Everything that keeps the node from running pods, for the one who operates it;
@@ -392,19 +409,13 @@ fn pressure_condition(pressure: Pressure, present: bool) -> NodeCondition {
 /// Registers the node and keeps its status and lease current.
 pub struct NodeLifecycle<R> {
     client: Arc<dyn Client>,
-    runtime: Arc<R>,
+    check: Arc<RuntimeCheck<R>>,
     clock: Clock,
     config: Arc<Config>,
     machine: Machine,
     health: Arc<RuntimeHealth>,
     alerts: Arc<Alerts>,
     events: EventRecorder,
-    runtime_version: String,
-    /// What the runtime last reported: its images, largest first, and its handlers.
-    images: Vec<ContainerImage>,
-    runtime_handlers: Vec<NodeRuntimeHandler>,
-    features: Option<NodeFeatures>,
-    node_uid: String,
     /// Whether the node was last seen closed to new pods.
     unschedulable: bool,
     /// Whether the event about the reboot before this start was sent.
@@ -431,18 +442,13 @@ impl<R: Runtime> NodeLifecycle<R> {
     ) -> Self {
         Self {
             client,
-            runtime,
+            check: Arc::new(RuntimeCheck::new(runtime, health.clone())),
             clock,
             config,
             machine,
             health,
             alerts,
             events,
-            runtime_version: String::new(),
-            images: Vec::new(),
-            runtime_handlers: Vec::new(),
-            features: None,
-            node_uid: String::new(),
             unschedulable: false,
             reboot_told: false,
             last_report: None,
@@ -579,6 +585,7 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 
     fn status(&self, previous: &[NodeCondition]) -> NodeStatus {
+        let told = self.check.told();
         let allocatable = Allocatable::of(&self.config, &self.machine);
         let resources = |cpu: u64, memory: u64, storage: u64| {
             BTreeMap::from([
@@ -629,10 +636,9 @@ impl<R: Runtime> NodeLifecycle<R> {
                 allocatable.memory_bytes,
                 allocatable.ephemeral_storage_bytes,
             )),
-            images: (!self.images.is_empty()).then(|| self.images.clone()),
-            runtime_handlers: (!self.runtime_handlers.is_empty())
-                .then(|| self.runtime_handlers.clone()),
-            features: self.features.clone(),
+            images: Some(told.images).filter(|images| !images.is_empty()),
+            runtime_handlers: Some(told.handlers).filter(|handlers| !handlers.is_empty()),
+            features: told.features,
             declared_features: Some(declared_features::DECLARED.map(str::to_owned).to_vec()),
             conditions: Some(self.conditions(previous)),
             daemon_endpoints: Some(NodeDaemonEndpoints {
@@ -646,7 +652,7 @@ impl<R: Runtime> NodeLifecycle<R> {
                 boot_id: self.machine.boot_id.clone(),
                 kernel_version: self.machine.kernel_version.clone(),
                 os_image: self.machine.os_image.clone(),
-                container_runtime_version: self.runtime_version.clone(),
+                container_runtime_version: told.version,
                 kubelet_version: KUBERNETES_VERSION.to_owned(),
                 kube_proxy_version: String::new(),
                 operating_system: "linux".to_owned(),
@@ -660,55 +666,6 @@ impl<R: Runtime> NodeLifecycle<R> {
         }
     }
 
-    async fn check_runtime(&mut self) {
-        supervision::contained("runtime check", "", self.ask_runtime()).await;
-    }
-
-    async fn ask_runtime(&mut self) {
-        self.health.observe(&self.runtime.status().await);
-        if self.runtime_version.is_empty() {
-            match self.runtime.version().await {
-                Ok(version) => {
-                    self.runtime_version =
-                        format!("{}://{}", version.runtime_name, version.runtime_version);
-                }
-                Err(error) => tracing::warn!(%error, "container runtime version unavailable"),
-            }
-        }
-        match self.runtime.list_images().await {
-            Ok(images) => self.images = reported_images(images),
-            Err(error) => tracing::debug!(%error, "images of the node not listed"),
-        }
-        match self.runtime.runtime_handlers().await {
-            Ok(handlers) => {
-                self.runtime_handlers = handlers
-                    .into_iter()
-                    .map(|handler| {
-                        let features = handler.features.unwrap_or_default();
-                        NodeRuntimeHandler {
-                            name: Some(handler.name),
-                            features: Some(NodeRuntimeHandlerFeatures {
-                                recursive_read_only_mounts: Some(
-                                    features.recursive_read_only_mounts,
-                                ),
-                                user_namespaces: Some(features.user_namespaces),
-                            }),
-                        }
-                    })
-                    .collect();
-            }
-            Err(error) => tracing::debug!(%error, "runtime handlers not listed"),
-        }
-        match self.runtime.runtime_features().await {
-            Ok(features) => {
-                self.features = features.map(|features| NodeFeatures {
-                    supplemental_groups_policy: Some(features.supplemental_groups_policy),
-                });
-            }
-            Err(error) => tracing::debug!(%error, "runtime features not told"),
-        }
-    }
-
     /// Creates the Node object, or adopts the existing one of this name after restoring the
     /// well-known labels. Other configured labels and the taints are set only on a new
     /// node: on one that exists they belong to whoever administers it.
@@ -716,7 +673,7 @@ impl<R: Runtime> NodeLifecycle<R> {
     /// # Errors
     /// The `Status` of the request that failed; the caller retries.
     pub async fn register(&mut self) -> Result<()> {
-        self.check_runtime().await;
+        self.check.check().await;
         let taints: Vec<Taint> = self
             .config
             .register_with_taints
@@ -745,8 +702,8 @@ impl<R: Runtime> NodeLifecycle<R> {
             status: Some(self.status(&[])),
         };
         let scope = ResourceScope::all(NODES);
-        let registered = match api::create(&*self.client, &scope, &node).await {
-            Ok(created) => created,
+        match api::create(&*self.client, &scope, &node).await {
+            Ok(_) => {}
             Err(status) if status.is_already_exists() => {
                 let existing = self.client.get(&self.node_ref()).await?;
                 let mut value: Value = existing.decode().map_err(Status::internal_error)?;
@@ -763,14 +720,11 @@ impl<R: Runtime> NodeLifecycle<R> {
                     }
                 }
                 if changed {
-                    api::update(&*self.client, &self.node_ref(), &value).await?
-                } else {
-                    existing
+                    api::update(&*self.client, &self.node_ref(), &value).await?;
                 }
             }
             Err(status) => return Err(status),
-        };
-        self.node_uid = registered.meta.uid.to_string();
+        }
         self.last_report = Some(Instant::now());
         tracing::info!(node = %self.config.node_name, "node registered");
         Ok(())
@@ -884,65 +838,20 @@ impl<R: Runtime> NodeLifecycle<R> {
             &value,
         )
         .await?;
-        self.node_uid = existing.meta.uid.to_string();
         self.last_report = Some(Instant::now());
         Ok(())
     }
 
-    /// Creates or renews the node's lease. What others put on it stays.
-    ///
-    /// # Errors
-    /// The `Status` of the request that failed; the next renewal tries again.
-    pub async fn renew_lease(&self) -> Result<()> {
-        let scope = ResourceScope::namespaced(LEASES, LEASE_NAMESPACE);
-        let target = scope.object(self.config.node_name.as_str());
-        let spec = LeaseSpec {
-            holder_identity: Some(self.config.node_name.clone()),
-            lease_duration_seconds: Some(LEASE_DURATION_SECONDS),
-            renew_time: Some(api::micro_time(self.clock.unix_nanos())),
-            ..LeaseSpec::default()
-        };
-        let owner = OwnerReference {
-            api_version: "v1".to_owned(),
-            kind: "Node".to_owned(),
-            name: self.config.node_name.clone(),
-            uid: self.node_uid.clone(),
-            ..OwnerReference::default()
-        };
-        match self.client.get(&target).await {
-            Ok(existing) => {
-                let mut lease: Value = existing.decode().map_err(Status::internal_error)?;
-                let ours: Map<String, Value> = serde_json::to_value(spec)
-                    .and_then(serde_json::from_value)
-                    .map_err(Status::internal_error)?;
-                for (field, value) in ours {
-                    lease["spec"][field] = value;
-                }
-                let owners = &mut lease["metadata"]["ownerReferences"];
-                if owners.is_null() {
-                    *owners = json!([owner]);
-                }
-                api::update(&*self.client, &target, &lease).await?;
-            }
-            Err(status) if status.is_not_found() => {
-                let lease = Lease {
-                    metadata: ObjectMeta {
-                        name: Some(self.config.node_name.clone()),
-                        namespace: Some(LEASE_NAMESPACE.to_owned()),
-                        owner_references: Some(vec![owner]),
-                        ..ObjectMeta::default()
-                    },
-                    spec: Some(spec),
-                };
-                api::create(&*self.client, &scope, &lease).await?;
-            }
-            Err(status) => return Err(status),
-        }
-        Ok(())
+    /// Registers the node and keeps its status and lease current until it is dropped. The
+    /// status, the lease and the questions to the runtime do not wait for each other: an
+    /// API that is slow to write holds up only what it is asked to write.
+    pub async fn run(mut self) {
+        let check = self.check.clone();
+        let mut lease = NodeLease::new(self.client.clone(), self.clock, &self.config.node_name);
+        tokio::join!(check.keep(), lease.keep(), self.keep_status());
     }
 
-    /// Registers the node, then keeps status and lease current until the task is dropped.
-    pub async fn run(mut self) {
+    async fn keep_status(&mut self) {
         let mut retry = Duration::from_millis(100);
         loop {
             match supervision::contained("node registration", "", self.register()).await {
@@ -953,15 +862,14 @@ impl<R: Runtime> NodeLifecycle<R> {
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(Duration::from_secs(7));
         }
-        let mut runtime_check = tokio::time::interval(RUNTIME_CHECK_PERIOD);
         let mut update = tokio::time::interval(UPDATE_PERIOD);
-        let mut was_ready = false;
+        update.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let volumes_in_use = self.volumes_in_use.clone();
         let volumes_changed = async || match &volumes_in_use {
             Some(volumes) => volumes.changed().await,
             None => std::future::pending().await,
         };
-        let alerts = self.alerts.clone();
+        let (alerts, check) = (self.alerts.clone(), self.check.clone());
         loop {
             tokio::select! {
                 // The attach/detach controller acts on the list, so it is not left to
@@ -977,30 +885,15 @@ impl<R: Runtime> NodeLifecycle<R> {
                     );
                     update.reset_immediately();
                 }
-                _ = runtime_check.tick() => {
-                    self.check_runtime().await;
-                    // Readiness is announced at once, not at the next period.
-                    let ready = self.health.runtime_error().is_none()
-                        && self.health.network_error().is_none();
-                    if ready {
+                () = check.turned() => update.reset_immediately(),
+                _ = update.tick() => {
+                    if self.health.is_ready() {
                         self.alerts.set_ready();
                     }
-                    if ready != was_ready {
-                        was_ready = ready;
-                        update.reset_immediately();
-                    }
-                }
-                _ = update.tick() => {
                     let syncing = answered_within(HEARTBEAT_ANSWER, self.sync_status());
                     let synced = supervision::contained("node status", "", syncing).await;
                     if let Some(Err(error)) = synced {
                         tracing::warn!(%error, "node status update failed");
-                    }
-                    // Whatever the status met: without the lease the node is given up.
-                    let renewing = answered_within(HEARTBEAT_ANSWER, self.renew_lease());
-                    let renewed = supervision::contained("node lease", "", renewing).await;
-                    if let Some(Err(error)) = renewed {
-                        tracing::warn!(%error, "node lease renewal failed");
                     }
                 }
             }

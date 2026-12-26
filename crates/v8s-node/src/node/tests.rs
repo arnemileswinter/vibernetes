@@ -1,12 +1,18 @@
 use std::net::IpAddr;
 
+use bytes::Bytes;
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::Event;
-use v8s_api::client::ListOptions;
+use serde_json::json;
 use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{
+    BoxFuture, DeleteOptions, ListOptions, Object, ObjectList, Patch, WatchOptions, WatchStream,
+    WriteOptions, answer_limit,
+};
 use v8s_api::time::Time;
 
 use super::*;
-use crate::api::EVENTS;
+use crate::api::{EVENTS, LEASES};
 use crate::config::{Reserved, Taint as ConfigTaint};
 use crate::cri::fake::FakeRuntime;
 use crate::slices::Limits;
@@ -31,23 +37,32 @@ struct Fixture {
     client: Arc<FakeClient>,
     runtime: Arc<FakeRuntime>,
     alerts: Arc<Alerts>,
+    lease: NodeLease,
     lifecycle: NodeLifecycle<FakeRuntime>,
 }
 
 fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
-    let clock = Clock::starting_at(1_000_000);
     let client = Arc::new(FakeClient::new());
+    fixture_with(client.clone(), client, configure)
+}
+
+/// The agent reaches the API of `client` through `reached`.
+fn fixture_with(
+    client: Arc<FakeClient>,
+    reached: Arc<dyn Client>,
+    configure: impl FnOnce(&mut Config),
+) -> Fixture {
+    let clock = Clock::starting_at(1_000_000);
     client.set_now(Time::from_unix(1_000_000));
     let runtime = FakeRuntime::new(clock);
     let ip: IpAddr = "192.168.1.7".parse().unwrap();
     let mut config = Config::new("n1", vec![ip]);
     configure(&mut config);
-    let dyn_client: Arc<dyn Client> = client.clone();
-    let (events, task) = EventRecorder::new(dyn_client.clone(), clock, "n1");
+    let (events, task) = EventRecorder::new(client.clone(), clock, "n1");
     tokio::spawn(task);
     let alerts = Arc::new(Alerts::default());
     let lifecycle = NodeLifecycle::new(
-        dyn_client,
+        reached.clone(),
         runtime.clone(),
         clock,
         Arc::new(config),
@@ -60,6 +75,7 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
         client,
         runtime,
         alerts,
+        lease: NodeLease::new(reached, clock, "n1"),
         lifecycle,
     }
 }
@@ -198,7 +214,6 @@ async fn adopts_an_existing_node_and_restores_its_labels() {
     assert_eq!(labels["topology.kubernetes.io/zone"], "a");
     assert!(!labels.contains_key("role"), "set at registration only");
     assert_eq!(node.spec.unwrap().pod_cidr.as_deref(), Some("10.1.0.0/24"));
-    assert!(!f.lifecycle.node_uid.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -218,7 +233,7 @@ async fn readiness_follows_the_runtime() {
 
     tokio::time::advance(Duration::from_secs(20)).await;
     f.runtime.set_ready(true, true);
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     let after = node(&f.client).await;
     let now_ready = condition(&after, "Ready");
@@ -237,7 +252,7 @@ async fn readiness_follows_the_runtime() {
         );
     }
     tokio::time::advance(Duration::from_secs(31)).await;
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     assert_eq!(
         condition(&node(&f.client).await, "Ready")
@@ -253,12 +268,12 @@ async fn unchanged_status_is_posted_only_at_the_report_period() {
     f.lifecycle.register().await.unwrap();
     let registered = f.client.revision();
     tokio::time::advance(Duration::from_secs(10)).await;
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     assert_eq!(f.client.revision(), registered);
 
     tokio::time::advance(Duration::from_secs(300)).await;
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     assert_eq!(f.client.revision(), registered + 1);
     let node = node(&f.client).await;
@@ -338,7 +353,7 @@ async fn foreign_status_fields_and_conditions_survive() {
         .await
         .unwrap();
     f.runtime.set_ready(false, true);
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     let node = node(&f.client).await;
     assert_eq!(condition(&node, "Ready").status, "False");
@@ -387,7 +402,7 @@ async fn extended_resources_of_other_writers_survive() {
 async fn lease_is_created_then_renewed() {
     let mut f = fixture(|_| {});
     f.lifecycle.register().await.unwrap();
-    f.lifecycle.renew_lease().await.unwrap();
+    f.lease.renew().await;
     let target = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
     let lease: Lease = f.client.get(&target).await.unwrap().decode().unwrap();
     let spec = lease.spec.unwrap();
@@ -395,7 +410,11 @@ async fn lease_is_created_then_renewed() {
     assert_eq!(spec.lease_duration_seconds, Some(40));
     let owner = &lease.metadata.owner_references.unwrap()[0];
     assert_eq!(owner.kind, "Node");
-    assert_eq!(owner.uid, f.lifecycle.node_uid);
+    assert!(!owner.uid.is_empty());
+    assert_eq!(
+        Some(&owner.uid),
+        node(&f.client).await.metadata.uid.as_ref()
+    );
 
     let mut others: Value = f.client.get(&target).await.unwrap().decode().unwrap();
     others["metadata"]["labels"] = json!({"of": "others"});
@@ -404,7 +423,7 @@ async fn lease_is_created_then_renewed() {
     api::update(&*f.client, &target, &others).await.unwrap();
 
     tokio::time::advance(Duration::from_secs(10)).await;
-    f.lifecycle.renew_lease().await.unwrap();
+    f.lease.renew().await;
     let kept: Value = f.client.get(&target).await.unwrap().decode().unwrap();
     assert_eq!(kept["metadata"]["labels"], json!({"of": "others"}));
     assert_eq!(kept["spec"]["leaseTransitions"], 3);
@@ -534,7 +553,7 @@ async fn status_lists_images_runtime_handlers_and_huge_pages() {
         supplemental_groups_policy: true,
         ..Default::default()
     });
-    f.lifecycle.check_runtime().await;
+    f.lifecycle.check.check().await;
     f.lifecycle.sync_status().await.unwrap();
     let status = node(&f.client).await.status.unwrap();
     assert_eq!(
@@ -710,4 +729,240 @@ async fn an_answer_that_panics_the_look_at_the_runtime_costs_neither_node_nor_le
     assert!(renewed().await > before);
     assert!(!running.is_finished());
     running.abort();
+}
+
+/// An API in front of whose writes something waits. A write whose client has gone is
+/// carried out all the same.
+struct SlowWrites {
+    api: Arc<FakeClient>,
+    /// How long the writes of a resource take, by its name.
+    delays: Mutex<BTreeMap<&'static str, Vec<Duration>>>,
+}
+
+impl SlowWrites {
+    /// Each write of `resource` takes the next of these times, and the last one from then on.
+    fn new(delays: &[(&'static str, &[f32])]) -> Arc<Self> {
+        let times = |times: &[f32]| times.iter().copied().map(Duration::from_secs_f32).collect();
+        let delays = delays.iter().map(|(name, delays)| (*name, times(delays)));
+        Arc::new(Self {
+            api: Arc::new(FakeClient::new()),
+            delays: Mutex::new(delays.collect()),
+        })
+    }
+
+    async fn write<F>(&self, resource: &str, write: F) -> Result<Object>
+    where
+        F: Future<Output = Result<Object>> + Send + 'static,
+    {
+        let delay = match self.delays.lock().unwrap().get_mut(resource) {
+            Some(delays) if delays.len() > 1 => delays.remove(0),
+            Some(delays) => delays[0],
+            None => Duration::ZERO,
+        };
+        let written = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            write.await
+        });
+        let limit = answer_limit().unwrap_or(Duration::MAX);
+        match tokio::time::timeout(limit, written).await {
+            Ok(written) => written.unwrap(),
+            Err(_) => Err(Status::timeout("no answer", 0)),
+        }
+    }
+}
+
+impl Client for SlowWrites {
+    fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
+        self.api.get(target)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList>> {
+        self.api.list(scope, options)
+    }
+
+    fn watch<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream>> {
+        self.api.watch(scope, options)
+    }
+
+    fn create<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        let (api, scope, options) = (self.api.clone(), scope.clone(), options.clone());
+        let resource = scope.gvr.resource.to_string();
+        let write = async move { api.create(&scope, body, &options).await };
+        Box::pin(async move { self.write(&resource, write).await })
+    }
+
+    fn create_subresource<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        self.api.create_subresource(target, body, options)
+    }
+
+    fn update<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        let (api, target, options) = (self.api.clone(), target.clone(), options.clone());
+        let resource = target.gvr.resource.to_string();
+        let write = async move { api.update(&target, body, &options).await };
+        Box::pin(async move { self.write(&resource, write).await })
+    }
+
+    fn patch<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        patch: Patch,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        self.api.patch(target, patch, options)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<Option<Object>>> {
+        self.api.delete(target, options)
+    }
+
+    fn delete_collection<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        selection: &'a ListOptions,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.api.delete_collection(scope, selection, options)
+    }
+}
+
+/// Seconds since the renewal the API knows of was begun.
+async fn lease_age(client: &FakeClient, clock: Clock) -> f64 {
+    let target = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
+    let lease: Lease = client.get(&target).await.unwrap().decode().unwrap();
+    let renewed = lease.spec.unwrap().renew_time.unwrap().0;
+    let now = api::micro_time(clock.unix_nanos()).0;
+    now.duration_since(renewed).as_secs_f64()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_api_that_takes_ten_seconds_to_write_costs_neither_readiness_nor_lease() {
+    let slow = SlowWrites::new(&[("leases", &[10.5]), ("nodes", &[10.5])]);
+    let f = fixture_with(slow.api.clone(), slow, |_| {});
+    let clock = f.lifecycle.clock;
+    let running = tokio::spawn(f.lifecycle.run());
+    // The node is created first, and the lease is the node's.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let mut oldest = 0.0f64;
+    for second in 0..600 {
+        let node = node(&f.client).await;
+        assert_eq!(condition(&node, "Ready").status, "True", "after {second} s");
+        oldest = oldest.max(lease_age(&f.client, clock).await);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(oldest < 25.0, "{oldest}");
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_whose_answer_never_came_is_followed_by_the_next_at_once() {
+    // The third write arrives after its client gave up, and after a later one.
+    let slow = SlowWrites::new(&[("leases", &[0.0, 0.0, 20.0, 0.0])]);
+    let f = fixture_with(slow.api.clone(), slow, |_| {});
+    let clock = f.lifecycle.clock;
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut oldest = 0.0f64;
+    for _ in 0..120 {
+        oldest = oldest.max(lease_age(&f.client, clock).await);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let one_lost = (UPDATE_PERIOD + HEARTBEAT_ANSWER).as_secs_f64();
+    assert!(oldest <= one_lost + 1.0, "{oldest}");
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_that_is_never_written_holds_up_neither_lease_nor_runtime_checks() {
+    let slow = SlowWrites::new(&[("nodes", &[0.0, 3600.0])]);
+    let f = fixture_with(slow.api.clone(), slow, |_| {});
+    let (clock, health) = (f.lifecycle.clock, f.lifecycle.health.clone());
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.runtime.set_ready(false, true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    // This status is on its way for the rest of the test.
+    f.runtime.set_ready(true, true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for _ in 0..600 {
+        assert!(health.is_ready(), "{:?}", health.not_ready());
+        let age = lease_age(&f.client, clock).await;
+        assert!(age < 11.0, "{age}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runtime_that_does_not_answer_makes_the_node_not_ready_and_keeps_its_lease() {
+    let f = fixture(|_| {});
+    let clock = f.lifecycle.clock;
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for _ in 0..100 {
+        let gone = cri::RuntimeError::new(cri::ErrorKind::Unavailable, "gone");
+        f.runtime.fail_next("Status", gone);
+    }
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(condition(&node(&f.client).await, "Ready").status, "True");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let down = node(&f.client).await;
+    let ready = condition(&down, "Ready");
+    assert_eq!(ready.status, "False");
+    assert_eq!(ready.message.as_deref(), Some("container runtime is down"));
+    assert!(lease_age(&f.client, clock).await < 11.0);
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_runtime_that_was_asked_can_fail_to_answer() {
+    let health = RuntimeHealth::default();
+    let ready = ["RuntimeReady", "NetworkReady"].map(|name| v1::RuntimeCondition {
+        r#type: name.to_owned(),
+        status: true,
+        ..v1::RuntimeCondition::default()
+    });
+    let answer = Ok(v1::RuntimeStatus {
+        conditions: ready.into(),
+    });
+    health.asked();
+    health.observe(&answer);
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(health.runtime_error(), None);
+
+    // One that hangs is down after a while, one that is slow is not.
+    health.asked();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(health.runtime_error(), None);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let down = Some("container runtime is down".to_owned());
+    assert_eq!(health.runtime_error(), down);
+    health.observe(&answer);
+    assert_eq!(health.runtime_error(), None);
 }

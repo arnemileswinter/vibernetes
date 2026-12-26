@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -227,6 +227,11 @@ struct Turn {
 
 impl Turn {
     fn take(sources: &Sources, from: IpAddr) -> Option<Self> {
+        // Whoever has one IPv6 address has all of its /64.
+        let from = match from.to_canonical() {
+            IpAddr::V6(own) => Ipv6Addr::from_bits(own.to_bits() >> 64 << 64).into(),
+            own => own,
+        };
         let mut busy = sources.lock().unwrap_or_else(PoisonError::into_inner);
         let count = busy.entry(from).or_insert(0);
         if *count >= HANDSHAKES_PER_STRANGER {

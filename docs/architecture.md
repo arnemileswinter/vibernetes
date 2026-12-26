@@ -138,7 +138,7 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   authority alone: a server is heard, and spoken to, only while the agreed configuration lists its id as voter or learner
   and the certificate is for the key the configuration pins for that id. Every server holds the authority's key; none holds
   another's own key. A removed server's connections are closed and its questions refused from the moment the removal is
-  known. A new server presents a join token: the secret it proves, the authority it trusts and the pinned keys of the
+  known, before anything they carry is read. A new server presents a join token: the secret it proves, the authority it trusts and the pinned keys of the
   members it may show the secret to, so it trusts nothing on first contact. A token lets one server in within an hour
   (`vibernetes member token`); the server that takes it accepts the newcomer's request to be added, with the key the
   newcomer named, and passes it to the leader. The newcomer receives the cluster's authorities, the sealing key and the
@@ -154,7 +154,8 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   behind catch up. A member fails for good only on an error from its log store or state machine or when one of its tasks
   or its log thread ends; the process then exits and is started again.
 - The listener keeps half of its handshake places for the addresses of members; all other addresses share the rest, four at
-  most each, and a connection has three seconds to prove who it is. Writes a follower passes to the leader travel on
+  most each (an IPv6 network of 64 bits counts as one), and a connection has three seconds to prove who it is. After that
+  every member has places of its own, and all who are none share 16, four at most each. Writes a follower passes to the leader travel on
   connections that are kept open.
 - Node and cluster identifiers are random and never reused. Log and state file carry them; a server refuses a peer of another
   cluster and a file of another server.

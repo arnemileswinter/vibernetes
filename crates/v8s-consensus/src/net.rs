@@ -87,8 +87,11 @@ pub struct Limits {
     pub stall: Duration,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// Connections served at once; more are refused.
+    /// Connections served at once for each member; more are refused.
     pub max_inbound: usize,
+    /// Connections served at once for all who are not members, a quarter of
+    /// them at most for each.
+    pub max_strangers: usize,
     /// How long one request may take, answer included.
     pub request: Duration,
     /// Largest secret bundle handed to a joining server.
@@ -107,6 +110,7 @@ impl Default for Limits {
             backoff_min: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
             max_inbound: 64,
+            max_strangers: 16,
             request: Duration::from_secs(30),
             max_bundle: 1 << 20,
             max_call: 16 << 20,
@@ -814,8 +818,9 @@ impl<C: Channel> Net<C> {
         let inbound = self.inbound.clone();
         let links = self.links.clone();
         let services = self.services().clone();
-        let slots = Arc::new(Semaphore::new(shared.limits.max_inbound));
+        let strangers = Arc::new(Semaphore::new(shared.limits.max_strangers));
         tokio::spawn(async move {
+            let mut places = BTreeMap::<(NodeId, bool), Arc<Semaphore>>::new();
             loop {
                 let (stream, peer) = match shared.channel.accept().await {
                     Ok(accepted) => accepted,
@@ -833,7 +838,21 @@ impl<C: Channel> Net<C> {
                         continue;
                     }
                 };
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                let member = shared.standing(peer) == Standing::Member;
+                let most = if member {
+                    shared.limits.max_inbound
+                } else {
+                    shared.limits.max_strangers / 4
+                };
+                // One without a connection is not kept.
+                places.retain(|_, place| Arc::strong_count(place) > 1);
+                let own = places
+                    .entry((peer.node, member))
+                    .or_insert_with(|| Arc::new(Semaphore::new(most)))
+                    .clone()
+                    .try_acquire_owned();
+                let open = (!member).then(|| strangers.clone().try_acquire_owned());
+                let (Ok(own), Ok(open)) = (own, open.transpose()) else {
                     tracing::warn!(peer = peer.node, "too many connections; refused one");
                     continue;
                 };
@@ -849,7 +868,7 @@ impl<C: Channel> Net<C> {
                     if let Err(error) = served.await {
                         tracing::debug!(peer = peer.node, %error, "connection ended");
                     }
-                    drop(slot);
+                    drop((own, open));
                 });
             }
         })
@@ -894,7 +913,11 @@ async fn serve<C: Channel>(
             let heard = match standing {
                 Standing::Member => true,
                 Standing::Impostor => false,
-                Standing::Admitted | Standing::Stranger => shared.vouched(peer).await,
+                Standing::Admitted | Standing::Stranger => {
+                    tokio::time::timeout(limits.request, shared.vouched(peer))
+                        .await
+                        .map_err(timed_out)?
+                }
             };
             if !heard {
                 return Err(stranger());
@@ -923,6 +946,9 @@ async fn serve<C: Channel>(
             }
         }
         Kind::Request => {
+            if standing == Standing::Stranger {
+                return Err(stranger());
+            }
             let answer = async {
                 let change = decode_change(read_frame(&mut stream, limits.max_frame).await?)?;
                 // The question may come long after the greeting, and its

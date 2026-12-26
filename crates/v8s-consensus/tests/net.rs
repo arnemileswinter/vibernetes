@@ -300,6 +300,12 @@ async fn two(wire: &Arc<Wire>) -> [Server; 2] {
     [first, second]
 }
 
+/// Whether the other end has closed `stream` a while later.
+async fn ended(stream: &mut DuplexStream) -> bool {
+    let read = tokio::time::timeout(Duration::from_secs(8), stream.read_u8());
+    matches!(read.await, Ok(Err(_)))
+}
+
 async fn leader(node: &Node) {
     let mut leadership = node.leadership();
     leadership.wait_for(|l| l.is_leader).await.unwrap();
@@ -575,6 +581,37 @@ async fn a_removed_member_does_not_come_back_through_an_open_request() {
     assert!(closed(waiting).await.is_empty());
     let members = first.node.status().await.unwrap().membership.members;
     assert!(!members.contains_key(&2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_takes_every_place_takes_only_its_own() {
+    let wire = Arc::new(Wire::default());
+    let [first, second] = two(&wire).await;
+    let stranger = wire.port("s8:6444", 8);
+    let member = wire.port("s9:6444", 2);
+    let mut open = Vec::new();
+    // Silence from somebody who is not a member, before the hello and after.
+    for _ in 0..100 {
+        open.push(stranger.dial("s1:6444").await.unwrap().0);
+    }
+    assert!(second.net.call("s1:6444", 1, Bytes::new()).await.is_ok());
+    let another = wire.port("s7:6444", 7);
+    let mut asking = greeted(&another, "s1:6444", REQUEST).await;
+    assert!(ended(&mut asking).await);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut asking = greeted(&stranger, "s1:6444", REQUEST).await;
+    let waited = tokio::time::Instant::now();
+    assert!(ended(&mut asking).await);
+    assert!(waited.elapsed() < Duration::from_secs(1), "refused unread");
+
+    // A member that does the same keeps nobody else out.
+    for _ in 0..100 {
+        open.push(member.dial("s1:6444").await.unwrap().0);
+    }
+    let third = server(&wire, 3, false).await;
+    first.net.admit(3, pin(3));
+    assert!(third.net.fetch_bundle("s1:6444").await.is_ok());
+    drop(open);
 }
 
 #[tokio::test(start_paused = true)]

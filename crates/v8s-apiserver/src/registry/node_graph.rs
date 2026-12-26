@@ -1,8 +1,15 @@
-//! Which stored objects belong to a node, for the node authorizer. Answered from the
-//! store at the moment of the question, so it holds no state of its own.
+//! Which stored objects belong to a node, for the node authorizer.
+//!
+//! What pods and volumes refer to is kept in an index. Before each answer it takes in
+//! every change committed until then, so it never allows what the store no longer says,
+//! and a question decodes only what changed since the last one.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
 use serde_json::Value;
-use v8s_store::Range;
+use v8s_store::{Range, Watch, WatchClosed};
 
 use super::Registry;
 use crate::authz::node::{NodeGraph, NodeObject};
@@ -22,76 +29,79 @@ fn list<'a>(object: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value>
         .flatten()
 }
 
-/// Whether a pod's spec or status names the object.
-fn pod_uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
-    let named = |value: &Value, pointer: &str| text(value, pointer) == name;
-    match kind {
-        NodeObject::ServiceAccount => named(pod, "/spec/serviceAccountName"),
-        NodeObject::PersistentVolumeClaim => list(pod, "/spec/volumes").any(|volume| {
-            let generated = format!("{}-{}", text(pod, "/metadata/name"), text(volume, "/name"));
-            named(volume, "/persistentVolumeClaim/claimName")
-                || (volume.get("ephemeral").is_some() && generated == name)
-        }),
-        NodeObject::ResourceClaim => {
-            list(pod, "/spec/resourceClaims").any(|claim| named(claim, "/resourceClaimName"))
-                || list(pod, "/status/resourceClaimStatuses")
-                    .any(|claim| named(claim, "/resourceClaimName"))
-                || named(pod, "/status/extendedResourceClaimStatus/resourceClaimName")
-        }
-        NodeObject::Secret | NodeObject::ConfigMap => {
-            let secret = kind == NodeObject::Secret;
-            let in_containers = [
-                "/spec/containers",
-                "/spec/initContainers",
-                "/spec/ephemeralContainers",
-            ]
-            .into_iter()
-            .flat_map(|containers| list(pod, containers))
-            .any(|container| {
-                let (key_ref, from_ref) = if secret {
-                    ("/valueFrom/secretKeyRef/name", "/secretRef/name")
-                } else {
-                    ("/valueFrom/configMapKeyRef/name", "/configMapRef/name")
-                };
-                list(container, "/env").any(|env| named(env, key_ref))
-                    || list(container, "/envFrom").any(|from| named(from, from_ref))
-            });
-            let in_volumes = list(pod, "/spec/volumes").any(|volume| {
-                let projected = list(volume, "/projected/sources").any(|source| {
-                    named(
-                        source,
-                        if secret {
-                            "/secret/name"
-                        } else {
-                            "/configMap/name"
-                        },
-                    )
-                });
-                if secret {
-                    projected
-                        || named(volume, "/secret/secretName")
-                        || references_secret(volume, name)
-                } else {
-                    projected || named(volume, "/configMap/name")
-                }
-            });
-            let pulls =
-                secret && list(pod, "/spec/imagePullSecrets").any(|pull| named(pull, "/name"));
-            in_containers || in_volumes || pulls
-        }
-        _ => false,
+/// The objects a pod's spec and status name.
+fn pod_uses(pod: &Value) -> Vec<(NodeObject, &str)> {
+    let mut uses = vec![(
+        NodeObject::ServiceAccount,
+        text(pod, "/spec/serviceAccountName"),
+    )];
+    for pull in list(pod, "/spec/imagePullSecrets") {
+        uses.push((NodeObject::Secret, text(pull, "/name")));
     }
+    for claims in ["/spec/resourceClaims", "/status/resourceClaimStatuses"] {
+        for claim in list(pod, claims) {
+            uses.push((NodeObject::ResourceClaim, text(claim, "/resourceClaimName")));
+        }
+    }
+    uses.push((
+        NodeObject::ResourceClaim,
+        text(pod, "/status/extendedResourceClaimStatus/resourceClaimName"),
+    ));
+    let containers = [
+        "/spec/containers",
+        "/spec/initContainers",
+        "/spec/ephemeralContainers",
+    ];
+    for container in containers.into_iter().flat_map(|field| list(pod, field)) {
+        for env in list(container, "/env") {
+            uses.push((
+                NodeObject::Secret,
+                text(env, "/valueFrom/secretKeyRef/name"),
+            ));
+            uses.push((
+                NodeObject::ConfigMap,
+                text(env, "/valueFrom/configMapKeyRef/name"),
+            ));
+        }
+        for from in list(container, "/envFrom") {
+            uses.push((NodeObject::Secret, text(from, "/secretRef/name")));
+            uses.push((NodeObject::ConfigMap, text(from, "/configMapRef/name")));
+        }
+    }
+    for volume in list(pod, "/spec/volumes") {
+        uses.push((
+            NodeObject::PersistentVolumeClaim,
+            text(volume, "/persistentVolumeClaim/claimName"),
+        ));
+        uses.push((NodeObject::Secret, text(volume, "/secret/secretName")));
+        uses.push((NodeObject::ConfigMap, text(volume, "/configMap/name")));
+        for source in list(volume, "/projected/sources") {
+            uses.push((NodeObject::Secret, text(source, "/secret/name")));
+            uses.push((NodeObject::ConfigMap, text(source, "/configMap/name")));
+        }
+        referenced_secrets(volume, &mut uses);
+    }
+    uses.retain(|(_, name)| !name.is_empty());
+    uses
 }
 
-/// Whether any `secretRef`-like field below `value` names the Secret.
-fn references_secret(value: &Value, name: &str) -> bool {
+/// Adds the Secrets that `secretRef`-like fields below `value` name.
+fn referenced_secrets<'a>(value: &'a Value, uses: &mut Vec<(NodeObject, &'a str)>) {
     match value {
-        Value::Object(fields) => fields.iter().any(|(key, field)| {
-            let is_reference = key.ends_with("secretRef") || key.ends_with("SecretRef");
-            (is_reference && text(field, "/name") == name) || references_secret(field, name)
-        }),
-        Value::Array(items) => items.iter().any(|item| references_secret(item, name)),
-        _ => false,
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if key.ends_with("secretRef") || key.ends_with("SecretRef") {
+                    uses.push((NodeObject::Secret, text(field, "/name")));
+                }
+                referenced_secrets(field, uses);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                referenced_secrets(item, uses);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -127,44 +137,230 @@ fn volume_secrets(volume: &Value) -> Vec<(&str, &str)> {
     secrets
 }
 
+/// An object that pods or volumes refer to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Used {
+    kind: NodeObject,
+    namespace: Box<str>,
+    name: Box<str>,
+}
+
+impl Used {
+    fn new(kind: NodeObject, namespace: &str, name: &str) -> Self {
+        Self {
+            kind,
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PodRelations {
+    node: Box<str>,
+    uses: HashSet<Arc<Used>>,
+}
+
+impl PodRelations {
+    /// `None` for a pod that has no node.
+    fn of(pod: &Value) -> Option<Self> {
+        let node = text(pod, "/spec/nodeName");
+        if node.is_empty() {
+            return None;
+        }
+        let namespace = text(pod, "/metadata/namespace");
+        let mut uses: HashSet<Arc<Used>> = pod_uses(pod)
+            .into_iter()
+            .map(|(kind, name)| Arc::new(Used::new(kind, namespace, name)))
+            .collect();
+        // The claims of ephemeral volumes are named after the pod.
+        for volume in list(pod, "/spec/volumes").filter(|v| v.get("ephemeral").is_some()) {
+            let name = format!("{}-{}", text(pod, "/metadata/name"), text(volume, "/name"));
+            let claim = Used::new(NodeObject::PersistentVolumeClaim, namespace, &name);
+            uses.insert(Arc::new(claim));
+        }
+        Some(Self {
+            node: node.into(),
+            uses,
+        })
+    }
+}
+
+/// A volume bound to a claim.
+struct VolumeRelations {
+    claim: Used,
+    secrets: Vec<Used>,
+}
+
+impl VolumeRelations {
+    fn of(volume: &Value) -> Option<Self> {
+        let claim = text(volume, "/spec/claimRef/name");
+        let namespace = text(volume, "/spec/claimRef/namespace");
+        (!claim.is_empty()).then(|| Self {
+            claim: Used::new(NodeObject::PersistentVolumeClaim, namespace, claim),
+            secrets: volume_secrets(volume)
+                .into_iter()
+                .map(|(namespace, name)| Used::new(NodeObject::Secret, namespace, name))
+                .collect(),
+        })
+    }
+}
+
+/// What the stored pods and volumes refer to, by their store keys.
+#[derive(Default)]
+struct Relations {
+    pods: HashMap<Bytes, PodRelations>,
+    /// How many pods of which nodes use an object.
+    nodes: HashMap<Arc<Used>, HashMap<Box<str>, usize>>,
+    volumes: HashMap<Bytes, VolumeRelations>,
+}
+
+fn decode(bytes: &[u8]) -> Option<Value> {
+    #[cfg(test)]
+    tests::DECODED.with(|decoded| decoded.set(decoded.get() + 1));
+    serde_json::from_slice(bytes).ok()
+}
+
+impl Relations {
+    /// Takes in what is stored of a pod now, if anything.
+    fn set_pod(&mut self, key: Bytes, stored: Option<&[u8]>) {
+        let pod = stored
+            .and_then(decode)
+            .and_then(|pod| PodRelations::of(&pod));
+        if self.pods.get(&key) == pod.as_ref() {
+            return;
+        }
+        if let Some(old) = self.pods.remove(&key) {
+            for used in &old.uses {
+                let Some(nodes) = self.nodes.get_mut(used) else {
+                    continue;
+                };
+                if let Some(pods) = nodes.get_mut(&old.node) {
+                    *pods -= 1;
+                    if *pods == 0 {
+                        nodes.remove(&old.node);
+                    }
+                }
+                if nodes.is_empty() {
+                    self.nodes.remove(used);
+                }
+            }
+        }
+        if let Some(pod) = pod {
+            for used in &pod.uses {
+                let nodes = self.nodes.entry(Arc::clone(used)).or_default();
+                *nodes.entry(pod.node.clone()).or_default() += 1;
+            }
+            self.pods.insert(key, pod);
+        }
+    }
+
+    /// Takes in what is stored of a volume now, if anything.
+    fn set_volume(&mut self, key: Bytes, stored: Option<&[u8]>) {
+        let volume = stored
+            .and_then(decode)
+            .and_then(|volume| VolumeRelations::of(&volume));
+        match volume {
+            Some(volume) => self.volumes.insert(key, volume),
+            None => self.volumes.remove(&key),
+        };
+    }
+
+    fn pod_on_node_uses(&self, node: &str, used: &Used) -> bool {
+        self.nodes
+            .get(used)
+            .is_some_and(|nodes| nodes.contains_key(node))
+    }
+
+    /// Whether the volume is bound to a claim that a pod of the node uses.
+    fn volume_on_node(&self, node: &str, volume: &VolumeRelations) -> bool {
+        self.pod_on_node_uses(node, &volume.claim)
+    }
+}
+
+/// The relations and the changes they have not taken in yet.
+struct Followed {
+    relations: Relations,
+    pods: Watch,
+    volumes: Watch,
+}
+
+/// The state of every key that changed since the last call.
+fn changes(watch: &mut Watch) -> Result<HashMap<Bytes, Option<Bytes>>, WatchClosed> {
+    let mut changes = HashMap::new();
+    while let Some(event) = watch.try_recv()? {
+        let stored = event.current.as_ref().map(|value| value.bytes.clone());
+        changes.insert(event.key.clone(), stored);
+    }
+    Ok(changes)
+}
+
+impl Followed {
+    /// Takes in every change committed before the call. After an error some are missing.
+    fn catch_up(&mut self) -> Result<(), WatchClosed> {
+        let (pods, volumes) = (changes(&mut self.pods)?, changes(&mut self.volumes)?);
+        for (key, stored) in pods {
+            self.relations.set_pod(key, stored.as_deref());
+        }
+        for (key, stored) in volumes {
+            self.relations.set_volume(key, stored.as_deref());
+        }
+        Ok(())
+    }
+}
+
+/// Empty until the first question, and whenever changes were missed.
+#[derive(Default)]
+pub(super) struct Index(Mutex<Option<Followed>>);
+
 impl Registry {
     fn object(&self, group: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
         serde_json::from_slice(&self.stored(group, resource, namespace, name)?).ok()
     }
 
-    fn objects(&self, group: &str, resource: &str, namespace: &str) -> Vec<Value> {
-        let Some(info) = self.catalog().served(group, resource) else {
-            return Vec::new();
-        };
-        let prefix = info.prefix((!namespace.is_empty()).then_some(namespace));
+    /// Hands every stored object of a core resource to `take`. Returns the watch of what
+    /// changes from then on, if there can be one.
+    fn read_and_follow(
+        &self,
+        resource: &str,
+        mut take: impl FnMut(Bytes, Option<&[u8]>),
+    ) -> Option<Watch> {
+        let prefix = self.catalog().served("", resource)?.prefix(None);
         let range = Range {
             prefix: &prefix,
             ..Range::default()
         };
-        let Ok(page) = self.store().range(range) else {
-            return Vec::new();
-        };
-        let parsed = page
-            .items
-            .iter()
-            .filter_map(|kv| serde_json::from_slice(&kv.value.bytes).ok());
-        parsed.collect()
+        let page = self.store().range(range).ok()?;
+        let watch = self.store().watch(prefix, page.revision).ok();
+        for item in page.items {
+            take(item.key, Some(&item.value.bytes));
+        }
+        watch
     }
 
-    fn pod_on_node_uses(&self, node: &str, kind: NodeObject, namespace: &str, name: &str) -> bool {
-        self.objects("", "pods", namespace)
-            .iter()
-            .any(|pod| text(pod, "/spec/nodeName") == node && pod_uses(pod, kind, name))
-    }
-
-    /// Whether the volume is bound to a claim that a pod of the node uses.
-    fn volume_on_node(&self, node: &str, volume: &Value) -> bool {
-        let claim = (
-            text(volume, "/spec/claimRef/namespace"),
-            text(volume, "/spec/claimRef/name"),
-        );
-        !claim.1.is_empty()
-            && self.pod_on_node_uses(node, NodeObject::PersistentVolumeClaim, claim.0, claim.1)
+    /// Answers from the relations as they are stored now.
+    fn relations<T>(&self, answer: impl FnOnce(&Relations) -> T) -> T {
+        let index = &self.inner.node_graph.0;
+        let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut followed) = index.take()
+            && followed.catch_up().is_ok()
+        {
+            return answer(&index.insert(followed).relations);
+        }
+        let mut relations = Relations::default();
+        let pods = self.read_and_follow("pods", |key, pod| relations.set_pod(key, pod));
+        let volumes = self.read_and_follow("persistentvolumes", |key, volume| {
+            relations.set_volume(key, volume);
+        });
+        let answer = answer(&relations);
+        if let (Some(pods), Some(volumes)) = (pods, volumes) {
+            *index = Some(Followed {
+                relations,
+                pods,
+                volumes,
+            });
+        }
+        answer
     }
 }
 
@@ -177,6 +373,7 @@ impl NodeGraph for Registry {
             self.object(group, resource, namespace, name)
                 .is_some_and(|object| text(&object, "/spec/nodeName") == node)
         };
+        let used = Used::new(kind, namespace, name);
         match kind {
             NodeObject::Pod => on_node("", "pods"),
             NodeObject::VolumeAttachment => on_node("storage.k8s.io", "volumeattachments"),
@@ -184,38 +381,57 @@ impl NodeGraph for Registry {
             NodeObject::PodCertificateRequest => {
                 on_node("certificates.k8s.io", "podcertificaterequests")
             }
-            NodeObject::PersistentVolume => self
-                .object("", "persistentvolumes", "", name)
-                .is_some_and(|volume| self.volume_on_node(node, &volume)),
-            NodeObject::Secret => {
-                self.pod_on_node_uses(node, kind, namespace, name)
-                    || self
-                        .objects("", "persistentvolumes", "")
-                        .iter()
-                        .any(|volume| {
-                            volume_secrets(volume).contains(&(namespace, name))
-                                && self.volume_on_node(node, volume)
-                        })
+            NodeObject::PersistentVolume => {
+                let Some(info) = self.catalog().served("", "persistentvolumes") else {
+                    return false;
+                };
+                let key = info.key(None, name);
+                self.relations(|relations| {
+                    let volume = relations.volumes.get(&key);
+                    volume.is_some_and(|volume| relations.volume_on_node(node, volume))
+                })
             }
+            NodeObject::Secret => self.relations(|relations| {
+                relations.pod_on_node_uses(node, &used)
+                    || relations.volumes.values().any(|volume| {
+                        volume.secrets.contains(&used) && relations.volume_on_node(node, volume)
+                    })
+            }),
             NodeObject::ConfigMap
             | NodeObject::ServiceAccount
             | NodeObject::PersistentVolumeClaim
-            | NodeObject::ResourceClaim => self.pod_on_node_uses(node, kind, namespace, name),
+            | NodeObject::ResourceClaim => {
+                self.relations(|relations| relations.pod_on_node_uses(node, &used))
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use serde_json::json;
+    use v8s_store::{Config, Expect, Memory, Op, Store};
 
     use super::*;
+
+    thread_local! {
+        /// Pods and volumes this test has decoded for the index.
+        pub(super) static DECODED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
+        let used = Used::new(kind, "", name);
+        PodRelations::of(pod).is_some_and(|pod| pod.uses.contains(&used))
+    }
 
     #[test]
     fn pods_name_what_they_use() {
         let pod = json!({
             "metadata": {"name": "p"},
             "spec": {
+                "nodeName": "n1",
                 "serviceAccountName": "sa",
                 "imagePullSecrets": [{"name": "pull"}],
                 "containers": [{
@@ -236,7 +452,7 @@ mod tests {
                 "extendedResourceClaimStatus": {"resourceClaimName": "p-extended"},
             },
         });
-        let uses = [
+        let expected = [
             (NodeObject::ServiceAccount, "sa"),
             (NodeObject::Secret, "pull"),
             (NodeObject::Secret, "env-secret"),
@@ -250,12 +466,12 @@ mod tests {
             (NodeObject::ResourceClaim, "p-generated"),
             (NodeObject::ResourceClaim, "p-extended"),
         ];
-        for (kind, name) in uses {
-            assert!(pod_uses(&pod, kind, name), "{kind:?} {name}");
+        for (kind, name) in expected {
+            assert!(uses(&pod, kind, name), "{kind:?} {name}");
         }
-        assert!(!pod_uses(&pod, NodeObject::Secret, "env-config"));
-        assert!(!pod_uses(&pod, NodeObject::ConfigMap, "vol-secret"));
-        assert!(!pod_uses(&pod, NodeObject::PersistentVolumeClaim, "p-a"));
+        assert!(!uses(&pod, NodeObject::Secret, "env-config"));
+        assert!(!uses(&pod, NodeObject::ConfigMap, "vol-secret"));
+        assert!(!uses(&pod, NodeObject::PersistentVolumeClaim, "p-a"));
     }
 
     #[test]
@@ -295,5 +511,176 @@ mod tests {
         assert_eq!(volume_secrets(&elsewhere), [("storage", "chap")]);
         let local = source(json!({"hostPath": {"path": "/data"}}));
         assert!(volume_secrets(&local).is_empty());
+    }
+    fn registry(config: Config) -> Registry {
+        let store = Store::open(Box::new(Memory::new()), Registry::store_config(config));
+        Registry::new(store.unwrap())
+    }
+
+    async fn store(registry: &Registry, resource: &str, object: &Value) {
+        let info = registry.catalog().served("", resource).unwrap();
+        let namespace = Some(text(object, "/metadata/namespace")).filter(|n| !n.is_empty());
+        let put = Op::Put {
+            key: info.key(namespace, text(object, "/metadata/name")),
+            value: object.to_string().into(),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        registry.store().commit(vec![put]).await.unwrap();
+    }
+
+    async fn remove(registry: &Registry, resource: &str, namespace: Option<&str>, name: &str) {
+        let info = registry.catalog().served("", resource).unwrap();
+        let delete = Op::Delete {
+            key: info.key(namespace, name),
+            last: None,
+            revision_at: None,
+            expect: Expect::Any,
+        };
+        registry.store().commit(vec![delete]).await.unwrap();
+    }
+
+    /// A pod with a Secret and a ConfigMap of its own and the namespace's service account.
+    fn pod(name: &str, node: &str) -> Value {
+        json!({
+            "metadata": {"name": name, "namespace": "apps"},
+            "spec": {
+                "nodeName": node,
+                "serviceAccountName": "default",
+                "volumes": [
+                    {"name": "s", "secret": {"secretName": name}},
+                    {"name": "c", "configMap": {"name": name}},
+                ],
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_question_decodes_no_pod_that_did_not_change() {
+        let registry = registry(Config::default());
+        for i in 0..50 {
+            store(&registry, "pods", &pod(&format!("p{i}"), "n1")).await;
+        }
+        let ask_all = || {
+            for i in 0..50 {
+                let name = format!("p{i}");
+                assert!(registry.is_related("n1", NodeObject::Secret, "apps", &name));
+                assert!(registry.is_related("n1", NodeObject::ConfigMap, "apps", &name));
+                assert!(!registry.is_related("n2", NodeObject::Secret, "apps", &name));
+            }
+            DECODED.replace(0)
+        };
+        assert_eq!(ask_all(), 50);
+        assert_eq!(ask_all(), 0);
+
+        // However often a pod changed, only what it is now counts.
+        for _ in 0..3 {
+            store(&registry, "pods", &pod("p7", "n1")).await;
+        }
+        assert_eq!(ask_all(), 1);
+    }
+
+    #[tokio::test]
+    async fn rights_come_and_end_with_the_pod() {
+        let registry = registry(Config::default());
+        let related = |node: &str, kind, name: &str| registry.is_related(node, kind, "apps", name);
+        assert!(!related("n1", NodeObject::Secret, "a"));
+
+        store(&registry, "pods", &pod("a", "")).await;
+        assert!(!related("n1", NodeObject::Secret, "a"));
+        store(&registry, "pods", &pod("a", "n1")).await;
+        store(&registry, "pods", &pod("b", "n1")).await;
+        assert!(related("n1", NodeObject::Secret, "a"));
+        assert!(!related("n2", NodeObject::Secret, "a"));
+        assert!(!registry.is_related("n1", NodeObject::Secret, "other", "a"));
+
+        // The status takes a claim back.
+        let mut with_claim = pod("a", "n1");
+        with_claim["status"] = json!({"resourceClaimStatuses": [{"resourceClaimName": "gpu"}]});
+        store(&registry, "pods", &with_claim).await;
+        assert!(related("n1", NodeObject::ResourceClaim, "gpu"));
+        store(&registry, "pods", &pod("a", "n1")).await;
+        assert!(!related("n1", NodeObject::ResourceClaim, "gpu"));
+
+        // Another pod of the node still uses the service account.
+        remove(&registry, "pods", Some("apps"), "a").await;
+        assert!(!related("n1", NodeObject::Secret, "a"));
+        assert!(!related("n1", NodeObject::ConfigMap, "a"));
+        assert!(related("n1", NodeObject::ServiceAccount, "default"));
+        remove(&registry, "pods", Some("apps"), "b").await;
+        assert!(!related("n1", NodeObject::ServiceAccount, "default"));
+
+        // The same name again, on another node.
+        store(&registry, "pods", &pod("a", "n1")).await;
+        assert!(related("n1", NodeObject::Secret, "a"));
+        remove(&registry, "pods", Some("apps"), "a").await;
+        store(&registry, "pods", &pod("a", "n2")).await;
+        assert!(!related("n1", NodeObject::Secret, "a"));
+        assert!(related("n2", NodeObject::Secret, "a"));
+    }
+
+    #[tokio::test]
+    async fn rights_end_also_when_the_index_missed_the_change() {
+        let config = Config {
+            watch_queue: 2,
+            ..Config::default()
+        };
+        let registry = registry(config);
+        store(&registry, "pods", &pod("a", "n1")).await;
+        assert!(registry.is_related("n1", NodeObject::Secret, "apps", "a"));
+        remove(&registry, "pods", Some("apps"), "a").await;
+        for i in 0..5 {
+            store(&registry, "pods", &pod(&format!("p{i}"), "n1")).await;
+        }
+        assert!(!registry.is_related("n1", NodeObject::Secret, "apps", "a"));
+        assert!(registry.is_related("n1", NodeObject::Secret, "apps", "p4"));
+    }
+
+    #[tokio::test]
+    async fn an_index_that_can_follow_nothing_still_answers_from_the_store() {
+        let config = Config {
+            max_watchers: 0,
+            ..Config::default()
+        };
+        let registry = registry(config);
+        store(&registry, "pods", &pod("a", "n1")).await;
+        assert!(registry.is_related("n1", NodeObject::Secret, "apps", "a"));
+        remove(&registry, "pods", Some("apps"), "a").await;
+        assert!(!registry.is_related("n1", NodeObject::Secret, "apps", "a"));
+    }
+
+    #[tokio::test]
+    async fn a_volume_and_its_secrets_are_the_nodes_while_a_pod_there_uses_the_claim() {
+        let registry = registry(Config::default());
+        let volume = json!({
+            "metadata": {"name": "pv"},
+            "spec": {
+                "claimRef": {"namespace": "apps", "name": "claim"},
+                "csi": {"nodeStageSecretRef": {"namespace": "storage", "name": "stage"}},
+            },
+        });
+        let related = |node: &str| {
+            let secret = registry.is_related(node, NodeObject::Secret, "storage", "stage");
+            let volume = registry.is_related(node, NodeObject::PersistentVolume, "", "pv");
+            assert_eq!(secret, volume);
+            volume
+        };
+        let mut user = pod("a", "n1");
+        user["spec"]["volumes"] = json!([
+            {"name": "v", "persistentVolumeClaim": {"claimName": "claim"}},
+        ]);
+        store(&registry, "persistentvolumes", &volume).await;
+        assert!(!related("n1"));
+        store(&registry, "pods", &user).await;
+        assert!(related("n1"));
+        assert!(!related("n2"));
+
+        remove(&registry, "persistentvolumes", None, "pv").await;
+        assert!(!related("n1"));
+        store(&registry, "persistentvolumes", &volume).await;
+        assert!(related("n1"));
+        remove(&registry, "pods", Some("apps"), "a").await;
+        assert!(!related("n1"));
     }
 }

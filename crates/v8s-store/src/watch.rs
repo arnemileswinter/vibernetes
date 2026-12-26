@@ -52,8 +52,30 @@ impl Watch {
                 self.pending.fetch_sub(cost(&event), Ordering::AcqRel);
                 Ok(event)
             }
-            None if self.lagged.load(Ordering::Acquire) => Err(WatchClosed::Lagged),
-            None => Err(WatchClosed::StoreClosed),
+            None => Err(self.closed()),
+        }
+    }
+
+    /// The next event, or `None` if every change committed before the call was received.
+    pub fn try_recv(&mut self) -> Result<Option<Arc<Event>>, WatchClosed> {
+        if let Some(event) = self.replay.next() {
+            return Ok(Some(event));
+        }
+        match self.live.try_recv() {
+            Ok(event) => {
+                self.pending.fetch_sub(cost(&event), Ordering::AcqRel);
+                Ok(Some(event))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(self.closed()),
+        }
+    }
+
+    fn closed(&self) -> WatchClosed {
+        if self.lagged.load(Ordering::Acquire) {
+            WatchClosed::Lagged
+        } else {
+            WatchClosed::StoreClosed
         }
     }
 

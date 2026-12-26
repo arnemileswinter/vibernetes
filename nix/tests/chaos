@@ -1438,7 +1438,7 @@ def image_full_disk(c, w):
     c.dir(n).rename(small)
     c.dir(n).mkdir()
     subprocess.run(["mount", "-t", "tmpfs", "-o", "size=400m,mode=700", "small", c.dir(n)], check=True)
-    shutil.copytree(small, c.dir(n), dirs_exist_ok=True)
+    shutil.copytree(small, c.dir(n), dirs_exist_ok=True, ignore=shutil.ignore_patterns("control"))
     shutil.rmtree(small)
     filler = c.dir(n) / "filler"
     for what, room in (("staging", 0.4), ("installing", 1.3)):

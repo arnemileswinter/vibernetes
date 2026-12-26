@@ -556,13 +556,16 @@ def rolling_restart(c, w):
         stopped = time.time()
         c.signal(n, signal.SIGTERM)
         c.wait("acknowledged write during the restart", lambda: w.first_ack_after(stopped) is not None, 60)
-        worst = max(worst, w.first_ack_after(stopped))
-        notes.append(f"s{n} back in {c.restart(n):.1f} s")
+        back = c.restart(n)
         w.include(n)
         c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
         time.sleep(2)
+        # The first writes after the signal are still taken by the server that drains.
+        waited = w.longest_wait(stopped, time.time())
+        worst = max(worst, waited)
+        notes.append(f"s{n} back in {back:.1f} s, no write taken for {waited:.1f} s")
     if worst > FAILOVER_BOUND:
-        raise Failed(f"writes resumed after {worst:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+        raise Failed(f"no write was taken for {worst:.1f} s, bound {FAILOVER_BOUND:.0f} s")
     return worst, notes
 
 

@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value;
 use v8s_api::schema::{Correlated, Kind, OwnedSchema, Schema};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
@@ -174,7 +173,7 @@ fn compile_rule(rule: &Value, holder: &Value, schema: Option<Schema<'_>>) -> Opt
     let field = Some(text(rule, "fieldPath"))
         .filter(|path| !path.is_empty())
         .and_then(|path| {
-            let holder = Props::deserialize(holder).ok()?;
+            let holder: Props = serde_json::from_value(holder.clone()).ok()?;
             let (field, _) = field_path::resolve(&holder, &path, Brackets::Allowed).ok()?;
             Some(field)
         });

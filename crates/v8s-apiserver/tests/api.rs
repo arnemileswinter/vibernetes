@@ -253,6 +253,61 @@ fn requests_leave_half_of_the_stack_free() {
         assert_eq!(applied.status, StatusCode::OK);
         let listed = client.get(CONFIGMAPS).await;
         assert_eq!(listed.json()["items"][0]["data"]["k"], "w");
+
+        // The deepest schemas that are taken, and deeper ones up to what JSON may nest.
+        type Step = fn(Value) -> Value;
+        let steps: [(&str, Value, Step); 3] = [
+            (
+                "negations",
+                json!({"maxLength": 3}),
+                |inner| json!({"not": inner}),
+            ),
+            (
+                "lists",
+                json!({"type": "string"}),
+                |inner| json!({"type": "array", "items": inner}),
+            ),
+            (
+                "maps",
+                json!({"type": "string"}),
+                |inner| json!({"type": "object", "additionalProperties": inner}),
+            ),
+        ];
+        for (name, leaf, step) in steps {
+            for (levels, expected) in [
+                (120, StatusCode::UNPROCESSABLE_ENTITY),
+                (65, StatusCode::UNPROCESSABLE_ENTITY),
+                (64, StatusCode::CREATED),
+            ] {
+                let mut schema = (2..levels).fold(leaf.clone(), |inner, _| step(inner));
+                schema
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("type")
+                    .or_insert_with(|| "string".into());
+                let definition = json!({
+                    "metadata": {"name": format!("{name}.example.com")},
+                    "spec": {
+                        "group": "example.com",
+                        "scope": "Namespaced",
+                        "names": {"plural": name, "kind": name},
+                        "versions": [{
+                            "name": "v1",
+                            "served": true,
+                            "storage": true,
+                            "schema": {"openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {"deep": schema},
+                            }},
+                        }],
+                    },
+                });
+                let path = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions";
+                let answer = client.post(path, &definition).await;
+                let told = answer.json()["message"].to_string();
+                assert_eq!(answer.status, expected, "{levels} {name}: {told}");
+            }
+        }
     });
 }
 

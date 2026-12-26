@@ -108,12 +108,17 @@ pub struct Validation {
 
 fn bounded<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Props>, D::Error> {
     let schema = Value::deserialize(deserializer)?;
+    if schema.is_null() {
+        return Ok(None);
+    }
     if !levels_fit(&schema, MAX_SCHEMA_LEVELS) {
         return Err(serde::de::Error::custom(format_args!(
             "a schema nests deeper than {MAX_SCHEMA_LEVELS} levels"
         )));
     }
-    serde_json::from_value(schema).map_err(serde::de::Error::custom)
+    let mut read = Props::default();
+    read.read(schema).map_err(serde::de::Error::custom)?;
+    Ok(Some(read))
 }
 
 /// Takes the schemas that nest too deep to be read out of a definition. Returns whether
@@ -268,34 +273,11 @@ pub enum Items {
     Array(Vec<Props>),
 }
 
-impl<'de> Deserialize<'de> for Items {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let result = if value.is_array() {
-            serde_json::from_value(value).map(Self::Array)
-        } else {
-            serde_json::from_value(value).map(|p| Self::Schema(Box::new(p)))
-        };
-        result.map_err(serde::de::Error::custom)
-    }
-}
-
 /// `additionalProperties` and `additionalItems`: a schema or a boolean.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropsOrBool {
     Schema(Box<Props>),
     Bool(bool),
-}
-
-impl<'de> Deserialize<'de> for PropsOrBool {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Value::deserialize(deserializer)? {
-            Value::Bool(allows) => Ok(Self::Bool(allows)),
-            value => serde_json::from_value(value)
-                .map(|p| Self::Schema(Box::new(p)))
-                .map_err(serde::de::Error::custom),
-        }
-    }
 }
 
 impl PropsOrBool {
@@ -319,9 +301,10 @@ pub struct ValidationRule {
     pub optional_old_self: Option<bool>,
 }
 
-/// `JSONSchemaProps`.
+/// `JSONSchemaProps`. The derived `Props::deserialize` leaves out the schemas below; the
+/// trait's, which `serde_json::from_value` goes by, reads them too.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", remote = "Self")]
 pub struct Props {
     pub id: String,
     #[serde(rename = "$schema")]
@@ -350,16 +333,26 @@ pub struct Props {
     pub max_properties: Option<i64>,
     pub min_properties: Option<i64>,
     pub required: Vec<String>,
+    #[serde(skip)]
     pub items: Option<Items>,
+    #[serde(skip)]
     pub all_of: Vec<Props>,
+    #[serde(skip)]
     pub one_of: Vec<Props>,
+    #[serde(skip)]
     pub any_of: Vec<Props>,
+    #[serde(skip)]
     pub not: Option<Box<Props>>,
+    #[serde(skip)]
     pub properties: BTreeMap<String, Props>,
+    #[serde(skip)]
     pub additional_properties: Option<PropsOrBool>,
+    #[serde(skip)]
     pub pattern_properties: BTreeMap<String, Props>,
     pub dependencies: BTreeMap<String, Value>,
+    #[serde(skip)]
     pub additional_items: Option<PropsOrBool>,
+    #[serde(skip)]
     pub definitions: BTreeMap<String, Props>,
     pub external_docs: Option<Value>,
     pub example: Option<Value>,
@@ -378,6 +371,118 @@ pub struct Props {
     pub x_map_type: Option<String>,
     #[serde(rename = "x-kubernetes-validations")]
     pub x_validations: Vec<ValidationRule>,
+}
+
+/// The schemas directly below another one, not read yet.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Below {
+    items: Option<Value>,
+    all_of: Vec<Value>,
+    one_of: Vec<Value>,
+    any_of: Vec<Value>,
+    not: Option<Value>,
+    properties: BTreeMap<String, Value>,
+    additional_properties: Option<Value>,
+    pattern_properties: BTreeMap<String, Value>,
+    additional_items: Option<Value>,
+    definitions: BTreeMap<String, Value>,
+}
+
+impl Below {
+    fn take(schema: &mut Value) -> serde_json::Result<Self> {
+        const FIELDS: [&str; 10] = [
+            "items",
+            "allOf",
+            "oneOf",
+            "anyOf",
+            "not",
+            "properties",
+            "additionalProperties",
+            "patternProperties",
+            "additionalItems",
+            "definitions",
+        ];
+        let mut below = serde_json::Map::new();
+        if let Some(fields) = schema.as_object_mut() {
+            below.extend(FIELDS.iter().filter_map(|name| fields.remove_entry(*name)));
+        }
+        serde_json::from_value(Value::Object(below))
+    }
+}
+
+impl<'de> Deserialize<'de> for Props {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut schema = Self::default();
+        schema
+            .read(Value::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)?;
+        Ok(schema)
+    }
+}
+
+/// Schemas are read one level at a time: the code that reads the fields of one takes far
+/// more of the stack than this, and has returned before the next level begins.
+impl Props {
+    fn read(&mut self, mut schema: Value) -> serde_json::Result<()> {
+        let below = Below::take(&mut schema)?;
+        self.read_fields(schema)?;
+        match below.items {
+            Some(Value::Array(schemas)) => {
+                let mut items = Vec::new();
+                Self::read_list(&mut items, schemas)?;
+                self.items = Some(Items::Array(items));
+            }
+            Some(schema) => self.items = Some(Items::Schema(Self::read_boxed(schema)?)),
+            None => {}
+        }
+        Self::read_list(&mut self.all_of, below.all_of)?;
+        Self::read_list(&mut self.one_of, below.one_of)?;
+        Self::read_list(&mut self.any_of, below.any_of)?;
+        self.not = below.not.map(Self::read_boxed).transpose()?;
+        Self::read_named(&mut self.properties, below.properties)?;
+        Self::read_named(&mut self.pattern_properties, below.pattern_properties)?;
+        Self::read_named(&mut self.definitions, below.definitions)?;
+        self.additional_properties = Self::read_or_bool(below.additional_properties)?;
+        self.additional_items = Self::read_or_bool(below.additional_items)?;
+        Ok(())
+    }
+
+    fn read_fields(&mut self, schema: Value) -> serde_json::Result<()> {
+        *self = Self::deserialize(schema)?;
+        Ok(())
+    }
+
+    fn read_boxed(schema: Value) -> serde_json::Result<Box<Self>> {
+        let mut read = Box::<Self>::default();
+        read.read(schema)?;
+        Ok(read)
+    }
+
+    fn read_or_bool(schema: Option<Value>) -> serde_json::Result<Option<PropsOrBool>> {
+        Ok(match schema {
+            None => None,
+            Some(Value::Bool(allows)) => Some(PropsOrBool::Bool(allows)),
+            Some(schema) => Some(PropsOrBool::Schema(Self::read_boxed(schema)?)),
+        })
+    }
+
+    fn read_list(read: &mut Vec<Self>, schemas: Vec<Value>) -> serde_json::Result<()> {
+        read.resize_with(schemas.len(), Self::default);
+        read.iter_mut()
+            .zip(schemas)
+            .try_for_each(|(read, schema)| read.read(schema))
+    }
+
+    fn read_named(
+        read: &mut BTreeMap<String, Self>,
+        schemas: BTreeMap<String, Value>,
+    ) -> serde_json::Result<()> {
+        for (name, schema) in schemas {
+            read.entry(name).or_default().read(schema)?;
+        }
+        Ok(())
+    }
 }
 
 impl Props {

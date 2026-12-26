@@ -218,7 +218,9 @@ let
       };
 
       networking.firewall.enable = firewall != "";
-      networking.nftables.enable = firewall == "nftables";
+      # The hermetic test has each backend on one of its machines.
+      networking.nftables.enable =
+        firewall == "nftables" || (!dev && config.networking.hostName == "agent");
       specialisation = lib.mkIf (dev && firewall != "") {
         rebuilt.configuration = rebuilt;
       };
@@ -443,11 +445,26 @@ in
           )
           pods = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].metadata.name}}'").split()
           addresses = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].status.podIP}}'").split()
+          server.succeed(f"{kubectl} create service clusterip probe --tcp=80:8080")
+          service = server.succeed(f"{kubectl} get service probe -o jsonpath='{{.spec.clusterIP}}'").strip()
+          targets = [f"{address}:8080" for address in addresses] + [service]
+
+          def pods_reach_each_other():
+              for pod in pods:
+                  for target in targets:
+                      server.wait_until_succeeds(
+                          f"{kubectl} exec {pod} -- wget -T 3 -qO- http://{target}/index.html | grep -q ok", timeout=30
+                      )
+
+          pods_reach_each_other()
           for pod in pods:
-              for address in addresses:
-                  server.succeed(f"{kubectl} exec {pod} -- wget -qO- http://{address}:8080/index.html | grep -q ok")
               owner = server.succeed(f"{kubectl} exec {pod} -- stat -c %g:%a /disk").strip()
               assert owner == "2000:2777", f"{pod}: /disk is {owner}"
+
+      with subtest("pods reach each other after a restart of the firewall"):
+          server.succeed("systemctl restart firewall.service")
+          agent.succeed("systemctl restart nftables.service")
+          pods_reach_each_other()
 
       for m in machines:
           with subtest(f"{m.name}: what a pod uses is told"):

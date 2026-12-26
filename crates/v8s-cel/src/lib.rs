@@ -177,6 +177,12 @@ impl<'s> Env<'s> {
         self
     }
 
+    /// Declares `device`, whose sizes the schema tells.
+    pub(crate) fn device(mut self, schema: Schema<'s>) -> Self {
+        self.declare(device::DEVICE, Declared::Device(schema));
+        self
+    }
+
     pub(crate) fn declare_as(&mut self, name: &str, sig: Sig) {
         self.declare(name, Declared::Typed(sig.ty()));
     }
@@ -240,16 +246,18 @@ impl<'s> Env<'s> {
             escape::resolve(&mut parsed.root);
         }
         let mut result = ResultType::default();
+        let mut types = None;
         if typed {
             let checker = TypeChecker::new(&self.variables, self.libraries, self.mutation);
-            let (ty, types) = checker
+            let (ty, found) = checker
                 .check(&parsed.root)
                 .map_err(|problems| refusal(&parsed, source, &problems))?;
-            let problems = literals::check(&parsed.root, &types);
+            let problems = literals::check(&parsed.root, &found);
             if !problems.is_empty() {
                 return Err(refusal(&parsed, source, &problems));
             }
             result = ResultType::of(&ty);
+            types = Some(found);
         }
         let mut checker = Checker::new(&self.variables, self.libraries, self.mutation);
         let schema = checker.node(&mut parsed.root);
@@ -264,11 +272,12 @@ impl<'s> Env<'s> {
                 ),
             });
         }
-        let max_cost = estimate::Estimator::new(&self.variables).max_cost(&parsed.root);
+        let max_cost =
+            estimate::Estimator::new(&self.variables, types.as_ref()).max_cost(&parsed.root);
         let typed = self
             .variables
             .iter()
-            .any(|(_, declared)| matches!(declared, Declared::Schema(_)));
+            .any(|(_, declared)| declared.schema().is_some());
         let output = inspect::output(&parsed.root, schema);
         Ok(Program {
             typed,

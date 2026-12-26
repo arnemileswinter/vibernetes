@@ -11,6 +11,8 @@ use v8s_api::quantity::Quantity;
 use v8s_api::schema::OwnedSchema;
 
 use crate::functions::semver::Semver;
+use crate::overloads::QUANTITY;
+use crate::types::Ty;
 use crate::value::{Key, MapValue, Value};
 use crate::{Activation, Budget, Env, EvalError, Program, Type};
 
@@ -22,31 +24,52 @@ pub const MAX_SELECTOR_LENGTH: usize = 10 * 1024;
 
 pub(crate) const DEVICE: &str = "device";
 
+/// Bytes the keys of attributes and capacities have at most: a domain, and a name in it.
+pub(crate) const MAX_DOMAIN_LENGTH: u64 = 63;
+pub(crate) const MAX_ID_LENGTH: u64 = 32;
+
 /// A device as large as a ResourceSlice allows. String lengths count four bytes per
-/// character: 16 stands for the 63 bytes of a driver name.
+/// character: 16 stands for the 63 bytes of a driver name and the 64 of an attribute or
+/// of its elements.
 #[expect(clippy::expect_used, reason = "the schema is a constant")]
 static SCHEMA: LazyLock<OwnedSchema> = LazyLock::new(|| {
-    let anything = json!({"x-kubernetes-preserve-unknown-fields": true});
-    let by_domain = json!({
-        "type": "object",
-        "maxProperties": 32,
-        "additionalProperties": {
+    let attribute = json!({"x-kubernetes-int-or-string": true, "maxLength": 16});
+    let capacity = json!({"x-kubernetes-preserve-unknown-fields": true});
+    let by_domain = |values| {
+        json!({
             "type": "object",
             "maxProperties": 32,
-            "additionalProperties": anything,
-        },
-    });
+            "additionalProperties": {
+                "type": "object",
+                "maxProperties": 32,
+                "additionalProperties": values,
+            },
+        })
+    };
     OwnedSchema::from_openapi(&json!({
         "type": "object",
         "properties": {
             "driver": {"type": "string", "maxLength": 16},
             "allowMultipleAllocations": {"type": "boolean"},
-            "attributes": by_domain,
-            "capacity": by_domain,
+            "attributes": by_domain(attribute),
+            "capacity": by_domain(capacity),
         },
     }))
     .expect("the schema of a device is valid")
 });
+
+/// What the type checker knows of a device.
+pub(crate) fn ty() -> Ty<'static> {
+    let by_domain = |value| Ty::map(Ty::String, Ty::map(Ty::String, value));
+    let fields = [
+        ("driver", Ty::String),
+        ("allowMultipleAllocations", Ty::Bool),
+        ("attributes", by_domain(Ty::Dyn)),
+        ("capacity", by_domain(QUANTITY.ty())),
+    ];
+    let fields = fields.map(|(name, ty)| (name.to_owned(), ty));
+    Ty::object("kubernetes.DRADevice", fields)
+}
 
 /// The environment selectors compile against.
 #[must_use]
@@ -62,7 +85,7 @@ pub fn env() -> Env<'static> {
 /// field devices do not have or is no condition.
 pub fn check(selector: &str) -> Result<u64, String> {
     let program = Env::new()
-        .variable(DEVICE, Type::Schema(SCHEMA.root()))
+        .device(SCHEMA.root())
         .bindings(true)
         .check(selector)
         .map_err(|error| format!("compilation failed: {}", error.message))?;

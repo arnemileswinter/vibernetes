@@ -45,6 +45,17 @@ const GROUP_CHECK: Sig = Hidden("kubernetes.authorization.GroupCheck");
 pub(crate) const RESOURCE_CHECK: Sig = Hidden("kubernetes.authorization.ResourceCheck");
 const DECISION: Sig = Hidden("kubernetes.authorization.Decision");
 
+/// The objects whose comparison is one step, whatever they hold.
+pub(crate) const COMPARED_AT_ONCE: [Sig; 7] = [
+    QUANTITY,
+    SEMVER,
+    AUTHORIZER,
+    PATH_CHECK,
+    GROUP_CHECK,
+    RESOURCE_CHECK,
+    DECISION,
+];
+
 const LIST_A: Sig = List(&A);
 const LIST_T: Sig = List(&T);
 const LIST_DYN: Sig = List(&Dyn);

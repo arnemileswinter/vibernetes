@@ -5,6 +5,7 @@
 use v8s_api::schema::{Kind, Schema};
 
 use crate::ast::{Expr, Node};
+use crate::device;
 use crate::functions::{self, Known, Libraries};
 use crate::interp::type_ident;
 use crate::reserved;
@@ -14,6 +15,8 @@ use crate::types::{ResultType, Ty};
 pub(crate) enum Declared<'s> {
     Dyn,
     Schema(Schema<'s>),
+    /// A device, whose schema only tells the sizes: it cannot say what a capacity is.
+    Device(Schema<'s>),
     /// Of a type that only matters to the type checker.
     Typed(Ty<'s>),
     /// Lazily evaluated fields, as `variables.<name>`.
@@ -30,10 +33,18 @@ pub(crate) fn schema_type(schema: Schema<'_>) -> Ty<'_> {
 }
 
 impl<'s> Declared<'s> {
+    pub fn schema(&self) -> Option<Schema<'s>> {
+        match self {
+            Self::Schema(schema) | Self::Device(schema) => Some(*schema),
+            _ => None,
+        }
+    }
+
     pub fn ty(&self) -> Ty<'s> {
         match self {
             Self::Dyn => Ty::Dyn,
             Self::Schema(schema) => schema_type(*schema),
+            Self::Device(_) => device::ty(),
             Self::Typed(ty) => ty.clone(),
             Self::Lazy(fields) => Ty::variables(
                 fields
@@ -137,7 +148,7 @@ impl<'e, 's> Checker<'e, 's> {
                 }
                 let name = name.strip_prefix('.').unwrap_or(name);
                 match self.declared(name) {
-                    Some(Declared::Schema(schema)) => Some(*schema),
+                    Some(Declared::Schema(schema) | Declared::Device(schema)) => Some(*schema),
                     Some(Declared::Dyn | Declared::Typed(_)) => None,
                     Some(Declared::Lazy(_)) => {
                         self.problem(id, format!("'{name}' can only be used through its fields"));

@@ -110,6 +110,7 @@ fn a_selector_is_checked_against_the_fields_of_a_device_before_it_is_stored() {
         r#"cel.bind(a, device.attributes["dra.example.com"], a.model == "a100")"#,
         r#"device.attributes.all(domain, domain in device.capacity)"#,
         r#"device.capacity["dra.example.com"].memory.isGreaterThan(quantity("8Gi"))"#,
+        r#"device.capacity["dra.example.com"].memory == quantity("8Gi")"#,
     ] {
         let cost = check(expression).expect(expression);
         assert!(cost < SELECTOR_COST_LIMIT, "{expression}: {cost}");

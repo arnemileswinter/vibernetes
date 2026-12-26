@@ -141,12 +141,10 @@ exception for objects already stored.
 - The CEL expressions of admission policies, webhooks and CRD validation rules
   are checked with their types when they are stored, as upstream does. One that
   an object already holds keeps being accepted when the object is updated, and the
-  type checker has no part in loading or running it. Messages leave out upstream's
-  guesses at a misspelt name, and `google.protobuf` messages cannot be constructed.
-- The estimated cost of a CRD validation rule is a lower bound where the schema
-  gives a value no type (int-or-string, preserved unknown fields, results of
-  functions without a declared result type): such a rule can be accepted here
-  where upstream refuses it, and the runtime cost budget is what bounds it.
+  type checker has no part in loading or running it; the estimated cost of such a
+  CRD validation rule takes the smaller reading where a type is not known, so it can
+  be below upstream's. Messages leave out upstream's guesses at a misspelt name, and
+  `google.protobuf` messages cannot be constructed.
 - A CEL evaluation also ends when it does far more work than its cost says:
   writing out, comparing or sorting lists that share their parts, or long texts
   against large regular expressions. Upstream counts no such work and goes on. What

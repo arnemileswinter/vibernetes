@@ -188,8 +188,12 @@ impl<'s> Ty<'s> {
     }
 
     pub fn variables(fields: impl IntoIterator<Item = (String, Ty<'static>)>) -> Self {
+        Self::object("kubernetes.variables", fields)
+    }
+
+    pub fn object(name: &str, fields: impl IntoIterator<Item = (String, Ty<'static>)>) -> Self {
         Self::Object(Object {
-            name: Arc::from("kubernetes.variables"),
+            name: Arc::from(name),
             fields: Fields::Named(fields.into_iter().collect()),
         })
     }

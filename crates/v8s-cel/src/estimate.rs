@@ -4,14 +4,18 @@
 //! Sizes come from the schema of `self` or `device`, found by the path an expression takes through
 //! it; a string, list or map without a declared bound is as large as a request allows.
 //! The estimate follows that estimator's rules to the letter, its oddities included,
-//! because the limits it is held to are part of the API. Where the type of a value is
-//! not known here, the cheaper reading is taken: the estimate is then never above the
-//! one a full type check gives.
+//! because the limits it is held to are part of the API. For an expression whose types
+//! were not checked the cheaper reading is taken where a type is not known: that estimate
+//! is never above the one with types.
 
 use v8s_api::schema::{Field, Kind, Schema};
 
 use crate::ast::{Comprehension, Expr, Node};
 use crate::check::Declared;
+use crate::device::{DEVICE, MAX_DOMAIN_LENGTH, MAX_ID_LENGTH};
+use crate::overloads::{self, FORMAT, URL};
+use crate::typecheck::Types;
+use crate::types::{Head, OPTIONAL, Ty};
 use crate::value::Value;
 
 /// Bytes the largest request body has.
@@ -28,13 +32,17 @@ const MAX_FORMAT_REGEX: f64 = 128.0;
 const MAX_FORMAT_SIZE: u64 = 64;
 
 /// The variables whose schema sizes are read from; an environment declares one of them.
-const ROOTS: [&str; 2] = ["self", crate::device::DEVICE];
+const ROOTS: [&str; 2] = ["self", DEVICE];
 /// The accumulator names of the comprehension macros; `cel.bind` uses its own.
 const ACCUMULATORS: [&str; 2] = ["__result__", "@result"];
 
-/// `ceil(amount × factor)` in the floating point arithmetic the limits were set with.
+/// `ceil(amount × factor)` in the floating point arithmetic the limits were set with. What has
+/// no bound stays so.
 fn scaled(amount: u64, factor: f64) -> u64 {
     const LIMIT: f64 = 18_446_744_073_709_551_616.0;
+    if amount == u64::MAX {
+        return u64::MAX;
+    }
     let amount = amount as f64;
     if amount > 0.0 && factor > 0.0 && amount > LIMIT / factor {
         return u64::MAX;
@@ -104,6 +112,9 @@ struct Entry {
     list: bool,
     key: Size,
     value: Size,
+    /// The expression shows what is in it: a literal, or one put together from such. For
+    /// the result of a function the estimator goes by the path, though it knows more.
+    shown: bool,
 }
 
 impl Entry {
@@ -113,6 +124,7 @@ impl Entry {
             list: a.list,
             key: a.key.union(b.key),
             value: a.value.union(b.value),
+            shown: a.shown && b.shown,
         })
     }
 }
@@ -120,7 +132,10 @@ impl Entry {
 /// The type of a value, as far as costs depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sort {
+    /// Types were not checked, and the schema does not tell.
     Unknown,
+    /// Only known when the expression runs: a call may go to any function that takes it.
+    Dyn,
     /// Booleans, numbers, timestamps and durations.
     Scalar,
     String,
@@ -155,6 +170,37 @@ impl Sort {
         }
     }
 
+    fn of_type(ty: &Ty<'_>) -> Self {
+        match ty {
+            Ty::Bool | Ty::Int | Ty::Uint | Ty::Double | Ty::Timestamp | Ty::Duration => {
+                Self::Scalar
+            }
+            Ty::String => Self::String,
+            Ty::Bytes => Self::Bytes,
+            Ty::Error | Ty::Dyn | Ty::Param(_) => Self::Dyn,
+            Ty::Compound(Head::List, _) => Self::List,
+            Ty::Compound(Head::Map, _) => Self::Map,
+            Ty::Compound(Head::Type, _) => Self::Scalar,
+            // One of a scalar has the size of the scalar.
+            Ty::Compound(head, _) if *head == OPTIONAL => match ty.unwrapped().map(Self::of_type) {
+                Some(Self::Scalar) => Self::Scalar,
+                _ => Self::Struct,
+            },
+            Ty::Compound(Head::Opaque(_), _) => Self::Opaque,
+            Ty::Null => Self::Struct,
+            Ty::Object(_) if *ty == URL.ty() => Self::Url,
+            Ty::Object(_) if *ty == FORMAT.ty() => Self::Format,
+            Ty::Object(_)
+                if overloads::COMPARED_AT_ONCE
+                    .iter()
+                    .any(|sig| *ty == sig.ty()) =>
+            {
+                Self::Opaque
+            }
+            Ty::Object(_) => Self::Struct,
+        }
+    }
+
     /// The sort two values share. An empty list says nothing of what it holds, so
     /// what is unknown gives way.
     fn shared(self, other: Self) -> Self {
@@ -167,6 +213,10 @@ impl Sort {
 
     const fn is_text(self) -> bool {
         matches!(self, Self::String | Self::Bytes)
+    }
+
+    const fn may_be_text(self) -> bool {
+        self.is_text() || matches!(self, Self::Dyn)
     }
 }
 
@@ -217,16 +267,9 @@ impl<'s> Shape<'s> {
         }
     }
 
-    fn list(size: Size, items: Sort, item_size: Option<Size>) -> Self {
-        Self {
-            items,
-            entry: item_size.map(|value| Entry {
-                list: true,
-                key: Size::ONE,
-                value,
-            }),
-            ..Self::of(Sort::List, Some(size))
-        }
+    /// What is shown to be in the list or map.
+    fn shown(&self) -> Option<Entry> {
+        self.entry.filter(|entry| entry.shown)
     }
 
     fn step(&self, segment: &str) -> Vec<String> {
@@ -398,6 +441,8 @@ struct Call {
     sort: Option<Sort>,
     items: Sort,
     item_size: Option<Size>,
+    /// As in [`Entry`].
+    shown: bool,
 }
 
 impl Call {
@@ -408,6 +453,7 @@ impl Call {
             sort: None,
             items: Sort::Unknown,
             item_size: None,
+            shown: false,
         }
     }
 
@@ -490,24 +536,78 @@ fn literal<'s>(value: &Value) -> Shape<'s> {
     }
 }
 
+/// Whether a value is read as one attribute: from a variable, or from what a condition
+/// chooses, by its fields and entries.
+fn is_attribute(node: &Node) -> bool {
+    match &node.expr {
+        Expr::Ident(_) | Expr::Select { .. } => true,
+        Expr::Call { function, .. } => {
+            matches!(function.as_str(), "_[_]" | "_[?_]" | "_?._" | "_?_:_")
+        }
+        _ => false,
+    }
+}
+
+/// What testing for a field costs more where a condition chooses what has it.
+fn branch_cost(operand: &Node) -> u64 {
+    let mut root = operand;
+    loop {
+        match &root.expr {
+            Expr::Select {
+                operand,
+                test: false,
+                ..
+            } => root = operand,
+            Expr::Call { function, args, .. } => match (function.as_str(), &args[..]) {
+                ("_[_]" | "_[?_]" | "_?._", [first, ..]) => root = first,
+                ("_?_:_", [_, then, otherwise]) => {
+                    let branch = |node: &Node| {
+                        let tests = matches!(
+                            node,
+                            Node {
+                                expr: Expr::Select { test: true, .. },
+                                ..
+                            }
+                        );
+                        if tests || !is_attribute(node) {
+                            1
+                        } else {
+                            branch_cost(node)
+                        }
+                    };
+                    return branch(then).max(branch(otherwise));
+                }
+                _ => return 0,
+            },
+            _ => return 0,
+        }
+    }
+}
+
 /// Walks an expression, with what is known of the variables in scope.
 pub(crate) struct Estimator<'e, 's> {
     variables: &'e [(String, Declared<'s>)],
     root: Option<Schema<'s>>,
+    /// Whether the root is a device, whose sizes are told in another way.
+    device: bool,
+    /// What the type checker found, if it was asked.
+    types: Option<&'e Types<'s>>,
     scope: Vec<(&'e str, Shape<'s>)>,
 }
 
 impl<'e, 's> Estimator<'e, 's> {
-    pub fn new(variables: &'e [(String, Declared<'s>)]) -> Self {
+    pub fn new(variables: &'e [(String, Declared<'s>)], types: Option<&'e Types<'s>>) -> Self {
         let root = variables
             .iter()
-            .find_map(|(name, declared)| match declared {
-                Declared::Schema(schema) if ROOTS.contains(&name.as_str()) => Some(*schema),
-                _ => None,
-            });
+            .find(|(name, _)| ROOTS.contains(&name.as_str()))
+            .and_then(|(_, declared)| declared.schema());
         Self {
             variables,
             root,
+            device: variables
+                .iter()
+                .any(|(_, declared)| matches!(declared, Declared::Device(_))),
+            types,
             scope: Vec::new(),
         }
     }
@@ -517,10 +617,13 @@ impl<'e, 's> Estimator<'e, 's> {
         self.node(node).0
     }
 
-    /// The bound the schema declares for what a path leads to. The first segment
-    /// names a variable and is not looked at: every path is read from the root.
+    /// The bound the schema declares for what a path leads to. The first segment names a
+    /// variable; only for a device is it looked at, any other path is read from the root.
     fn declared(&self, path: &[String]) -> Option<Size> {
-        let (_, below) = path.split_first()?;
+        let (variable, below) = path.split_first()?;
+        if self.device && variable != DEVICE {
+            return None;
+        }
         let mut node = self.root?;
         let mut key = false;
         for segment in below {
@@ -533,11 +636,24 @@ impl<'e, 's> Estimator<'e, 's> {
                 ("@keys", Kind::Map) => key = true,
                 ("@items" | "@values" | "@keys" | "@indices", _) => return None,
                 (name, Kind::Struct) => node = node.field(name)?.schema(),
+                // The attributes of a device all have one bound, whatever their names.
+                (_, Kind::Map) if self.device => {
+                    node = node.additional()?;
+                    if !matches!(node.kind(), Kind::IntOrString) {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
-        // The keys of a map are strings without a bound of their own.
-        Some(Size::up_to(if key { 0 } else { max_elements(node) }))
+        Some(Size::up_to(match (key, node.kind()) {
+            (true, _) if self.device && below.len() == 2 => MAX_DOMAIN_LENGTH,
+            (true, _) if self.device => MAX_ID_LENGTH,
+            // The keys of other maps are strings without a bound of their own.
+            (true, _) => 0,
+            (false, Kind::Bool) if self.device => 1,
+            (false, _) => max_elements(node),
+        }))
     }
 
     fn known_size(&self, shape: &Shape<'s>) -> Option<Size> {
@@ -572,36 +688,60 @@ impl<'e, 's> Estimator<'e, 's> {
         }
         let name = name.strip_prefix('.').unwrap_or(name);
         let declared = self.variables.iter().find(|(known, _)| known == name);
-        let schema = match declared {
-            Some((_, Declared::Schema(schema))) => Some(*schema),
-            _ => None,
-        };
+        let schema = declared.and_then(|(_, declared)| declared.schema());
         Shape::typed(schema, vec![name.to_owned()])
     }
 
     fn node(&mut self, node: &'e Node) -> (u64, Shape<'s>) {
+        let (cost, mut shape) = self.untyped_node(node);
+        if let Some(types) = self.types {
+            if let Some(ty) = types.get(&node.id) {
+                shape.sort = Sort::of_type(ty);
+                shape.items = match ty {
+                    Ty::Compound(Head::List, _) => {
+                        ty.parts().first().map_or(Sort::Dyn, Sort::of_type)
+                    }
+                    _ => Sort::Unknown,
+                };
+            } else if shape.sort == Sort::Unknown {
+                shape.sort = Sort::Dyn;
+            }
+        }
+        (cost, shape)
+    }
+
+    fn untyped_node(&mut self, node: &'e Node) -> (u64, Shape<'s>) {
         match &node.expr {
+            // The name of a type is a variable to the type checker.
+            Expr::Literal(Value::Type(name)) if self.types.is_some() => {
+                (1, Shape::typed(None, vec![name.to_string()]))
+            }
             Expr::Literal(value) => (0, literal(value)),
             Expr::Ident(name) => (1, self.variable(name)),
             Expr::Select {
-                operand,
+                operand: tested,
                 field,
                 test,
             } => {
-                let (cost, operand) = self.node(operand);
+                let (cost, operand) = self.node(tested);
                 if *test {
-                    return (cost, Shape::SCALAR);
+                    let branch = self.types.map_or(0, |_| branch_cost(tested));
+                    return (cost.saturating_add(branch), Shape::SCALAR);
                 }
                 let selected = operand.schema.and_then(|schema| match schema.kind() {
                     Kind::Struct => schema.field(field).map(Field::schema),
                     Kind::Map => schema.additional(),
                     _ => None,
                 });
-                let step = u64::from(matches!(operand.sort, Sort::Map | Sort::Struct));
-                (
-                    cost.saturating_add(step),
-                    Shape::typed(selected, operand.step(field)),
-                )
+                let step = u64::from(
+                    self.types.is_some() || matches!(operand.sort, Sort::Map | Sort::Struct),
+                );
+                let path = if operand.path.is_empty() {
+                    Vec::new()
+                } else {
+                    operand.step(field)
+                };
+                (cost.saturating_add(step), Shape::typed(selected, path))
             }
             Expr::Call {
                 function,
@@ -623,7 +763,17 @@ impl<'e, 's> Estimator<'e, 's> {
                 }
                 let (sort, item_size) = items.unwrap_or((Sort::Unknown, Size::fixed(0)));
                 let size = Size::fixed(elements.len() as u64);
-                (cost, Shape::list(size, sort, Some(item_size)))
+                let list = Shape {
+                    items: sort,
+                    entry: Some(Entry {
+                        list: true,
+                        key: Size::ONE,
+                        value: item_size,
+                        shown: true,
+                    }),
+                    ..Shape::of(Sort::List, Some(size))
+                };
+                (cost, list)
             }
             Expr::Map(entries) => {
                 let mut cost = MAP_CREATE;
@@ -644,6 +794,7 @@ impl<'e, 's> Estimator<'e, 's> {
                         list: false,
                         key,
                         value,
+                        shown: true,
                     }),
                     ..Shape::of(Sort::Map, Some(Size::fixed(entries.len() as u64)))
                 };
@@ -707,7 +858,7 @@ impl<'e, 's> Estimator<'e, 's> {
                     "@values"
                 };
                 let indexed = Shape {
-                    computed: container.entry.map(|entry| entry.value),
+                    computed: container.shown().map(|entry| entry.value),
                     ..Shape::typed(container.held(), container.step(segment))
                 };
                 let sort = match (indexed.sort, container.sort) {
@@ -747,6 +898,7 @@ impl<'e, 's> Estimator<'e, 's> {
                 list: true,
                 key: Size::ONE,
                 value,
+                shown: estimate.shown,
             }),
             ..Shape::of(sort, estimate.size)
         };
@@ -891,7 +1043,7 @@ impl<'e, 's> Estimator<'e, 's> {
                 // its own address and the prefix.
                 let compared = if function == "containsIP" { 4 } else { 7 };
                 let parsed = match sort(0) {
-                    Sort::String => traversal(arg(0).max),
+                    Sort::String | Sort::Dyn => traversal(arg(0).max),
                     _ => 0,
                 };
                 Call::cost(parsed.saturating_add(compared))
@@ -952,35 +1104,41 @@ impl<'e, 's> Estimator<'e, 's> {
             }
             ("distinct", Some(list), 0) => {
                 let pairs = size(list).multiply(size(list));
-                let factor = if list.items.is_text() { 2.1 } else { 2.0 };
-                Call::list(scaled(pairs.max, factor), pairs, list.items)
+                Call::list(scaled(pairs.max, 2.0), pairs, list.items)
             }
             ("sort", Some(list), 0) | ("@sortByAssociatedKeys", Some(list), 1) => {
                 let keys = if function == "sort" { list } else { &args[0] };
                 let pairs = size(keys).multiply(size(keys));
-                let factor = if keys.items.is_text() { 2.1 } else { 2.0 };
+                let may_be_text = keys.items.may_be_text() || keys.sort == Sort::Dyn;
+                let factor = if may_be_text { 2.1 } else { 2.0 };
                 Call::list(scaled(pairs.max, factor), pairs, list.items)
             }
             ("format", Some(text), _) => Call::cost(traversal(size(text).max)),
-            ("bytes", None, 1) if sort(0) == Sort::String => {
+            ("bytes", None, 1) if matches!(sort(0), Sort::String | Sort::Dyn) => {
                 let text = arg(0);
                 let grown = Size {
                     min: text.min,
                     max: text.max.saturating_mul(4),
                 };
-                Call::sized(traversal(text.max), Sort::Bytes, grown)
+                let least = u64::from(sort(0) == Sort::Dyn);
+                Call::sized(traversal(text.max).max(least), Sort::Bytes, grown)
             }
             ("bytes", None, 1) => Call {
                 sort: Some(Sort::Bytes),
                 ..Call::cost(1)
             },
-            ("string", None, 1) if sort(0) == Sort::Bytes => {
+            ("string", None, 1) if matches!(sort(0), Sort::Bytes | Sort::Dyn) => {
                 let bytes = arg(0);
                 let shrunk = Size {
                     min: scaled(bytes.min, 0.25),
                     max: bytes.max,
                 };
-                Call::sized(traversal(bytes.max), Sort::String, shrunk)
+                let least = u64::from(sort(0) == Sort::Dyn);
+                Call::sized(traversal(bytes.max).max(least), Sort::String, shrunk)
+            }
+            // Whatever it is, its text is not said to be longer.
+            ("string", None, 1) if sort(0) == Sort::Unknown => {
+                Call::sized(1, Sort::String, Size::up_to(arg(0).max))
             }
             ("strings.quote", None, 1) => {
                 let text = arg(0);
@@ -992,6 +1150,7 @@ impl<'e, 's> Estimator<'e, 's> {
             }
             ("startsWith" | "endsWith", Some(_), 1) => Call::cost(traversal(arg(0).max)),
             ("@in", None, 2) if sort(1) == Sort::List => Call::cost(arg(1).max),
+            ("@in", None, 2) if sort(1) == Sort::Dyn => Call::cost(arg(1).max.max(1)),
             ("matches", Some(text), 1) => Call::cost(
                 traversal(size(text).max.saturating_add(1))
                     .saturating_mul(scaled(arg(0).max, REGEX_LENGTH)),
@@ -1015,12 +1174,14 @@ impl<'e, 's> Estimator<'e, 's> {
                             ..Call::cost(1)
                         };
                     }
+                    (Sort::Dyn, Sort::Dyn) => (traversal(sum.max).max(1), Sort::Dyn),
                     _ => return Call::cost(1),
                 };
                 let entries = Entry::union(args[0].entry, args[1].entry);
                 Call {
                     items: args[0].items.shared(args[1].items),
                     item_size: entries.map(|entry| entry.value),
+                    shown: entries.is_some_and(|entry| entry.shown),
                     ..Call::sized(cost, joined, sum)
                 }
             }
@@ -1029,6 +1190,11 @@ impl<'e, 's> Estimator<'e, 's> {
                 if sort(0).is_text() || sort(1).is_text() =>
             {
                 Call::cost(traversal(arg(0).max.min(arg(1).max)))
+            }
+            ("_<_" | "_<=_" | "_>_" | "_>=_", None, 2)
+                if sort(0) == Sort::Dyn && sort(1) == Sort::Dyn =>
+            {
+                Call::cost(traversal(arg(0).max.min(arg(1).max)).max(1))
             }
             _ => Call::cost(1),
         }
@@ -1051,8 +1217,15 @@ impl<'e, 's> Estimator<'e, 's> {
         if binds {
             let (result_cost, result) = self.node(&c.result);
             self.scope.truncate(base);
+            // Not where the result is the bound variable itself.
+            let named = matches!(&c.result.expr, Expr::Ident(name) if *name == c.accu_var);
+            let entry = result.entry.map(|entry| Entry {
+                shown: entry.shown && !named,
+                ..entry
+            });
             let bound = Shape {
                 computed: self.known_size(&result),
+                entry,
                 path: Vec::new(),
                 schema: None,
                 local: None,
@@ -1074,12 +1247,12 @@ impl<'e, 's> Estimator<'e, 's> {
                 (Sort::Unknown, true) => range.items,
                 (sort, _) => sort,
             },
-            local: range.entry.map(|entry| entry.value),
+            local: range.shown().map(|entry| entry.value),
             ..held
         };
         let key = Shape {
             path: range.step(if listed { "@indices" } else { "@keys" }),
-            local: range.entry.map(|entry| entry.key),
+            local: range.shown().map(|entry| entry.key),
             ..Shape::of(
                 match (listed, range.sort) {
                     (true, _) => Sort::Scalar,

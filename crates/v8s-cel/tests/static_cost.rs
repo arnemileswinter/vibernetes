@@ -16,16 +16,22 @@ fn rule_cost(schema: &Json, rule: &str) -> u64 {
     Env::new()
         .variable("self", Type::Schema(owned.root()))
         .variable("oldSelf", Type::Schema(owned.root()))
-        .compile(rule)
+        .check(rule)
         .unwrap_or_else(|error| panic!("{rule}: {error:?}"))
         .max_cost()
 }
 
 /// What an expression without variables costs at most.
 fn literal_cost(expression: &str) -> u64 {
-    Env::new()
-        .authorizer(true)
-        .compile(expression)
+    let env = Env::new().authorizer(true);
+    let program = match env.check(expression) {
+        // Rules may not mix types in a list; the table of the sets library does.
+        Err(error) if expression.contains("sets.") && error.message.contains("expected type") => {
+            env.compile(expression)
+        }
+        checked => checked,
+    };
+    program
         .unwrap_or_else(|error| panic!("{expression}: {error:?}"))
         .max_cost()
 }
@@ -663,22 +669,279 @@ fn expressions_cost_what_the_library_and_language_tables_say() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Where the schema gives no type the estimate takes the smaller reading, so it is
-/// never above the one for the same data with a type.
+/// What the API server estimates (v1.38), run on these rules: where the schema gives a
+/// value no type, and for the results of functions.
+const TYPED: &[(&str, u64)] = &[
+    ("self.either == 'a'", 3),
+    ("self.either == self.long", 314_577),
+    ("self.either == self.either", 314_577),
+    ("self.short == self.either", 8),
+    ("self.either != 5", 3),
+    ("self.either < self.either", 314_577),
+    ("self.short < self.either", 8),
+    ("self.short < 'abc'", 3),
+    ("self.short < 5", 3),
+    ("self.either + self.either == 'ab'", 629_151),
+    ("self.short + self.short == 'ab'", 12),
+    ("self.short + 'a' == 'ab'", 7),
+    ("self.short + 1 == 2", 4),
+    ("(self.short + self.short).size() < 5", 13),
+    ("(self.short + self.either).startsWith(self.long)", 629_155),
+    ("self.text.startsWith(self.either)", 314_577),
+    ("self.either.matches('[0-9]+%')", 629_148),
+    ("self.short.contains(self.text)", 36),
+    ("string(self.either) == 'a'", 314_576),
+    ("string(self.short) == 'a'", 7),
+    ("string(self.count) == self.text", 13),
+    ("string(self.count).matches('^[0-9]+$')", u64::MAX),
+    ("string(self.when).contains('T')", u64::MAX),
+    ("string(self.data) == 'a'", 6),
+    ("bytes(self.either) == b'a'", 314_576),
+    ("bytes(self.short).size() < 5", 8),
+    ("bytes(self.text) == self.data", 15),
+    ("int(self.either) < 5", 4),
+    (
+        "type(self.either) == string ? self.either.matches('^[0-9]+%$') : self.either > 5",
+        943_725,
+    ),
+    ("type(self.when) == google.protobuf.Timestamp", 4),
+    ("type(self.short) == int", 4),
+    ("self.short in self.eithers", 9),
+    ("self.short in ['a', 'b']", 14),
+    ("'a' in self.byKey", 3),
+    ("'a' in self.short", 34),
+    ("'a' in dyn(self.texts)", 7),
+    ("'a' in self.either", 3_145_728),
+    ("self.eithers.all(x, x == 'a')", 28),
+    ("self.eithers.all(x, x == self.long)", 53),
+    ("self.eithers.exists(x, x in ['a', 'b'])", 88),
+    ("self.eithers.map(x, x).size() > 0", 80),
+    ("self.eithers.map(x, string(x)).all(y, y == self.long)", 129),
+    (
+        "self.eithers.map(x, [x]).all(l, l.all(y, y == self.long))",
+        154,
+    ),
+    ("self.eithers.filter(x, x == 1).all(y, y == self.long)", 119),
+    ("self.byKey.all(k, self.byKey[k] == self.long)", 68),
+    ("self.byKey.all(k, k == self.long)", 33),
+    ("self.byKey['a'] == self.long", 9),
+    ("self.byKey.a == self.long", 314_578),
+    ("self.eithers[0] == self.long", 9),
+    ("self.short.all(x, x == 'a')", 163),
+    ("self.either.all(x, x == 'a')", 15_728_633),
+    ("self.either.exists(x, true)", 12_582_907),
+    ("self.short[0] == 'a'", 4),
+    ("self.short.a == 'a'", 4),
+    ("self.short.a.b.c == 'a'", 6),
+    ("self.either['a'] == self.long", 314_578),
+    ("dyn(self.text) == self.long", 13),
+    ("dyn(self.texts).all(x, x == self.long)", 28),
+    ("dyn(self.texts)[0] == self.long", 6),
+    ("dyn(self.count) == 5", 3),
+    ("self.texts.map(x, dyn(x)).all(y, y == self.long)", 94),
+    (
+        "self.texts.map(x, {'k': x}).all(m, m.k == self.long)",
+        1_258_506,
+    ),
+    (
+        "self.texts.map(x, {'k': x}).all(m, m['k'] == self.long)",
+        1_258_506,
+    ),
+    (
+        "(self.count > 1 ? dyn(self.text) : dyn(1)) == self.long",
+        16,
+    ),
+    (
+        "(self.count > 1 ? self.short : self.either) == self.long",
+        314_580,
+    ),
+    ("(self.count > 1 ? self.text : 'abc') == self.long", 15),
+    ("self.texts.isSorted()", 22),
+    ("self.numbers.isSorted()", 6),
+    ("self.numbers.sum() == self.numbers.max()", 13),
+    ("self.texts.max() == self.long", 314_597),
+    ("self.texts.indexOf('a') == 1", 23),
+    ("self.text.indexOf('a') == 1", 11),
+    ("self.short.indexOf('a') == 1", 7),
+    ("self.short.lastIndexOf('a') == 1", 7),
+    ("self.texts.join(',') == self.long", 32),
+    ("self.texts.join() == self.long", 30),
+    ("self.nested.all(l, l.join(',') == self.long)", 105),
+    ("self.nested.flatten().size() < 5", 18),
+    ("self.nested.flatten().all(x, x == self.long)", 35),
+    ("self.texts.distinct().size() < 5", 47),
+    ("self.numbers.distinct().size() < 5", 47),
+    ("self.texts.sort() == self.texts", 50),
+    ("self.numbers.sort() == self.numbers", 48),
+    ("self.texts.sortBy(x, x.size())[0] == self.long", 127),
+    ("self.texts.reverse()[0] == self.long", 20),
+    ("self.texts.slice(1, 2)[0] == self.long", 17),
+    ("self.texts.slice(1, 2).size() == 1", 16),
+    ("lists.range(3).all(i, self.texts[i] == self.long)", 54),
+    ("self.text.lowerAscii() == self.long", 20),
+    ("self.short.lowerAscii() == self.long", 12),
+    ("self.text.replace('a', 'bcd') == self.long", 44),
+    ("self.short.replace('%', '') == self.long", 15),
+    ("self.text.split(',').all(x, x == self.long)", 499),
+    ("self.text.split(',', 2)[1] == self.long", 21),
+    ("self.short.split(',').all(x, x == self.long)", 202),
+    ("self.text.substring(1).trim() == self.long", 28),
+    ("self.text.find('[a-z]+') == self.long", 30),
+    ("self.text.findAll('[a-z]+').all(x, x == self.long)", 501),
+    ("self.text.charAt(1) == self.long", 314_578),
+    ("self.text.format([self.short]) == self.long", 314_597),
+    ("'%s'.format([self.short]) == self.long", 314_588),
+    ("quantity(self.text).isLessThan(quantity(self.short))", 17),
+    ("quantity(self.text) == quantity('1')", 12),
+    ("quantity(self.short).asInteger() < 5", 8),
+    ("isQuantity(self.short)", 6),
+    ("semver(self.text) == semver('1.0.0')", 12),
+    ("ip(self.text) == ip('10.0.0.1')", 12),
+    ("ip(self.short).family() == 4", 8),
+    ("cidr(self.text).containsIP(self.short)", 20),
+    ("cidr(self.text).containsIP(self.text)", 24),
+    ("cidr(self.text).containsIP(ip(self.text))", 24),
+    ("cidr(self.text).containsCIDR(self.short)", 23),
+    ("cidr(self.text).containsCIDR(cidr(self.text))", 27),
+    ("cidr(self.text).ip() == ip('10.0.0.1')", 13),
+    ("cidr(self.text).masked() == cidr('10.0.0.0/8')", 13),
+    ("string(ip(self.text)) == self.long", 314_586),
+    ("url(self.text).getHost() == self.long", 21),
+    ("url(self.text) == url(self.short)", 20),
+    ("url(self.text).getQuery().all(k, k == self.long)", 492),
+    ("url(self.text).getQuery()['a'].all(v, v == self.long)", 13),
+    ("!format.dns1123Label().validate(self.text).hasValue()", 261),
+    (
+        "format.dns1123Label().validate(self.text).value() == ['a']",
+        271,
+    ),
+    ("format.dns1123Label() == format.dns1123Label()", 9),
+    ("format.named('uuid').hasValue()", 2),
+    ("sets.contains(self.texts, ['a', 'b'])", 21),
+    ("self.?text.orValue('') == self.long", 314_578),
+    ("self.?short.orValue('') == self.long", 314_578),
+    ("self.?count.orValue(1) == 1", 4),
+    ("self.texts[?0].orValue('') == self.long", 314_579),
+    ("self.?text.hasValue()", 3),
+    ("optional.of(self.text).value() == self.long", 314_579),
+    ("optional.of(self.count).value() == 5", 5),
+    ("optional.none().hasValue()", 2),
+    (
+        "self.?text.optMap(x, x + 'a').orValue('') == self.long",
+        u64::MAX,
+    ),
+    ("self.texts.all(i, x, x == self.long)", 43),
+    ("self.eithers.all(i, x, x == self.long)", 53),
+    ("self.eithers.all(i, x, i < 5)", 28),
+    ("self.byKey.all(k, v, v == self.long)", 53),
+    ("self.byKey.all(k, v, k == self.long)", 33),
+    (
+        "self.byKey.transformList(k, v, v).all(x, x == self.long)",
+        109,
+    ),
+    (
+        "self.byKey.transformMap(k, v, v).all(k, k == self.long)",
+        84,
+    ),
+    ("self.byKey.transformMap(k, v, v).a == self.long", 314_629),
+    ("has(self.open.size)", 2),
+    ("self.open.size < 5", 4),
+    ("self.open == self.open", 4),
+    ("self.when < timestamp('2020-01-01T00:00:00Z')", 4),
+    ("self.when.getFullYear() < 5", 4),
+    ("string(self.when.getFullYear()) == self.long", 314_579),
+    ("duration(self.text) < duration('1h')", 5),
+    ("timestamp(self.short) < self.when", 6),
+    ("self.data == b'abc'", 3),
+    ("self.data.size() < 5", 4),
+    ("self.data + b'abc' == self.data", 11),
+    ("self.texts + ['a'] == self.texts", 16),
+    ("(self.texts + ['a']).all(x, x == self.long)", 44),
+    ("(['a'] + ['bc']).all(x, x == self.long)", 34),
+    ("self.eithers + self.eithers == self.eithers", 8),
+    ("self.short.size() < 5", 4),
+    ("size(self.either) < 5", 4),
+    ("self.either.size() < 5", 4),
+    ("double(self.either.replace('%', '')) < 0.5", 629_150),
+    ("has(self.either)", 1),
+    ("self.short.value == 5", 4),
+    ("self.nested[0][0] == self.long", 10),
+    ("self.nested.map(l, l[0]).all(x, x == self.long)", 74),
+    ("self.nested.map(l, l).all(l, l.all(x, x == self.long))", 68),
+    ("null == self.either", 3),
+    ("self.either == null", 3),
+    ("-self.either < 5", 4),
+    ("!self.either", 3),
+    ("self.either && self.short", 4),
+    ("self.either ? true : false", 2),
+    ("self.either * 2 < 5", 4),
+    ("self.either - self.either < 5", 6),
+    ("self.either % 2 == 0", 4),
+    ("strings.quote(self.text) == self.long", 29),
+    ("self.short.startsWith('a') || self.short.endsWith('b')", 6),
+    ("self.text.upperAscii().trim().size() < 5", 20),
+    ("(has(self.open.size) ? self.open : self.open).size < 5", 6),
+    ("has((self.count > 1 ? self.open : self.open).size)", 5),
+    ("self.byKey.map(k, k).all(k, k == self.long)", 109),
+    (
+        "self.byKey.map(k, self.byKey[k]).all(v, v == self.long)",
+        124,
+    ),
+    ("self.byKey == {'a': 1}", 33),
+    ("self.text > self.long", 12),
+    ("dyn([1, 2]).all(x, x < 5)", 22),
+    ("dyn({'a': self.text}).all(k, k == self.long)", 40),
+    ("dyn({'a': self.text}).a == self.long", 314_609),
+    ("dyn([[self.text]]).all(l, l.all(x, x == self.long))", 29),
+    ("dyn(self.nested).all(l, l.all(x, x == self.long))", 19),
+];
+
 #[test]
-fn untyped_values_cost_no_more_than_typed_ones() {
-    let typed = array(&string(Some(8)), Some(4));
-    let untyped = array(
-        &bounded(item("int-or-string"), "maxLength", Some(8)),
-        Some(4),
-    );
+fn rules_cost_what_the_api_server_says_whatever_is_known_of_their_types() {
+    let either = |max: Option<u64>| bounded(item("int-or-string"), "maxLength", max);
+    let schema = json!({"type": "object", "properties": {
+        "either": either(None),
+        "short": either(Some(8)),
+        "eithers": array(&either(Some(8)), Some(5)),
+        "byKey": map(&either(Some(8)), Some(5)),
+        "text": string(Some(20)),
+        "long": string(None),
+        "texts": array(&string(Some(8)), Some(4)),
+        "numbers": array(&item("integer"), Some(4)),
+        "nested": array(&array(&string(Some(8)), Some(4)), Some(3)),
+        "data": bytes(Some(30)),
+        "when": item("date-time"),
+        "open": {"type": "object", "x-kubernetes-preserve-unknown-fields": true,
+            "properties": {"size": item("integer")}},
+        "count": item("integer"),
+    }});
+    let wrong: Vec<String> = TYPED
+        .iter()
+        .filter_map(|(rule, expected)| {
+            let cost = rule_cost(&schema, rule);
+            (cost != *expected).then(|| format!("{rule}: {cost}, upstream has {expected}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Without a type check the estimate takes the smaller reading, so that a stored rule is
+/// not refused for what is not known of it.
+#[test]
+fn an_unchecked_rule_costs_no_more_than_a_checked_one() {
+    let either = bounded(item("int-or-string"), "maxLength", Some(8));
+    let schema = array(&either, Some(4));
+    let owned = OwnedSchema::from_openapi(&schema).expect("schema");
     for rule in [
         "self.all(x, x == 'a')",
         "self.exists(x, x in ['a', 'b'])",
         "self.map(x, x).size() > 0",
         "self[0] == 'a'",
+        "string(self[0]) + 'a' == self[1] + self[2]",
     ] {
-        let (known, unknown) = (rule_cost(&typed, rule), rule_cost(&untyped, rule));
-        assert!(unknown <= known, "{rule}: {unknown} > {known}");
+        let env = Env::new().variable("self", Type::Schema(owned.root()));
+        let unchecked = env.compile(rule).expect("compiles").max_cost();
+        let checked = env.check(rule).expect("checks").max_cost();
+        assert!(unchecked <= checked, "{rule}: {unchecked} > {checked}");
     }
 }

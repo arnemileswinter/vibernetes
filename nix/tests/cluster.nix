@@ -476,7 +476,7 @@ in
                   f"{metrics}/cadvisor | grep '^container_network_receive_bytes_total{{.*pod=\"{pod}\"'",
                   f"{metrics}/cadvisor | grep '^container_memory_working_set_bytes{of_container}'",
                   f"{metrics}/resource | grep '^container_memory_working_set_bytes{of_container}'",
-                  f"{metrics}/resource | grep -x 'scrape_error 0'",
+                  f"{metrics}/resource | grep -Ex 'scrape_error 0(\\.0)?'",
               )
               server.wait_until_succeeds(f"{kubectl} top pod {pod} --containers | grep -w {pod}", timeout=90)
 

@@ -208,7 +208,8 @@ def figures():
             raise Failed(f"/metrics/{path} has no {name} of the pod")
         if name == "container_processes" and found[0].split("}")[1].split()[0] == "0":
             raise Failed("the container has no processes")
-    if "scrape_error 0" not in kubectl("get", "--raw", f"{metrics}/resource").splitlines():
+    told = kubectl("get", "--raw", f"{metrics}/resource").splitlines()
+    if "scrape_error 0" not in told and "scrape_error 0.0" not in told:
         raise Failed("/metrics/resource has a scrape error")
 
     def top():

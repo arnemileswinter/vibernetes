@@ -2,6 +2,7 @@
 
 //! What the node authorizer keeps in memory about the pods of a cluster.
 
+use bytes::Bytes;
 use peak_alloc::PeakAlloc;
 use serde_json::json;
 use v8s_apiserver::authn::UserInfo;
@@ -14,9 +15,12 @@ static ALLOCATOR: PeakAlloc = PeakAlloc;
 
 const PODS: usize = 1000;
 const LARGEST: usize = 2 << 20;
+/// The names that fit into the largest request, and what the index may keep of them.
+const NAMES: usize = 95_000;
+const LARGEST_OF_ONE_POD: usize = 8 << 20;
 
 #[tokio::test]
-async fn the_index_of_a_thousand_pods_is_small() {
+async fn the_index_is_small_for_many_pods_and_for_one_that_names_very_much() {
     let config = Registry::store_config(Config::default());
     let store = Store::open(Box::new(Memory::new()), config).unwrap();
     let registry = Registry::new(store.clone());
@@ -75,4 +79,42 @@ async fn the_index_of_a_thousand_pods_is_small() {
     assert!(!may_read("web-7c5ddbdf54-00002"));
     eprintln!("memory: {} KiB for {PODS} pods", kept / 1024);
     assert!(kept < LARGEST, "{kept} bytes");
+
+    let names: Vec<_> = (0..NAMES)
+        .map(|i| json!({"secretRef": {"name": format!("{i:05x}")}}))
+        .collect();
+    let greedy = json!({
+        "metadata": {"name": "greedy", "namespace": "apps"},
+        "spec": {"nodeName": "node-1", "containers": [{"envFrom": names}]},
+    });
+    let text = Bytes::from(greedy.to_string());
+    drop((greedy, names));
+    assert!(text.len() < 3 << 20);
+    let key = pods.key(Some("apps"), "greedy");
+    let put = Op::Put {
+        key: key.clone(),
+        value: text,
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    store.commit(vec![put]).await.unwrap();
+    let before = ALLOCATOR.current_usage();
+    assert!(may_read("00abc"));
+    let kept = ALLOCATOR.current_usage().saturating_sub(before);
+    eprintln!("memory: {} KiB for one pod with {NAMES} names", kept / 1024);
+    assert!(kept < LARGEST_OF_ONE_POD, "{kept} bytes");
+
+    let delete = Op::Delete {
+        key,
+        last: None,
+        revision_at: None,
+        expect: Expect::Any,
+    };
+    store.commit(vec![delete]).await.unwrap();
+    assert!(!may_read("00abc"));
+    assert!(may_read("web-7c5ddbdf54-00001"));
+    let left = ALLOCATOR.current_usage().saturating_sub(before);
+    eprintln!("memory: {} KiB left of it", left / 1024);
+    assert!(left < LARGEST, "{left} bytes");
 }

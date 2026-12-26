@@ -225,10 +225,7 @@ impl RequestLimits {
     pub async fn apart<F: Future>(&self, heavy: bool, mut work: Pin<&mut F>) -> F::Output {
         let mut turn = None;
         std::future::poll_fn(|cx| {
-            let others = heavy
-                && Handle::try_current()
-                    .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
-            if !others {
+            if !(heavy && has_other_workers()) {
                 return work.as_mut().poll(cx);
             }
             let waiting =
@@ -238,6 +235,21 @@ impl RequestLimits {
             tokio::task::block_in_place(|| work.as_mut().poll(cx))
         })
         .await
+    }
+}
+
+fn has_other_workers() -> bool {
+    Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread)
+}
+
+/// Runs work that takes long, or waits for such work, where nothing can be awaited. The
+/// other tasks of the worker move to another thread.
+pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    if has_other_workers() {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 

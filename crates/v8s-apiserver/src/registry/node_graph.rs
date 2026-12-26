@@ -3,16 +3,26 @@
 //! What pods and volumes refer to is kept in an index. Before each answer it takes in
 //! every change committed until then, so it never allows what the store no longer says,
 //! and a question decodes only what changed since the last one.
+//!
+//! One pod can name a hundred thousand objects. The index therefore keeps a digest of
+//! fixed size for each name instead of the name.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use bytes::Bytes;
 use serde_json::Value;
+use v8s_crypto::mac::Fingerprints;
+use v8s_crypto::random::RandomError;
 use v8s_store::{Range, Watch, WatchClosed};
 
 use super::Registry;
 use crate::authz::node::{NodeGraph, NodeObject};
+use crate::limits::off_worker;
+
+/// Taking in that many bytes of changed objects keeps a worker for long.
+const LARGE: usize = 64 * 1024;
 
 fn text<'a>(object: &'a Value, pointer: &str) -> &'a str {
     object
@@ -137,63 +147,17 @@ fn volume_secrets(volume: &Value) -> Vec<(&str, &str)> {
     secrets
 }
 
-/// An object that pods or volumes refer to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Used {
-    kind: NodeObject,
-    namespace: Box<str>,
-    name: Box<str>,
-}
-
-impl Used {
-    fn new(kind: NodeObject, namespace: &str, name: &str) -> Self {
-        Self {
-            kind,
-            namespace: namespace.into(),
-            name: name.into(),
-        }
-    }
-}
-
 /// Marks the pods that a kubelet itself creates to show its static pods.
 const MIRROR_ANNOTATION: &str = "/metadata/annotations/kubernetes.io~1config.mirror";
 
-#[derive(PartialEq, Eq)]
-struct PodRelations {
-    node: Box<str>,
-    uses: HashSet<Arc<Used>>,
-}
+/// Stands for a node and an object that a pod of the node names. The key of the digests
+/// is random, so nobody can look for names that share one.
+type Use = [u8; 16];
 
-impl PodRelations {
-    /// `None` for a pod that gives no node a right: one without a node, or one that the
-    /// node could have made to get at what it names.
-    fn of(pod: &Value) -> Option<Self> {
-        let node = text(pod, "/spec/nodeName");
-        if node.is_empty() || pod.pointer(MIRROR_ANNOTATION).is_some() {
-            return None;
-        }
-        let namespace = text(pod, "/metadata/namespace");
-        let mut uses: HashSet<Arc<Used>> = pod_uses(pod)
-            .into_iter()
-            .map(|(kind, name)| Arc::new(Used::new(kind, namespace, name)))
-            .collect();
-        // The claims of ephemeral volumes are named after the pod.
-        for volume in list(pod, "/spec/volumes").filter(|v| v.get("ephemeral").is_some()) {
-            let name = format!("{}-{}", text(pod, "/metadata/name"), text(volume, "/name"));
-            let claim = Used::new(NodeObject::PersistentVolumeClaim, namespace, &name);
-            uses.insert(Arc::new(claim));
-        }
-        Some(Self {
-            node: node.into(),
-            uses,
-        })
-    }
-}
-
-/// A volume bound to a claim.
+/// A volume bound to a claim. Objects are `(namespace, name)`.
 struct VolumeRelations {
-    claim: Used,
-    secrets: Vec<Used>,
+    claim: (Box<str>, Box<str>),
+    secrets: Vec<(Box<str>, Box<str>)>,
 }
 
 impl VolumeRelations {
@@ -201,21 +165,22 @@ impl VolumeRelations {
         let claim = text(volume, "/spec/claimRef/name");
         let namespace = text(volume, "/spec/claimRef/namespace");
         (!claim.is_empty()).then(|| Self {
-            claim: Used::new(NodeObject::PersistentVolumeClaim, namespace, claim),
+            claim: (namespace.into(), claim.into()),
             secrets: volume_secrets(volume)
                 .into_iter()
-                .map(|(namespace, name)| Used::new(NodeObject::Secret, namespace, name))
+                .map(|(namespace, name)| (namespace.into(), name.into()))
                 .collect(),
         })
     }
 }
 
 /// What the stored pods and volumes refer to, by their store keys.
-#[derive(Default)]
 struct Relations {
-    pods: HashMap<Bytes, PodRelations>,
-    /// How many pods of which nodes use an object.
-    nodes: HashMap<Arc<Used>, HashMap<Box<str>, usize>>,
+    digests: Fingerprints,
+    /// Sorted, each use once.
+    pods: HashMap<Bytes, Box<[Use]>>,
+    /// How many pods have a use.
+    uses: HashMap<Use, u32>,
     volumes: HashMap<Bytes, VolumeRelations>,
 }
 
@@ -226,36 +191,71 @@ fn decode(bytes: &[u8]) -> Option<Value> {
 }
 
 impl Relations {
+    fn new() -> Result<Self, RandomError> {
+        Ok(Self {
+            digests: Fingerprints::new()?,
+            pods: HashMap::new(),
+            uses: HashMap::new(),
+            volumes: HashMap::new(),
+        })
+    }
+
+    fn digest(&self, node: &str, kind: NodeObject, namespace: &str, name: &str) -> Use {
+        let parts = [
+            node.as_bytes(),
+            &[kind as u8],
+            namespace.as_bytes(),
+            name.as_bytes(),
+        ];
+        let mut digest = Use::default();
+        digest.copy_from_slice(&self.digests.of(&parts)[..size_of::<Use>()]);
+        digest
+    }
+
+    /// `None` for a pod that gives no node a right: one without a node, or one that the
+    /// node could have made to get at what it names.
+    fn uses_of(&self, pod: &Value) -> Option<Box<[Use]>> {
+        let node = text(pod, "/spec/nodeName");
+        if node.is_empty() || pod.pointer(MIRROR_ANNOTATION).is_some() {
+            return None;
+        }
+        let namespace = text(pod, "/metadata/namespace");
+        let mut uses: Vec<Use> = pod_uses(pod)
+            .into_iter()
+            .map(|(kind, name)| self.digest(node, kind, namespace, name))
+            .collect();
+        // The claims of ephemeral volumes are named after the pod.
+        for volume in list(pod, "/spec/volumes").filter(|v| v.get("ephemeral").is_some()) {
+            let name = format!("{}-{}", text(pod, "/metadata/name"), text(volume, "/name"));
+            uses.push(self.digest(node, NodeObject::PersistentVolumeClaim, namespace, &name));
+        }
+        uses.sort_unstable();
+        uses.dedup();
+        Some(uses.into())
+    }
+
     /// Takes in what is stored of a pod now, if anything.
     fn set_pod(&mut self, key: Bytes, stored: Option<&[u8]>) {
-        let pod = stored
-            .and_then(decode)
-            .and_then(|pod| PodRelations::of(&pod));
-        if self.pods.get(&key) == pod.as_ref() {
+        let new = stored.and_then(decode).and_then(|pod| self.uses_of(&pod));
+        if self.pods.get(&key) == new.as_ref() {
             return;
         }
-        if let Some(old) = self.pods.remove(&key) {
-            for used in &old.uses {
-                let Some(nodes) = self.nodes.get_mut(used) else {
-                    continue;
-                };
-                if let Some(pods) = nodes.get_mut(&old.node) {
-                    *pods -= 1;
-                    if *pods == 0 {
-                        nodes.remove(&old.node);
-                    }
-                }
-                if nodes.is_empty() {
-                    self.nodes.remove(used);
+        for used in self.pods.remove(&key).iter().flatten() {
+            if let Entry::Occupied(mut pods) = self.uses.entry(*used) {
+                *pods.get_mut() -= 1;
+                if *pods.get() == 0 {
+                    pods.remove();
                 }
             }
         }
-        if let Some(pod) = pod {
-            for used in &pod.uses {
-                let nodes = self.nodes.entry(Arc::clone(used)).or_default();
-                *nodes.entry(pod.node.clone()).or_default() += 1;
+        if let Some(new) = new {
+            for used in &new {
+                *self.uses.entry(*used).or_default() += 1;
             }
-            self.pods.insert(key, pod);
+            self.pods.insert(key, new);
+        }
+        if self.uses.len() < self.uses.capacity() / 4 {
+            self.uses.shrink_to(2 * self.uses.len());
         }
     }
 
@@ -270,15 +270,15 @@ impl Relations {
         };
     }
 
-    fn pod_on_node_uses(&self, node: &str, used: &Used) -> bool {
-        self.nodes
-            .get(used)
-            .is_some_and(|nodes| nodes.contains_key(node))
+    fn pod_on_node_uses(&self, node: &str, kind: NodeObject, namespace: &str, name: &str) -> bool {
+        self.uses
+            .contains_key(&self.digest(node, kind, namespace, name))
     }
 
     /// Whether the volume is bound to a claim that a pod of the node uses.
     fn volume_on_node(&self, node: &str, volume: &VolumeRelations) -> bool {
-        self.pod_on_node_uses(node, &volume.claim)
+        let (namespace, claim) = &volume.claim;
+        self.pod_on_node_uses(node, NodeObject::PersistentVolumeClaim, namespace, claim)
     }
 }
 
@@ -303,11 +303,20 @@ impl Followed {
     /// Takes in every change committed before the call. After an error some are missing.
     fn catch_up(&mut self) -> Result<(), WatchClosed> {
         let (pods, volumes) = (changes(&mut self.pods)?, changes(&mut self.volumes)?);
-        for (key, stored) in pods {
-            self.relations.set_pod(key, stored.as_deref());
-        }
-        for (key, stored) in volumes {
-            self.relations.set_volume(key, stored.as_deref());
+        let changed = pods.values().chain(volumes.values()).flatten();
+        let is_large = changed.map(Bytes::len).sum::<usize>() >= LARGE;
+        let take_in = || {
+            for (key, stored) in pods {
+                self.relations.set_pod(key, stored.as_deref());
+            }
+            for (key, stored) in volumes {
+                self.relations.set_volume(key, stored.as_deref());
+            }
+        };
+        if is_large {
+            off_worker(take_in);
+        } else {
+            take_in();
         }
         Ok(())
     }
@@ -316,6 +325,18 @@ impl Followed {
 /// Empty until the first question, and whenever changes were missed.
 #[derive(Default)]
 pub(super) struct Index(Mutex<Option<Followed>>);
+
+impl Index {
+    fn lock(&self) -> MutexGuard<'_, Option<Followed>> {
+        match self.0.try_lock() {
+            Ok(index) => index,
+            Err(TryLockError::Poisoned(index)) => index.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                off_worker(|| self.0.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+        }
+    }
+}
 
 impl Registry {
     fn object(&self, group: &str, resource: &str, namespace: &str, name: &str) -> Option<Value> {
@@ -342,28 +363,38 @@ impl Registry {
         watch
     }
 
+    /// The relations as they are stored now, and the watches of what changes from then on,
+    /// if there can be any.
+    fn read_relations(&self) -> Result<(Relations, Option<(Watch, Watch)>), RandomError> {
+        let mut relations = Relations::new()?;
+        let pods = self.read_and_follow("pods", |key, pod| relations.set_pod(key, pod));
+        let volumes = self.read_and_follow("persistentvolumes", |key, volume| {
+            relations.set_volume(key, volume);
+        });
+        Ok((relations, pods.zip(volumes)))
+    }
+
     /// Answers from the relations as they are stored now.
-    fn relations<T>(&self, answer: impl FnOnce(&Relations) -> T) -> T {
-        let index = &self.inner.node_graph.0;
-        let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
+    fn relations(&self, answer: impl FnOnce(&Relations) -> bool) -> bool {
+        let mut index = self.inner.node_graph.lock();
         if let Some(mut followed) = index.take()
             && followed.catch_up().is_ok()
         {
             return answer(&index.insert(followed).relations);
         }
-        let mut relations = Relations::default();
-        let pods = self.read_and_follow("pods", |key, pod| relations.set_pod(key, pod));
-        let volumes = self.read_and_follow("persistentvolumes", |key, volume| {
-            relations.set_volume(key, volume);
-        });
+        let (relations, watches) = match off_worker(|| self.read_relations()) {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::error!(%error, "cannot tell what belongs to a node");
+                return false;
+            }
+        };
         let answer = answer(&relations);
-        if let (Some(pods), Some(volumes)) = (pods, volumes) {
-            *index = Some(Followed {
-                relations,
-                pods,
-                volumes,
-            });
-        }
+        *index = watches.map(|(pods, volumes)| Followed {
+            relations,
+            pods,
+            volumes,
+        });
         answer
     }
 }
@@ -377,7 +408,6 @@ impl NodeGraph for Registry {
             self.object(group, resource, namespace, name)
                 .is_some_and(|object| text(&object, "/spec/nodeName") == node)
         };
-        let used = Used::new(kind, namespace, name);
         match kind {
             NodeObject::Pod => on_node("", "pods"),
             NodeObject::VolumeAttachment => on_node("storage.k8s.io", "volumeattachments"),
@@ -396,16 +426,18 @@ impl NodeGraph for Registry {
                 })
             }
             NodeObject::Secret => self.relations(|relations| {
-                relations.pod_on_node_uses(node, &used)
+                relations.pod_on_node_uses(node, kind, namespace, name)
                     || relations.volumes.values().any(|volume| {
-                        volume.secrets.contains(&used) && relations.volume_on_node(node, volume)
+                        let mut secrets = volume.secrets.iter();
+                        secrets.any(|(n, secret)| **n == *namespace && **secret == *name)
+                            && relations.volume_on_node(node, volume)
                     })
             }),
             NodeObject::ConfigMap
             | NodeObject::ServiceAccount
             | NodeObject::PersistentVolumeClaim
             | NodeObject::ResourceClaim => {
-                self.relations(|relations| relations.pod_on_node_uses(node, &used))
+                self.relations(|relations| relations.pod_on_node_uses(node, kind, namespace, name))
             }
         }
     }
@@ -426,8 +458,9 @@ mod tests {
     }
 
     fn uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
-        let used = Used::new(kind, "", name);
-        PodRelations::of(pod).is_some_and(|pod| pod.uses.contains(&used))
+        let relations = Relations::new().unwrap();
+        let used = relations.digest("n1", kind, "", name);
+        relations.uses_of(pod).unwrap().contains(&used)
     }
 
     #[test]
@@ -637,6 +670,25 @@ mod tests {
             assert!(!registry.is_related("n1", kind, "apps", "a"));
         }
         assert!(!registry.is_related("n1", NodeObject::ServiceAccount, "apps", "default"));
+    }
+
+    #[test]
+    fn a_digest_tells_all_its_parts_apart() {
+        let relations = Relations::new().unwrap();
+        let digest = |node, kind, namespace, name| relations.digest(node, kind, namespace, name);
+        let secret = NodeObject::Secret;
+        let one = digest("n1", secret, "apps", "a");
+        assert_eq!(one, digest("n1", secret, "apps", "a"));
+        for other in [
+            digest("n2", secret, "apps", "a"),
+            digest("n1", NodeObject::ConfigMap, "apps", "a"),
+            digest("n1", secret, "other", "a"),
+            digest("n1", secret, "apps", "b"),
+            digest("n1", secret, "app", "sa"),
+            Relations::new().unwrap().digest("n1", secret, "apps", "a"),
+        ] {
+            assert_ne!(one, other);
+        }
     }
 
     /// Upstream too leaves a finished pod its rights until it is deleted: a node may still

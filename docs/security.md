@@ -7,7 +7,7 @@ The threat model and the defaults are in [architecture.md § Security model](arc
 1. **Intake.** Reports arrive through GitHub private vulnerability reporting ([SECURITY.md](../SECURITY.md)).
 2. **Triage.** A maintainer confirms the report in the draft security advisory and sets severity and affected versions.
 3. **Fix.** The fix lands on `main` as `fix(scope): ...`; for an embargoed issue it is prepared in the advisory's private fork.
-4. **Release.** The maintainer merges the release-please pull request; the release workflow publishes binaries, SBOMs, the systemd unit, `SHA256SUMS` and attestations.
+4. **Release.** The maintainer merges the release-please pull request, and the fixed version is installed from the flake. The release workflow, which does not run yet, publishes binaries, SBOMs, the systemd unit, `SHA256SUMS` and attestations.
 5. **Disclosure.** The maintainer requests a CVE from GitHub (the CNA) in the advisory and publishes it with the release.
 
 Automated:
@@ -20,7 +20,7 @@ Automated:
 
 Needs a human: triage, minor and major updates, the nixpkgs pull request, merging the release pull request, publishing the advisory. To release dependency fixes without a human, enable auto-merge on the release pull request; this is off.
 
-Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
+Verify a file that the release workflow published: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
 ## Administrator requests under load
 

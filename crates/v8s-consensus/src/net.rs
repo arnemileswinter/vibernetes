@@ -925,6 +925,9 @@ async fn serve<C: Channel>(
         Kind::Request => {
             let answer = async {
                 let change = decode_change(read_frame(&mut stream, limits.max_frame).await?)?;
+                // The question may come long after the greeting, and its
+                // sender may have been removed meanwhile.
+                let standing = shared.standing(peer);
                 let member = standing == Standing::Member;
                 // A server that was let in may ask for itself, with the
                 // key it proved, and nothing else.

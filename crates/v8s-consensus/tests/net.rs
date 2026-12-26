@@ -27,11 +27,11 @@ type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
 #[derive(Default)]
 struct Wire(Mutex<BTreeMap<String, (Peer, Incoming)>>);
 
-/// The key the server `id` was made with.
 fn term(node: &Node) -> Term {
     node.leadership().borrow().term
 }
 
+/// The key the server `id` was made with.
 fn pin(id: NodeId) -> KeyPin {
     KeyPin([id as u8; 48])
 }
@@ -234,6 +234,70 @@ async fn server_at(
         kv,
         stands,
     }
+}
+
+const PROTOCOL: u8 = 3;
+const STREAM: u8 = 0;
+const REQUEST: u8 = 1;
+
+fn hello(version: u8, kind: u8, id: NodeId) -> Vec<u8> {
+    let mut body = 0x7238_7376u32.to_le_bytes().to_vec();
+    body.extend([version, kind]);
+    body.extend(CLUSTER.to_le_bytes());
+    body.extend(id.to_le_bytes());
+    body.extend(0u32.to_le_bytes());
+    body
+}
+
+fn frame(body: &[u8]) -> Vec<u8> {
+    let mut crc = u32::MAX;
+    for byte in body {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend((!crc).to_le_bytes());
+    frame.extend(body);
+    frame
+}
+
+/// What still comes until the other end closes.
+async fn closed(mut stream: DuplexStream) -> Vec<u8> {
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .ok();
+    rest
+}
+
+/// Dials `to` and is greeted.
+async fn greeted(port: &Port, to: &str, kind: u8) -> DuplexStream {
+    let (mut stream, _) = port.dial(to).await.unwrap();
+    let hello = frame(&hello(PROTOCOL, kind, port.certified.node));
+    stream.write_all(&hello).await.unwrap();
+    let mut head = [0; 8];
+    stream.read_exact(&mut head).await.unwrap();
+    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let mut answer = vec![0; len as usize];
+    stream.read_exact(&mut answer).await.unwrap();
+    stream
+}
+
+/// Two members, the first of which leads.
+async fn two(wire: &Arc<Wire>) -> [Server; 2] {
+    let first = server(wire, 1, true).await;
+    leader(&first.node).await;
+    let second = server(wire, 2, false).await;
+    first.net.admit(2, pin(2));
+    let seed = ["s1:6444".into()];
+    let patience = Duration::from_secs(120);
+    cluster::join(&*second.net, 2, "s2:6444", pin(2), &seed, patience)
+        .await
+        .unwrap();
+    [first, second]
 }
 
 async fn leader(node: &Node) {
@@ -489,28 +553,36 @@ async fn a_removed_member_is_nobody_with_the_key_it_had() {
     assert!(third.net.fetch_bundle("s1:6444").await.is_err());
 }
 
+/// The question comes long after the greeting, and in between its sender was
+/// removed.
+#[tokio::test(start_paused = true)]
+async fn a_removed_member_does_not_come_back_through_an_open_request() {
+    let wire = Arc::new(Wire::default());
+    let [first, _second] = two(&wire).await;
+    let port = wire.port("s9:6444", 2);
+    let mut question = vec![0];
+    question.extend(2u64.to_le_bytes());
+    question.extend(7u32.to_le_bytes());
+    question.extend(b"s2:6444");
+    question.extend(pin(2).0);
+    let mut waiting = greeted(&port, "s1:6444", REQUEST).await;
+    let mut asked = greeted(&port, "s1:6444", REQUEST).await;
+    asked.write_all(&frame(&question)).await.unwrap();
+    assert!(!closed(asked).await.is_empty(), "a member is answered");
+
+    first.node.remove(2).await.unwrap();
+    waiting.write_all(&frame(&question)).await.unwrap();
+    assert!(closed(waiting).await.is_empty());
+    let members = first.node.status().await.unwrap().membership.members;
+    assert!(!members.contains_key(&2));
+}
+
 #[tokio::test(start_paused = true)]
 async fn frames_that_break_the_rules_end_the_connection() {
     let wire = Arc::new(Wire::default());
     let first = server(&wire, 1, true).await;
     leader(&first.node).await;
     let port = wire.port("s7:6444", 7);
-    let hello = |kind: u8| {
-        let mut body = 0x7238_7376u32.to_le_bytes().to_vec();
-        body.extend([2, kind]);
-        body.extend(CLUSTER.to_le_bytes());
-        body.extend(7u64.to_le_bytes());
-        body.extend(0u32.to_le_bytes());
-        body
-    };
-    let closed = |mut stream: DuplexStream| async move {
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut rest))
-            .await
-            .unwrap()
-            .ok();
-        rest
-    };
 
     // Garbage instead of a hello.
     let (mut stream, _) = port.dial("s1:6444").await.unwrap();
@@ -527,11 +599,18 @@ async fn frames_that_break_the_rules_end_the_connection() {
 
     // A hello whose checksum is wrong is not answered.
     let (mut stream, _) = port.dial("s1:6444").await.unwrap();
-    let mut frame = (hello(0).len() as u32).to_le_bytes().to_vec();
-    frame.extend(0u32.to_le_bytes());
-    frame.extend(hello(0));
-    stream.write_all(&frame).await.unwrap();
+    let mut damaged = frame(&hello(PROTOCOL, STREAM, 7));
+    damaged[4] ^= 1;
+    stream.write_all(&damaged).await.unwrap();
     assert!(closed(stream).await.is_empty());
+
+    // Nor is one of another version of the protocol.
+    for version in [PROTOCOL - 1, PROTOCOL + 1] {
+        let (mut stream, _) = port.dial("s1:6444").await.unwrap();
+        let other = frame(&hello(version, STREAM, 7));
+        stream.write_all(&other).await.unwrap();
+        assert!(closed(stream).await.is_empty());
+    }
 
     // Silence: the handshake has a deadline.
     let (stream, _) = port.dial("s1:6444").await.unwrap();

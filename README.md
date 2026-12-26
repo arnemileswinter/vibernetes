@@ -9,9 +9,10 @@ node agent (CRI to containerd), the pod network and the service proxy.
 1.0.0-rc.1, a release candidate: until 1.0.0 file formats and flags may still
 change. What is measured:
 
-- Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 pass,
-  over protobuf, on two nodes (one server, one agent, x86-64 virtual machines),
-  with a debug build of commit db4cead. Harness: `nix/tests/rung full`
+- Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 passed
+  on 2026-12-26, over protobuf, on two nodes (one server, one agent, x86-64
+  virtual machines), with the release binary of 1.0.0-rc.1, built from the
+  sources of commit 53bc127f. Harness: `nix/tests/rung full`
   ([docs/testing.md](docs/testing.md)).
 - Replicated control plane: `nix/tests/chaos` runs three servers as processes
   and kills, partitions, restarts, damages and restores them while it checks

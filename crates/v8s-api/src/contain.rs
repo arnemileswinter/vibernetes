@@ -3,7 +3,6 @@
 use std::any::Any;
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::pin;
 
 /// The work ended by a panic, with this message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,16 +26,17 @@ impl From<Box<dyn Any + Send>> for Panicked {
 ///
 /// # Errors
 /// The work panicked.
-pub async fn contained<T>(work: impl Future<Output = T>) -> Result<T, Panicked> {
-    let mut work = pin!(work);
-    poll_fn(|context| {
+pub fn contained<T>(work: impl Future<Output = T>) -> impl Future<Output = Result<T, Panicked>> {
+    // Boxed: contained work contains other work, and unboxed each layer would have all
+    // below it on the stack, more than once while it is moved.
+    let mut work = Box::pin(work);
+    poll_fn(move |context| {
         // Not polled again after a panic: the error is the end of this future.
         match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(context))) {
             Ok(polled) => polled.map(Ok),
             Err(panic) => std::task::Poll::Ready(Err(Panicked::from(panic))),
         }
     })
-    .await
 }
 
 #[cfg(test)]

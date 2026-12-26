@@ -59,13 +59,16 @@ pub(crate) fn restart_delay(times: u32) -> Duration {
 /// Runs `work` on one thing among others, such as a pod, or on one of the duties of a loop.
 /// A panic in it ends only it: it is counted and reported, and there is no result.
 /// `detail` says which one it was and goes to the log only.
-pub(crate) async fn contained<T>(
+pub(crate) fn contained<T>(
     task: &'static str,
     detail: &str,
     work: impl Future<Output = T>,
-) -> Option<T> {
-    let ended = v8s_api::contain::contained(work).await;
-    ended.map_err(|error| panicked(task, detail, &error)).ok()
+) -> impl Future<Output = Option<T>> {
+    let work = v8s_api::contain::contained(work);
+    async move {
+        let ended = work.await;
+        ended.map_err(|error| panicked(task, detail, &error)).ok()
+    }
 }
 
 /// As [`contained`], for work that waits for nothing.
@@ -91,8 +94,7 @@ where
     let mut times = 0;
     loop {
         let began = Instant::now();
-        // Boxed: the tasks of the agent run side by side in one future.
-        contained(name, "", Box::pin(start())).await;
+        contained(name, "", start()).await;
         restarted(name);
         times = if began.elapsed() >= RESTART_MAX {
             1

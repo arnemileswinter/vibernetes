@@ -30,7 +30,7 @@ use super::sync::Syncer;
 use super::worker::Shared;
 use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
-use crate::cri::{ErrorKind, Runtime, RuntimeError, v1};
+use crate::cri::{ErrorKind, GrpcRuntime, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
 use crate::node::{Alerts, Allocatable, RuntimeHealth};
 use crate::slices::Slices;
@@ -235,6 +235,11 @@ impl Cluster {
     }
 
     fn start_agent(&mut self) {
+        self.start_agent_with(self.runtime.clone());
+    }
+
+    /// Starts an agent that reaches the runtime as `runtime` does.
+    fn start_agent_with<R: Runtime>(&mut self, runtime: Arc<R>) {
         let client: Arc<dyn Client> = self.api.clone();
         let config = Arc::new(self.config.clone());
         let (events, write_events) = EventRecorder::new(client.clone(), self.clock, "n1");
@@ -245,7 +250,7 @@ impl Cluster {
             pods: 110,
         };
         let mut syncer = Syncer::new(
-            self.runtime.clone(),
+            runtime.clone(),
             client,
             events.clone(),
             config,
@@ -266,12 +271,7 @@ impl Cluster {
             self.systemd.clone(),
         ));
         let syncer = Arc::new(syncer);
-        let probes = Arc::new(ProbeManager::new(
-            self.runtime.clone(),
-            events,
-            self.clock,
-            None,
-        ));
+        let probes = Arc::new(ProbeManager::new(runtime, events, self.clock, None));
         let shared = Arc::new(Shared {
             syncer,
             probes,
@@ -1472,11 +1472,40 @@ fn the_work_on_pods_leaves_half_of_the_stack_free() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let cluster = Cluster::start();
+        let mut cluster = Cluster::start();
+        cluster.stop_agent().await;
         cluster
-            .create_pod("small", json!({"containers": [{"name": "a"}]}))
-            .await;
+            .runtime
+            .add_registry_image("registry/far:1", Some(1000), "");
+        // Through the client of a real agent, whose calls take more of the stack than the
+        // fake runtime's.
+        let socket = cluster.root.join("runtime.sock");
+        crate::cri::socket::serve(&socket, cluster.runtime.clone());
+        let endpoint = format!("unix://{}", socket.display());
+        cluster.start_agent_with(Arc::new(GrpcRuntime::connect(&endpoint).unwrap()));
+
+        let run = json!({"exec": {"command": ["true"]}});
+        let spec = json!({
+            "terminationGracePeriodSeconds": 1,
+            "initContainers": [{"name": "first"}],
+            "containers": [{
+                "name": "a",
+                "image": "registry/far:1",
+                "lifecycle": {"postStart": run, "preStop": run},
+                "readinessProbe": {"exec": {"command": ["true"]}, "periodSeconds": 1},
+                "volumeMounts": [{"name": "scratch", "mountPath": "/scratch"}],
+            }],
+            "volumes": [{"name": "scratch", "emptyDir": {}}],
+        });
+        cluster.runtime.plan_exits("first", &[0]);
+        cluster.create_pod("small", spec).await;
         cluster.wait_for("small", "ready", is_ready).await;
+        for method in ["RunPodSandbox", "PullImage", "ExecSync"] {
+            assert!(!cluster.calls_of(method).is_empty(), "{method}");
+        }
+        cluster.delete_pod("small", None).await;
+        cluster.wait_until_gone("small").await;
+        assert!(!cluster.calls_of("StopContainer").is_empty());
     });
 }
 

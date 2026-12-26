@@ -4,6 +4,8 @@
 #[cfg(test)]
 pub mod fake;
 mod grpc;
+#[cfg(test)]
+pub(crate) mod socket;
 
 use std::future::Future;
 use std::path::PathBuf;

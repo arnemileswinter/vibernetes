@@ -13,8 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed={CSI}/csi.proto");
     println!("cargo::rerun-if-changed={KUBELET}/pluginregistration.proto");
     tonic_prost_build::configure()
-        .build_server(false)
         .build_transport(false)
+        .server_mod_attribute(".", "#[cfg(test)]")
+        .generate_default_stubs(true)
         .compile_protos(&[format!("{CRI}/api.proto")], &[CRI.to_owned()])?;
     // The well-known types the CSI messages use are written by hand next to the bindings.
     tonic_prost_build::configure()

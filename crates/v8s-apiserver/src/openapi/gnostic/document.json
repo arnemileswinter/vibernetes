@@ -1,0 +1,607 @@
+{
+ "basePath": "/b",
+ "consumes": [
+  "application/json"
+ ],
+ "definitions": {
+  "A": {
+   "$ref": "#/definitions/B",
+   "additionalProperties": {
+    "type": "string"
+   },
+   "allOf": [
+    {
+     "$ref": "#/definitions/B"
+    },
+    {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   ],
+   "default": {
+    "a": {},
+    "b": []
+   },
+   "description": "line\nline \"q\" é",
+   "discriminator": "kind",
+   "enum": [
+    "a",
+    "b"
+   ],
+   "example": "e",
+   "exclusiveMaximum": true,
+   "exclusiveMinimum": true,
+   "externalDocs": {
+    "description": "d",
+    "url": "u",
+    "x-a": []
+   },
+   "format": "int64",
+   "items": {
+    "type": "integer"
+   },
+   "maxItems": 4,
+   "maxLength": 2000000,
+   "maxProperties": 5,
+   "maximum": 10,
+   "minItems": 1,
+   "minLength": 2,
+   "minProperties": 1,
+   "minimum": -10,
+   "multipleOf": 2,
+   "pattern": "\\d+",
+   "properties": {
+    "a": {
+     "items": {
+      "$ref": "#/definitions/B"
+     },
+     "type": "array",
+     "x-kubernetes-list-map-keys": [
+      "name",
+      "port"
+     ],
+     "x-kubernetes-list-type": "map",
+     "x-kubernetes-patch-merge-key": "name",
+     "x-kubernetes-patch-strategy": "merge,retainKeys"
+    },
+    "b": {
+     "x-kubernetes-int-or-string": true,
+     "x-kubernetes-preserve-unknown-fields": true
+    },
+    "x-like": {
+     "type": "string",
+     "x-kubernetes-map-type": "atomic"
+    }
+   },
+   "readOnly": true,
+   "required": [
+    "a",
+    "b"
+   ],
+   "title": "t",
+   "type": "object",
+   "uniqueItems": true,
+   "x-kubernetes-group-version-kind": [
+    {
+     "group": "",
+     "kind": "A",
+     "version": "v1"
+    }
+   ],
+   "xml": {
+    "attribute": true,
+    "name": "n",
+    "namespace": "ns",
+    "prefix": "p",
+    "wrapped": true,
+    "x-a": 0
+   }
+  },
+  "B": {},
+  "C": {
+   "additionalProperties": true
+  },
+  "D": {
+   "additionalProperties": false,
+   "description": "",
+   "minLength": 0,
+   "minimum": 0,
+   "uniqueItems": false
+  }
+ },
+ "externalDocs": {
+  "description": "d",
+  "url": "u",
+  "x-a": 1
+ },
+ "host": "h",
+ "info": {
+  "contact": {
+   "email": "e",
+   "name": "n",
+   "url": "u",
+   "x-a": 1
+  },
+  "description": "d",
+  "license": {
+   "name": "n",
+   "url": "u",
+   "x-a": 1
+  },
+  "termsOfService": "tos",
+  "title": "T",
+  "version": "v1",
+  "x-a": 1
+ },
+ "parameters": {
+  "p": {
+   "in": "query",
+   "name": "pretty",
+   "type": "string"
+  },
+  "q": {
+   "in": "body",
+   "name": "body",
+   "schema": {}
+  }
+ },
+ "paths": {
+  "/a/{name}": {
+   "$ref": "#/paths/x",
+   "delete": {
+    "operationId": "delete",
+    "responses": {
+     "200": {
+      "description": "OK"
+     }
+    }
+   },
+   "get": {
+    "consumes": [
+     "c"
+    ],
+    "deprecated": true,
+    "description": "d",
+    "externalDocs": {
+     "url": "u"
+    },
+    "operationId": "get",
+    "parameters": [
+     {
+      "description": "d",
+      "in": "body",
+      "name": "body",
+      "required": true,
+      "schema": {
+       "$ref": "#/definitions/A"
+      },
+      "x-a": 1
+     },
+     {
+      "collectionFormat": "csv",
+      "default": 1.5,
+      "description": "d",
+      "enum": [
+       "a",
+       1,
+       null,
+       {
+        "b": [
+         true
+        ]
+       }
+      ],
+      "exclusiveMaximum": true,
+      "exclusiveMinimum": true,
+      "format": "f",
+      "in": "header",
+      "items": {
+       "items": {
+        "type": "string",
+        "x-inner": 1
+       },
+       "type": "array"
+      },
+      "maxItems": 3,
+      "maxLength": 300,
+      "maximum": 9.5,
+      "minItems": 1,
+      "minLength": 1,
+      "minimum": -1.5,
+      "multipleOf": 0.5,
+      "name": "n",
+      "pattern": "^a$",
+      "required": true,
+      "type": "string",
+      "uniqueItems": true,
+      "x-any": {
+       "k": "v"
+      }
+     },
+     {
+      "allowEmptyValue": true,
+      "collectionFormat": "csv",
+      "default": 1.5,
+      "description": "d",
+      "enum": [
+       "a",
+       1,
+       null,
+       {
+        "b": [
+         true
+        ]
+       }
+      ],
+      "exclusiveMaximum": true,
+      "exclusiveMinimum": true,
+      "format": "f",
+      "in": "formData",
+      "items": {
+       "items": {
+        "type": "string",
+        "x-inner": 1
+       },
+       "type": "array"
+      },
+      "maxItems": 3,
+      "maxLength": 300,
+      "maximum": 9.5,
+      "minItems": 1,
+      "minLength": 1,
+      "minimum": -1.5,
+      "multipleOf": 0.5,
+      "name": "n",
+      "pattern": "^a$",
+      "required": true,
+      "type": "string",
+      "uniqueItems": true,
+      "x-any": {
+       "k": "v"
+      }
+     },
+     {
+      "allowEmptyValue": true,
+      "collectionFormat": "csv",
+      "default": 1.5,
+      "description": "d",
+      "enum": [
+       "a",
+       1,
+       null,
+       {
+        "b": [
+         true
+        ]
+       }
+      ],
+      "exclusiveMaximum": true,
+      "exclusiveMinimum": true,
+      "format": "f",
+      "in": "query",
+      "items": {
+       "items": {
+        "type": "string",
+        "x-inner": 1
+       },
+       "type": "array"
+      },
+      "maxItems": 3,
+      "maxLength": 300,
+      "maximum": 9.5,
+      "minItems": 1,
+      "minLength": 1,
+      "minimum": -1.5,
+      "multipleOf": 0.5,
+      "name": "n",
+      "pattern": "^a$",
+      "required": true,
+      "type": "string",
+      "uniqueItems": true,
+      "x-any": {
+       "k": "v"
+      }
+     },
+     {
+      "collectionFormat": "csv",
+      "default": 1.5,
+      "description": "d",
+      "enum": [
+       "a",
+       1,
+       null,
+       {
+        "b": [
+         true
+        ]
+       }
+      ],
+      "exclusiveMaximum": true,
+      "exclusiveMinimum": true,
+      "format": "f",
+      "in": "path",
+      "items": {
+       "items": {
+        "type": "string",
+        "x-inner": 1
+       },
+       "type": "array"
+      },
+      "maxItems": 3,
+      "maxLength": 300,
+      "maximum": 9.5,
+      "minItems": 1,
+      "minLength": 1,
+      "minimum": -1.5,
+      "multipleOf": 0.5,
+      "name": "n",
+      "pattern": "^a$",
+      "required": true,
+      "type": "string",
+      "uniqueItems": true,
+      "x-any": {
+       "k": "v"
+      }
+     }
+    ],
+    "produces": [
+     "p"
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "examples": {
+       "application/json": {
+        "a": 1
+       }
+      },
+      "headers": {
+       "H": {
+        "collectionFormat": "csv",
+        "default": 1.5,
+        "description": "d",
+        "enum": [
+         "a",
+         1,
+         null,
+         {
+          "b": [
+           true
+          ]
+         }
+        ],
+        "exclusiveMaximum": true,
+        "exclusiveMinimum": true,
+        "format": "f",
+        "items": {
+         "items": {
+          "type": "string",
+          "x-inner": 1
+         },
+         "type": "array"
+        },
+        "maxItems": 3,
+        "maxLength": 300,
+        "maximum": 9.5,
+        "minItems": 1,
+        "minLength": 1,
+        "minimum": -1.5,
+        "multipleOf": 0.5,
+        "pattern": "^a$",
+        "type": "string",
+        "uniqueItems": true,
+        "x-any": {
+         "k": "v"
+        }
+       }
+      },
+      "schema": {
+       "$ref": "#/definitions/A"
+      },
+      "x-a": 1
+     },
+     "201": {
+      "description": "",
+      "schema": {
+       "default": "x",
+       "description": "d",
+       "example": "e",
+       "externalDocs": {
+        "url": "u"
+       },
+       "format": "f",
+       "readOnly": true,
+       "required": [
+        "a"
+       ],
+       "title": "t",
+       "type": "file",
+       "x-a": 1
+      }
+     },
+     "401": {
+      "$ref": "#/responses/r"
+     },
+     "default": {
+      "description": "d",
+      "schema": {}
+     },
+     "x-a": 1
+    },
+    "schemes": [
+     "https"
+    ],
+    "security": [
+     {
+      "k": []
+     },
+     {
+      "o": [
+       "r",
+       "w"
+      ]
+     }
+    ],
+    "summary": "s",
+    "tags": [
+     "a",
+     "b"
+    ],
+    "x-kubernetes-action": "get",
+    "x-kubernetes-group-version-kind": {
+     "group": "",
+     "kind": "A",
+     "version": "v1"
+    }
+   },
+   "head": {
+    "operationId": "head",
+    "responses": {
+     "200": {
+      "description": "OK"
+     }
+    }
+   },
+   "options": {
+    "operationId": "options",
+    "responses": {
+     "200": {
+      "description": "OK"
+     }
+    }
+   },
+   "parameters": [
+    {
+     "$ref": "#/parameters/p"
+    },
+    {
+     "in": "path",
+     "name": "name",
+     "required": true,
+     "type": "string",
+     "uniqueItems": true
+    }
+   ],
+   "patch": {
+    "responses": {}
+   },
+   "post": {
+    "operationId": "post",
+    "responses": {
+     "200": {
+      "description": "OK"
+     }
+    }
+   },
+   "put": {
+    "operationId": "put",
+    "responses": {
+     "200": {
+      "description": "OK"
+     }
+    }
+   },
+   "x-a": 1
+  },
+  "x-paths": {
+   "a": null
+  }
+ },
+ "produces": [
+  "application/json",
+  "application/yaml"
+ ],
+ "responses": {
+  "r": {
+   "description": "Unauthorized"
+  }
+ },
+ "schemes": [
+  "https",
+  "wss"
+ ],
+ "security": [
+  {
+   "k": []
+  }
+ ],
+ "securityDefinitions": {
+  "a": {
+   "authorizationUrl": "u",
+   "description": "d",
+   "flow": "implicit",
+   "scopes": {
+    "r": "read",
+    "w": "write"
+   },
+   "type": "oauth2",
+   "x-a": 1
+  },
+  "b": {
+   "description": "d",
+   "type": "basic",
+   "x-a": 1
+  },
+  "c": {
+   "authorizationUrl": "u",
+   "description": "d",
+   "flow": "accessCode",
+   "scopes": {
+    "r": "read",
+    "w": "write"
+   },
+   "tokenUrl": "t",
+   "type": "oauth2",
+   "x-a": 1
+  },
+  "k": {
+   "description": "d",
+   "in": "header",
+   "name": "authorization",
+   "type": "apiKey",
+   "x-a": 1
+  },
+  "o": {
+   "description": "d",
+   "flow": "password",
+   "scopes": {
+    "r": "read",
+    "w": "write"
+   },
+   "tokenUrl": "t",
+   "type": "oauth2",
+   "x-a": 1
+  },
+  "p": {
+   "description": "d",
+   "flow": "application",
+   "scopes": {
+    "r": "read",
+    "w": "write"
+   },
+   "tokenUrl": "t",
+   "type": "oauth2",
+   "x-a": 1
+  }
+ },
+ "swagger": "2.0",
+ "tags": [
+  {
+   "description": "d",
+   "externalDocs": {
+    "url": "u"
+   },
+   "name": "n",
+   "x-a": 1
+  }
+ ],
+ "x-a": {
+  "a": [
+   1.5,
+   "é"
+  ],
+  "z": 1
+ }
+}

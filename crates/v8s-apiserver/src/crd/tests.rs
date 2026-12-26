@@ -2654,15 +2654,18 @@ async fn served_definitions_are_published_in_discovery_and_openapi() {
         .collect();
     assert_eq!(subresources, ["status", "scale"]);
 
-    let open = |path: &str| openapi.respond(path, None, &plain).unwrap().unwrap();
-    let (root, _) = document(open("/openapi/v3")).await;
+    let open = async |path: &str| {
+        let answer = openapi.respond(path, None, &plain, None).await;
+        answer.unwrap().unwrap()
+    };
+    let (root, _) = document(open("/openapi/v3").await).await;
     let entry = root["paths"]["apis/example.com/v1"]["serverRelativeURL"]
         .as_str()
         .unwrap();
     assert!(entry.starts_with("/openapi/v3/apis/example.com/v1?hash="));
     assert!(root["paths"]["apis/apps/v1"].is_object());
 
-    let (v3, v3_etag) = document(open("/openapi/v3/apis/example.com/v1")).await;
+    let (v3, v3_etag) = document(open("/openapi/v3/apis/example.com/v1").await).await;
     let model = &v3["components"]["schemas"]["com.example.v1.Widget"];
     assert_eq!(
         model["x-kubernetes-group-version-kind"],
@@ -2694,18 +2697,27 @@ async fn served_definitions_are_published_in_discovery_and_openapi() {
         assert!(v3["components"]["schemas"][name].is_object(), "{name}");
     }
 
-    let (v2, _) = document(open("/openapi/v2")).await;
+    let (v2, _) = document(open("/openapi/v2").await).await;
     assert_eq!(v2["swagger"], "2.0");
     assert!(v2["definitions"]["com.example.v1.Widget"].is_object());
     assert!(v2["definitions"]["io.k8s.api.core.v1.Pod"].is_object());
     assert!(v2["paths"][item].is_object());
     assert!(v2["paths"]["/api/v1/pods"].is_object());
+    let mut protobuf = http::HeaderMap::new();
+    let form = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+    protobuf.insert(http::header::ACCEPT, form.parse().unwrap());
+    let answer = openapi.respond("/openapi/v2", None, &protobuf, None).await;
+    let body = answer.unwrap().unwrap().into_body();
+    let body = crate::serve::read_body(body, 64 << 20).await.unwrap();
+    let names = |name: &[u8]| body.windows(name.len()).any(|part| part == name);
+    assert!(names(b"com.example.v1.Widget") && names(item.as_bytes()));
 
     // An unchanged document is not sent again; a changed definition changes its tag.
     let mut known = http::HeaderMap::new();
     known.insert(http::header::IF_NONE_MATCH, v3_etag.parse().unwrap());
     let unchanged = openapi
-        .respond("/openapi/v3/apis/example.com/v1", None, &known)
+        .respond("/openapi/v3/apis/example.com/v1", None, &known, None)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(unchanged.status(), 304);
@@ -2716,7 +2728,7 @@ async fn served_definitions_are_published_in_discovery_and_openapi() {
         ["weight"] = json!({"type": "number"});
     f.update(&target, &stored).await.unwrap();
     custom.sync().await.unwrap();
-    let (changed, changed_etag) = document(open("/openapi/v3/apis/example.com/v1")).await;
+    let (changed, changed_etag) = document(open("/openapi/v3/apis/example.com/v1").await).await;
     assert_ne!(changed_etag, v3_etag);
     assert!(
         changed["components"]["schemas"]["com.example.v1.Widget"]["properties"]["spec"]
@@ -2734,7 +2746,8 @@ async fn served_definitions_are_published_in_discovery_and_openapi() {
     assert!(get("/apis/example.com").is_none());
     assert!(
         openapi
-            .respond("/openapi/v3/apis/example.com/v1", None, &plain)
+            .respond("/openapi/v3/apis/example.com/v1", None, &plain, None)
+            .await
             .is_none()
     );
 }

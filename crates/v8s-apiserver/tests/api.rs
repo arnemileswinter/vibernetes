@@ -3588,10 +3588,15 @@ async fn protobuf_bodies_lists_and_watch_frames() {
         .await;
     assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
     let gnostic = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
-    let refused = client
+    let described = client
         .call(Method::GET, "/openapi/v2", &[("accept", gnostic)], "")
         .await;
-    assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(described.status, StatusCode::OK);
+    assert_eq!(
+        described.headers[CONTENT_TYPE],
+        "application/com.github.proto-openapi.spec.v2.v1.0+protobuf"
+    );
+    assert!(described.body.starts_with(b"\x0a\x032.0"));
 
     let mut watcher = server.admin().await;
     let stream = [("accept", "application/vnd.kubernetes.protobuf;stream=watch")];

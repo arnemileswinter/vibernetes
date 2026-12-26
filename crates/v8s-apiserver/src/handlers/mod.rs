@@ -4,7 +4,7 @@
 mod body;
 mod impersonate;
 mod memory;
-mod negotiate;
+pub(crate) mod negotiate;
 mod options;
 mod pod_network_view;
 mod protobuf;
@@ -627,9 +627,6 @@ impl Api {
                 .respond(path, &parts.headers, self.aggregator.as_deref())
         {
             return Ok(found);
-        }
-        if let Some(found) = self.openapi.respond(path, query, &parts.headers) {
-            return found;
         }
         Err(not_served())
     }
@@ -1507,13 +1504,15 @@ impl Api {
         connection: &Arc<ConnectionInfo>,
     ) -> Result<Response<Body>, Status> {
         if !info.is_resource_request {
-            if let Some(aggregator) = self.aggregator.as_deref().filter(|_| is_read(parts))
-                && let Some(merged) = self
-                    .openapi
-                    .respond_merged(parts.uri.path(), &parts.headers, aggregator)
-                    .await
+            let (path, query) = (parts.uri.path(), parts.uri.query());
+            let aggregator = self.aggregator.as_deref();
+            let documents = self
+                .openapi
+                .respond(path, query, &parts.headers, aggregator);
+            if is_read(parts)
+                && let Some(document) = documents.await
             {
-                return merged;
+                return document;
             }
             return self.non_resource(parts);
         }

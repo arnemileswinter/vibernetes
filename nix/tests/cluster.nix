@@ -181,6 +181,33 @@ let
     }
   );
 
+  # Objects in one stream, the second of a kind that nothing defines.
+  stream = pkgs.writeText "stream.yaml" (
+    lib.concatMapStringsSep "\n---\n" builtins.toJSON [
+      {
+        apiVersion = "v1";
+        kind = "ConfigMap";
+        metadata.name = "before";
+      }
+      {
+        apiVersion = "example.org/v1";
+        kind = "Unknown";
+        metadata.name = "unknown";
+      }
+      {
+        apiVersion = "v1";
+        kind = "ConfigMap";
+        metadata.name = "after";
+      }
+      {
+        apiVersion = "networking.k8s.io/v1";
+        kind = "NetworkPolicy";
+        metadata.name = "after";
+        spec.podSelector.matchLabels.app = "none";
+      }
+    ]
+  );
+
   hermetic = {
     services.vibernetes = {
       preloadImages = [
@@ -493,6 +520,12 @@ in
           server.succeed("systemctl restart firewall.service")
           agent.succeed("systemctl restart nftables.service")
           pods_reach_each_other()
+
+      for apply in ("apply", "apply --server-side"):
+          with subtest(f"kubectl {apply}: an unknown kind keeps nothing else of the stream back"):
+              said = server.fail(f"{kubectl} {apply} -f ${stream} 2>&1")
+              assert 'no matches for kind "Unknown"' in said, said
+              server.succeed(f"{kubectl} delete configmap/before configmap/after networkpolicy/after")
 
       for m in machines:
           with subtest(f"{m.name}: what a pod uses is told"):

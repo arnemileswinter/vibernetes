@@ -41,7 +41,13 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: nix flake check --no-build
-      - run: |
+      # The conformance workflow runs the machines of a release pull request, with the
+      # binary it builds.
+      - if: >-
+          matrix.part != 'machines' ||
+          !startsWith(github.head_ref, 'release-please--') ||
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: |
           for check in $CHECKS; do
             nix build ".#checks.x86_64-linux.$check" --no-link --print-build-logs
           done

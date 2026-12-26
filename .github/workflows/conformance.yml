@@ -2,7 +2,8 @@ name: conformance
 
 # Builds the files of a release and runs every [Conformance] test of the Kubernetes version
 # in nix/conformance-tools.nix with the x86-64 one, and with the binary the NixOS module
-# installs. A release publishes the files of its own run.
+# installs, which also goes through the tests in machines. A release publishes the files
+# of its own run.
 on:
   pull_request:
     branches: [main]
@@ -88,6 +89,7 @@ jobs:
         run: |
           nix build .#vibernetes.unstamped --out-link build --print-build-logs
           install -D -m 0755 build/bin/vibernetes "$CARGO_TARGET_DIR/release/vibernetes"
+          nix build .#checks.x86_64-linux.{server-only,cluster} --no-link --max-jobs 1 --print-build-logs
       - run: |
           sha256sum "$CARGO_TARGET_DIR/release/vibernetes" >> "$GITHUB_STEP_SUMMARY"
           nix build .#conformance-tools --out-link tools

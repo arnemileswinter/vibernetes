@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+use tokio::sync::watch;
 
 use super::machine::{self, Disk, MachineFacts};
 use crate::cri::{Runtime, v1};
@@ -16,6 +18,11 @@ use crate::stats::{CONTAINER_SCOPE, PODS_CGROUP, RUNTIME_CGROUP};
 use crate::{Clock, Config, sys};
 
 const RUNTIME_STATE: &str = "/run/containerd/";
+/// Beyond so many processes of a cgroup their open files are not reported.
+const MAX_PROCESSES: usize = 4096;
+/// How many descriptors of a cgroup's processes are looked at one by one. Processes may
+/// share a table, and each of them has all of it.
+const MAX_DESCRIPTORS: u64 = 16_384;
 
 /// Whose cgroup it is, as far as the runtime knows.
 #[derive(Debug, Clone, Default)]
@@ -48,7 +55,7 @@ pub(super) struct CpuSpec {
 }
 
 /// One cgroup.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Row {
     /// Its path from the root of the hierarchy.
     pub id: String,
@@ -65,7 +72,8 @@ pub(super) struct Row {
     pub memory_pressure: Option<Pressure>,
     pub io_pressure: Option<Pressure>,
     pub oom_kills: u64,
-    /// This and the next two are `None` when a process could not be looked at.
+    /// This and the next two are `None` when a process could not be looked at, or when
+    /// there is too much to look at.
     pub processes: Option<u64>,
     pub descriptors: Option<u64>,
     pub sockets: Option<u64>,
@@ -79,7 +87,7 @@ pub(super) struct Row {
 }
 
 /// What `/metrics/cadvisor` is written from.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Cgroups {
     pub(super) rows: Vec<Row>,
     /// Names of block devices by number.
@@ -97,13 +105,24 @@ pub(super) struct Files {
     /// The agent's state, whose mounts belong to pods.
     pub root_dir: PathBuf,
     pub machine: Arc<MachineFacts>,
+    /// The size of `/proc/<pid>/fd` is the number of descriptors, as since Linux 6.2.
+    pub sized_tables: bool,
 }
 
-pub(crate) struct Scanner {
-    files: Arc<Files>,
+struct Sources {
+    files: Files,
     clock: Clock,
     /// The image of sandboxes, once the runtime has named it.
     pause_image: OnceLock<String>,
+}
+
+/// Gets what one scan found to all who wait for it. The scan holds it to its end.
+type Answer = watch::Sender<Option<Arc<Cgroups>>>;
+
+/// Runs one scan at a time.
+pub(crate) struct Scanner {
+    sources: Arc<Sources>,
+    running: Mutex<Weak<Answer>>,
 }
 
 fn read(path: &Path) -> String {
@@ -166,9 +185,29 @@ fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// The links that stand for the open file descriptors of the processes.
-fn descriptors(proc: &Path, processes: &[u32]) -> io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
+/// What processes have open; `None` is what cannot be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct OpenFiles {
+    pub descriptors: Option<u64>,
+    pub sockets: Option<u64>,
+}
+
+/// The number of descriptors from the sizes of their directories.
+fn descriptors_by_size(proc: &Path, processes: &[u32]) -> io::Result<u64> {
+    let mut sum = 0;
+    for pid in processes {
+        let table = unless_gone(std::fs::metadata(proc.join(format!("{pid}/fd"))))?;
+        sum += table.map_or(0, |table| table.len());
+    }
+    Ok(sum)
+}
+
+/// Looks at the descriptors one by one. Where one leads the kernel tells only who may
+/// trace the process, which takes more than to list them; a sum of sockets without those
+/// it hides would be too low, so there is none then.
+fn look_at_descriptors(proc: &Path, processes: &[u32]) -> io::Result<OpenFiles> {
+    let mut descriptors = 0;
+    let mut sockets = Some(0);
     for pid in processes {
         let Some(entries) = unless_gone(std::fs::read_dir(proc.join(format!("{pid}/fd"))))? else {
             continue;
@@ -177,24 +216,26 @@ fn descriptors(proc: &Path, processes: &[u32]) -> io::Result<Vec<PathBuf>> {
             let Some(entry) = unless_gone(entry)? else {
                 break;
             };
-            found.push(entry.path());
+            descriptors += 1;
+            if descriptors > MAX_DESCRIPTORS {
+                return Ok(OpenFiles::default());
+            }
+            if let Some(sum) = sockets {
+                sockets = unless_gone(std::fs::read_link(entry.path()))
+                    .ok()
+                    .map(|target| {
+                        let socket = target.is_some_and(|it| {
+                            it.as_os_str().as_encoded_bytes().starts_with(b"socket")
+                        });
+                        sum + u64::from(socket)
+                    });
+            }
         }
     }
-    Ok(found)
-}
-
-/// How many of the descriptors are sockets. Where a descriptor leads the kernel tells
-/// only who may trace the process, which takes more than to list them; a sum without
-/// those it hides would be too low, so there is none then.
-fn sockets(descriptors: &[PathBuf]) -> io::Result<u64> {
-    let mut sum = 0;
-    for descriptor in descriptors {
-        let target = unless_gone(std::fs::read_link(descriptor))?;
-        let socket =
-            target.is_some_and(|it| it.as_os_str().as_encoded_bytes().starts_with(b"socket"));
-        sum += u64::from(socket);
-    }
-    Ok(sum)
+    Ok(OpenFiles {
+        descriptors: Some(descriptors),
+        sockets,
+    })
 }
 
 fn open_files_limit(proc: &Path, pid: u32) -> Option<i64> {
@@ -219,6 +260,24 @@ fn unescaped(text: &str) -> String {
 }
 
 impl Files {
+    pub(super) fn open_files(&self, processes: &[u32]) -> OpenFiles {
+        if processes.len() > MAX_PROCESSES {
+            return OpenFiles::default();
+        }
+        if !self.sized_tables {
+            return look_at_descriptors(&self.proc, processes).unwrap_or_default();
+        }
+        let descriptors = descriptors_by_size(&self.proc, processes).ok();
+        let few = descriptors.is_some_and(|number| number <= MAX_DESCRIPTORS);
+        let sockets = few
+            .then(|| look_at_descriptors(&self.proc, processes).ok()?.sockets)
+            .flatten();
+        OpenFiles {
+            descriptors,
+            sockets,
+        }
+    }
+
     fn id(&self, dir: &Path) -> String {
         let below = dir.strip_prefix(&self.cgroup_root).unwrap_or(dir);
         format!("/{}", below.display())
@@ -320,9 +379,8 @@ impl Files {
             (cgroup::cpu(dir), cpu_spec(dir), cgroup::oom_kills(dir))
         };
         let count = processes.all.as_ref().map(|pids| pids.len() as u64);
-        let descriptors = processes
-            .all
-            .and_then(|pids| descriptors(&self.proc, &pids).ok());
+        let open = processes.all.map(|pids| self.open_files(&pids));
+        let open = open.unwrap_or_default();
         let first = processes
             .first
             .filter(|_| whole_machine || !owner.id.is_empty());
@@ -351,8 +409,8 @@ impl Files {
             io_pressure: cgroup::pressure(dir, "io"),
             oom_kills,
             processes: count,
-            sockets: descriptors.as_ref().and_then(|them| sockets(them).ok()),
-            descriptors: descriptors.map(|them| them.len() as u64),
+            descriptors: open.descriptors,
+            sockets: open.sockets,
             threads: cgroup::number(&dir.join("pids.current")).or(count),
             threads_max: cgroup::number(&dir.join("pids.max")).unwrap_or(0),
             open_files_limit: first.and_then(|pid| open_files_limit(&self.proc, pid)),
@@ -365,12 +423,20 @@ impl Files {
         }
     }
 
-    /// Reads every cgroup. `owners` are the containers and sandboxes by id, `None` when
-    /// the runtime did not tell.
-    pub(super) fn read(&self, owners: Option<&HashMap<String, Owner>>, time_ms: i64) -> Cgroups {
+    /// Reads every cgroup while `wanted`. `owners` are the containers and sandboxes by
+    /// id, `None` when the runtime did not tell.
+    pub(super) fn read(
+        &self,
+        owners: Option<&HashMap<String, Owner>>,
+        time_ms: i64,
+        wanted: impl Fn() -> bool,
+    ) -> Option<Cgroups> {
         let disks = machine::disks(&read(&self.proc.join("diskstats")));
         let mut rows = Vec::new();
         for dir in self.directories() {
+            if !wanted() {
+                return None;
+            }
             let owner = match (container_id(&dir), owners) {
                 (Some(_), None) => continue,
                 (Some(id), Some(owners)) => owners.get(id).cloned().unwrap_or_default(),
@@ -382,7 +448,7 @@ impl Files {
             }
             rows.push(row);
         }
-        Cgroups {
+        Some(Cgroups {
             rows,
             devices: disks
                 .into_iter()
@@ -390,24 +456,11 @@ impl Files {
                 .collect(),
             machine: self.machine.clone(),
             incomplete: owners.is_none(),
-        }
+        })
     }
 }
 
-impl Scanner {
-    pub(crate) fn new(config: &Config, machine: &Machine, clock: Clock) -> Self {
-        Self {
-            files: Arc::new(Files {
-                cgroup_root: config.cgroup_root.clone(),
-                proc: PathBuf::from("/proc"),
-                root_dir: config.root_dir.clone(),
-                machine: Arc::new(MachineFacts::read(machine, Path::new("/"))),
-            }),
-            clock,
-            pause_image: OnceLock::new(),
-        }
-    }
-
+impl Sources {
     /// The runtime tells the image of a container but not that of a sandbox, which it
     /// keeps from being collected.
     async fn pause_image<R: Runtime>(&self, runtime: &R) -> String {
@@ -463,15 +516,77 @@ impl Scanner {
         )
     }
 
-    pub(crate) async fn scan<R: Runtime>(&self, runtime: &R) -> Cgroups {
-        let owners = self.owners(runtime).await;
-        let files = self.files.clone();
+    /// Reads everything for those who wait for `answer`; ends without one when none does.
+    async fn scan<R: Runtime>(self: Arc<Self>, runtime: Arc<R>, answer: Arc<Answer>) {
+        let owners = tokio::select! {
+            owners = self.owners(&*runtime) => owners,
+            () = answer.closed() => return,
+        };
         let time_ms = self.clock.unix_nanos() / 1_000_000;
-        tokio::task::spawn_blocking(move || files.read(owners.as_ref(), time_ms))
-            .await
-            .unwrap_or_else(|_| Cgroups {
-                incomplete: true,
-                ..Cgroups::default()
-            })
+        let waited_for = answer.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            self.files
+                .read(owners.as_ref(), time_ms, || waited_for.receiver_count() > 0)
+        });
+        let found = read.await.unwrap_or_else(|_| Some(Cgroups::unknown()));
+        if let Some(found) = found {
+            answer.send_replace(Some(Arc::new(found)));
+        }
+    }
+}
+
+impl Cgroups {
+    fn unknown() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl Scanner {
+    pub(crate) fn new(config: &Config, machine: &Machine, clock: Clock) -> Self {
+        Self {
+            sources: Arc::new(Sources {
+                files: Files {
+                    cgroup_root: config.cgroup_root.clone(),
+                    proc: PathBuf::from("/proc"),
+                    root_dir: config.root_dir.clone(),
+                    machine: Arc::new(MachineFacts::read(machine, Path::new("/"))),
+                    // The agent itself always has files open.
+                    sized_tables: descriptors_by_size(Path::new("/proc"), &[std::process::id()])
+                        .is_ok_and(|own| own > 0),
+                },
+                clock,
+                pause_image: OnceLock::new(),
+            }),
+            running: Mutex::default(),
+        }
+    }
+
+    /// What the cgroups hold, from the scan that runs or else from a new one.
+    pub(crate) async fn scan<R: Runtime>(&self, runtime: &Arc<R>) -> Arc<Cgroups> {
+        loop {
+            let (mut answer, is_new) = {
+                let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(sender) = running.upgrade() {
+                    (sender.subscribe(), false)
+                } else {
+                    let (sender, receiver) = watch::channel(None);
+                    let sender = Arc::new(sender);
+                    *running = Arc::downgrade(&sender);
+                    tokio::spawn(self.sources.clone().scan(runtime.clone(), sender));
+                    (receiver, true)
+                }
+            };
+            let answered = answer.wait_for(Option::is_some).await;
+            if let Some(found) = answered.ok().and_then(|found| found.clone()) {
+                return found;
+            }
+            // One that was given up may end after another has begun to wait for it.
+            if is_new {
+                return Arc::new(Cgroups::unknown());
+            }
+        }
     }
 }

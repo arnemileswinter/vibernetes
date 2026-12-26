@@ -61,8 +61,8 @@ impl<R: Runtime> Source for NodeSource<R> {
         Box::pin(RuntimeCounts::of(&*self.runtime))
     }
 
-    fn cgroups(&self) -> BoxFuture<'_, Cgroups> {
-        Box::pin(self.cgroups.scan(&*self.runtime))
+    fn cgroups(&self) -> BoxFuture<'_, Arc<Cgroups>> {
+        Box::pin(self.cgroups.scan(&self.runtime))
     }
 }
 

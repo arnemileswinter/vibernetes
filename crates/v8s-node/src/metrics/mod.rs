@@ -96,7 +96,7 @@ pub trait Source: Send + Sync + 'static {
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>>;
 
     /// The cgroups of the machine and its pods as they are now.
-    fn cgroups(&self) -> BoxFuture<'_, Cgroups>;
+    fn cgroups(&self) -> BoxFuture<'_, Arc<Cgroups>>;
 }
 
 /// What a metrics path answers with.
@@ -167,7 +167,7 @@ impl Endpoints {
         let format = Format::negotiate(accept);
         let content_type = format.content_type();
         if path == "/metrics/cadvisor" {
-            let cgroups = self.source.cgroups().await;
+            let cgroups = Arc::unwrap_or_clone(self.source.cgroups().await);
             return Answer {
                 ok: true,
                 content_type,

@@ -77,8 +77,8 @@ impl Source for Fixed {
         Box::pin(async move { summary })
     }
 
-    fn cgroups(&self) -> BoxFuture<'_, Cgroups> {
-        Box::pin(async { super::cadvisor::tests::cgroups() })
+    fn cgroups(&self) -> BoxFuture<'_, Arc<Cgroups>> {
+        Box::pin(async { Arc::new(super::cadvisor::tests::cgroups()) })
     }
 
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>> {

@@ -617,7 +617,11 @@ kubectl top nodes
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.
   `container_sockets` needs `CAP_SYS_PTRACE`, which the units do not give: it is
-  left out for a container that has a process the agent may not trace.
+  left out for a container that has a process the agent may not trace, and for one
+  with more than 16384 open descriptors; processes that share a table count all of it
+  each. Of a container with more than 4096 processes neither is reported, and with a
+  kernel before 6.2 `container_file_descriptors` ends at the same 16384. Scrapes at the
+  same time get the figures of one scan.
 - A Prometheus in a pod reads both without the kubelet port open to pods: nodes
   through the API server at `/api/v1/nodes/<node>/proxy/metrics` and its
   siblings, with `get` on `nodes/proxy`. Treat that permission as root on every

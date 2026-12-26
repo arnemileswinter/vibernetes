@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use v8s_metrics::Format;
 
 use super::machine::MachineFacts;
-use super::scan::{Files, Owner};
+use super::scan::{Files, OpenFiles, Owner};
 use super::{Cgroups, Scanner};
 use crate::cri::fake::FakeRuntime;
 use crate::cri::{Runtime, v1};
@@ -193,7 +193,12 @@ impl Tree {
             proc: self.root.join("proc"),
             root_dir: self.root.join("state"),
             machine: Arc::new(MachineFacts::read(&machine(), &self.root)),
+            sized_tables: false,
         }
+    }
+
+    fn read(&self, owners: Option<&HashMap<String, Owner>>) -> Cgroups {
+        self.files().read(owners, TIME_MS, || true).unwrap()
     }
 }
 
@@ -230,7 +235,7 @@ fn owners() -> HashMap<String, Owner> {
 
 /// What a scrape of a machine that runs the pod of the other tests finds.
 pub(in crate::metrics) fn cgroups() -> Cgroups {
-    Tree::new().files().read(Some(&owners()), TIME_MS)
+    Tree::new().read(Some(&owners()))
 }
 
 fn document(cgroups: Cgroups) -> String {
@@ -238,7 +243,7 @@ fn document(cgroups: Cgroups) -> String {
 }
 
 fn scrape(layout: Layout) -> String {
-    document(Tree::of(layout).files().read(Some(&owners()), TIME_MS))
+    document(Tree::of(layout).read(Some(&owners())))
 }
 
 #[test]
@@ -396,7 +401,7 @@ fn is_named_and_has_the_network(text: &str) {
 
 /// The processes, file descriptors and sockets reported of the container.
 fn counted(tree: &Tree) -> [Option<f64>; 3] {
-    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let text = document(tree.read(Some(&owners())));
     let samples = samples(&text);
     [
         "container_processes",
@@ -435,6 +440,100 @@ fn what_cannot_be_read_of_one_process_is_not_reported_too_low() {
 }
 
 #[test]
+fn what_takes_too_long_to_count_is_left_out() {
+    // Processes that share a table have all of it each.
+    let sharing = |tree: &Tree, others: u32| {
+        for number in 0..510 {
+            tree.link(&format!("proc/71/fd/more-{number}"), "/dev/null");
+        }
+        let mut pids = "71\n".to_owned();
+        for pid in 1000..1000 + others {
+            tree.link(&format!("proc/{pid}/fd"), "../71/fd");
+            pids.push_str(&format!("{pid}\n"));
+        }
+        let scope = format!("{}/cri-containerd-abc.scope", tree.pod());
+        tree.write(&format!("{scope}/cgroup.procs"), &pids);
+    };
+    let tree = Tree::new();
+    sharing(&tree, 31);
+    assert_eq!(counted(&tree), [Some(32.0), Some(16_384.0), Some(32.0)]);
+    let tree = Tree::new();
+    sharing(&tree, 32);
+    assert_eq!(counted(&tree), [Some(33.0), None, None]);
+
+    let pids: String = (0..4097).map(|n| format!("{}\n", 5000 + n)).collect();
+    let scope = format!("{}/cri-containerd-abc.scope", tree.pod());
+    tree.write(&format!("{scope}/cgroup.procs"), &pids);
+    assert_eq!(counted(&tree), [Some(4097.0), None, None]);
+}
+
+#[test]
+fn the_kernel_tells_how_many_descriptors_there_are() {
+    let own = std::process::id();
+    let files = Files {
+        proc: "/proc".into(),
+        sized_tables: true,
+        ..Tree::new().files()
+    };
+    if std::fs::metadata("/proc/self/fd").unwrap().len() == 0 {
+        return;
+    }
+    let _open: Vec<_> = (0..64)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let open = files.open_files(&[own]);
+    assert!(open.descriptors >= Some(64), "{open:?}");
+    assert!(open.sockets >= Some(64), "{open:?}");
+    let many = files.open_files(&[own; 300]);
+    assert!(many.descriptors >= Some(300 * 64), "{many:?}");
+    assert_eq!(many.sockets, None);
+    assert_eq!(files.open_files(&[own; 4097]), OpenFiles::default());
+}
+
+#[tokio::test]
+async fn scrapes_at_the_same_time_share_one_scan() {
+    let tree = Tree::new();
+    let clock = Clock::starting_at(1_000);
+    let runtime = FakeRuntime::new(clock);
+    let mut config = Config::new("n1", Vec::new());
+    config.cgroup_root = tree.root.join("cgroup");
+    let scanner = Scanner::new(&config, &machine(), clock);
+    let scans = || {
+        let calls = runtime.calls();
+        calls.iter().filter(|c| *c == "ListPodSandbox").count()
+    };
+    let (one, two) = tokio::join!(scanner.scan(&runtime), scanner.scan(&runtime));
+    assert!(Arc::ptr_eq(&one, &two));
+    assert_eq!(scans(), 1);
+
+    // Whoever began the scan may go; the others still get it.
+    let mut first = Box::pin(scanner.scan(&runtime));
+    assert!(still_waits(&mut first).await);
+    let mut second = Box::pin(scanner.scan(&runtime));
+    assert!(still_waits(&mut second).await);
+    drop(first);
+    assert!(!second.await.incomplete);
+    assert_eq!(scans(), 2);
+
+    // One nobody waits for any more ends, and the next scrape does not get stuck on it.
+    let mut alone = Box::pin(scanner.scan(&runtime));
+    assert!(still_waits(&mut alone).await);
+    drop(alone);
+    assert!(!scanner.scan(&runtime).await.incomplete);
+    let files = tree.files();
+    assert!(files.read(None, TIME_MS, || false).is_none());
+}
+
+/// Whether the future still waits after it was polled once.
+async fn still_waits<F: Future + Unpin>(future: &mut F) -> bool {
+    std::future::poll_fn(|context| {
+        let polled = std::pin::Pin::new(&mut *future).poll(context);
+        std::task::Poll::Ready(polled.is_pending())
+    })
+    .await
+}
+
+#[test]
 fn cgroups_a_container_makes_are_counted_as_its_own() {
     let tree = Tree::of(Layout::Crun);
     let inner = format!("{}/cri-containerd-abc.scope/container", tree.pod());
@@ -450,7 +549,7 @@ fn cgroups_a_container_makes_are_counted_as_its_own() {
         "72\n73\n",
     );
     assert_eq!(counted(&tree), [Some(3.0), Some(2.0), Some(1.0)]);
-    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let text = document(tree.read(Some(&owners())));
     let samples = samples(&text);
     let app = [("container", "app")];
     assert_eq!(find(&samples, "container_ulimits_soft", &app).value, -1.0);
@@ -477,7 +576,7 @@ fn cgroups_a_container_makes_are_counted_as_its_own() {
 #[test]
 fn the_machine_is_the_root_cgroup() {
     let tree = Tree::new();
-    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let text = document(tree.read(Some(&owners())));
     let samples = samples(&text);
     let root = [("id", "/"), ("container", ""), ("pod", "")];
     for (name, value) in [
@@ -532,7 +631,7 @@ fn the_machine_is_the_root_cgroup() {
 
 #[test]
 fn containers_nobody_can_name_are_left_out() {
-    let text = document(Tree::new().files().read(None, TIME_MS));
+    let text = document(Tree::new().read(None));
     let samples = samples(&text);
     assert_eq!(find(&samples, "container_scrape_error", &[]).value, 1.0);
     assert!(!text.contains(".scope"));
@@ -548,6 +647,7 @@ async fn the_runtime_names_containers_and_the_image_of_sandboxes() {
     let mut config = Config::new("n1", Vec::new());
     config.cgroup_root = tree.root.join("cgroup");
     let scanner = Scanner::new(&config, &machine(), clock);
+    let scan = async || Arc::unwrap_or_clone(scanner.scan(&runtime).await);
     let labels = HashMap::from([
         ("io.kubernetes.pod.name".to_owned(), "web".to_owned()),
         (
@@ -580,7 +680,7 @@ async fn the_runtime_names_containers_and_the_image_of_sandboxes() {
         "usage_usec 5\n",
     );
     tree.write(&format!("cgroup/{RUNTIME_CGROUP}/cgroup.procs"), "4\n");
-    let text = document(scanner.scan(&*runtime).await);
+    let text = document(scan().await);
     let samples = samples(&text);
     let labels = [
         ("image", "registry.k8s.io/pause:3.10"),
@@ -597,6 +697,6 @@ async fn the_runtime_names_containers_and_the_image_of_sandboxes() {
 fn a_missing_cgroup_directory_is_an_empty_document() {
     let mut files = Tree::new().files();
     files.cgroup_root = Path::new("/nonexistent").to_path_buf();
-    let text = document(files.read(Some(&HashMap::new()), TIME_MS));
+    let text = document(files.read(Some(&HashMap::new()), TIME_MS, || true).unwrap());
     assert!(!text.contains("container_cpu_usage_seconds_total"));
 }

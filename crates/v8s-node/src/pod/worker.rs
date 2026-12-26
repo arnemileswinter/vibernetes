@@ -30,6 +30,12 @@ use crate::volume::may_be_abandoned;
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
+/// How long after the API was seen to say something else than the agent reported that is put
+/// right. The news may be older than the last write, whose own is then on the way.
+const SETTLING: Duration = Duration::from_secs(1);
+/// The least time between two writes of a status that has not changed: another writer who
+/// insists on something else is not written against more often.
+const CORRECTION_PERIOD: Duration = Duration::from_secs(10);
 /// How long a pod may wait for another volume to leave a node that takes no more; then it
 /// fails, so that its owner can place it elsewhere.
 const ATTACH_LIMIT_PATIENCE: Duration = Duration::from_secs(123);
@@ -158,6 +164,8 @@ pub(crate) struct Worker<R> {
     /// The status generated last; before the first, the one found in the API.
     last_status: PodStatus,
     published: Option<Arc<PodStatus>>,
+    /// When the published status was last written again because the API had another one.
+    corrected: Option<Instant>,
     /// Why the agent failed the pod, if it did.
     failed: Option<(String, String)>,
     /// Set when another part of the agent ordered the pod to terminate: the grace its
@@ -194,6 +202,7 @@ impl<R: Runtime> Worker<R> {
             failures: HashMap::new(),
             last_status,
             published: None,
+            corrected: None,
             failed: rejection.map(|r| (r.reason, format!("Pod was rejected: {}", r.message))),
             kill_grace: None,
             kill_deadline: None,
@@ -224,7 +233,8 @@ impl<R: Runtime> Worker<R> {
                 Next::Again => continue,
                 Next::Wait(wait) => wait,
             };
-            let sleep = tokio::time::sleep(wait);
+            let resync = Instant::now() + wait;
+            let sleep = tokio::time::sleep_until(resync);
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
@@ -233,6 +243,13 @@ impl<R: Runtime> Worker<R> {
                             break 'pod;
                         }
                         if !calls_for_sync(&update, &self.updates.borrow()) {
+                            let again = if self.is_contradicted() {
+                                let settled = Instant::now() + SETTLING;
+                                resync.min(self.correction_due().map_or(settled, |due| due.max(settled)))
+                            } else {
+                                resync
+                            };
+                            sleep.as_mut().reset(again);
                             continue;
                         }
                         cause = "update";
@@ -245,6 +262,24 @@ impl<R: Runtime> Worker<R> {
         }
         self.shared.probes.forget(&pod_uid);
         pod_uid
+    }
+
+    /// Whether the pod in the API says something else than the agent reported last.
+    fn is_contradicted(&self) -> bool {
+        self.published.is_some()
+            && match &*self.updates.borrow() {
+                PodUpdate::Present(pod) => {
+                    !static_pods::is_static(pod) && publish::is_contradicted(pod, &self.last_status)
+                }
+                PodUpdate::Removed(_) => false,
+            }
+    }
+
+    /// When a status that has not changed may be written again; `None` for at once.
+    fn correction_due(&self) -> Option<Instant> {
+        self.corrected
+            .map(|at| at + CORRECTION_PERIOD)
+            .filter(|due| *due > Instant::now())
     }
 
     /// Seconds until the pod's active deadline, if it has one and has started.
@@ -668,13 +703,18 @@ impl<R: Runtime> Worker<R> {
             .feed()
             .generated(update.pod(), &self.last_status, ended);
 
-        // A mirror pod may have been created anew since the last write.
         let refuted = syncer.allocations.is_evaluation_refuted(uid(pod));
-        if static_pods::is_static(pod)
-            || refuted
+        let is_new = refuted
             || publish::evaluation_outlived(pod, &self.last_status)
-            || self.published.as_deref() != Some(&self.last_status)
-        {
+            || self.published.as_deref() != Some(&self.last_status);
+        // The worker does not see the mirror pod of a static pod, so that one is looked at
+        // every time.
+        let mut correcting = !is_new && (static_pods::is_static(pod) || self.is_contradicted());
+        if correcting && let Some(due) = self.correction_due() {
+            correcting = false;
+            wait = wait.min(due.saturating_duration_since(Instant::now()));
+        }
+        if is_new || correcting {
             let published = tokio::select! {
                 biased;
                 published = publish::publish(&*syncer.client, pod, &self.last_status, refuted) => {
@@ -683,8 +723,11 @@ impl<R: Runtime> Worker<R> {
                 () = told_to_stop(self.updates.clone(), &shared.pods, pod_uid),
                     if self.phase == Phase::Syncing => return Next::Again,
             };
+            if correcting && matches!(published, Ok(Published::Written)) {
+                self.corrected = Some(Instant::now());
+            }
             match published {
-                Ok(Published::Written) => {
+                Ok(Published::Written | Published::UpToDate) => {
                     self.startup
                         .published(pod, &self.last_status, syncer.clock.unix_nanos());
                     self.published = Some(generated);

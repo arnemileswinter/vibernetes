@@ -1,8 +1,10 @@
 //! Writes a pod's status to the API and removes the pod object once it has terminated.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Pod, PodStatus};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use v8s_api::client::{Client, DeleteOptions, Preconditions, WriteOptions};
 use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
@@ -38,6 +40,8 @@ const OWNED_FIELDS: [&str; 16] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Published {
     Written,
+    /// The API had it already.
+    UpToDate,
     /// The pod is gone from the API, or another pod took its name.
     Gone,
 }
@@ -119,6 +123,66 @@ fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>, refuted: 
     current.insert("conditions".to_owned(), Value::Array(conditions));
 }
 
+/// Takes out what is empty: a list or an object without content says no more than its
+/// absence, and which of both comes back is up to the API server.
+fn drop_empty(value: &mut Value) {
+    let is_empty = |value: &Value| match value {
+        Value::Null => true,
+        Value::Array(list) => list.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    match value {
+        Value::Array(list) => list.iter_mut().for_each(drop_empty),
+        Value::Object(map) => map.retain(|_, value| {
+            drop_empty(value);
+            !is_empty(value)
+        }),
+        _ => {}
+    }
+}
+
+/// What the agent decides in `status`: its fields, and its conditions by type, without
+/// their times.
+fn owned(status: &PodStatus) -> serde_json::Result<(Value, BTreeMap<&str, Value>)> {
+    let conditions = status.conditions.iter().flatten();
+    let conditions = conditions
+        .filter(|c| is_owned_condition(&c.type_))
+        .map(|c| {
+            let said = json!([c.status, c.reason, c.message, c.observed_generation]);
+            (c.type_.as_str(), said)
+        })
+        .collect();
+    let mut fields: Map<String, Value> =
+        serde_json::to_value(status).and_then(serde_json::from_value)?;
+    fields.retain(|field, _| field != "conditions" && OWNED_FIELDS.contains(&field.as_str()));
+    let mut fields = Value::Object(fields);
+    drop_empty(&mut fields);
+    Ok((fields, conditions))
+}
+
+/// Whether `pod`, as it is in the API, says something else than `status` of what the agent
+/// decides. What others put into the status is not looked at.
+pub(crate) fn is_contradicted(pod: &Pod, status: &PodStatus) -> bool {
+    let own_disruption = |status: &PodStatus| {
+        let mut conditions = status.conditions.iter().flatten();
+        conditions.any(|c| {
+            c.type_ == "DisruptionTarget"
+                && c.status == "True"
+                && c.reason.as_deref() == Some(TERMINATION_BY_KUBELET)
+        })
+    };
+    let nothing = PodStatus::default();
+    let shown = pod.status.as_ref().unwrap_or(&nothing);
+    if own_disruption(status) && !own_disruption(shown) {
+        return true;
+    }
+    match (owned(shown), owned(status)) {
+        (Ok(shown), Ok(wanted)) => shown != wanted,
+        _ => false,
+    }
+}
+
 /// Makes `status` the status of the pod `object`, keeping what other writers put there,
 /// except the scheduler's word that a deferred resize has room when that is `refuted` or
 /// no resize is deferred any more.
@@ -174,7 +238,7 @@ pub(crate) async fn publish(
         set_status(&mut object, status, refuted)
             .map_err(|e| Status::bad_request(format!("encoding pod status: {e}")))?;
         if object.get("status") == before.as_ref() {
-            return Ok(Published::Written);
+            return Ok(Published::UpToDate);
         }
         let body = serde_json::to_vec(&object)
             .map(Bytes::from)
@@ -215,7 +279,6 @@ pub(crate) async fn delete(client: &dyn Client, pod: &Pod) -> Result<(), Status>
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use v8s_api::client::fake::FakeClient;
 
     use super::*;
@@ -285,7 +348,7 @@ mod tests {
         let revision = client.revision();
         assert_eq!(
             publish(&client, &pod, &wanted, false).await.unwrap(),
-            Published::Written
+            Published::UpToDate
         );
         assert_eq!(
             client.revision(),
@@ -322,6 +385,70 @@ mod tests {
         assert!(!left(pending("Deferred"), true));
         assert!(!left(pending("Infeasible"), false));
         assert!(!left(json!([]), false));
+    }
+
+    #[test]
+    fn only_what_the_agent_decides_contradicts_its_status() {
+        let ours = json!({"phase": "Running", "podIP": "10.0.0.7", "resources": {},
+            "containerStatuses": [{"name": "a", "ready": true, "restartCount": 0,
+                "image": "i", "imageID": "", "state": {"running": {}}}],
+            "conditions": [
+                {"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+                {"type": "ContainersReady", "status": "True"}]});
+        let contradicted = |change: &dyn Fn(&mut Value)| {
+            let mut shown = ours.clone();
+            change(&mut shown);
+            let pod = serde_json::from_value(json!({"metadata": {}, "status": shown})).unwrap();
+            is_contradicted(&pod, &status(ours.clone()))
+        };
+        assert!(!contradicted(&|_| {}));
+        assert!(!contradicted(&|s| {
+            let conditions = s["conditions"].as_array_mut().unwrap();
+            conditions.reverse();
+            conditions[1]["lastTransitionTime"] = json!("2026-02-02T00:00:00Z");
+            for foreign in ["example.com/gate", "DisruptionTarget"] {
+                conditions.push(json!({"type": foreign, "status": "True"}));
+            }
+            s["nominatedNodeName"] = json!("n2");
+            s["resourceClaimStatuses"] = json!([{"name": "c"}]);
+            s["ephemeralContainerStatuses"] = json!([]);
+            s.as_object_mut().unwrap().remove("resources");
+        }));
+
+        assert!(contradicted(
+            &|s| s["conditions"][0]["status"] = json!("False")
+        ));
+        assert!(contradicted(
+            &|s| s["conditions"][0]["reason"] = json!("Other")
+        ));
+        assert!(contradicted(&|s| {
+            s["conditions"].as_array_mut().unwrap().remove(1);
+        }));
+        assert!(contradicted(&|s| {
+            let resize = json!({"type": "PodResizePending", "status": "True"});
+            s["conditions"].as_array_mut().unwrap().push(resize);
+        }));
+        assert!(contradicted(&|s| s["podIP"] = json!("10.0.0.8")));
+        assert!(contradicted(&|s| {
+            s["containerStatuses"][0]["ready"] = json!(false);
+        }));
+        assert!(contradicted(&|s| *s = json!({})));
+    }
+
+    #[test]
+    fn a_disruption_of_the_agent_has_to_be_told() {
+        let disruption = |reason: &str| json!({"conditions": [{"type": "DisruptionTarget", "status": "True", "reason": reason}]});
+        let shown = |shown: Value| -> Pod {
+            serde_json::from_value(json!({"metadata": {}, "status": shown})).unwrap()
+        };
+        let ours = status(disruption(TERMINATION_BY_KUBELET));
+        assert!(is_contradicted(&shown(json!({})), &ours));
+        assert!(!is_contradicted(
+            &shown(disruption(TERMINATION_BY_KUBELET)),
+            &ours
+        ));
+        let theirs = shown(disruption("PreemptionByScheduler"));
+        assert!(!is_contradicted(&theirs, &status(json!({}))));
     }
 
     #[tokio::test]

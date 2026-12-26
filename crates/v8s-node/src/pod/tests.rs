@@ -429,6 +429,21 @@ impl Cluster {
             .unwrap();
     }
 
+    /// Changes the status of the pod as another client of the API does.
+    async fn change_status(&self, name: &str, change: impl FnOnce(&mut Value)) {
+        let target = ResourceScope::namespaced(PODS, "default").object(name);
+        let mut pod: Value = self.api.get(&target).await.unwrap().decode().unwrap();
+        change(&mut pod["status"]);
+        self.api
+            .update(
+                &target.subresource("status"),
+                Bytes::from(pod.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
     /// `(reason, message)` of every event written so far.
     async fn events(&self) -> Vec<(String, String)> {
         let list = self
@@ -3669,4 +3684,113 @@ async fn an_agent_whose_runtime_lists_no_pods_knows_it_is_unfit() {
         minutes(30).await;
         assert_eq!(cluster.health.not_ready(), None);
     }
+}
+
+/// Does to a pod what the node lifecycle controller does to those of a node that is down.
+fn mark_not_ready(status: &mut Value) {
+    let conditions = status["conditions"].as_array_mut().unwrap();
+    let ready = conditions.iter_mut().find(|c| c["type"] == "Ready");
+    let ready = ready.unwrap();
+    ready["status"] = json!("False");
+    ready["lastTransitionTime"] = json!("2030-01-01T00:00:00Z");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_someone_else_changed_is_put_right_and_what_is_theirs_stays() {
+    let cluster = Cluster::start();
+    let spec = json!({"containers": [{"name": "main"}]});
+    cluster.create_pod("web", spec).await;
+    let before = cluster.wait_for("web", "ready", is_ready).await;
+    let calls = |cluster: &Cluster| {
+        let calls = cluster.runtime.calls();
+        calls.iter().filter(|c| c.starts_with("start")).count()
+    };
+    let started = calls(&cluster);
+
+    cluster
+        .change_status("web", |status| {
+            mark_not_ready(status);
+            let conditions = status["conditions"].as_array_mut().unwrap();
+            conditions.push(json!({"type": "example.com/audited", "status": "False",
+                "reason": "Pending"}));
+            conditions.push(json!({"type": "DisruptionTarget", "status": "True",
+                "reason": "PreemptionByScheduler"}));
+            status["nominatedNodeName"] = json!("n2");
+        })
+        .await;
+    assert!(!is_ready(&cluster.pod("web").await.unwrap()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = cluster.pod("web").await.unwrap();
+    assert_eq!(
+        condition(&after, "Ready"),
+        condition(&before, "Ready"),
+        "with the time since when it is ready"
+    );
+    let audited = condition(&after, "example.com/audited").unwrap();
+    assert_eq!(audited.reason.as_deref(), Some("Pending"));
+    let disrupted = condition(&after, "DisruptionTarget").unwrap();
+    assert_eq!(disrupted.reason.as_deref(), Some("PreemptionByScheduler"));
+    let status = after.status.as_ref().unwrap();
+    assert_eq!(status.nominated_node_name.as_deref(), Some("n2"));
+    assert_eq!(calls(&cluster), started);
+
+    // With nothing to put right nothing is written.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let later = cluster.pod("web").await.unwrap();
+    assert_eq!(
+        later.metadata.resource_version,
+        after.metadata.resource_version
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_agent_does_not_race_with_a_writer_that_insists() {
+    let cluster = Cluster::start();
+    let spec = json!({"containers": [{"name": "main"}]});
+    cluster.create_pod("web", spec).await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    let mut marked = 0;
+    for _ in 0..1200 {
+        if is_ready(&cluster.pod("web").await.unwrap()) {
+            cluster.change_status("web", mark_not_ready).await;
+            marked += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!((3..=8).contains(&marked), "{marked} times in a minute");
+    // Once the other one is content, the pod is ready again.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(is_ready(&cluster.pod("web").await.unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_of_a_mirror_pod_is_put_right() {
+    let cluster = Cluster::start();
+    let manifests = cluster.root.join("manifests");
+    std::fs::create_dir_all(&manifests).unwrap();
+    let manifest = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "static"},
+        "spec": {"containers": [{"name": "main", "image": "busybox:1"}]}});
+    std::fs::write(manifests.join("static.json"), manifest.to_string()).unwrap();
+    let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}});
+    cluster
+        .api
+        .create(
+            &ResourceScope::all(NODES),
+            Bytes::from(node.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    cluster.wait_for("static-n1", "ready", is_ready).await;
+    let mut marked = 0;
+    for _ in 0..1200 {
+        if is_ready(&cluster.pod("static-n1").await.unwrap()) {
+            cluster.change_status("static-n1", mark_not_ready).await;
+            marked += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!((3..=8).contains(&marked), "{marked} times in a minute");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(is_ready(&cluster.pod("static-n1").await.unwrap()));
 }

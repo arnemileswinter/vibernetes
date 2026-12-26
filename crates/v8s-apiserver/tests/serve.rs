@@ -21,6 +21,7 @@ use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use v8s_api::connections::Bounds;
 use v8s_apiserver::authn::UserInfo;
+use v8s_apiserver::metrics::{Closed, connections_closed};
 use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
 use v8s_apiserver::serve::{
     Answered, Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body, serve,
@@ -794,12 +795,14 @@ async fn slow_handshakes_are_dropped() {
         ..Limits::default()
     };
     let server = start(limits).await;
+    let before = connections_closed(Closed::Handshake);
     let mut tcp = tokio::net::TcpStream::connect(server.addr).await.unwrap();
     let mut buf = [0u8; 1];
     let read = timeout(Duration::from_secs(5), tcp.read(&mut buf))
         .await
         .unwrap();
     assert!(matches!(read, Ok(0) | Err(_)));
+    assert!(connections_closed(Closed::Handshake) > before);
 }
 
 #[tokio::test]
@@ -998,8 +1001,10 @@ async fn who_proves_nothing_is_closed_after_a_silence_or_a_second_refusal() {
     };
     let server = start(limits).await;
     let config = client_config(&server.pki, None, &["http/1.1"]);
+    let before = connections_closed(Closed::Unproven);
     let mut silent = connect(server.addr, config.clone()).await.unwrap();
     assert!(is_closed(&mut silent).await);
+    assert!(connections_closed(Closed::Unproven) > before);
 
     let mut refused = connect(server.addr, config.clone()).await.unwrap();
     for _ in 0..2 {

@@ -55,18 +55,36 @@ fn entry(index: Index, record: &[u8]) -> Result<Entry, StorageError> {
     Ok(entry)
 }
 
+fn database(path: &Path) -> Result<Database, StorageError> {
+    // The engine trusts a file whose commits were in two phases, and gives
+    // up on a damaged page of its own tables by panicking: that is a refusal
+    // like any other.
+    let opening = std::panic::AssertUnwindSafe(|| {
+        Database::builder().set_cache_size(CACHE_BYTES).create(path)
+    });
+    std::panic::catch_unwind(opening)
+        .map_err(|_| StorageError::Engine("the log file is damaged".into()))?
+        .map_err(engine)
+}
+
 impl Redb {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        // The engine trusts a file whose commits were in two phases, and
-        // gives up on a damaged page of its own tables by panicking: that
-        // is a refusal like any other.
-        let opening = std::panic::AssertUnwindSafe(|| {
-            Database::builder().set_cache_size(CACHE_BYTES).create(path)
-        });
-        let db = std::panic::catch_unwind(opening)
-            .map_err(|_| StorageError::Engine("the log file is damaged".into()))?
-            .map_err(engine)?;
-        Self::on(db)
+        if !path.try_exists().map_err(engine)? {
+            // The engine refuses a file whose making was cut short, so it is
+            // made under another name.
+            let making = path.with_extension("making");
+            match std::fs::remove_file(&making) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(engine(e)),
+                _ => drop(Self::on(database(&making)?)?),
+            }
+            std::fs::rename(&making, path).map_err(engine)?;
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::File::open(dir)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(engine)?;
+            }
+        }
+        Self::on(database(path)?)
     }
 
     fn on(db: Database) -> Result<Self, StorageError> {
@@ -276,6 +294,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v8s-log-format-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+
+        // Killed while the file was made.
+        std::fs::write(dir.join("fresh.making"), [0; 4096]).unwrap();
+        drop(Redb::open(&dir.join("fresh.redb")).unwrap());
+        assert!(!dir.join("fresh.making").exists());
 
         let current = dir.join("current");
         stamp(&current, VERSION);

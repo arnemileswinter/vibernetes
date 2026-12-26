@@ -27,6 +27,8 @@ pub(super) struct PodDisk {
     pub logs: Vec<(String, DirectoryUsage)>,
     /// By volume name.
     pub volumes: Vec<(String, DirectoryUsage)>,
+    /// There was more than a walk can keep track of.
+    incomplete: bool,
 }
 
 /// Where the pod's data is.
@@ -103,7 +105,11 @@ impl Walk {
             }
             true
         };
-        record(disk::usage_while(directory, record))
+        let (usage, whole) = disk::usage_while(directory, record);
+        if let Some(walk) = walk.upgrade() {
+            lock(&walk.so_far).incomplete |= !whole;
+        }
+        record(usage)
     }
 
     /// Whether it was wanted to the end.
@@ -193,7 +199,7 @@ impl PodDisks {
                 if let Some(last) = entry.last.as_ref().filter(|last| fresh(last)) {
                     return Sizes {
                         disk: last.disk.clone(),
-                        whole: true,
+                        whole: !last.disk.incomplete,
                     };
                 }
                 let begin = || Walk::begin(self.turns.clone(), directories.clone());

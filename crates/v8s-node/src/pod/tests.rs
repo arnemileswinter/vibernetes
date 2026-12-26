@@ -37,6 +37,9 @@ use crate::slices::Slices;
 use crate::systemd::fake::FakeSystemd;
 use crate::{Clock, Config};
 
+const RESOURCE_CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
+
 /// The in-memory API plus what it lacks for pods: token requests, and the grace period
 /// a deletion takes from the pod when it names none.
 pub(crate) struct Api {
@@ -45,6 +48,9 @@ pub(crate) struct Api {
     token_requests: Mutex<Vec<(String, Value)>>,
     fail_token_requests: AtomicBool,
     withhold_config_maps: AtomicBool,
+    claim_reads: AtomicU32,
+    /// The pod to delete as soon as a ResourceClaim is read.
+    delete_at_claim_read: Mutex<Option<ResourceRef>>,
 }
 
 impl Api {
@@ -55,6 +61,8 @@ impl Api {
             token_requests: Mutex::new(Vec::new()),
             fail_token_requests: AtomicBool::new(false),
             withhold_config_maps: AtomicBool::new(false),
+            claim_reads: AtomicU32::new(0),
+            delete_at_claim_read: Mutex::new(None),
         }
     }
 
@@ -72,6 +80,16 @@ impl Client for Api {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
         if target.gvr == CONFIGMAPS && self.withhold_config_maps.load(Ordering::Relaxed) {
             return Box::pin(std::future::pending());
+        }
+        if target.gvr == RESOURCE_CLAIMS {
+            self.claim_reads.fetch_add(1, Ordering::Relaxed);
+            let pod = self.delete_at_claim_read.lock().unwrap().take();
+            return Box::pin(async move {
+                if let Some(pod) = pod {
+                    self.delete(&pod, &DeleteOptions::default()).await?;
+                }
+                self.inner.get(target).await
+            });
         }
         self.inner.get(target)
     }
@@ -3071,6 +3089,50 @@ async fn a_pod_stops_also_while_its_sync_waits_for_the_api() {
     cluster.delete_pod("starting", None).await;
     cluster.wait_until_gone("starting").await;
     assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+/// A pod named `p` that uses these claims, which are allocated to it. No agent has seen it.
+async fn pod_with_claims(cluster: &mut Cluster, claims: impl Iterator<Item = String> + Clone) {
+    cluster.stop_agent().await;
+    let entries: Vec<Value> = claims
+        .clone()
+        .enumerate()
+        .map(|(index, claim)| json!({"name": format!("c{index}"), "resourceClaimName": claim}))
+        .collect();
+    let spec = json!({"containers": [{"name": "c"}], "resourceClaims": entries,
+        "terminationGracePeriodSeconds": 1});
+    let pod = cluster.create_pod("p", spec).await;
+    let names: std::collections::BTreeSet<String> = claims.collect();
+    for name in names {
+        let claim = json!({"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim",
+            "metadata": {"name": name, "namespace": "default"}, "spec": {},
+            "status": {"allocation": {"devices": {}},
+                "reservedFor": [{"resource": "pods", "name": "p", "uid": pod.metadata.uid}]}});
+        cluster.create(RESOURCE_CLAIMS, claim).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_named_many_times_is_read_once() {
+    let mut cluster = Cluster::start();
+    let claims = std::iter::repeat_n("claim".to_owned(), 200);
+    pod_with_claims(&mut cluster, claims).await;
+    cluster.start_agent();
+    cluster.wait_for_phase("p", "Running").await;
+    assert_eq!(cluster.api.claim_reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_preparation_of_claims_ends_when_the_pod_is_deleted() {
+    let mut cluster = Cluster::start();
+    let claims = (0..200).map(|index| format!("claim-{index}"));
+    pod_with_claims(&mut cluster, claims).await;
+    let pod = ResourceScope::namespaced(PODS, "default").object("p");
+    *cluster.api.delete_at_claim_read.lock().unwrap() = Some(pod);
+    cluster.start_agent();
+    cluster.wait_until_gone("p").await;
+    let reads = cluster.api.claim_reads.load(Ordering::Relaxed);
+    assert!((1..100).contains(&reads), "{reads} claims were read");
 }
 
 #[tokio::test(start_paused = true)]

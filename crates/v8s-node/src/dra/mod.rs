@@ -227,7 +227,7 @@ impl Dra {
         let (pod_uid, pod_namespace) = (uid(pod), namespace(pod));
         let all_prepared = {
             let cache = self.cache();
-            claims.iter().all(|(_, claim)| {
+            claims.iter().all(|claim| {
                 cache
                     .get(pod_namespace, &claim.claim_name)
                     .is_some_and(|info| info.prepared && !info.unpreparing && info.has_pod(pod_uid))
@@ -238,7 +238,10 @@ impl Dra {
         }
 
         let mut fetched: Vec<(ClaimInfo, HashMap<String, Plugin>)> = Vec::new();
-        for (_, pod_claim) in &claims {
+        for pod_claim in &claims {
+            // A client inside the API server answers without waiting. Whoever is to end this
+            // when the pod is deleted gets a turn all the same.
+            tokio::task::yield_now().await;
             let name = &pod_claim.claim_name;
             let target = ResourceRef::namespaced(RESOURCE_CLAIMS, pod_namespace, name.as_str());
             let object = self.client.get(&target).await.map_err(|status| {
@@ -259,12 +262,6 @@ impl Dra {
             }
             let info = ClaimInfo::from_claim(&claim)
                 .ok_or_else(|| DraError(format!("ResourceClaim {name}: not allocated")))?;
-            if fetched
-                .iter()
-                .any(|(known, _)| known.state.claim_uid == info.state.claim_uid)
-            {
-                continue;
-            }
             let mut plugins = HashMap::new();
             for (driver, state) in &info.state.driver_state {
                 if !state.skips(SKIP_PREPARE) {
@@ -309,9 +306,6 @@ impl Dra {
                     .filter(|(_, state)| !state.skips(SKIP_PREPARE))
                     .map(|(driver, _)| driver.clone())
                     .collect();
-                cache.sync_to_checkpoint().map_err(|error| {
-                    DraError(format!("checkpoint ResourceClaim cache: {error}"))
-                })?;
                 if prepared {
                     continue;
                 }
@@ -321,6 +315,9 @@ impl Dra {
                 }
                 plugins.extend(claim_plugins);
             }
+            cache
+                .sync_to_checkpoint()
+                .map_err(|error| DraError(format!("checkpoint ResourceClaim cache: {error}")))?;
         }
 
         for (driver, asked) in batches {

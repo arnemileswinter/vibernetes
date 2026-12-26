@@ -1,5 +1,7 @@
 //! What the agent reads of a ResourceClaim, and which claims a pod uses.
 
+use std::collections::BTreeMap;
+
 use k8s_openapi::api::core::v1::{Container, Pod, PodResourceClaim};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::Deserialize;
@@ -170,28 +172,26 @@ pub(super) fn extended_resource_claim(pod: &Pod) -> Option<&str> {
         .map(|status| status.resource_claim_name.as_str())
 }
 
-/// Every claim the pod uses, with the `spec.resourceClaims` name of each that has one.
-pub(super) fn claims_of(pod: &Pod) -> Result<Vec<(Option<&str>, PodClaim)>, DraError> {
+/// Every claim the pod uses, each once however often the pod names it.
+pub(super) fn claims_of(pod: &Pod) -> Result<Vec<PodClaim>, DraError> {
     let entries = pod
         .spec
         .as_ref()
         .and_then(|spec| spec.resource_claims.as_ref());
-    let mut claims = Vec::new();
+    let mut claims: BTreeMap<String, bool> = BTreeMap::new();
     for entry in entries.into_iter().flatten() {
         if let Some(claim) = claim_of(pod, entry)? {
-            claims.push((Some(entry.name.as_str()), claim));
+            *claims.entry(claim.claim_name).or_default() |= claim.generated;
         }
     }
     if let Some(claim_name) = extended_resource_claim(pod) {
-        claims.push((
-            None,
-            PodClaim {
-                claim_name: claim_name.to_owned(),
-                generated: false,
-            },
-        ));
+        claims.entry(claim_name.to_owned()).or_default();
     }
-    Ok(claims)
+    let claims = claims.into_iter().map(|(claim_name, generated)| PodClaim {
+        claim_name,
+        generated,
+    });
+    Ok(claims.collect())
 }
 
 fn is_native_resource(resource: &str) -> bool {

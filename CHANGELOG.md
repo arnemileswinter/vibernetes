@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.0.0-rc.2](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.1...v1.0.0-rc.2) (2026-12-26)
+
+
+### Features
+
+* **apiserver:** count the connections ended for a slow or silent client ([5702e44](https://github.com/arnemileswinter/vibernetes/commit/5702e44e82c1a03976560e12d75a354354a4c894))
+* **apiserver:** publish the version 2 OpenAPI document in protobuf ([8bf2686](https://github.com/arnemileswinter/vibernetes/commit/8bf268627d21dd5a557e2fafc6226ca1c21830e1))
+* **nix:** give the settings of a production server options of their own ([9109020](https://github.com/arnemileswinter/vibernetes/commit/91090203ca36864cae6771af9661463481550195))
+* **nix:** import a preloaded image once and let nothing wait for it ([f9df445](https://github.com/arnemileswinter/vibernetes/commit/f9df445460650ef0ed21cfa55e7af0d3916f7264))
+* **nix:** limit the ports of openFirewall to source ranges ([4e37e8d](https://github.com/arnemileswinter/vibernetes/commit/4e37e8de760e527233526fb6949d93fc4e2ae17b))
+* **nix:** offer the aarch64 package cross-compiled on x86-64 ([20c6601](https://github.com/arnemileswinter/vibernetes/commit/20c66016899d381fb3a2950dd6636ef9d914858b))
+* **nix:** pin preloaded images ([bfe497b](https://github.com/arnemileswinter/vibernetes/commit/bfe497bb1e31e85c4a32508a8e53c51c2dbae537))
+
+
+### Bug Fixes
+
+* **apiserver:** keep the APIServices of custom resources while a server starts ([e9e2537](https://github.com/arnemileswinter/vibernetes/commit/e9e25379b4b46984dc8838522a0a1e6b29dfb752))
+* **apiserver:** leave defaults out of version 2 of the built-in schemas ([240dc3c](https://github.com/arnemileswinter/vibernetes/commit/240dc3c6afa39e31643805070b305ec49583ec5a))
+* **apiserver:** show every resource in the columns of upstream ([9fbaad8](https://github.com/arnemileswinter/vibernetes/commit/9fbaad81f8fc1ec6278451f2495935350f9ccaf1))
+* **nix:** refuse an audit webhook's kubeconfig in the Nix store ([1bc79b5](https://github.com/arnemileswinter/vibernetes/commit/1bc79b54f58fb5b1d1297e118b6a094937728170))
+* **nix:** start containerd after the file system of the state directory ([910c330](https://github.com/arnemileswinter/vibernetes/commit/910c330dc1a92ed07e1a145749b172af02b5e07e))
+* **node:** begin ten sandboxes at once, and none for a pod deleted before its turn ([8f77b8b](https://github.com/arnemileswinter/vibernetes/commit/8f77b8bdb33854122ebe967e968b5fc65981f087))
+* **node:** let everybody read the drop-ins of the pods' slices ([844cf38](https://github.com/arnemileswinter/vibernetes/commit/844cf381845e9d0eb900c9468ec0839cc521b13f))
+
+
+### Miscellaneous Chores
+
+* release 1.0.0-rc.2 ([67df7f3](https://github.com/arnemileswinter/vibernetes/commit/67df7f3a3ed6bcde695c7061a7f1e6af9bc872ad))
+
 ## 1.0.0-rc.1 (2026-12-26)
 
 

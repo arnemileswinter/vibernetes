@@ -1671,8 +1671,8 @@ async fn an_image_policy_that_takes_no_more_calls_does_not_answer() {
             // The clock runs on while the admitted pod is stored, and these may end then.
             // Had one ended before, the policy would have dialled.
             () = async {
-                tokio::join!(other(), other(), other(), other());
-                std::future::pending().await
+                let _ = tokio::join!(other(), other(), other(), other());
+                std::future::pending::<()>().await;
             } => unreachable!(),
         };
         assert_eq!(answer.err().map(|status| status.code), code);

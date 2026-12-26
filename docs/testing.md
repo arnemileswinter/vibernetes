@@ -402,6 +402,10 @@ The binaries come from `$V8S_CONFORMANCE_BIN`, by default
 195 MiB in the Nix store, plus 145 MiB of fetched archives until the next
 garbage collection.
 
+The workflow `conformance` runs `rung full` on GitHub with the binary linked
+against glibc and with the static one: on every release pull request, weekly on
+`main` and when started by hand.
+
 ## Consensus
 
 Three layers, each with a history check; all run in `cargo nextest` with few seeds and take a count from the environment

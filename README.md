@@ -1,36 +1,37 @@
 # Vibernetes
 
-A Kubernetes distribution written from scratch in Rust. One binary, `vibernetes`,
-holds the API server, an embedded datastore, the controllers, the scheduler, the
-node agent (CRI to containerd), the pod network and the service proxy.
+[![conformance](https://github.com/arnemileswinter/vibernetes/actions/workflows/conformance.yml/badge.svg?branch=main)](https://github.com/arnemileswinter/vibernetes/actions/workflows/conformance.yml)
+[![ci](https://github.com/arnemileswinter/vibernetes/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arnemileswinter/vibernetes/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/arnemileswinter/vibernetes?include_prereleases&sort=semver)](https://github.com/arnemileswinter/vibernetes/releases)
+[![Kubernetes v1.38](https://img.shields.io/badge/Kubernetes-v1.38-326ce5?logo=kubernetes&logoColor=white)](docs/differences.md)
+[![licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
-## Status
+**Kubernetes in one small binary, written from scratch in Rust.** API server,
+datastore, controllers, scheduler, node agent, pod network and service proxy are
+one program, `vibernetes`. No etcd, and nothing to install into the cluster
+before the first pod runs.
 
-There are release candidates so far: until 1.0.0 file formats and flags may still
-change. What is measured:
+- **Small.** The budget is 300 MB of memory for a server on 2 cores and 2 GB, and
+  100 MB for an agent.
+- **Conformant.** All 467 conformance tests of Kubernetes v1.38 passed on
+  1.0.0-rc.1. The [conformance workflow](.github/workflows/conformance.yml) runs
+  them on every release pull request and once a week.
+- **Closed by default.** Secrets are encrypted at rest, pod traffic between nodes
+  goes through WireGuard, NetworkPolicy is enforced, and the kubelet port is
+  closed to pods.
+- **One server or several.** State is replicated by an embedded Raft; a single
+  server can grow to three and back.
+- **The usual tools work.** kubectl, CSI drivers, custom resources, admission
+  webhooks, Prometheus and Argo CD.
 
-- Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 passed
-  on 2026-12-26, over protobuf, on two nodes (one server, one agent, x86-64
-  virtual machines), with the release binary of 1.0.0-rc.1, built from the
-  sources of commit 53bc127f. Harness: `nix/tests/rung full`
-  ([docs/testing.md](docs/testing.md)).
-- Replicated control plane: `nix/tests/chaos` runs three servers as processes
-  and kills, partitions, restarts, damages and restores them while it checks
-  every acknowledged write, read and watch.
-- Consensus: the simulator in `crates/v8s-consensus` (`sim::scenarios`) drives
-  the Raft core through loss, reordering, partitions, crashes and membership
-  changes and checks linearizability.
-
-Not measured: the static binary, the plain-Linux install path below, and
-aarch64 (built, never run in a cluster test). The NixOS module, whose binary is
-linked against glibc, is the tested install. What is missing against upstream is
-in [docs/differences.md](docs/differences.md).
+> [!NOTE]
+> 1.0.0 is not out yet. Until then file formats and flags may change, and a
+> downgrade is not supported. Vibernetes has not been certified by the CNCF.
 
 ## Quick start
 
-One server that is also a node, and one agent. `192.0.2.10` and `192.0.2.11`
-stand for the machines' addresses. Requirements and every other topic are in
-[docs/install.md](docs/install.md).
+One server that also runs pods, and one agent. `192.0.2.10` and `192.0.2.11`
+stand for the machines' addresses.
 
 ### NixOS
 
@@ -75,14 +76,11 @@ Agent, with the token file at `/var/lib/vibernetes/node.token`:
 
 ### Any Linux
 
-Needs containerd with crun, the CNI plugins, `nft` and the kernel features
-listed in [docs/install.md § Requirements](docs/install.md#requirements). This
-path is not tested.
-
-Releases have no files to download yet. Build the static binary at a release's
-tag with `nix build .#vibernetes-static`, which makes `result/bin/vibernetes`, and
-take the unit from [dist/vibernetes.service](dist/vibernetes.service). With both
-files copied to every machine, there as root:
+Not tested yet; the NixOS module is the tested install. A machine needs systemd,
+containerd with crun, the CNI plugins and `nft`
+([requirements](docs/install.md#requirements)). Until releases have files,
+`nix build .#vibernetes-static` makes the binary. Copy it and
+[dist/vibernetes.service](dist/vibernetes.service) to every machine, there as root:
 
 ```sh
 install -m 0755 vibernetes /usr/local/bin/vibernetes
@@ -119,6 +117,22 @@ V8S_FLAGS=--data-dir=/var/lib/vibernetes --server=https://192.0.2.10:6443 --node
 ```sh
 systemctl enable --now vibernetes
 ```
+
+## What it leaves to you
+
+There is no load balancer, ingress controller, storage provisioner or Helm
+controller inside; install the ones you like. Windows nodes are not supported.
+Everything that is not as in upstream Kubernetes is listed in
+[docs/differences.md](docs/differences.md).
+
+## What is tested
+
+| What | How |
+| --- | --- |
+| Conformance | the upstream suite over protobuf, on a server and an agent in virtual machines ([docs/testing.md](docs/testing.md)) |
+| Replicated control plane | `nix/tests/chaos` kills, partitions, restarts, damages and restores servers and checks every acknowledged write |
+| Consensus | a simulator with loss, reordering, crashes and membership changes checks linearizability |
+| aarch64 | built, and the control plane was started under emulation; a node has not run on ARM yet |
 
 ## Documentation
 

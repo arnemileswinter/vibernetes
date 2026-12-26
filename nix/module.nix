@@ -120,6 +120,7 @@ let
     cfg.serverCaFile
     cfg.joinTokenFile
     cfg.tokenWebhook.configFile
+    cfg.audit.webhookConfigFile
     cfg.encryption.configFile
   ];
 in

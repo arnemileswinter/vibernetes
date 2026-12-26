@@ -110,7 +110,7 @@ in
       };
       webhookConfigFile = unset types.path {
         example = "/run/secrets/audit-webhook.kubeconfig";
-        description = "Kubeconfig of a webhook that gets the events besides the log. Keep it out of the Nix store.";
+        description = "Kubeconfig of a webhook that gets the events besides the log. One in the Nix store is refused, also one without credentials: name a path outside it.";
       };
     };
 
@@ -188,9 +188,10 @@ in
           Unset, Secrets are, with the server's own key. The same on every
           server. It holds or guards keys: of root, mode 0600, and out of the
           Nix store. The unit of a KMS plugin it names goes before
-          `vibernetes.service`; with disableAgent, root has to be able to
-          write to the plugin's socket by its owner and mode, and the socket
-          cannot be below `/tmp` or `/home`.
+          `vibernetes.service`; with disableAgent, neither the file nor the
+          plugin's socket can be below `/tmp`, `/var/tmp`, `/home`, `/root` or
+          `/run/user`, and root has to be able to write to the socket by its
+          owner and mode.
         '';
       };
       automaticReload = mkOption {

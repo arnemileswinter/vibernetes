@@ -69,7 +69,8 @@ pub enum StartError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Machine(#[from] MachineError),
-    #[error(transparent)]
+    /// Its source is what was found, for whoever tells the reasons apart.
+    #[error("{0}")]
     Recover(#[from] RecoverError),
     #[error("cannot start the log thread: {0}")]
     Thread(#[source] std::io::Error),

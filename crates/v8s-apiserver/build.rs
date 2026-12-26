@@ -90,7 +90,8 @@ fn schema_v2(schema: &Value) -> Value {
                             out.insert(key.clone(), schema_v2(value));
                         }
                     },
-                    "oneOf" | "anyOf" | "nullable" => {}
+                    // Upstream leaves the defaults of built-in kinds out of version 2 only.
+                    "oneOf" | "anyOf" | "nullable" | "default" => {}
                     "properties" | "definitions" => {
                         let nested = value
                             .as_object()

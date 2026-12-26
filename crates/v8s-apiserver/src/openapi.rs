@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enumerations_are_published() {
+    async fn enumerations_are_published_and_defaults_in_version_3_alone() {
         let openapi = OpenApi::new();
         let headers = HeaderMap::new();
         let v3 = json_of(
@@ -566,6 +566,14 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        let protocol = "/io.k8s.api.core.v1.ServicePort/properties/protocol/default";
+        assert_eq!(
+            v3["components"]["schemas"].pointer(protocol).unwrap(),
+            "TCP"
+        );
+        assert!(v2["definitions"].pointer(protocol).is_none());
+        let property = "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaProps";
+        assert!(v2["definitions"][property]["properties"]["default"].is_object());
         for schemas in [&v3["components"]["schemas"], &v2["definitions"]] {
             let properties =
                 |name: &str| &schemas[format!("io.k8s.api.core.v1.{name}")]["properties"];

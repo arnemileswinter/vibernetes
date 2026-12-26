@@ -72,8 +72,12 @@ fn bytes(value: u64) -> Quantity {
     Quantity::new(i64::try_from(value).unwrap_or(i64::MAX), Format::BinarySI)
 }
 
+fn unmeasurable(volume: &str) -> String {
+    format!("EmptyDir volume {volume:?} cannot be measured: too many or too deep directories. ")
+}
+
 /// Which limit of local storage the pod exceeds, as metrics name it, and the message
-/// that says so.
+/// that says so. A volume that cannot be measured is over every limit there is for it.
 fn storage_violation(
     pod: &Pod,
     stats: &PodStats,
@@ -89,13 +93,13 @@ fn storage_violation(
             continue;
         }
         let size: Option<Quantity> = empty_dir.size_limit.as_ref().and_then(|q| q.0.parse().ok());
-        let used = stats
-            .volumes
-            .iter()
-            .find(|v| v.name == volume.name)
-            .and_then(|v| v.fs.used_bytes);
+        let size = size.filter(|size| size.sign() > 0);
+        let stats = stats.volumes.iter().find(|v| v.name == volume.name);
+        if stats.is_some_and(|v| v.unmeasurable) && size.is_some() {
+            return Some(("emptydirfs.limit", unmeasurable(&volume.name)));
+        }
+        let used = stats.and_then(|v| v.fs.used_bytes);
         if let (Some(size), Some(used)) = (size, used)
-            && size.sign() > 0
             && bytes(used) > size
         {
             let message = format!(
@@ -129,6 +133,9 @@ fn storage_violation(
         }
         total
     });
+    if let (Some(_), Some(volume)) = (&pod_limit, stats.unmeasurable()) {
+        return Some(("ephemeralpodfs.limit", unmeasurable(&volume.name)));
+    }
     let total_used = stats.ephemeral_storage.as_ref().and_then(|e| e.used_bytes);
     if let (Some(pod_limit), Some(used)) = (pod_limit, total_used)
         && bytes(used) > pod_limit
@@ -201,6 +208,11 @@ fn eviction_message(
     let Some(stats) = stats else {
         return (message, annotations);
     };
+    if let (Resource::EphemeralStorage | Resource::Inodes, Some(volume)) =
+        (resource, stats.unmeasurable())
+    {
+        message.push_str(&unmeasurable(&volume.name));
+    }
     let name = resource.as_str();
     let spec = pod.spec.as_ref();
     let pod_request = spec

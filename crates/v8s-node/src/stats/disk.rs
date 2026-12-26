@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,29 @@ const TELL_EVERY: u64 = 1024;
 pub(crate) struct DirectoryUsage {
     pub bytes: u64,
     pub inodes: u64,
+}
+
+/// How much of a tree was measured. What was found is the least it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) enum Extent {
+    #[default]
+    Whole,
+    /// The walk ended early, or something could not be read.
+    Part,
+    /// It has more or deeper directories than a walk can follow.
+    Unmeasurable,
+}
+
+impl Extent {
+    fn after(error: &std::io::Error) -> Self {
+        if error.kind() == ErrorKind::NotFound {
+            Self::Whole
+        } else if error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()) {
+            Self::Unmeasurable
+        } else {
+            Self::Part
+        }
+    }
 }
 
 pub(super) fn sum(usages: impl Iterator<Item = DirectoryUsage>) -> DirectoryUsage {
@@ -46,15 +70,15 @@ impl Linked {
 /// once, symbolic links not followed, other filesystems mounted inside left out. What
 /// cannot be read counts as nothing.
 pub(crate) fn usage(root: &Path) -> DirectoryUsage {
-    usage_while(root, |_| true).0
+    usage_while(root, |_, _| true).0
 }
 
-/// As [`usage`], as long as `wanted` says so when it is told what was found so far. Also
-/// whether that is all: not when it ended early or had to leave directories out.
+/// As [`usage`], as long as `wanted` says so when it is told what was found so far, and how
+/// much of the tree that is.
 pub(crate) fn usage_while(
     root: &Path,
-    wanted: impl FnMut(DirectoryUsage) -> bool,
-) -> (DirectoryUsage, bool) {
+    wanted: impl FnMut(DirectoryUsage, Extent) -> bool,
+) -> (DirectoryUsage, Extent) {
     measure(root, MAX_LINKED, MAX_LATER_BYTES, wanted)
 }
 
@@ -62,11 +86,12 @@ fn measure(
     root: &Path,
     max_linked: usize,
     max_later: usize,
-    mut wanted: impl FnMut(DirectoryUsage) -> bool,
-) -> (DirectoryUsage, bool) {
+    mut wanted: impl FnMut(DirectoryUsage, Extent) -> bool,
+) -> (DirectoryUsage, Extent) {
     let mut total = DirectoryUsage::default();
-    let Ok(metadata) = std::fs::symlink_metadata(root) else {
-        return (total, true);
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) => return (total, Extent::after(&error)),
     };
     let device = metadata.dev();
     total.bytes = metadata.blocks() * 512;
@@ -78,47 +103,129 @@ fn measure(
     let size = |path: &PathBuf| path.as_os_str().len() + size_of::<PathBuf>();
     let mut later = vec![root.to_path_buf()];
     let mut later_bytes = size(&later[0]);
-    let mut whole = true;
-    while let Some(dir) = later.pop() {
-        later_bytes -= size(&dir);
-        let mut open = Vec::from_iter(std::fs::read_dir(dir));
-        while let Some(entries) = open.last_mut() {
+    let mut open: Vec<std::fs::ReadDir> = Vec::new();
+    let mut extent = Extent::Whole;
+    let (mut told, mut tell_at) = (extent, TELL_EVERY);
+    loop {
+        if extent > told || total.inodes >= tell_at {
+            (told, tell_at) = (extent, total.inodes + TELL_EVERY);
+            if !wanted(total, extent) {
+                return (total, extent.max(Extent::Part));
+            }
+        }
+        let dir = if let Some(entries) = open.last_mut() {
             let Some(entry) = entries.next() else {
                 open.pop();
                 continue;
             };
-            let Ok((metadata, entry)) = entry.and_then(|entry| Ok((entry.metadata()?, entry)))
-            else {
-                continue;
+            let (metadata, entry) = match entry.and_then(|entry| Ok((entry.metadata()?, entry))) {
+                Ok(found) => found,
+                Err(error) => {
+                    extent = extent.max(Extent::after(&error));
+                    continue;
+                }
             };
             if metadata.dev() != device || !linked.is_new(&metadata) {
                 continue;
             }
             total.bytes += metadata.blocks() * 512;
             total.inodes += 1;
-            if total.inodes.is_multiple_of(TELL_EVERY) && !wanted(total) {
-                return (total, false);
-            }
             if !metadata.is_dir() {
                 continue;
             }
-            let path = entry.path();
-            if open.len() < MAX_OPEN {
-                open.extend(std::fs::read_dir(path));
-            } else if later_bytes + size(&path) <= max_later {
-                later_bytes += size(&path);
-                later.push(path);
-            } else {
-                whole = false;
+            entry.path()
+        } else if let Some(dir) = later.pop() {
+            later_bytes -= size(&dir);
+            dir
+        } else {
+            return (total, extent);
+        };
+        if open.len() < MAX_OPEN {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => open.push(entries),
+                Err(error) => extent = extent.max(Extent::after(&error)),
             }
+        } else if later_bytes + size(&dir) <= max_later {
+            later_bytes += size(&dir);
+            later.push(dir);
+        } else {
+            extent = Extent::Unmeasurable;
         }
     }
-    (total, whole)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
+
     use super::*;
+
+    /// Makes directories in `root` whose path is too long to be opened.
+    pub(crate) fn make_too_long(root: &Path) {
+        std::fs::create_dir_all(root).unwrap();
+        let mut dir = rustix::fs::open(root, OFlags::DIRECTORY, Mode::empty()).unwrap();
+        let name = "n".repeat(255);
+        for _ in 0..17 {
+            mkdirat(&dir, &*name, Mode::RWXU).unwrap();
+            dir = openat(&dir, &*name, OFlags::DIRECTORY, Mode::empty()).unwrap();
+        }
+        assert!(statat(&dir, ".", AtFlags::empty()).is_ok());
+    }
+
+    #[test]
+    fn too_many_or_too_deep_directories_cannot_be_measured() {
+        let root = std::env::temp_dir().join(format!("v8s-shape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut deep = root.join("wide");
+        for _ in 1..MAX_OPEN {
+            deep.push("d");
+        }
+        for number in 0..6000 {
+            let name = format!("{number:0200}");
+            std::fs::create_dir_all(deep.join(name)).unwrap();
+        }
+        let (found, extent) = usage_while(&root.join("wide"), |_, _| true);
+        assert_eq!(extent, Extent::Unmeasurable);
+        assert!(found.inodes > 6000, "the least it holds");
+
+        make_too_long(&root.join("long"));
+        let extent = usage_while(&root.join("long"), |_, _| true).1;
+        assert_eq!(extent, Extent::Unmeasurable);
+        // Who asks learns it at once.
+        let mut heard = Vec::new();
+        usage_while(&root.join("long"), |_, extent| {
+            heard.push(extent);
+            false
+        });
+        assert_eq!(heard, [Extent::Unmeasurable]);
+
+        let gone = usage_while(&root.join("gone"), |_, _| true);
+        assert_eq!(gone, (DirectoryUsage::default(), Extent::Whole));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tree_of_packages_is_measured_in_full() {
+        let root = std::env::temp_dir().join(format!("v8s-packages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut package = root.clone();
+        let mut made = 1;
+        for level in 0..20 {
+            package.push("node_modules");
+            package.push(format!("package-{level}"));
+            for part in 0..50 {
+                let dir = package.join(format!("part-{part}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for file in 0..200 {
+                    std::fs::File::create(dir.join(format!("{file}.js"))).unwrap();
+                }
+            }
+            made += 2 + 50 * 201;
+        }
+        let (found, extent) = usage_while(&root, |_, _| true);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((found.inodes, extent), (made, Extent::Whole));
+    }
 
     #[test]
     fn a_file_with_several_names_counts_once() {
@@ -143,8 +250,8 @@ mod tests {
         assert!(usage(&root).bytes < before.bytes + 100_000);
 
         // Beyond what is remembered such a file is left out rather than counted again.
-        assert_eq!(measure(&root, 1, 0, |_| true).0.inodes, 5);
-        assert_eq!(measure(&root, 0, 0, |_| true).0.inodes, 4);
+        assert_eq!(measure(&root, 1, 0, |_, _| true).0.inodes, 5);
+        assert_eq!(measure(&root, 0, 0, |_, _| true).0.inodes, 4);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -164,18 +271,21 @@ mod tests {
         }
         let all = 1 + 3001 + 2 * MAX_OPEN as u64 + 3;
         let mut told = 0;
-        let (total, whole) = usage_while(&root, |_| {
+        let (total, extent) = usage_while(&root, |_, _| {
             told += 1;
             true
         });
-        assert_eq!((total.inodes, whole, told), (all, true, 3));
+        assert_eq!((total.inodes, extent, told), (all, Extent::Whole, 3));
 
         // Wide directories need no room; what is too deep is left out, and that is told.
-        let (total, whole) = measure(&root, 0, 0, |_| true);
-        assert_eq!((total.inodes, whole), (all - MAX_OPEN as u64 - 3, false));
+        let (total, extent) = measure(&root, 0, 0, |_, _| true);
+        assert_eq!(
+            (total.inodes, extent),
+            (all - MAX_OPEN as u64 - 3, Extent::Unmeasurable)
+        );
 
-        let (total, whole) = usage_while(&root, |_| false);
-        assert_eq!((total.inodes, whole), (TELL_EVERY, false));
+        let (total, extent) = usage_while(&root, |_, _| false);
+        assert_eq!((total.inodes, extent), (TELL_EVERY, Extent::Part));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

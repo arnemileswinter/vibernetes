@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
-use super::disk::{self, DirectoryUsage};
+use super::disk::{self, DirectoryUsage, Extent};
 
 /// Sizes are measured again once they are this old.
 pub(super) const MAX_AGE: Duration = Duration::from_secs(60);
@@ -24,17 +24,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Clone, Default)]
 pub(super) struct PodDisk {
     /// By container name.
-    pub logs: Vec<(String, DirectoryUsage)>,
+    pub logs: Vec<Part>,
     /// By volume name.
-    pub volumes: Vec<(String, DirectoryUsage)>,
-    /// There was more than a walk can keep track of.
-    incomplete: bool,
+    pub volumes: Vec<Part>,
+}
+
+/// A directory of the pod.
+#[derive(Debug, Clone)]
+pub(super) struct Part {
+    pub name: String,
+    pub usage: DirectoryUsage,
+    pub extent: Extent,
 }
 
 impl PodDisk {
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        self.logs.iter().chain(&self.volumes)
+    }
+
     fn total(&self) -> DirectoryUsage {
-        let all = self.logs.iter().chain(&self.volumes);
-        disk::sum(all.map(|(_, usage)| *usage))
+        disk::sum(self.parts().map(|part| part.usage))
     }
 }
 
@@ -52,7 +61,7 @@ pub(super) struct Directories {
 #[derive(Debug, Clone)]
 pub(super) struct Sizes {
     pub disk: Arc<PodDisk>,
-    /// Everything was looked at; else the pod holds at least that much.
+    /// Everything was looked at that can be; else the pod holds at least that much.
     pub whole: bool,
 }
 
@@ -98,25 +107,29 @@ impl Walk {
         walk: &Weak<Self>,
         name: &str,
         directory: &std::path::Path,
-        of: fn(&mut PodDisk) -> &mut Vec<(String, DirectoryUsage)>,
+        of: fn(&mut PodDisk) -> &mut Vec<Part>,
     ) -> bool {
-        let record = |usage| {
+        let record = |usage, extent| {
             let Some(walk) = walk.upgrade() else {
                 return false;
             };
             let mut so_far = lock(&walk.so_far);
             let entries = of(&mut so_far);
             match entries.last_mut() {
-                Some((last, sum)) if last == name => *sum = usage,
-                _ => entries.push((name.to_owned(), usage)),
+                Some(part) if part.name == name => (part.usage, part.extent) = (usage, extent),
+                _ => entries.push(Part {
+                    name: name.to_owned(),
+                    usage,
+                    extent,
+                }),
             }
             true
         };
-        let (usage, whole) = disk::usage_while(directory, record);
-        if let Some(walk) = walk.upgrade() {
-            lock(&walk.so_far).incomplete |= !whole;
-        }
-        record(usage)
+        // What cannot be measured is judged by that alone.
+        let (usage, extent) = disk::usage_while(directory, |usage, extent| {
+            record(usage, extent) && extent != Extent::Unmeasurable
+        });
+        record(usage, extent)
     }
 
     /// Whether it was wanted to the end.
@@ -206,7 +219,7 @@ impl PodDisks {
                 if let Some(last) = entry.last.as_ref().filter(|last| fresh(last)) {
                     return Sizes {
                         disk: last.disk.clone(),
-                        whole: !last.disk.incomplete,
+                        whole: last.disk.parts().all(|part| part.extent != Extent::Part),
                     };
                 }
                 let begin = || Walk::begin(self.turns.clone(), directories.clone());
@@ -305,8 +318,8 @@ mod tests {
     }
 
     fn data(sizes: &Sizes) -> u64 {
-        assert_eq!(sizes.disk.volumes[0].0, "data");
-        sizes.disk.volumes[0].1.bytes
+        assert_eq!(sizes.disk.volumes[0].name, "data");
+        sizes.disk.volumes[0].usage.bytes
     }
 
     fn soon() -> Instant {
@@ -319,8 +332,8 @@ mod tests {
         let disks = PodDisks::default();
         let first = disks.recent("u", &tree.directories, soon()).await;
         assert!(first.whole);
-        assert_eq!(first.disk.logs[0].0, "app");
-        assert_eq!(first.disk.volumes[1].1, DirectoryUsage::default());
+        assert_eq!(first.disk.logs[0].name, "app");
+        assert_eq!(first.disk.volumes[1].usage, DirectoryUsage::default());
 
         tree.write("volumes/data/more", 100_000);
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -364,7 +377,11 @@ mod tests {
             bytes: 1_000_000,
             inodes: 1,
         };
-        lock(&walk.so_far).volumes.push(("data".to_owned(), more));
+        lock(&walk.so_far).volumes.push(Part {
+            name: "data".to_owned(),
+            usage: more,
+            extent: Extent::Whole,
+        });
         let known = disks.recent("u", &tree.directories, soon()).await;
         assert_eq!((data(&known), known.whole), (1_000_000, false));
         lock(&walk.so_far).volumes.clear();

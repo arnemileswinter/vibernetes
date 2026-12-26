@@ -95,6 +95,7 @@ fn disk_stats(pod: &Pod, rootfs: u64, logs: u64, volume: u64) -> PodStats {
             name: "v".to_owned(),
             claim: None,
             fs: fs(volume, volume / MI),
+            unmeasurable: false,
         }],
         ..pod_stats(pod)
     }
@@ -311,6 +312,47 @@ fn the_first_is_certain_when_no_other_can_hold_more() {
         assert!(judge(100 * MI, 900 * MI, unsure, &important));
         assert!(judge(100 * MI, 900 * MI, unsure, &hog));
     }
+}
+
+#[test]
+fn a_volume_that_cannot_be_measured_puts_its_pod_first() {
+    let hidden = with_requests("hidden", LOW, "", "1Gi");
+    let big = with_requests("big", LOW, "", "");
+    let important = with_requests("important", HIGH, "", "");
+    let of = |unmeasurable: &Pod| {
+        let mut stats = vec![
+            disk_stats(&hidden, 0, 0, MI),
+            disk_stats(&big, 0, 0, GI),
+            disk_stats(&important, 0, 0, MI),
+        ];
+        let uid = unmeasurable.metadata.uid.as_deref();
+        let stats_of = stats.iter_mut().find(|p| Some(&*p.pod_ref.uid) == uid);
+        stats_of.unwrap().volumes[0].unmeasurable = true;
+        summary(stats)
+    };
+    let first = |unmeasurable: &Pod, dedicated_image_fs: bool, signal: Signal| {
+        let ranking = Ranking::of(signal, dedicated_image_fs);
+        let mut pods = vec![important.clone(), big.clone(), hidden.clone()];
+        rank(&mut pods, &of(unmeasurable), ranking);
+        names(&pods)[0].to_owned()
+    };
+    for signal in [Signal::NodeFsAvailable, Signal::NodeFsInodesFree] {
+        assert_eq!(first(&hidden, false, signal), "hidden");
+        assert_eq!(first(&important, false, signal), "big", "priority stays");
+    }
+
+    // It does not make up for others whose use is not known.
+    let ranking = Ranking::of(Signal::NodeFsAvailable, false);
+    let mut summary = of(&important);
+    summary.node.fs = Some(FsStats {
+        available_bytes: Some(0),
+        capacity_bytes: Some(4 * GI),
+        ..fs(0, 0)
+    });
+    summary.pods[0].unsure.directories = true;
+    let mut pods = vec![important.clone(), big.clone(), hidden.clone()];
+    rank(&mut pods, &summary, ranking);
+    assert!(!is_first_certain(&pods, &summary, ranking));
 }
 
 #[test]

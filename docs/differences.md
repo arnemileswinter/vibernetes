@@ -269,7 +269,7 @@ or repeated field stops the server.
 | API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
 | Resource manager state | `cpu-assignments.json`, `memory-assignments.json` and `device-plugins/device-allocations.json` under `/var/lib/kubelet`, in a format of their own; the kubelet's `cpu_manager_state`, `memory_manager_state` and `kubelet_internal_checkpoint` are neither read nor written |
 | Resource manager misconfiguration | the node starts and refuses every pod with the reason; the kubelet does not start |
-| Eviction for disk space or inodes | what the pods hold is measured anew before one is chosen, stopped containers included, and nobody is evicted while it is uncertain who comes first, for up to 2 minutes; upstream goes by figures up to a minute or more old |
+| Eviction for disk space or inodes | what the pods hold is measured anew before one is chosen, stopped containers included, and nobody is evicted while it is uncertain who comes first, for up to 2 minutes; an emptyDir with more or deeper directories than can be measured (paths over 4096 bytes, or over 2 MiB of them below level 64) counts as over every limit on it and puts its pod first within its priority; upstream goes by figures up to a minute or more old |
 | Logs | plain text, level by `--log-level` or `V8S_LOG` |
 
 ## Flags that do not exist

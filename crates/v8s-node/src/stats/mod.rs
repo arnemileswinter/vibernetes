@@ -26,7 +26,7 @@ use tokio::time::Instant;
 
 use self::cgroup::Memory;
 use self::containers::{OfPod, Told, Used};
-use self::disk::DirectoryUsage;
+use self::disk::{DirectoryUsage, Extent};
 use self::load::{IoStats, PsiStats, SwapStats};
 use self::pod_disk::{Directories, PodDisk, PodDisks, Sizes};
 use crate::cri::{Runtime, v1};
@@ -99,6 +99,13 @@ pub(crate) struct NodeStats {
     pub runtime: Option<RuntimeStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rlimit: Option<RlimitStats>,
+}
+
+impl PodStats {
+    /// A volume that cannot be measured.
+    pub(crate) fn unmeasurable(&self) -> Option<&VolumeStats> {
+        self.volumes.iter().find(|volume| volume.unmeasurable)
+    }
 }
 
 impl NodeStats {
@@ -346,6 +353,10 @@ pub(crate) struct VolumeStats {
     pub claim: Option<ClaimReference>,
     #[serde(flatten)]
     pub fs: FsStats,
+    /// It has too many or too deep directories to tell what it holds, which no ordinary
+    /// use comes near: `fs` is only a part of it.
+    #[serde(skip)]
+    pub unmeasurable: bool,
 }
 
 /// The persistent volume claim behind a volume.
@@ -507,6 +518,7 @@ impl<R: Runtime> StatsProvider<R> {
                     inodes: Some(measured.figures.inodes),
                     inodes_used: Some(measured.figures.inodes_used),
                 },
+                unmeasurable: false,
             })
             .collect()
     }
@@ -741,8 +753,8 @@ impl<R: Runtime> StatsProvider<R> {
         let logs = disk
             .logs
             .iter()
-            .find(|(container, _)| *container == name)
-            .map(|(_, usage)| FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()));
+            .find(|part| part.name == name)
+            .map(|part| FsStats::of_usage(part.usage, filesystems.node.as_ref(), time.clone()));
         Some(ContainerStats {
             name,
             start_time: Some(api::time_from_nanos(container.created_at)),
@@ -782,10 +794,11 @@ impl<R: Runtime> StatsProvider<R> {
         let mut volumes: Vec<VolumeStats> = disk
             .volumes
             .iter()
-            .map(|(name, usage)| VolumeStats {
-                name: name.clone(),
+            .map(|part| VolumeStats {
+                name: part.name.clone(),
                 claim: None,
-                fs: FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()),
+                fs: FsStats::of_usage(part.usage, filesystems.node.as_ref(), time.clone()),
+                unmeasurable: part.extent == Extent::Unmeasurable,
             })
             .collect();
         let mut ephemeral = DirectoryUsage::default();
@@ -803,10 +816,10 @@ impl<R: Runtime> StatsProvider<R> {
         let of_idle = disk
             .logs
             .iter()
-            .filter(|(name, _)| containers.iter().all(|c| c.name != *name));
+            .filter(|part| containers.iter().all(|c| c.name != part.name));
         let idle = IdleContainers {
             layers: disk::sum(runs.idle.iter().filter_map(layer).map(layer_usage)),
-            logs: disk::sum(of_idle.map(|(_, usage)| *usage)),
+            logs: disk::sum(of_idle.map(|part| part.usage)),
         };
         let unsure = Unsure {
             layers: wanted.since.is_some_and(|since| {

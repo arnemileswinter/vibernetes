@@ -487,6 +487,38 @@ async fn a_pod_whose_container_stopped_on_the_full_disk_is_found() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_volume_that_cannot_be_measured_is_over_every_limit() {
+    const REASON: &str =
+        "EmptyDir volume \"data\" cannot be measured: too many or too deep directories. ";
+    let mut f = fixture("unmeasurable", disk_only());
+    let mut sized = with_volume();
+    sized["volumes"][0]["emptyDir"]["sizeLimit"] = json!("1Gi");
+    let mut limited = with_volume();
+    limited["containers"][0]["resources"] = json!({"limits": {"ephemeral-storage": "1Gi"}});
+    f.pod("db", 0, with_volume());
+    f.volume_file("db", "0", 200_000);
+    for (name, spec) in [
+        ("sized", sized),
+        ("limited", limited),
+        ("free", with_volume()),
+    ] {
+        f.pod(name, 0, spec);
+        let volume = format!("state/pods/{name}/volumes/kubernetes.io~empty-dir/data");
+        crate::stats::disk::tests::make_too_long(&f.root.join(volume));
+    }
+
+    let mut over = f.manager.synchronize().await;
+    over.sort_unstable();
+    assert_eq!(over, ["limited", "sized"]);
+    for pod in over {
+        assert_eq!(f.pods.take_order(&pod).unwrap().message, REASON);
+    }
+    assert_eq!(f.manager.synchronize().await, ["free"]);
+    let message = f.pods.take_order("free").unwrap().message;
+    assert!(message.ends_with(REASON), "{message}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn pods_over_their_local_storage_limits_are_evicted() {
     let mut f = fixture("limits", memory_only());
     f.node_memory(100 * MI);

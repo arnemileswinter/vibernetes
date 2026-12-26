@@ -693,6 +693,8 @@ fn used(pod: &Pod, stats: &PodStats, ranking: Ranking) -> i64 {
     match ranking {
         Ranking::Memory => memory_usage(stats),
         Ranking::Pids => process_usage(stats),
+        // It hides what it holds, whatever is known of it.
+        Ranking::Disk(parts, _) if parts.volumes && stats.unmeasurable().is_some() => i64::MAX,
         Ranking::Disk(parts, resource) => pod_disk_usage(pod, stats, parts, resource),
     }
 }
@@ -732,7 +734,10 @@ pub(crate) fn is_first_certain(ranked: &[Arc<Pod>], summary: &Summary, ranking: 
         Resource::Inodes => fs.inodes?.checked_sub(fs.inodes_free?),
         _ => fs.capacity_bytes?.checked_sub(fs.available_bytes?),
     });
-    let known = |pod: &Pod| stats_of(pod, summary).map(|stats| used(pod, stats, ranking));
+    let known = |pod: &Pod| {
+        let stats = stats_of(pod, summary)?;
+        Some(pod_disk_usage(pod, stats, parts, resource))
+    };
     let unknown = held.map_or(i64::MAX, |held| {
         ranked
             .iter()
@@ -745,7 +750,8 @@ pub(crate) fn is_first_certain(ranked: &[Arc<Pod>], summary: &Summary, ranking: 
     let Some(first) = evictable.next() else {
         return true;
     };
-    let first = Standing::new(first, known(first).unwrap_or(0), ranking);
+    let first_used = stats_of(first, summary).map_or(0, |stats| used(first, stats, ranking));
+    let first = Standing::new(first, first_used, ranking);
     evictable.all(|pod| {
         let unsure = stats_of(pod, summary).is_none_or(|stats| {
             (parts.rootfs && stats.unsure.layers)

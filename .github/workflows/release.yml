@@ -50,55 +50,15 @@ jobs:
             git push
           fi
 
-  build:
+  # Builds the files and tests them.
+  conformance:
     if: github.ref_type == 'tag'
-    strategy:
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-    env:
-      NAME: vibernetes-${{ github.ref_name }}-${{ matrix.arch }}-linux
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Build the static binary
-        run: |
-          nix build .#vibernetes-static --print-build-logs
-          mkdir release
-          install -m 0755 result/bin/vibernetes "release/$NAME"
-      - name: Generate the SBOM
-        run: |
-          nix shell --inputs-from . nixpkgs#cargo nixpkgs#cargo-cyclonedx -c \
-            cargo cyclonedx --all --format json --spec-version 1.5 \
-              --target ${{ matrix.arch }}-unknown-linux-musl --override-filename sbom
-          mv crates/vibernetes/sbom.json "release/$NAME.cdx.json"
-      - name: Attest build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: release/${{ env.NAME }}
-      - name: Attest the SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: release/${{ env.NAME }}
-          sbom-path: release/${{ env.NAME }}.cdx.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.arch }}
-          path: release/
-          if-no-files-found: error
+    uses: ./.github/workflows/conformance.yml # zizmor: ignore[self-repository] actionlint does not know $/ yet
 
   publish:
-    needs: build
+    needs: conformance
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -111,13 +71,30 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: release-*
           path: release
           merge-multiple: true
-      - run: install -m 0644 dist/vibernetes.service release/
-      - name: Attest the systemd unit
+      - name: Check that the files are of this tag
+        run: |
+          test -f "release/vibernetes-$GITHUB_REF_NAME-x86_64-linux"
+          test -f "release/vibernetes-$GITHUB_REF_NAME-aarch64-linux"
+          install -m 0644 dist/vibernetes.service release/
+      - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: release/vibernetes.service
+          subject-path: |
+            release/vibernetes-*-linux
+            release/vibernetes.service
+      - name: Attest the SBOM of the x86-64 file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/vibernetes-${{ github.ref_name }}-x86_64-linux
+          sbom-path: release/vibernetes-${{ github.ref_name }}-x86_64-linux.cdx.json
+      - name: Attest the SBOM of the aarch64 file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/vibernetes-${{ github.ref_name }}-aarch64-linux
+          sbom-path: release/vibernetes-${{ github.ref_name }}-aarch64-linux.cdx.json
       - run: |
           version=${TAG#v}
           awk -v start="## [$version]" 'index($0, "## [") == 1 { on = index($0, start) == 1 } on' CHANGELOG.md > notes.md

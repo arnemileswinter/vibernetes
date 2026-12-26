@@ -33,10 +33,22 @@ impl Linked {
 /// once, symbolic links not followed, other filesystems mounted inside left out. What
 /// cannot be read counts as nothing.
 pub(crate) fn usage(root: &Path) -> DirectoryUsage {
-    measure(root, MAX_LINKED)
+    usage_while(root, |_| true)
 }
 
-fn measure(root: &Path, max_linked: usize) -> DirectoryUsage {
+/// As [`usage`], as long as `wanted` says so when it is told what was found so far.
+pub(crate) fn usage_while(
+    root: &Path,
+    wanted: impl FnMut(DirectoryUsage) -> bool,
+) -> DirectoryUsage {
+    measure(root, MAX_LINKED, wanted)
+}
+
+fn measure(
+    root: &Path,
+    max_linked: usize,
+    mut wanted: impl FnMut(DirectoryUsage) -> bool,
+) -> DirectoryUsage {
     let mut total = DirectoryUsage::default();
     let Ok(metadata) = std::fs::symlink_metadata(root) else {
         return total;
@@ -50,6 +62,9 @@ fn measure(root: &Path, max_linked: usize) -> DirectoryUsage {
     };
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        if !wanted(total) {
+            break;
+        }
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let Ok(metadata) = entry.metadata() else {
                 continue;
@@ -94,8 +109,8 @@ mod tests {
         assert!(usage(&root).bytes < before.bytes + 100_000);
 
         // Beyond what is remembered such a file is left out rather than counted again.
-        assert_eq!(measure(&root, 1).inodes, 5);
-        assert_eq!(measure(&root, 0).inodes, 4);
+        assert_eq!(measure(&root, 1, |_| true).inodes, 5);
+        assert_eq!(measure(&root, 0, |_| true).inodes, 4);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

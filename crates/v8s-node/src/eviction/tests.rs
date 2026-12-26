@@ -10,7 +10,7 @@ use v8s_api::ident::ResourceScope;
 use super::*;
 use crate::api::EVENTS;
 use crate::cri::fake::FakeRuntime;
-use crate::cri::{ErrorKind, RuntimeError};
+use crate::cri::{ErrorKind, RuntimeError, v1};
 use crate::node::Machine;
 use crate::pod::resources::pod_cgroup_path;
 use crate::{Clock, Config};
@@ -138,6 +138,33 @@ impl Fixture {
         }
     }
 
+    /// Has the runtime say that these writable layers hold so many bytes: as measured just
+    /// now, or not since it started.
+    fn layers(&self, layers: &[(&str, u64, bool)]) {
+        let value = |value| Some(v1::UInt64Value { value });
+        let stats = |(id, bytes, is_new): &(&str, u64, bool)| v1::ContainerStats {
+            attributes: Some(v1::ContainerAttributes {
+                id: (*id).to_owned(),
+                ..v1::ContainerAttributes::default()
+            }),
+            writable_layer: Some(v1::FilesystemUsage {
+                timestamp: if *is_new { i64::MAX } else { 0 },
+                used_bytes: value(*bytes),
+                inodes_used: value(1),
+                ..v1::FilesystemUsage::default()
+            }),
+            ..v1::ContainerStats::default()
+        };
+        let stats = layers.iter().map(stats).collect();
+        self.runtime.set_container_stats(stats);
+    }
+
+    /// Puts a file into the pod's volume `data`.
+    fn volume_file(&self, uid: &str, file: &str, bytes: usize) {
+        let volumes = format!("state/pods/{uid}/volumes/kubernetes.io~empty-dir/data");
+        write(&self.root.join(volumes).join(file), &"x".repeat(bytes));
+    }
+
     async fn events(&self) -> Vec<Value> {
         // The recorder writes from a task of its own.
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -161,6 +188,22 @@ fn memory_only() -> EvictionConfig {
         )],
         ..EvictionConfig::default()
     }
+}
+
+/// Disk space that is always short.
+fn disk_only() -> EvictionConfig {
+    let always = Threshold::hard(Signal::NodeFsAvailable, Amount::Absolute(u64::MAX / 2));
+    EvictionConfig {
+        thresholds: vec![always],
+        ..EvictionConfig::default()
+    }
+}
+
+fn with_volume() -> Value {
+    json!({
+        "containers": [{"name": "c", "image": "i"}],
+        "volumes": [{"name": "data", "emptyDir": {}}],
+    })
 }
 
 fn container(memory_request: &str) -> Value {
@@ -286,14 +329,7 @@ async fn soft_thresholds_wait_for_their_grace_period() {
 
 #[tokio::test(start_paused = true)]
 async fn disk_pressure_clears_unused_images_and_dead_containers_before_pods() {
-    let always = Threshold::hard(Signal::NodeFsAvailable, Amount::Absolute(u64::MAX / 2));
-    let mut f = fixture(
-        "disk",
-        EvictionConfig {
-            thresholds: vec![always],
-            ..EvictionConfig::default()
-        },
-    );
+    let mut f = fixture("disk", disk_only());
     f.runtime.add_local_image("unused");
     f.pod("writer", 0, container(""));
     write(
@@ -301,7 +337,9 @@ async fn disk_pressure_clears_unused_images_and_dead_containers_before_pods() {
         &"x".repeat(50_000),
     );
     f.pod("quiet", 0, container(""));
-    f.runs(&["writer", "quiet"]);
+    let (_, writer) = f.runtime.add_running("writer", "c");
+    let (_, quiet) = f.runtime.add_running("quiet", "c");
+    f.layers(&[(&writer, 0, true), (&quiet, 0, true)]);
 
     assert_eq!(f.manager.synchronize().await, ["writer"]);
     assert_eq!(f.alerts.pressures(), [Pressure::Disk]);
@@ -312,6 +350,97 @@ async fn disk_pressure_clears_unused_images_and_dead_containers_before_pods() {
             .starts_with("The node was low on resource: ephemeral-storage. Threshold quantity: "),
         "{message}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pod_that_fills_the_disk_goes_and_no_other() {
+    let mut f = fixture("hog", disk_only());
+    for (name, bytes) in [("web", 40_000), ("db", 200_000), ("hog", 0)] {
+        f.pod(name, 0, with_volume());
+        f.volume_file(name, "0", bytes);
+    }
+    let active = f.pods.active();
+    f.manager.stats.summary(&active).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    f.volume_file("hog", "1", 2_000_000);
+
+    let before = f.manager.stats.summary(&active).await;
+    let known = before.pod("hog").unwrap().volumes[0].fs.used_bytes.unwrap();
+    assert!(known < 40_000, "measured before it began: {known}");
+    let evicted = f.manager.synchronize().await;
+    assert_eq!(evicted, ["hog"]);
+    f.pods.settle("hog");
+    f.manager.wait_for_cleanup(&evicted).await;
+
+    let enough = Threshold::hard(Signal::NodeFsAvailable, Amount::Absolute(0));
+    f.manager.config.thresholds = vec![enough];
+    f.manager.unresolved.clear();
+    assert!(f.manager.synchronize().await.is_empty());
+    assert!(f.pods.take_order("db").is_none());
+    assert!(f.pods.take_order("web").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_is_evicted_for_what_is_not_measured() {
+    let mut f = fixture("unsure", disk_only());
+    f.runtime.add_local_image("unused");
+    f.pod("db", 0, with_volume());
+    f.volume_file("db", "0", 200_000);
+    f.pod("hog", 0, container(""));
+    let (_, db) = f.runtime.add_running("db", "c");
+    let (_, hog) = f.runtime.add_running("hog", "c");
+
+    // The runtime has not looked at the layer of the hog since the disk got short.
+    f.layers(&[(&db, 0, true), (&hog, 0, false)]);
+    let began = Instant::now();
+    assert!(f.manager.synchronize().await.is_empty());
+    assert_eq!(began.elapsed(), MEASURING_TIMEOUT);
+    assert!(f.runtime.list_images().await.unwrap().is_empty());
+    assert_eq!(f.alerts.pressures(), [Pressure::Disk]);
+    let since = f.manager.undecided.unwrap().at;
+
+    // It does not answer at all: what can be cleared away still is.
+    f.runtime.add_local_image("unused");
+    for _ in 0..3 {
+        f.runtime.fail_next(
+            "ListContainerStats",
+            RuntimeError::new(ErrorKind::Other, "connection refused"),
+        );
+    }
+    f.layers(&[(&db, 0, true), (&hog, 9_000_000, true)]);
+    assert!(f.manager.synchronize().await.is_empty());
+    assert!(f.runtime.list_images().await.unwrap().is_empty());
+    assert_eq!(f.manager.undecided.unwrap().at, since);
+
+    assert_eq!(f.manager.synchronize().await, ["hog"]);
+    assert!(f.manager.undecided.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_whose_container_stopped_on_the_full_disk_is_found() {
+    let mut f = fixture("crashed", disk_only());
+    f.pod("db", 0, with_volume());
+    f.volume_file("db", "0", 200_000);
+    f.pod("layer", 0, container(""));
+    f.pod("logs", 0, container(""));
+    let (_, layer) = f.runtime.add_running("layer", "full");
+    let (_, logs) = f.runtime.add_running("logs", "loud");
+    f.layers(&[(&layer, 5_000_000, true), (&logs, 0, true)]);
+    let log = f.root.join("logs/default_logs_logs/loud/0.log");
+    write(&log, &"x".repeat(2_000_000));
+    f.runtime.exit_container("full", 1);
+    f.runtime.exit_container("loud", 1);
+
+    let evicted = f.manager.synchronize().await;
+    assert_eq!(evicted, ["layer"]);
+    f.pods.settle("layer");
+    f.manager.wait_for_cleanup(&evicted).await;
+    assert!(
+        f.runtime.containers_named("full").is_empty(),
+        "its layer is gone before the next look"
+    );
+    assert_eq!(f.runtime.containers_named("loud").len(), 1);
+    assert_eq!(f.manager.synchronize().await, ["logs"]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -21,6 +21,10 @@ struct Dead {
     log: Option<PathBuf>,
 }
 
+fn label(container: &v1::Container, key: &str) -> String {
+    container.labels.get(key).cloned().unwrap_or_default()
+}
+
 /// Removes a container's log and what was rotated out of it.
 fn remove_log(logs_dir: &Path, log: &Path) {
     let place = Place::of(logs_dir, log);
@@ -80,6 +84,40 @@ impl<R: Runtime> ContainerGc<R> {
         }
     }
 
+    fn dead(&self, container: &v1::Container) -> Dead {
+        let uid = label(container, POD_UID_LABEL);
+        let log = container.metadata.as_ref().filter(|_| !uid.is_empty());
+        let log = log.map(|metadata| {
+            let namespace = label(container, POD_NAMESPACE_LABEL);
+            let pod = label(container, POD_NAME_LABEL);
+            self.pod_logs_dir
+                .join(format!("{namespace}_{pod}_{uid}"))
+                .join(&metadata.name)
+                .join(format!("{}.log", metadata.attempt))
+        });
+        Dead {
+            id: container.id.clone(),
+            created_at: container.created_at,
+            log,
+        }
+    }
+
+    /// Removes the containers of these pods, which have stopped for good, and their logs.
+    ///
+    /// # Errors
+    /// When the runtime does not tell what it holds.
+    pub(crate) async fn clear(&self, uids: &[String]) -> Result<(), RuntimeError> {
+        let running = i32::from(v1::ContainerState::ContainerRunning);
+        let containers = self.runtime.list_containers(None).await?;
+        let dead: Vec<Dead> = containers
+            .iter()
+            .filter(|c| c.state != running && uids.contains(&label(c, POD_UID_LABEL)))
+            .map(|container| self.dead(container))
+            .collect();
+        self.remove(&dead).await;
+        Ok(())
+    }
+
     async fn remove(&self, dead: &[Dead]) {
         for container in dead {
             match self.runtime.remove_container(&container.id).await {
@@ -107,24 +145,9 @@ impl<R: Runtime> ContainerGc<R> {
         let running = i32::from(v1::ContainerState::ContainerRunning);
         let mut units: HashMap<(String, String), Vec<Dead>> = HashMap::new();
         for container in containers.iter().filter(|c| c.state != running) {
-            let label = |key: &str| container.labels.get(key).cloned().unwrap_or_default();
-            let metadata = container.metadata.clone().unwrap_or_default();
-            let uid = label(POD_UID_LABEL);
-            let log = (!uid.is_empty()).then(|| {
-                self.pod_logs_dir
-                    .join(format!(
-                        "{}_{}_{uid}",
-                        label(POD_NAMESPACE_LABEL),
-                        label(POD_NAME_LABEL)
-                    ))
-                    .join(&metadata.name)
-                    .join(format!("{}.log", metadata.attempt))
-            });
-            units.entry((uid, metadata.name)).or_default().push(Dead {
-                id: container.id.clone(),
-                created_at: container.created_at,
-                log,
-            });
+            let name = container.metadata.clone().unwrap_or_default().name;
+            let unit = units.entry((label(container, POD_UID_LABEL), name));
+            unit.or_default().push(self.dead(container));
         }
         let mut kept: Vec<Vec<Dead>> = Vec::with_capacity(units.len());
         for ((uid, _), mut unit) in units {

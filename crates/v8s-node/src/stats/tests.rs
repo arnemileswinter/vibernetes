@@ -239,7 +239,7 @@ async fn pods_combine_their_cgroup_the_runtime_and_the_disk() {
         again.pod("u1").unwrap().volumes[0].fs.used_bytes,
         Some(scratch)
     );
-    tokio::time::sleep(DISK_USAGE_MAX_AGE).await;
+    tokio::time::sleep(pod_disk::MAX_AGE).await;
     let later = f.provider.summary(std::slice::from_ref(&pod)).await;
     assert!(later.pod("u1").unwrap().volumes[0].fs.used_bytes.unwrap() > scratch + 90_000);
 

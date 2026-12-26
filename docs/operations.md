@@ -749,8 +749,16 @@ again. A plain `cargo build` says `unknown`.
 
 ## Disk and clock
 
-- Behaviour on a full disk is not documented here: it has not been traced or
-  tested.
+- What a server does on a full disk is not documented here: it has not been
+  traced or tested.
+- A node short of disk space or inodes first removes dead containers and unused
+  images, then measures what its pods hold and evicts the one that comes first.
+  While that is uncertain, because directories are still being measured or the
+  container runtime does not answer, it evicts nobody, says so once in its log
+  and repeats all three every 10 s. The node keeps the condition `DiskPressure`
+  and takes no new pods but critical ones meanwhile. As long as the runtime
+  stays away nothing frees the space: neither images and containers nor the
+  volumes of running pods can go without it.
 - Certificates are valid from 5 minutes before they are issued, so keep the
   clocks of all machines well within 5 minutes of each other. Control-plane
   servers further apart refuse each other (`CertificateExpired` or

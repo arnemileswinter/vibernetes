@@ -12,11 +12,12 @@ mod containers;
 pub(crate) mod disk;
 pub(crate) mod host;
 mod load;
+mod pod_disk;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -24,9 +25,10 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use self::cgroup::Memory;
-use self::containers::{OfPod, Running, Told};
+use self::containers::{OfPod, Told, Used};
 use self::disk::DirectoryUsage;
 use self::load::{IoStats, PsiStats, SwapStats};
+use self::pod_disk::{Directories, PodDisk, PodDisks, Sizes};
 use crate::cri::{Runtime, v1};
 use crate::node::Machine;
 use crate::pod::generate::{pod_dir, pod_log_dir};
@@ -47,8 +49,11 @@ const AGENT_CONTAINER: &str = "kubelet";
 const RUNTIME_CONTAINER: &str = "runtime";
 /// The interface the kubelet takes for the default one of a machine.
 const DEFAULT_INTERFACE: &str = "eth0";
-/// Directory sizes are measured again once they are this old.
-const DISK_USAGE_MAX_AGE: Duration = Duration::from_secs(60);
+/// How long a summary waits for the sizes of directories.
+const DISK_USAGE_PATIENCE: Duration = Duration::from_secs(5);
+/// The runtime measures writable layers in the background; how often it is asked whether
+/// it has.
+const LAYERS_POLL: Duration = Duration::from_secs(1);
 /// That the runtime tells too little is said in the journal once in this time.
 const COMPLAIN_EVERY: Duration = Duration::from_secs(60);
 const EMPTY_DIR_PLUGIN: &str = "kubernetes.io~empty-dir";
@@ -150,6 +155,56 @@ pub(crate) struct PodStats {
     pub ephemeral_storage: Option<FsStats>,
     #[serde(rename = "process_stats", skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessStats>,
+    #[serde(skip)]
+    pub idle: IdleContainers,
+    #[serde(skip)]
+    pub unsure: Unsure,
+}
+
+/// What the containers of a pod that do not run hold on disk. As upstream the summary does
+/// not show it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct IdleContainers {
+    pub layers: DirectoryUsage,
+    pub logs: DirectoryUsage,
+}
+
+/// Which figures of [`StatsProvider::measured`] were not measured in time: the pod holds at
+/// least that much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Unsure {
+    /// The writable layers of its containers.
+    pub layers: bool,
+    /// Its logs and volumes.
+    pub directories: bool,
+}
+
+/// A moment on both clocks: that of the machine, which the runtime goes by, and one that
+/// nobody sets.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Moment {
+    pub at: Instant,
+    unix_nanos: i64,
+}
+
+impl Moment {
+    pub(crate) fn now() -> Self {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Self {
+            at: Instant::now(),
+            unix_nanos: i64::try_from(since_epoch.as_nanos()).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// How new the figures of a summary have to be, and until when it waits for them.
+#[derive(Clone, Copy)]
+struct Wanted {
+    /// `None` takes those that are there.
+    since: Option<Moment>,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
@@ -377,21 +432,30 @@ pub(crate) struct StatsProvider<R> {
     /// its system containers, the pods of the last summary and those of their containers
     /// whose use the runtime did not tell.
     cpu_samples: Mutex<HashMap<String, (u64, i64)>>,
-    /// Measured directory sizes per pod, of the pods of the last summary.
-    disk: Mutex<HashMap<String, (Instant, Arc<PodDisk>)>>,
+    /// Of the pods of the last summary.
+    disk: PodDisks,
     /// The volumes that do not count towards what a pod holds on the node's filesystem.
     volume_usage: Option<Arc<VolumeUsage>>,
     /// When the journal was last told that the runtime tells too little.
     complained: Mutex<Option<Instant>>,
 }
 
-/// What one pod holds on the node's filesystem.
-#[derive(Debug, Default)]
-struct PodDisk {
-    /// By container name.
-    logs: HashMap<String, DirectoryUsage>,
-    /// By volume name.
-    volumes: Vec<(String, DirectoryUsage)>,
+fn layer(used: &Used) -> Option<&v1::FilesystemUsage> {
+    used.usage.as_ref()?.writable_layer.as_ref()
+}
+
+fn layer_usage(layer: &v1::FilesystemUsage) -> DirectoryUsage {
+    DirectoryUsage {
+        bytes: value(layer.used_bytes.as_ref()).unwrap_or(0),
+        inodes: value(layer.inodes_used.as_ref()).unwrap_or(0),
+    }
+}
+
+fn sum(usages: impl Iterator<Item = DirectoryUsage>) -> DirectoryUsage {
+    usages.fold(DirectoryUsage::default(), |sum, usage| DirectoryUsage {
+        bytes: sum.bytes + usage.bytes,
+        inodes: sum.inodes + usage.inodes,
+    })
 }
 
 impl<R: Runtime> StatsProvider<R> {
@@ -409,7 +473,7 @@ impl<R: Runtime> StatsProvider<R> {
             pod_logs_dir: config.pod_logs_dir.clone(),
             proc: PathBuf::from("/proc"),
             cpu_samples: Mutex::new(HashMap::new()),
-            disk: Mutex::new(HashMap::new()),
+            disk: PodDisks::default(),
             volume_usage: None,
             complained: Mutex::new(None),
         }
@@ -579,32 +643,35 @@ impl<R: Runtime> StatsProvider<R> {
         })
     }
 
+    /// Has the filesystems count what was deleted as free: some do only once the deletion
+    /// is on disk.
+    pub(crate) async fn settle_deletions(&self) {
+        let images = self.runtime.image_fs_info().await.unwrap_or_default();
+        let images = images.image_filesystems.into_iter();
+        let mut places = vec![self.root_dir.clone()];
+        places.extend(images.filter_map(|fs| Some(fs.fs_id?.mountpoint.into())));
+        let synced = tokio::task::spawn_blocking(move || {
+            places.iter().try_for_each(|place| sys::sync(place))
+        });
+        if let Ok(Err(error)) = synced.await {
+            tracing::debug!(%error, "syncing the filesystems of the pods failed");
+        }
+    }
+
     /// Whether images live on another filesystem than the agent's state.
     pub(crate) async fn has_dedicated_image_fs(&self) -> Option<bool> {
         let (filesystems, _) = self.filesystems().await;
         Some(filesystems.node?.device != filesystems.image?.device)
     }
 
-    /// Sizes of the pod's log and volume directories, measured at most once per
-    /// [`DISK_USAGE_MAX_AGE`].
-    async fn pod_disk(&self, pod: &Arc<Pod>) -> Arc<PodDisk> {
-        let pod_uid = uid(pod).to_owned();
-        let cached = self
-            .disk
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&pod_uid)
-            .filter(|(at, _)| at.elapsed() < DISK_USAGE_MAX_AGE)
-            .map(|(_, disk)| disk.clone());
-        if let Some(disk) = cached {
-            return disk;
-        }
-        let logs = pod_log_dir(&self.pod_logs_dir, pod);
-        let Ok(dir) = pod_dir(&self.root_dir, &pod_uid) else {
-            return Arc::default();
+    async fn pod_disk(&self, pod: &Pod, wanted: Wanted) -> Sizes {
+        let Ok(dir) = pod_dir(&self.root_dir, uid(pod)) else {
+            return Sizes {
+                disk: Arc::default(),
+                whole: true,
+            };
         };
-        let volumes = dir.join("volumes").join(EMPTY_DIR_PLUGIN);
-        let on_disk: Vec<String> = pod
+        let on_disk = pod
             .spec
             .iter()
             .flat_map(|s| s.volumes.iter().flatten())
@@ -612,46 +679,31 @@ impl<R: Runtime> StatsProvider<R> {
                 v.empty_dir
                     .as_ref()
                     .is_some_and(|e| e.medium.as_deref().unwrap_or_default().is_empty())
-            })
-            .map(|v| v.name.clone())
-            .collect();
-        let measured = tokio::task::spawn_blocking(move || PodDisk {
-            logs: std::fs::read_dir(&logs)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().into_string().ok()?;
-                    Some((name, disk::usage(&entry.path())))
-                })
-                .collect(),
-            volumes: on_disk
-                .into_iter()
-                .map(|name| {
-                    let usage = disk::usage(&volumes.join(&name));
-                    (name, usage)
-                })
-                .collect(),
-        })
-        .await
-        .unwrap_or_default();
-        let measured = Arc::new(measured);
-        self.disk
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(pod_uid, (Instant::now(), measured.clone()));
-        measured
+            });
+        let directories = Directories {
+            logs: pod_log_dir(&self.pod_logs_dir, pod),
+            volumes: dir.join("volumes").join(EMPTY_DIR_PLUGIN),
+            names: on_disk.map(|v| v.name.clone()).collect(),
+        };
+        let deadline = wanted.deadline;
+        match wanted.since {
+            Some(since) => {
+                let disk = &self.disk;
+                disk.since(uid(pod), &directories, since.at, deadline).await
+            }
+            None => self.disk.recent(uid(pod), &directories, deadline).await,
+        }
     }
 
     fn container(
         &self,
-        running: &Running,
+        running: &Used,
         filesystems: &Filesystems,
         disk: &PodDisk,
         pod_cgroup: &Path,
         keep: &mut Vec<String>,
     ) -> Option<ContainerStats> {
-        let Running { container, usage } = running;
+        let Used { container, usage } = running;
         let name = container.metadata.as_ref()?.name.clone();
         let time = self.now();
         let cgroup = pod_cgroup.join(format!("{CONTAINER_SCOPE}{}.scope", container.id));
@@ -682,20 +734,15 @@ impl<R: Runtime> StatsProvider<R> {
                 psi: psi(&cgroup, "memory"),
             })
             .or_else(|| Some(self.memory(&cgroup, of_cgroup.as_ref()?)));
-        let layer = usage
-            .as_ref()
-            .and_then(|usage| usage.writable_layer.as_ref());
-        let rootfs = layer.map(|layer| {
-            let usage = DirectoryUsage {
-                bytes: value(layer.used_bytes.as_ref()).unwrap_or(0),
-                inodes: value(layer.inodes_used.as_ref()).unwrap_or(0),
-            };
+        let rootfs = layer(running).map(|layer| {
+            let usage = layer_usage(layer);
             FsStats::of_usage(usage, filesystems.image.as_ref(), time.clone())
         });
         let logs = disk
             .logs
-            .get(&name)
-            .map(|usage| FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()));
+            .iter()
+            .find(|(container, _)| *container == name)
+            .map(|(_, usage)| FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()));
         Some(ContainerStats {
             name,
             start_time: Some(api::time_from_nanos(container.created_at)),
@@ -720,12 +767,13 @@ impl<R: Runtime> StatsProvider<R> {
         pod: &Arc<Pod>,
         runs: &OfPod,
         filesystems: &Filesystems,
+        wanted: Wanted,
         keep: &mut Vec<String>,
     ) -> PodStats {
         let pod_uid = uid(pod);
         let time = self.now();
         let cgroup = self.cgroup_root.join(pod_cgroup_path(pod));
-        let disk = self.pod_disk(pod).await;
+        let Sizes { disk, whole } = self.pod_disk(pod, wanted).await;
         let containers: Vec<ContainerStats> = runs
             .containers
             .iter()
@@ -752,6 +800,21 @@ impl<R: Runtime> StatsProvider<R> {
             ephemeral.inodes += volume.fs.inodes_used.unwrap_or(0);
         }
         volumes.extend(self.mounted_volumes(pod));
+        let of_idle = disk
+            .logs
+            .iter()
+            .filter(|(name, _)| containers.iter().all(|c| c.name != *name));
+        let idle = IdleContainers {
+            layers: sum(runs.idle.iter().filter_map(layer).map(layer_usage)),
+            logs: sum(of_idle.map(|(_, usage)| *usage)),
+        };
+        let unsure = Unsure {
+            layers: wanted.since.is_some_and(|since| {
+                let mut all = runs.containers.iter().chain(&runs.idle);
+                all.any(|c| layer(c).is_none_or(|layer| layer.timestamp < since.unix_nanos))
+            }),
+            directories: !whole,
+        };
         let network = runs
             .sandbox
             .as_ref()
@@ -778,11 +841,47 @@ impl<R: Runtime> StatsProvider<R> {
                 time,
             )),
             process: Some(ProcessStats { process_count }),
+            idle,
+            unsure,
         }
     }
 
-    /// The usage of the node and of each of `pods` as of now.
+    /// The usage of the node and of each of `pods` as of now. What they hold on disk was
+    /// measured within the last minute, or longer ago where that takes its time.
     pub(crate) async fn summary(&self, pods: &[Arc<Pod>]) -> Summary {
+        let wanted = Wanted {
+            since: None,
+            deadline: Instant::now() + DISK_USAGE_PATIENCE,
+        };
+        self.summarize(pods, wanted).await
+    }
+
+    /// As [`Self::summary`], with nothing among the disk usage of the pods that was measured
+    /// before `since`. Waits up to `patience` for it, for the writable layers only where
+    /// they matter; [`PodStats::unsure`] says what is not known by then.
+    pub(crate) async fn measured(
+        &self,
+        pods: &[Arc<Pod>],
+        since: Moment,
+        layers_matter: bool,
+        patience: Duration,
+    ) -> Summary {
+        let deadline = Instant::now() + patience;
+        let wanted = Wanted {
+            since: Some(since),
+            deadline,
+        };
+        loop {
+            let summary = self.summarize(pods, wanted).await;
+            let old = layers_matter && summary.pods.iter().any(|pod| pod.unsure.layers);
+            if !old || summary.incomplete || Instant::now() >= deadline {
+                return summary;
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + LAYERS_POLL)).await;
+        }
+    }
+
+    async fn summarize(&self, pods: &[Arc<Pod>], wanted: Wanted) -> Summary {
         let time = self.now();
         let mut keep = Vec::with_capacity(pods.len() + 4);
         let (filesystems, image_usage) = self.filesystems().await;
@@ -827,18 +926,24 @@ impl<R: Runtime> StatsProvider<R> {
 
         let mut stats = Vec::with_capacity(pods.len());
         let nothing = OfPod::default();
+        // All are begun before one is waited for.
+        let at_once = Wanted {
+            deadline: Instant::now(),
+            ..wanted
+        };
+        for pod in pods {
+            self.pod_disk(pod, at_once).await;
+        }
         for pod in pods {
             let runs = told.pods.get(uid(pod)).unwrap_or(&nothing);
-            stats.push(self.pod(pod, runs, &filesystems, &mut keep).await);
+            stats.push(self.pod(pod, runs, &filesystems, wanted, &mut keep).await);
         }
         self.cpu_samples
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|key, _| keep.contains(key));
         self.disk
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|pod_uid, _| pods.iter().any(|p| uid(p) == pod_uid));
+            .retain(|pod_uid| pods.iter().any(|p| uid(p) == pod_uid));
         Summary {
             node,
             pods: stats,

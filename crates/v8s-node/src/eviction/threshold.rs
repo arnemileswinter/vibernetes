@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use v8s_api::quantity::{Format, Quantity};
 
 use crate::pod::resources::{QosClass, qos_class};
+use crate::stats::disk::DirectoryUsage;
 use crate::stats::{FsStats, PODS_CONTAINER, PodStats, Summary, VolumeStats};
 
 /// What the node can run short of.
@@ -544,10 +545,24 @@ fn fs_amount(fs: Option<&FsStats>, resource: Resource) -> i64 {
     i64::try_from(amount.unwrap_or(0)).unwrap_or(i64::MAX)
 }
 
+fn directory_amount(usage: DirectoryUsage, resource: Resource) -> i64 {
+    let amount = match resource {
+        Resource::Inodes => usage.inodes,
+        _ => usage.bytes,
+    };
+    i64::try_from(amount).unwrap_or(i64::MAX)
+}
+
 /// What evicting the pod frees on the filesystem; what it keeps in volumes from elsewhere,
 /// such as those of claims, is not part of it.
 fn pod_disk_usage(pod: &Pod, stats: &PodStats, parts: DiskParts, resource: Resource) -> i64 {
     let mut used: i64 = 0;
+    if parts.rootfs {
+        used = used.saturating_add(directory_amount(stats.idle.layers, resource));
+    }
+    if parts.logs {
+        used = used.saturating_add(directory_amount(stats.idle.logs, resource));
+    }
     for container in &stats.containers {
         if parts.rootfs {
             used = used.saturating_add(fs_amount(container.rootfs.as_ref(), resource));
@@ -577,12 +592,9 @@ pub(crate) fn memory_usage(stats: &PodStats) -> i64 {
     i64::try_from(used.unwrap_or(0)).unwrap_or(i64::MAX)
 }
 
-fn process_usage(stats: &PodStats) -> u64 {
-    stats
-        .process
-        .as_ref()
-        .and_then(|p| p.process_count)
-        .unwrap_or(0)
+fn process_usage(stats: &PodStats) -> i64 {
+    let count = stats.process.as_ref().and_then(|p| p.process_count);
+    i64::try_from(count.unwrap_or(0)).unwrap_or(i64::MAX)
 }
 
 /// How pods are ordered for eviction under one signal.
@@ -629,57 +641,119 @@ impl Ranking {
     }
 }
 
+/// What decides which of two pods goes first.
+struct Standing {
+    /// It uses more than it requests.
+    exceeds: bool,
+    priority: i32,
+    /// By how much its usage is above the request.
+    above: Quantity,
+}
+
+impl Standing {
+    /// That of a pod which uses `used` of what `ranking` is about.
+    fn new(pod: &Pod, used: i64, ranking: Ranking) -> Self {
+        // The request the pod is held against, and the one its usage is measured from;
+        // inodes are not requested, yet storage requests rank them.
+        let nothing = Quantity::new(0, Format::DecimalSI);
+        let (held, request) = match ranking {
+            Ranking::Memory => {
+                let request = pod_request(pod, Resource::Memory);
+                (Some(request.clone()), request)
+            }
+            Ranking::Disk(_, resource) => {
+                let request = pod_request(pod, Resource::EphemeralStorage);
+                let held = match resource {
+                    Resource::EphemeralStorage => request.clone(),
+                    _ => nothing,
+                };
+                (Some(held), request)
+            }
+            Ranking::Pids => (None, nothing),
+        };
+        let mut above = Quantity::new(used, Format::BinarySI);
+        above.sub(&request);
+        Self {
+            exceeds: held.is_some_and(|held| held.cmp_i64(used) == Ordering::Less),
+            priority: priority(pod),
+            above,
+        }
+    }
+
+    fn order(&self, other: &Self) -> Ordering {
+        other
+            .exceeds
+            .cmp(&self.exceeds)
+            .then_with(|| self.priority.cmp(&other.priority))
+            .then_with(|| other.above.cmp(&self.above))
+    }
+}
+
+fn used(pod: &Pod, stats: &PodStats, ranking: Ranking) -> i64 {
+    match ranking {
+        Ranking::Memory => memory_usage(stats),
+        Ranking::Pids => process_usage(stats),
+        Ranking::Disk(parts, resource) => pod_disk_usage(pod, stats, parts, resource),
+    }
+}
+
+fn stats_of<'a>(pod: &Pod, summary: &'a Summary) -> Option<&'a PodStats> {
+    summary.pod(pod.metadata.uid.as_deref().unwrap_or_default())
+}
+
 /// Orders `pods` so that the first is evicted first: pods without stats, then pods using
 /// more than they request, then by priority, then by how far usage exceeds the request.
 /// Under pressure on process ids only priority and the number of processes count.
 pub(crate) fn rank(pods: &mut [Arc<Pod>], summary: &Summary, ranking: Ranking) {
-    let stats = |pod: &Pod| summary.pod(pod.metadata.uid.as_deref().unwrap_or_default());
-    // What the pod uses, the request it is held against, and the request its usage is
-    // measured from; inodes are not requested, yet storage requests rank them.
-    let usage = |pod: &Pod, stats: &PodStats| -> (i64, Quantity, Quantity) {
-        match ranking {
-            Ranking::Memory => {
-                let request = pod_request(pod, Resource::Memory);
-                (memory_usage(stats), request.clone(), request)
-            }
-            Ranking::Disk(parts, resource) => (
-                pod_disk_usage(pod, stats, parts, resource),
-                match resource {
-                    Resource::EphemeralStorage => pod_request(pod, resource),
-                    _ => Quantity::new(0, Format::DecimalSI),
-                },
-                pod_request(pod, Resource::EphemeralStorage),
-            ),
-            Ranking::Pids => (
-                0,
-                Quantity::new(0, Format::DecimalSI),
-                Quantity::new(0, Format::DecimalSI),
-            ),
-        }
+    let standing = |pod: &Pod| {
+        let stats = stats_of(pod, summary)?;
+        Some(Standing::new(pod, used(pod, stats, ranking), ranking))
     };
-    pods.sort_by(|a, b| {
-        let (Some(a_stats), Some(b_stats)) = (stats(a), stats(b)) else {
-            // A pod without stats goes before one with.
-            return stats(a).is_some().cmp(&stats(b).is_some());
-        };
-        if ranking == Ranking::Pids {
-            return priority(a)
-                .cmp(&priority(b))
-                .then_with(|| process_usage(b_stats).cmp(&process_usage(a_stats)));
-        }
-        let (a_used, a_held, a_request) = usage(a, a_stats);
-        let (b_used, b_held, b_request) = usage(b, b_stats);
-        let exceeds = |used: i64, request: &Quantity| request.cmp_i64(used) == Ordering::Less;
-        let above = |used: i64, request: &Quantity| {
-            let mut over = Quantity::new(used, Format::BinarySI);
-            over.sub(request);
-            over
-        };
-        exceeds(b_used, &b_held)
-            .cmp(&exceeds(a_used, &a_held))
-            .then_with(|| priority(a).cmp(&priority(b)))
-            .then_with(|| above(b_used, &b_request).cmp(&above(a_used, &a_request)))
+    pods.sort_by(|a, b| match (standing(a), standing(b)) {
+        (Some(a), Some(b)) => a.order(&b),
+        (a, b) => a.is_some().cmp(&b.is_some()),
     });
+}
+
+/// Whether it is certain that of the `ranked` pods the first evictable one goes first,
+/// although some may hold more on disk than was measured of them. More than the filesystem
+/// holds besides what is known of the pods it cannot be.
+pub(crate) fn is_first_certain(ranked: &[Arc<Pod>], summary: &Summary, ranking: Ranking) -> bool {
+    let Ranking::Disk(parts, resource) = ranking else {
+        return true;
+    };
+    let node = &summary.node;
+    let fs = if parts.logs || parts.volumes {
+        node.fs.as_ref()
+    } else {
+        node.runtime.as_ref().and_then(|r| r.image_fs.as_ref())
+    };
+    let held = fs.and_then(|fs| match resource {
+        Resource::Inodes => fs.inodes?.checked_sub(fs.inodes_free?),
+        _ => fs.capacity_bytes?.checked_sub(fs.available_bytes?),
+    });
+    let known = |pod: &Pod| stats_of(pod, summary).map(|stats| used(pod, stats, ranking));
+    let unknown = held.map_or(i64::MAX, |held| {
+        ranked
+            .iter()
+            .filter_map(|pod| known(pod))
+            .fold(i64::try_from(held).unwrap_or(i64::MAX), i64::saturating_sub)
+            .max(0)
+    });
+
+    let mut evictable = ranked.iter().filter(|pod| !is_critical(pod));
+    let Some(first) = evictable.next() else {
+        return true;
+    };
+    let first = Standing::new(first, known(first).unwrap_or(0), ranking);
+    evictable.all(|pod| {
+        let unsure = stats_of(pod, summary).is_none_or(|stats| {
+            (parts.rootfs && stats.unsure.layers)
+                || ((parts.logs || parts.volumes) && stats.unsure.directories)
+        });
+        let most = known(pod).unwrap_or(0).saturating_add(unknown);
+        !unsure || Standing::new(pod, most, ranking).order(&first) != Ordering::Less
+    })
 }
 
 /// Whether a pod may start while the node is under `pressures`: always when it is

@@ -16,8 +16,8 @@ pub(crate) use self::flags::EvictionFlags;
 pub use self::threshold::{Amount, EvictionConfig, Signal, Threshold};
 use self::threshold::{
     Observations, PressuresSeen, Ranking, Resource, by_eviction_priority, first_observed_at,
-    memory_usage, merge_thresholds, met_grace_period, observe, pressures_last_observed,
-    pressures_since, rank, thresholds_met,
+    is_first_certain, memory_usage, merge_thresholds, met_grace_period, observe,
+    pressures_last_observed, pressures_since, rank, thresholds_met,
 };
 pub(crate) use self::threshold::{Pressure, is_critical};
 use crate::container_gc::ContainerGc;
@@ -28,7 +28,7 @@ use crate::node::Alerts;
 use crate::pod::admission::{Obstacle, Rejection};
 use crate::pod::directory::{PodDirectory, Termination, time_to_kill};
 use crate::pod::runtime_pod::{describe, uid};
-use crate::stats::{PodStats, StatsProvider};
+use crate::stats::{Moment, PodStats, StatsProvider, Summary};
 use crate::supervision;
 
 const MONITORING_INTERVAL: Duration = Duration::from_secs(10);
@@ -36,6 +36,9 @@ const MONITORING_INTERVAL: Duration = Duration::from_secs(10);
 /// its containers should have stopped.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_POLL: Duration = Duration::from_secs(1);
+/// How long one look waits for what the pods hold on disk; the next goes on from there.
+/// The runtime measures the writable layers every ten seconds.
+const MEASURING_TIMEOUT: Duration = Duration::from_secs(10);
 /// What a pod evicted for a hard threshold gets to stop.
 const IMMEDIATE_GRACE_SECONDS: i64 = 1;
 /// What the API gives a pod that names no grace period.
@@ -278,6 +281,10 @@ pub(crate) struct EvictionManager<R> {
     pressures_seen: PressuresSeen,
     /// The thresholds met at the last look whose minimum reclaim is still owed.
     unresolved: Vec<Threshold>,
+    /// Since when it is unclear which pod to evict for disk space or inodes.
+    undecided: Option<Moment>,
+    /// The last eviction was to free disk space or inodes.
+    freeing_disk: bool,
 }
 
 impl<R: Runtime> EvictionManager<R> {
@@ -315,6 +322,8 @@ impl<R: Runtime> EvictionManager<R> {
             first_observed: HashMap::new(),
             pressures_seen: PressuresSeen::new(),
             unresolved: Vec::new(),
+            undecided: None,
+            freeing_disk: false,
         }
     }
 
@@ -355,12 +364,53 @@ impl<R: Runtime> EvictionManager<R> {
             tracing::warn!(%error, "removing unused images failed");
         }
         let summary = self.stats.summary(&self.pods.active()).await;
-        thresholds_met(&self.thresholds, &observe(&summary), true).is_empty()
+        self.is_relieved(&summary)
+    }
+
+    fn is_relieved(&self, summary: &Summary) -> bool {
+        thresholds_met(&self.thresholds, &observe(summary), true).is_empty()
+    }
+
+    /// The pods in the order in which they are evicted for disk space or inodes, and the
+    /// figures behind it, all measured since the shortage was seen at `seen`. `None` when
+    /// nobody is to be evicted now: there is room again, or it is not certain yet who
+    /// comes first. No pod pays for figures that are missing or old.
+    async fn ranked_by_disk(
+        &mut self,
+        ranking: Ranking,
+        seen: Moment,
+    ) -> Option<(Vec<Arc<Pod>>, Summary)> {
+        let since = self.undecided.unwrap_or(seen);
+        let mut pods = self.pods.active();
+        let layers = matches!(ranking, Ranking::Disk(parts, _) if parts.rootfs);
+        let summary = self
+            .stats
+            .measured(&pods, since, layers, MEASURING_TIMEOUT)
+            .await;
+        if self.is_relieved(&summary) {
+            tracing::info!("pressure relieved without evicting pods");
+            self.undecided = None;
+            return None;
+        }
+        rank(&mut pods, &summary, ranking);
+        if !summary.incomplete && is_first_certain(&pods, &summary, ranking) {
+            self.undecided = None;
+            return Some((pods, summary));
+        }
+        if self.undecided.replace(since).is_none() {
+            tracing::warn!(
+                runtime_answers = !summary.incomplete,
+                "the node is short of disk space or inodes, and what its pods hold is not \
+                 known yet: no pod is evicted until it is"
+            );
+        }
+        None
     }
 
     /// One look at the node. Returns the uids of the pods it evicted: every pod over its
     /// own storage limits, or else at most one to relieve the node.
     async fn synchronize(&mut self) -> Vec<String> {
+        let began = Moment::now();
         if self.dedicated_image_fs.is_none() {
             self.dedicated_image_fs = self.stats.has_dedicated_image_fs().await;
             self.thresholds = self
@@ -369,8 +419,8 @@ impl<R: Runtime> EvictionManager<R> {
         }
         let dedicated_image_fs = self.dedicated_image_fs.unwrap_or(false);
         let mut active = self.pods.active();
-        let summary = self.stats.summary(&active).await;
-        let observations = observe(&summary);
+        let mut summary = self.stats.summary(&active).await;
+        let mut observations = observe(&summary);
         let now = Instant::now();
 
         let mut met = thresholds_met(&self.thresholds, &observations, false);
@@ -410,11 +460,13 @@ impl<R: Runtime> EvictionManager<R> {
             }
         }
         if !over_limit.is_empty() {
+            self.freeing_disk = true;
             return over_limit;
         }
 
         by_eviction_priority(&mut met);
         let Some(to_reclaim) = met.first().copied() else {
+            self.undecided = None;
             return Vec::new();
         };
         let resource = to_reclaim.signal.resource();
@@ -430,17 +482,25 @@ impl<R: Runtime> EvictionManager<R> {
             .await
         {
             tracing::info!("pressure relieved without evicting pods");
+            self.undecided = None;
             return Vec::new();
         }
         if active.is_empty() {
             tracing::warn!("eviction thresholds are met, but no pods are active to evict");
             return Vec::new();
         }
-        rank(
-            &mut active,
-            &summary,
-            Ranking::of(to_reclaim.signal, dedicated_image_fs),
-        );
+        let ranking = Ranking::of(to_reclaim.signal, dedicated_image_fs);
+        self.freeing_disk = matches!(ranking, Ranking::Disk(..));
+        if self.freeing_disk {
+            let Some(ranked) = self.ranked_by_disk(ranking, began).await else {
+                return Vec::new();
+            };
+            (active, summary) = ranked;
+            observations = observe(&summary);
+        } else {
+            self.undecided = None;
+            rank(&mut active, &summary, ranking);
+        }
         for pod in &active {
             let grace_seconds = if to_reclaim.is_hard() {
                 IMMEDIATE_GRACE_SECONDS
@@ -468,6 +528,10 @@ impl<R: Runtime> EvictionManager<R> {
                 crate::metrics::evicted(to_reclaim.signal.as_str(), Some(now.elapsed()));
                 return vec![uid(pod).to_owned()];
             }
+            if self.freeing_disk && !is_critical(pod) {
+                // It has gone meanwhile. Only the first was certain.
+                return Vec::new();
+            }
         }
         tracing::warn!("unable to evict any pods from the node");
         Vec::new()
@@ -490,6 +554,20 @@ impl<R: Runtime> EvictionManager<R> {
                 return;
             }
             tokio::time::sleep(CLEANUP_POLL).await;
+        }
+        let clearing = async {
+            if let Err(error) = self.container_gc.clear(evicted).await {
+                tracing::warn!(%error, "removing the containers of evicted pods failed");
+            }
+            if self.freeing_disk {
+                self.stats.settle_deletions().await;
+            }
+        };
+        if tokio::time::timeout(CLEANUP_TIMEOUT, clearing)
+            .await
+            .is_err()
+        {
+            tracing::warn!(pods = ?evicted, "what evicted pods leave behind is not gone in time");
         }
     }
 

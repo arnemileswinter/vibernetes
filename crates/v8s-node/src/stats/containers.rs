@@ -1,4 +1,4 @@
-//! The running containers of the node's pods and what the runtime says they use.
+//! The containers of the node's pods and what the runtime says they use.
 //!
 //! The runtime is asked per container, not per sandbox: containerd answers for all
 //! sandboxes or, when it cannot read the cgroup of one, for none.
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::cri::{Runtime, RuntimeError, v1};
 use crate::pod::runtime_pod::POD_UID_LABEL;
 
-pub(super) struct Running {
+pub(super) struct Used {
     pub container: v1::Container,
     /// `None` when the runtime did not say.
     pub usage: Option<v1::ContainerStats>,
@@ -19,7 +19,10 @@ pub(super) struct Running {
 pub(super) struct OfPod {
     /// The id of its newest ready sandbox.
     pub sandbox: Option<String>,
-    pub containers: Vec<Running>,
+    /// Those that run.
+    pub containers: Vec<Used>,
+    /// Those that do not, or not any more.
+    pub idle: Vec<Used>,
 }
 
 /// What the runtime told of the pods, by uid, and what it failed to tell.
@@ -57,13 +60,15 @@ impl Told {
         }
         let running = i32::from(v1::ContainerState::ContainerRunning);
         for container in containers {
-            if container.state != running {
-                continue;
-            }
             if let Some(uid) = container.labels.get(POD_UID_LABEL).cloned() {
                 let usage = usage.remove(&container.id);
                 let of_pod = told.pods.entry(uid).or_default();
-                of_pod.containers.push(Running { container, usage });
+                let list = if container.state == running {
+                    &mut of_pod.containers
+                } else {
+                    &mut of_pod.idle
+                };
+                list.push(Used { container, usage });
             }
         }
         told

@@ -61,6 +61,11 @@ pub(crate) fn filesystem(path: &Path) -> io::Result<Filesystem> {
     })
 }
 
+/// Writes everything of the filesystem that holds `path` to its disk.
+pub(crate) fn sync(path: &Path) -> io::Result<()> {
+    Ok(rustix::fs::syncfs(std::fs::File::open(path)?)?)
+}
+
 /// Whether the agent may mount and change ownership at all.
 pub(crate) fn is_root() -> bool {
     rustix::process::geteuid().is_root()

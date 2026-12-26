@@ -4,7 +4,7 @@ use super::*;
 use crate::api;
 use crate::stats::{
     ContainerStats, MemoryStats, NodeStats, PodReference, ProcessStats, RlimitStats, RuntimeStats,
-    VolumeStats,
+    Unsure, VolumeStats,
 };
 
 const MI: u64 = 1024 * 1024;
@@ -267,6 +267,50 @@ fn disk_ranking_counts_the_parts_on_the_pressed_filesystem() {
             "below-high"
         ]
     );
+}
+
+#[test]
+fn the_first_is_certain_when_no_other_can_hold_more() {
+    let hog = with_requests("hog", LOW, "", "");
+    let slow = with_requests("slow", LOW, "", "");
+    let important = with_requests("important", HIGH, "", "");
+    let ranking = Ranking::of(Signal::NodeFsAvailable, false);
+    let judge = |hog_logs: u64, held: u64, unsure: Unsure, unsure_pod: &Pod| {
+        let mut summary = summary(vec![
+            disk_stats(&hog, 0, hog_logs, 0),
+            disk_stats(&slow, 0, MI, 0),
+            disk_stats(&important, 0, MI, 0),
+        ]);
+        summary.node.fs = Some(FsStats {
+            available_bytes: Some(GI - held),
+            capacity_bytes: Some(GI),
+            ..fs(0, 0)
+        });
+        let uid = unsure_pod.metadata.uid.as_deref().unwrap();
+        let stats = summary.pods.iter_mut().find(|p| p.pod_ref.uid == uid);
+        stats.unwrap().unsure = unsure;
+        let mut pods = vec![important.clone(), slow.clone(), hog.clone()];
+        rank(&mut pods, &summary, ranking);
+        assert_eq!(names(&pods), ["hog", "slow", "important"]);
+        is_first_certain(&pods, &summary, ranking)
+    };
+    let layers = Unsure {
+        layers: true,
+        directories: false,
+    };
+    let directories = Unsure {
+        layers: false,
+        directories: true,
+    };
+    assert!(judge(100 * MI, 900 * MI, Unsure::default(), &slow));
+    for unsure in [layers, directories] {
+        assert!(!judge(100 * MI, 900 * MI, unsure, &slow));
+        // The rest of the filesystem has no room for a pod that holds more.
+        assert!(judge(600 * MI, 900 * MI, unsure, &slow));
+        // It would come later whatever it holds, or is the first already.
+        assert!(judge(100 * MI, 900 * MI, unsure, &important));
+        assert!(judge(100 * MI, 900 * MI, unsure, &hog));
+    }
 }
 
 #[test]

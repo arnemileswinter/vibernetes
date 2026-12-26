@@ -1406,4 +1406,4 @@ sealing key; keep a backup if the state may be needed again.
 Nothing reads k3s state; workloads are applied anew. Stop and uninstall k3s
 first: it uses the same ports (6443, 10250), the same default pod and Service
 ranges and its own containerd. What k3s ships and this does not is listed in
-[differences.md](differences.md#not-included).
+[differences.md](differences.md#missing).

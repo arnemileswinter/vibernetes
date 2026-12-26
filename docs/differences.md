@@ -1,7 +1,39 @@
 # Differences from upstream Kubernetes
 
-The API implemented is Kubernetes v1.38. What a kubectl user or an operator
-meets that is not as in a kubeadm cluster:
+The API implemented is Kubernetes v1.38. This page lists what a kubectl
+user or an operator meets that is not as in a kubeadm cluster: first what is
+missing, then what works in another way.
+
+## Missing
+
+- No load balancer: a Service of type LoadBalancer gets a node port and no
+  external address, unless a load balancer that you install gives it one.
+- No StorageClass and no volume provisioner. CSI drivers can be installed.
+- No ingress controller.
+- No Helm controller. A directory of manifests is applied
+  ([install.md § Manifests](install.md#manifests)); the only addon that comes
+  with the server is CoreDNS.
+- No Windows nodes.
+- No alpha or beta version of a built-in API, and nothing that upstream deprecated
+  ([below](#deprecated-upstream-and-not-supported)).
+- Feature gates: none can be set. What upstream keeps behind a gate that is off
+  by default is absent, among it the CPU manager options `align-by-socket` and
+  `distribute-cpus-across-cores`, the topology manager options
+  `numa-allocation-strategy` and `numa-score-weights`, and resource managers
+  for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
+  and `memory` empty).
+- cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
+  cgroup driver are required: on another setup the node does not start.
+- No iptables or IPVS: the service proxy and NetworkPolicy use nftables.
+- No node has run on aarch64 yet. The program is built and started there.
+
+## Known problems
+
+- The first liveness or startup probe is sent as soon as a container runs, up to one
+  period earlier than upstream sends it. With a `failureThreshold` of 1 a container
+  that needs a moment is restarted; `initialDelaySeconds` prevents that.
+- A container that ignores SIGTERM can hold up the shutdown of its machine for up to
+  90 seconds after the time for pods is over.
 
 ## One binary
 
@@ -128,16 +160,8 @@ exception for objects already stored.
 | Device health of DRA drivers in `v1alpha1` | not read; the devices are of unknown health |
 | Metrics `apiserver_admission_webhook_rejection_count`, `…_fail_open_count`, `apiserver_storage_objects`, `endpoint_slice_controller_changes` | under the names that replace them |
 
-## Not implemented
+## Limits and stricter checks
 
-- HorizontalPodAutoscaler: resource metrics come from the API server itself.
-  Custom, object and external metrics are read from `custom.metrics.k8s.io`
-  and `external.metrics.k8s.io` when an extension API server is registered for
-  them; none is shipped.
-- The admission plugins `PodGroupProtection` and
-  `AuthorizationConditionsEnforcer` can be named and do nothing. Upstream they
-  act only with the feature gates `GenericWorkload` and
-  `ConditionalAuthorization`, which are off.
 - The CEL expressions of admission policies, webhooks and CRD validation rules
   are checked with their types when they are stored, as upstream does. One that
   an object already holds keeps being accepted when the object is updated, and the
@@ -155,15 +179,15 @@ exception for objects already stored.
 - An object nests at most 127 levels deep, its `managedFields` included, and the
   schemas of a CustomResourceDefinition at most 64. Custom resources that a webhook
   converts nest at most 111 levels, which leaves room for what it adds.
-- Feature gates: none can be set. What upstream keeps behind a gate that is off
-  by default is absent, among it the CPU manager options `align-by-socket` and
-  `distribute-cpus-across-cores`, the topology manager options
-  `numa-allocation-strategy` and `numa-score-weights`, and resource managers
-  for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
-  and `memory` empty).
-- cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
-  cgroup driver are required: on another setup the node does not start.
-- Scheduler: without `--scheduler-config` one profile, `default-scheduler`,
+- A user who has 256 undecided CertificateSigningRequests, or 8192 in all, is
+  answered 429 on creating another; of the 8192 the oldest denied ones make way.
+  Upstream has no bound.
+- CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
+  are refused when they are created.
+
+## Scheduler
+
+- Without `--scheduler-config` one profile, `default-scheduler`,
   that looks at every node of the cluster for each pod and for each search for
   pods to evict. Pods are placed one at a time, so `filterTimeout` of
   `DynamicResources` is the time a pod has for all nodes together, not for each.
@@ -186,12 +210,6 @@ exception for objects already stored.
   without an authority. While a pod is placed, all extenders
   together get 30 seconds, or the longest `httpTimeout` if that is longer. At
   most 256 pods are being bound at a time.
-- A user who has 256 undecided CertificateSigningRequests, or 8192 in all, is
-  answered 429 on creating another; of the 8192 the oldest denied ones make way.
-  Upstream has no bound.
-- CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
-  are refused when they are created.
-- aarch64 is built and not tested in a cluster.
 
 ## Admission
 
@@ -211,18 +229,12 @@ here by default, upstream only when enabled. DenyServiceExternalIPs can be named
 and changes nothing: the field is always refused. Disabling a plugin that
 protects the cluster is a warning in the log at every start.
 
+`PodGroupProtection` and `AuthorizationConditionsEnforcer` can be named and do
+nothing. Upstream they act only with the feature gates `GenericWorkload` and
+`ConditionalAuthorization`, which are off.
+
 An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
 or repeated field stops the server.
-
-## Not included
-
-- No load-balancer implementation: a Service of type LoadBalancer gets a node
-  port and no external address.
-- No StorageClass and no volume provisioner. CSI drivers can be installed.
-- No ingress controller.
-- No Helm controller. A directory of manifests is applied
-  ([install.md § Manifests](install.md#manifests)); the only addon that comes
-  with the server is CoreDNS.
 
 ## Service addresses
 

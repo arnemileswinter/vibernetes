@@ -114,6 +114,8 @@ leader's confirms nothing of that term and keeps what it has, and so does one th
 leader has in another term or lacks. What a follower cannot compare, because its log begins later, it does not confirm. A
 voter refuses a candidate with another state, and a server whose store and
 log differ does not start. An image is taken only from the same founding, except by a server that never held anything.
+The floor of a log and an image carry where each of the last 1024 terms began. Nothing is decided by that: a server takes an
+image that lacks what it holds as agreed on, and logs the names of the state it gave up and of the one it took.
 A write carries the term its state was read in, and the log takes it in no other.
 The log file and the snapshot file carry a format version, and a server opens only the version it writes: data of another
 version is refused with a message that says so. A store file and a snapshot file are read by every later version, a log is not:

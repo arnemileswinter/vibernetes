@@ -342,6 +342,7 @@ impl Cluster {
                 term: 0,
                 state: Digest::default(),
                 origin: Digest::default(),
+                terms: Vec::new(),
                 membership: membership.clone(),
             };
             cluster.start(id, Memory::new(floor), Kv::default()).await;
@@ -636,6 +637,7 @@ async fn the_server_that_holds_the_state_follows_no_leader_without_it() {
             term: 0,
             state,
             origin: state,
+            terms: Vec::new(),
             membership: membership.clone(),
         };
         let kv = Kv::default();

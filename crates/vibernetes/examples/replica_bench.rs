@@ -75,6 +75,7 @@ async fn replicated(dir: &Path, servers: u64) -> Vec<(Store, Node)> {
             term: 0,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: Membership {
                 members: members.clone(),
                 ..Membership::default()

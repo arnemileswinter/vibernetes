@@ -135,6 +135,7 @@ fn crash_child() {
                 term,
                 state: state(floor, term),
                 origin: ORIGIN,
+                terms: Vec::new(),
                 membership: Membership::default(),
             });
         }
@@ -223,6 +224,7 @@ fn a_save_is_all_or_nothing_and_reads_back() {
         term: 1,
         state: state(2, 1),
         origin: ORIGIN,
+        terms: Vec::new(),
         membership: Membership::default(),
     };
     let intent = SnapshotMeta {
@@ -230,6 +232,7 @@ fn a_save_is_all_or_nothing_and_reads_back() {
         term: 3,
         state: state(90, 3),
         origin: ORIGIN,
+        terms: Vec::new(),
         membership: members.clone(),
     };
     log.save(&Save {

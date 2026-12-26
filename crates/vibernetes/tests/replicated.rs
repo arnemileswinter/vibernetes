@@ -214,6 +214,7 @@ fn disks(members: u64) -> Vec<Disks> {
         term: 0,
         state: Digest::default(),
         origin: Digest::default(),
+        terms: Vec::new(),
         membership: Membership {
             members: members.clone(),
             ..Membership::default()

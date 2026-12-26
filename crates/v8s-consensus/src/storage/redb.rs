@@ -372,6 +372,7 @@ mod tests {
             term: 2,
             state: Digest([index as u8; 16]),
             origin: Digest([index as u8; 16]),
+            terms: vec![(1, 1), (9, 2)],
             membership: Membership::default(),
         }
     }

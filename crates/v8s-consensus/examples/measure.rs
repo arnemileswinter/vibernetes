@@ -194,6 +194,7 @@ async fn cluster(count: u64, sync: Duration) -> Cluster {
             term: 0,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: members(count),
         };
         let log = Slow {
@@ -289,6 +290,7 @@ async fn memory() {
         term: 0,
         state: Digest::default(),
         origin: Digest::default(),
+        terms: Vec::new(),
         membership: members(1),
     });
     let first = Blob {

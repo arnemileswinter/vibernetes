@@ -310,6 +310,7 @@ async fn a_start_that_ended_half_way_is_done_again() {
                         term: 1,
                         state,
                         origin: state,
+                        terms: Vec::new(),
                         membership,
                     }),
                     ..Save::default()

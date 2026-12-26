@@ -65,6 +65,7 @@ pub fn bootstrap(
         term: begin.min(1),
         state,
         origin: state,
+        terms: vec![(begin, begin.min(1))],
         membership: Membership::single(identity.node, address, key),
     };
     log.save(&Save {
@@ -153,6 +154,7 @@ pub async fn restore<M: StateMachine>(
         term: taken.term.max(1),
         state,
         origin: state,
+        terms: vec![(taken.index.max(1), taken.term.max(1))],
         membership: Membership::single(identity.node, address, key),
     };
     // Same order as a snapshot from a leader: the intent survives a crash

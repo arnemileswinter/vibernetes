@@ -112,10 +112,15 @@ in one of two ways:
   `kubectl get --raw=/readyz/leader`, with the id of the leader and the log entry at which they differ. It confirms
   nothing to it and serves nothing. The others go on while they are a majority.
 
-One case does not show: most servers were set back to earlier disks, went on without the one that was not, elected a
-leader twice and agreed on more than it holds, and no longer have the log from where they part. The one that comes back
-then takes their state in place of its own. This is one more reason
-[never to set back a data directory](#the-data-directory-of-a-member-is-never-set-back).
+One case does not stop a server. Servers that were set back to an earlier disk and servers that never got the last writes
+can be a majority together: of three, one that was set back and one that was behind are enough. They elect a leader and
+go on, and once their log no longer reaches back to where they part, the server that holds the last writes takes their
+state in place of its own when it comes back. What it held is gone then. So after a server was set back:
+
+- Before a server that was away meanwhile is started, copy `<data-dir>/snapshots` of it to another place. The snapshots
+  it saved by itself are all that is left of its state afterwards.
+- Look for `took the state of the leader in place of its own` in its log. It names both states and the log entries they
+  are after. It is usual for a server that was behind for long; here, compare the objects with those in the snapshots.
 
 Neither says which of the two lacks objects. Keep the data directory of every server until that is known:
 

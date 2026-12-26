@@ -53,6 +53,12 @@ impl Digest {
     }
 }
 
+impl std::fmt::Display for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub index: Index,
@@ -259,14 +265,24 @@ pub struct SnapshotMeta {
     /// What the state the cluster was founded on was named. A server takes
     /// no image in place of its state but one that goes back to the same.
     pub origin: Digest,
+    /// Where each term began, up to `index` and at most the last
+    /// [`TERMS`](Self::TERMS). The first one may have begun earlier.
+    pub terms: Vec<(Index, Term)>,
     pub membership: Membership,
 }
 
 impl SnapshotMeta {
+    pub const TERMS: usize = 1024;
+
     pub(crate) fn encode(&self, w: &mut Writer) {
         self.encode_place(w);
         w.array(&self.state.0);
         w.array(&self.origin.0);
+        w.u32(u32::try_from(self.terms.len()).unwrap_or(u32::MAX));
+        for (from, term) in &self.terms {
+            w.u64(*from);
+            w.u64(*term);
+        }
         self.membership.encode_removed(w);
     }
 
@@ -274,6 +290,22 @@ impl SnapshotMeta {
         let mut meta = Self::decode_place(r)?;
         meta.state = Digest(r.array()?);
         meta.origin = Digest(r.array()?);
+        let count = r.u32()? as usize;
+        if count > Self::TERMS {
+            return Err(WireError::Invalid("count of terms"));
+        }
+        for _ in 0..count {
+            let next = (r.u64()?, r.u64()?);
+            let rises = |last: &(Index, Term)| last.0 < next.0 && last.1 < next.1;
+            if !meta.terms.last().is_none_or(rises) {
+                return Err(WireError::Invalid("order of terms"));
+            }
+            meta.terms.push(next);
+        }
+        let ends = |last: &(Index, Term)| last.0 <= meta.index && last.1 == meta.term;
+        if !meta.terms.last().is_none_or(ends) {
+            return Err(WireError::Invalid("order of terms"));
+        }
         meta.membership.decode_removed(r)?;
         Ok(meta)
     }
@@ -292,6 +324,7 @@ impl SnapshotMeta {
             term: r.u64()?,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: Membership::decode_members(r)?,
         })
     }

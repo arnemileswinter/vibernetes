@@ -1190,7 +1190,18 @@ impl<T: Transport> Driver<T> {
                         waiter.resolve(index, None);
                     }
                 }
+                let before = self.raft.held();
                 self.raft.snapshot_installed(now, result.is_ok(), out);
+                let after = self.raft.held().filter(|_| result.is_ok());
+                if let Some(((at, own), (index, taken))) = before.zip(after) {
+                    tracing::warn!(
+                        node = self.options.core.id,
+                        "this server took the state of the leader in place of its own: state \
+                         {own} after entry {at} is gone, {taken} after entry {index} is there. \
+                         That is usual for a server that was behind. If another server was set \
+                         back to an earlier disk, look whether objects are missing"
+                    );
+                }
                 if matches!(result, Err(InstallError::Foreign(_))) {
                     self.raft.foreign_image();
                 }

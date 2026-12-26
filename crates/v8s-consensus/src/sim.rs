@@ -428,6 +428,7 @@ impl World {
                         term: 0,
                         state: named,
                         origin: named,
+                        terms: Vec::new(),
                         membership: membership.clone(),
                     }
                 } else {
@@ -1252,6 +1253,20 @@ impl World {
                 "snapshot install: node {} at {}",
                 n + 1,
                 meta.index
+            ));
+        }
+        // Every term but the founding one began with an entry of its own.
+        let mut terms = vec![(0, 0)];
+        for (index, (term, ..)) in (1..=meta.index).zip(&self.committed) {
+            if terms.last().is_some_and(|last| last.1 != *term) {
+                terms.push((index, *term));
+            }
+        }
+        if meta.terms != terms && !self.excused {
+            return self.fail(format!(
+                "node {} is told other terms: {:?}",
+                n + 1,
+                meta.terms
             ));
         }
         if machine.applied < self.nodes[n].machine.applied && !self.excused {

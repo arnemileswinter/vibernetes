@@ -442,6 +442,7 @@ mod tests {
             term: 0,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: Membership {
                 members: members.collect(),
                 ..Membership::default()

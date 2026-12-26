@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::entry::{Digest, Entry, Index, Term};
+use crate::entry::{Digest, Entry, Index, SnapshotMeta, Term};
 
 /// The core's view of the log: terms and sizes of every retained entry, and
 /// the payloads of a bounded tail. Older payloads are on disk only.
@@ -8,6 +8,8 @@ pub(super) struct Log {
     floor_index: Index,
     floor_term: Term,
     floor_state: Digest,
+    /// Where each term up to the floor began; never empty.
+    before: VecDeque<(Index, Term)>,
     /// First index of each run of equal terms above the floor, ascending.
     runs: VecDeque<(Index, Term)>,
     /// Cumulative bytes through each retained entry.
@@ -21,17 +23,20 @@ pub(super) struct Log {
     buffer_bytes: usize,
 }
 
+fn terms_of(floor: &SnapshotMeta) -> VecDeque<(Index, Term)> {
+    if floor.terms.is_empty() {
+        return [(floor.index, floor.term)].into();
+    }
+    floor.terms.iter().copied().collect()
+}
+
 impl Log {
-    pub fn new(
-        floor_index: Index,
-        floor_term: Term,
-        floor_state: Digest,
-        entries: impl Iterator<Item = (Term, u32, Digest)>,
-    ) -> Self {
+    pub fn new(floor: &SnapshotMeta, entries: impl Iterator<Item = (Term, u32, Digest)>) -> Self {
         let mut log = Self {
-            floor_index,
-            floor_term,
-            floor_state,
+            floor_index: floor.index,
+            floor_term: floor.term,
+            floor_state: floor.state,
+            before: terms_of(floor),
             runs: VecDeque::new(),
             ends: VecDeque::new(),
             states: VecDeque::new(),
@@ -155,9 +160,11 @@ impl Log {
         self.base = self.through(index);
         self.ends.drain(..(index - self.floor_index) as usize);
         self.states.drain(..(index - self.floor_index) as usize);
-        while self.runs.front().is_some_and(|run| run.0 <= index) {
-            self.runs.pop_front();
+        while let Some(run) = self.runs.pop_front_if(|run| run.0 <= index) {
+            self.before.push_back(run);
         }
+        let excess = self.before.len().saturating_sub(SnapshotMeta::TERMS);
+        self.before.drain(..excess);
         self.floor_index = index;
         self.floor_term = term;
         self.floor_state = state;
@@ -172,17 +179,27 @@ impl Log {
         }
     }
 
-    /// Forgets every entry: the state at `index` came from a snapshot.
-    pub fn reset(&mut self, index: Index, term: Term, state: Digest) {
+    /// See [`SnapshotMeta::terms`], for the entry at `index`, which is not
+    /// below the floor.
+    pub fn terms(&self, index: Index) -> Vec<(Index, Term)> {
+        let above = self.runs.iter().take_while(|run| run.0 <= index);
+        let mut terms: Vec<_> = self.before.iter().chain(above).copied().collect();
+        terms.drain(..terms.len().saturating_sub(SnapshotMeta::TERMS));
+        terms
+    }
+
+    /// Forgets every entry: the state at the floor came from a snapshot.
+    pub fn reset(&mut self, floor: &SnapshotMeta) {
         self.base = self.total();
         self.ends.clear();
         self.states.clear();
         self.runs.clear();
         self.buffer.clear();
         self.buffer_bytes = 0;
-        self.floor_index = index;
-        self.floor_term = term;
-        self.floor_state = state;
+        self.floor_index = floor.index;
+        self.floor_term = floor.term;
+        self.floor_state = floor.state;
+        self.before = terms_of(floor);
     }
 
     /// Lowest index whose payload is in memory.
@@ -258,11 +275,35 @@ mod tests {
     }
 
     fn log() -> Log {
-        let mut log = Log::new(0, 0, state(0), std::iter::empty());
+        let floor = SnapshotMeta {
+            state: state(0),
+            ..SnapshotMeta::default()
+        };
+        let mut log = Log::new(&floor, std::iter::empty());
         for (index, term) in [(1, 1), (2, 1), (3, 2), (4, 4), (5, 4)] {
             log.append(entry(index, term, 60));
         }
         log
+    }
+
+    #[test]
+    fn where_terms_began_outlives_the_entries() {
+        let mut log = log();
+        let all = [(0, 0), (1, 1), (3, 2), (4, 4)];
+        for floor in 0..=5 {
+            log.compact_to(floor);
+            assert_eq!(log.terms(5), all);
+        }
+        for index in 6..3000 {
+            log.append(entry(index, index, 1));
+        }
+        for floor in [1500, 2999] {
+            log.compact_to(floor);
+            let terms = log.terms(2999);
+            assert_eq!(terms.len(), SnapshotMeta::TERMS);
+            assert_eq!(terms.last(), Some(&(2999, 2999)));
+            assert!(terms.windows(2).all(|two| two[0].0 + 1 == two[1].0));
+        }
     }
 
     #[test]
@@ -309,9 +350,12 @@ mod tests {
     #[test]
     fn rebuilt_from_metadata_alone() {
         let mut log = Log::new(
-            10,
-            3,
-            state(10),
+            &SnapshotMeta {
+                index: 10,
+                term: 3,
+                state: state(10),
+                ..SnapshotMeta::default()
+            },
             [(3, 100, state(11)), (5, 100, state(12))].into_iter(),
         );
         assert_eq!(log.last_index(), 12);
@@ -320,7 +364,14 @@ mod tests {
         assert!(log.slice(11, 12, 1000).is_none());
         log.append(entry(13, 5, 0));
         assert_eq!(log.slice(13, 13, 1000).unwrap().len(), 1);
-        log.reset(40, 6, state(40));
+        log.reset(&SnapshotMeta {
+            index: 40,
+            term: 6,
+            state: state(40),
+            terms: vec![(4, 4), (22, 6)],
+            ..SnapshotMeta::default()
+        });
+        assert_eq!(log.terms(40), [(4, 4), (22, 6)]);
         assert_eq!(
             (log.last_index(), log.last_term(), log.bytes_after(0)),
             (40, 6, 0)

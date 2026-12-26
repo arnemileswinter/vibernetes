@@ -10,6 +10,15 @@ use crate::wire::{Reader, WireError, Writer};
 pub const MAX_TERM: Term = 1 << 62;
 
 /// What servers say to each other. The sender is known from the connection.
+/// The last entry a server knows as agreed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub index: Index,
+    pub term: Term,
+    /// See [`SnapshotMeta::origin`].
+    pub origin: Digest,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// `pre` asks whether the sender would win at `term` without anyone
@@ -56,6 +65,9 @@ pub enum Message {
     HeartbeatReply {
         term: Term,
         seq: u64,
+        /// Set where the heartbeat named nothing to compare: this answer says
+        /// that the sender is there, and not that it holds the same state.
+        apart: Option<Held>,
     },
     Snapshot {
         term: Term,
@@ -159,10 +171,16 @@ impl Message {
                 w.array(&state.unwrap_or_default().0);
                 w.u64(*seq);
             }
-            Self::HeartbeatReply { term, seq } => {
+            Self::HeartbeatReply { term, seq, apart } => {
                 w.u8(6);
                 w.u64(*term);
                 w.u64(*seq);
+                w.u8(u8::from(apart.is_some()));
+                if let Some(held) = apart {
+                    w.u64(held.index);
+                    w.u64(held.term);
+                    w.array(&held.origin.0);
+                }
             }
             Self::Snapshot {
                 term,
@@ -267,6 +285,14 @@ impl Message {
             6 => Self::HeartbeatReply {
                 term: r.u64()?,
                 seq: r.u64()?,
+                apart: match r.u8()? {
+                    0 => None,
+                    _ => Some(Held {
+                        index: r.u64()?,
+                        term: r.u64()?,
+                        origin: Digest(r.array()?),
+                    }),
+                },
             },
             7 => {
                 let term = r.u64()?;
@@ -363,6 +389,7 @@ mod tests {
             term: 3,
             state: Digest([8; 16]),
             origin: Digest([8; 16]),
+            terms: vec![(2, 1), (7, 3)],
             membership: Membership::single(7, "a:1".into(), crate::entry::KeyPin([3; 48])),
         };
         meta.membership.removed = [2, 5].into();
@@ -427,7 +454,20 @@ mod tests {
                 state: None,
                 seq: 78,
             },
-            Message::HeartbeatReply { term: 4, seq: 77 },
+            Message::HeartbeatReply {
+                term: 4,
+                seq: 77,
+                apart: None,
+            },
+            Message::HeartbeatReply {
+                term: 4,
+                seq: 78,
+                apart: Some(Held {
+                    index: 9,
+                    term: 3,
+                    origin: Digest([6; 16]),
+                }),
+            },
             Message::Snapshot {
                 term: 4,
                 meta,

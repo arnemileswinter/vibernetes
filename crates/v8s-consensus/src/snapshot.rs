@@ -164,6 +164,7 @@ mod tests {
             term: 7,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: Membership::single(9, "s:6444".into(), crate::entry::KeyPin([5; 48])),
         };
         let mut out = Vec::new();

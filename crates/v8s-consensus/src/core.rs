@@ -18,7 +18,7 @@ use self::progress::{Flow, Leader, Progress, Read, Snap};
 use crate::entry::{
     Digest, Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term,
 };
-use crate::message::{MAX_TERM, Message};
+use crate::message::{Held, MAX_TERM, Message};
 
 /// Protocol constants. Times are milliseconds on the caller's monotonic clock.
 #[derive(Clone, Debug)]
@@ -423,7 +423,7 @@ impl Raft {
                 reset = true;
             }
         }
-        let log = Log::new(floor.index, floor.term, floor.state, entries.into_iter());
+        let log = Log::new(&floor, entries.into_iter());
         if applied > log.last_index() {
             return Err(RecoverError::StateAhead {
                 applied,
@@ -535,6 +535,13 @@ impl Raft {
         self.log.state(index)
     }
 
+    /// The state this server holds and the entry it is after; none on one
+    /// that never held anything.
+    pub fn held(&self) -> Option<(Index, Digest)> {
+        let state = self.log.state(self.applied)?;
+        (!self.blank()).then_some((self.applied, state))
+    }
+
     /// See [`Status::foreign`].
     pub fn foreign(&self) -> Option<(NodeId, Index)> {
         self.foreign.map(|(_, leader, index)| (leader, index))
@@ -577,6 +584,7 @@ impl Raft {
             term: self.log.term(index)?,
             state: self.log.state(index)?,
             origin: self.origin,
+            terms: self.log.terms(index),
             membership: self.membership_at(index).clone(),
         })
     }
@@ -1074,7 +1082,7 @@ impl Raft {
         };
         self.intent_dirty = Some(None);
         if ok {
-            self.log.reset(meta.index, meta.term, meta.state);
+            self.log.reset(&meta);
             self.memberships.clear();
             self.membership = meta.membership.clone();
             self.floor_membership = meta.membership;
@@ -1213,6 +1221,7 @@ impl Raft {
                 term: self.log.term(self.log.floor_index()).unwrap_or_default(),
                 state: self.log.state(self.log.floor_index()).unwrap_or_default(),
                 origin: self.origin,
+                terms: self.log.terms(self.log.floor_index()),
                 membership: self.floor_membership.clone(),
             }),
             intent: self.intent_dirty.take(),
@@ -1480,21 +1489,27 @@ impl Raft {
                     if same == Some(false) {
                         return self.turn_away(from, commit);
                     }
-                    // Without a comparison this says that it is there, and
-                    // confirms no round.
-                    let mut answer = 0;
                     if same.is_some() {
                         self.commit = self.commit.max(commit);
-                        answer = seq;
                     }
-                    Self::send(out, from, Message::HeartbeatReply { term, seq: answer });
+                    let reply = Message::HeartbeatReply {
+                        term,
+                        seq,
+                        apart: same.is_none().then(|| Held {
+                            index: self.commit,
+                            term: self.log.term(self.commit).unwrap_or_default(),
+                            origin: self.origin,
+                        }),
+                    };
+                    Self::send(out, from, reply);
                 }
             }
-            Message::HeartbeatReply { term, seq } => {
+            Message::HeartbeatReply { term, seq, apart } => {
                 if term > self.term {
                     self.become_follower(term, None, out);
                 } else if term == self.term {
-                    self.on_heartbeat_reply(from, seq, out);
+                    // What was not compared confirms no round.
+                    self.on_heartbeat_reply(from, apart.map_or(seq, |_| 0), out);
                 }
             }
             Message::Snapshot {
@@ -2375,7 +2390,11 @@ mod tests {
             };
             let next = sent(&mut raft, now, |raft, out| raft.step(now, 3, refusal, out));
             assert_eq!(first(next), asked);
-            let heard = Message::HeartbeatReply { term: 2, seq: 0 };
+            let heard = Message::HeartbeatReply {
+                term: 2,
+                seq: 0,
+                apart: None,
+            };
             let next = sent(&mut raft, now, |raft, out| raft.step(now, 3, heard, out));
             assert_eq!(first(next), Some(6));
         }
@@ -2406,7 +2425,11 @@ mod tests {
             remove(&mut raft, later),
             Err(Rejected::NoMajority { silent })
         );
-        let heard = Message::HeartbeatReply { term: 2, seq: 1 };
+        let heard = Message::HeartbeatReply {
+            term: 2,
+            seq: 1,
+            apart: None,
+        };
         sent(&mut raft, later, |raft, out| {
             raft.step(later, 3, heard, out);
         });
@@ -2493,7 +2516,11 @@ mod tests {
             let next = ask(2, heartbeat(4, 9, 8, Some(state)));
             assert_eq!(
                 next,
-                [Message::HeartbeatReply { term: 4, seq: 7 }],
+                [Message::HeartbeatReply {
+                    term: 4,
+                    seq: 7,
+                    apart: None
+                }],
                 "{what}"
             );
             assert_eq!(raft.foreign(), None);
@@ -2511,7 +2538,16 @@ mod tests {
         sent(&mut raft, 20, |raft, out| raft.compact(20, 8, out));
         assert_eq!(raft.status().first_index, 9);
         let mut ask = |message| sent(&mut raft, 20, |raft, out| raft.step(20, 3, message, out));
-        let silent = Message::HeartbeatReply { term: 3, seq: 0 };
+        let apart = Some(Held {
+            index: 8,
+            term: 2,
+            origin: Digest::default(),
+        });
+        let silent = Message::HeartbeatReply {
+            term: 3,
+            seq: 7,
+            apart,
+        };
         assert_eq!(ask(heartbeat(3, 9, 6, Some(STATE))), [silent]);
         let below = Message::Append {
             term: 3,
@@ -2555,6 +2591,7 @@ mod tests {
                 term: 2,
                 state: Digest([4; 16]),
                 origin: raft.origin,
+                terms: vec![(6, 2)],
                 membership: raft.membership.clone(),
             };
             let image = Message::Snapshot {
@@ -2607,5 +2644,36 @@ mod tests {
         let still = heartbeat(9, 9, 8, Some(state));
         sent(&mut raft, long, |raft, out| raft.step(long, 3, still, out));
         assert!(raft.foreign().is_some() && !raft.status().leaderless);
+    }
+
+    #[test]
+    fn a_follower_that_compared_nothing_confirms_no_read() {
+        let apart = Held {
+            index: 5,
+            term: 1,
+            origin: Digest::default(),
+        };
+        for (apart, reads) in [(Some(apart), false), (None, true)] {
+            let (mut raft, now) = elected();
+            let step = |raft: &mut Raft, message| {
+                let mut out = Vec::new();
+                raft.step(now, 2, message, &mut out);
+                out.iter().any(|e| matches!(e, Effect::ReadReady { .. }))
+            };
+            let index = Message::AppendReply {
+                term: 2,
+                success: true,
+                index: 6,
+                hint: 0,
+            };
+            step(&mut raft, index);
+            sent(&mut raft, now, |raft, out| raft.read_index(now, 1, out));
+            let reply = Message::HeartbeatReply {
+                term: 2,
+                seq: 9,
+                apart,
+            };
+            assert_eq!(step(&mut raft, reply), reads);
+        }
     }
 }

@@ -167,6 +167,7 @@ fn server_process() {
             term: 0,
             state: Digest::default(),
             origin: Digest::default(),
+            terms: Vec::new(),
             membership: Membership {
                 members,
                 ..Membership::default()

@@ -139,6 +139,7 @@ Everything that is not as in upstream Kubernetes is listed in
 | Page | Content |
 | --- | --- |
 | [docs/install.md](docs/install.md) | requirements, ports, single server, agents, three servers, DNS, NetworkPolicy, data directories, uninstall |
+| [docs/from-k3s.md](docs/from-k3s.md) | coming from k3s: what to bring along, how to move, what is called what |
 | [docs/operations.md](docs/operations.md) | upgrade, backup and restore, certificates, tokens, logs, health, metrics, troubleshooting |
 | [docs/differences.md](docs/differences.md) | what differs from upstream Kubernetes |
 | [docs/architecture.md](docs/architecture.md) | design |

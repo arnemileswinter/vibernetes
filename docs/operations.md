@@ -49,17 +49,6 @@ What a restart does:
   `rbac.authorization.kubernetes.io/autoupdate: "false"` on an object that is
   still in the policy keeps it as it is. Put grants of your own in objects of
   your own, not in `vibernetes:*`.
-- The first upgraded server takes from the nodes' own identity what their proxy
-  and pod network read. An agent of the earlier version is then refused those
-  reads until it is restarted with the new binary, which gets its network
-  identity from the cluster at start: Pods on it keep running, but it follows no
-  further change of Services, NetworkPolicies or other nodes. Restart the agents
-  right after the servers, all of them together.
-- An agent keys its tunnels to the other nodes with the cluster's mesh secret
-  (`kube-system/vibernetes-mesh`). An agent of a version that did not cannot
-  complete a handshake with one that does: traffic between Pods on two such
-  nodes stops until both run the new binary. This is why the agents are
-  restarted together and not one at a time.
 - An agent that cannot read the mesh secret configures no tunnel at all. Its
   Node is `Ready=False` and the condition's message carries the reason the read
   failed; it tries again every 5 s.

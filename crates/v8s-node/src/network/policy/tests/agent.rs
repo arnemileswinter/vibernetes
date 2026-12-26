@@ -12,7 +12,8 @@ use v8s_api::selector::Selector;
 use v8s_proxy::{Stage, Tables};
 
 use super::super::super::nft::fake::Recorded;
-use super::super::{NAMESPACES, NETWORK_POLICIES, Policies, PolicyError};
+use super::super::ruleset::Element;
+use super::super::{NAMESPACES, NETWORK_POLICIES, Policies, PolicyError, REPAIR_PERIOD};
 use super::*;
 use crate::api::PODS;
 
@@ -47,10 +48,72 @@ impl Fixture {
         }
     }
 
+    /// Starts an agent that finds a sandbox for every pod of the node, with the address in
+    /// the pod's status.
     fn start(&self) -> tokio::task::JoinHandle<()> {
+        self.start_with(true)
+    }
+
+    fn start_with(&self, sandboxes: bool) -> tokio::task::JoinHandle<()> {
         let (client, nft, policies) =
             (self.client.clone(), self.nft.clone(), self.policies.clone());
-        tokio::spawn(async move { policies.run(client, &*nft).await })
+        tokio::spawn(async move {
+            let running = if sandboxes {
+                Self::sandboxes(&client).await
+            } else {
+                Vec::new()
+            };
+            policies.adopt(running).await;
+            policies.run(client, &*nft).await;
+        })
+    }
+
+    async fn sandboxes(client: &FakeClient) -> Vec<(String, Sandbox)> {
+        let (every, options) = (ResourceScope::all(PODS), ListOptions::default());
+        let pods = client.list(&every, &options).await.unwrap();
+        let mut running = Vec::new();
+        for object in pods.items {
+            let pod: Pod = object.decode().unwrap();
+            let ips: Vec<IpAddr> = pod
+                .status
+                .iter()
+                .flat_map(|status| status.pod_ips.iter().flatten())
+                .map(|entry| entry.ip.parse().unwrap())
+                .collect();
+            if pod.spec.unwrap().node_name.as_deref() == Some("n1") && !ips.is_empty() {
+                let sandbox = Sandbox {
+                    pod: (object.meta.namespace.clone(), object.meta.name.clone()),
+                    uid: Some(object.meta.uid.clone()),
+                    labels: object.meta.labels.clone(),
+                    ports: Box::default(),
+                    ips,
+                };
+                running.push((format!("sandbox-of-{}", object.meta.uid), sandbox));
+            }
+        }
+        running
+    }
+
+    /// The pod as the API has it.
+    async fn pod(&self, namespace: &str, name: &str) -> Pod {
+        let target = ResourceRef::namespaced(PODS, namespace.to_owned(), name.to_owned());
+        self.client.get(&target).await.unwrap().decode().unwrap()
+    }
+
+    async fn announce(&self, sandbox: &str, pod: &Pod, ip: &str) {
+        let ips = [ip.parse().unwrap()];
+        let announced = self.policies.announce(&*self.nft, sandbox, pod, &ips);
+        announced.await.unwrap();
+    }
+
+    /// The sets of the kernel that an address is in.
+    async fn sets_of(&self, ip: &str) -> Vec<usize> {
+        let ip = Element::Address(ip.parse().unwrap());
+        let state = self.policies.state.lock().await;
+        let sets = state.loaded.as_ref().unwrap().elements.iter().enumerate();
+        sets.filter(|(_, elements)| elements.contains(&ip))
+            .map(|(set, _)| set)
+            .collect()
     }
 
     async fn create(&self, resource: &v8s_api::ident::GroupVersionResource, object: &Value) {
@@ -523,9 +586,9 @@ async fn a_policy_that_panics_when_applied_closes_its_namespace_and_is_reported_
 
 #[tokio::test(start_paused = true)]
 async fn a_pod_that_panics_stays_under_its_policies() {
-    fn pod(labels: &StringMap, pod: &[u8], node: &str, ips: &[IpAddr]) -> Option<PodInfo> {
+    fn pod(labels: &StringMap, pod: &[u8], node: &str) -> Option<PodInfo> {
         assert!(labels.get("app") != Some("db"), "boom");
-        PodInfo::of(labels, pod, node, ips)
+        PodInfo::of(labels, pod, node)
     }
     let fixture = Fixture::with(Steps {
         pod,
@@ -644,11 +707,161 @@ async fn a_restarted_agent_leaves_the_table_alone_until_it_knows_everything() {
         .await;
     let (nft, policies) = (fixture.nft.clone(), fixture.policies.clone());
     let client: Arc<dyn Client> = Arc::new(NoPolicies(fixture.client.clone()));
+    policies.adopt(Vec::new()).await;
     let running = tokio::spawn(async move { policies.run(client, &*nft).await });
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert!(
         fixture.nft.take().is_empty(),
         "pods and namespaces alone load nothing"
     );
+    running.abort();
+}
+
+/// In the sets of [`allow_from`] for `client`: the isolated pods, who they are, and who
+/// may reach them.
+const ISOLATED: [usize; 2] = [0, 2];
+const ALLOWED: [usize; 1] = [3];
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_does_not_know_the_running_sandboxes_leaves_the_table_alone() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let web = pod_object("shop", "web", "web", "n1", Some("10.42.0.2"));
+    fixture.create(&PODS, &web).await;
+    let (client, nft, policies) = (
+        fixture.client.clone(),
+        fixture.nft.clone(),
+        fixture.policies.clone(),
+    );
+    let running = tokio::spawn(async move { policies.run(client, &*nft).await });
+    // Not at a multiple of the time between two repairs, which would load it twice.
+    tokio::time::sleep(REPAIR_PERIOD * 5 / 2).await;
+    assert!(fixture.nft.take().is_empty());
+
+    // One that stopped since the runtime was asked is not taken in.
+    let mut found = Fixture::sandboxes(&fixture.client).await;
+    let mut stopped = found[0].1.clone();
+    stopped.ips = vec!["10.42.0.3".parse().unwrap()];
+    found.push(("stopped".to_owned(), stopped));
+    fixture.policies.withdraw("stopped").await;
+    fixture.policies.adopt(found).await;
+    fixture.settle().await;
+    assert_eq!(fixture.nft.take().len(), 1);
+    assert_eq!(fixture.sets_of("10.42.0.2").await, ISOLATED);
+    assert!(fixture.sets_of("10.42.0.3").await.is_empty());
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_address_in_the_status_of_a_pod_of_this_node_is_not_the_pods() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    for (name, ip) in [("client", "10.42.0.2"), ("web", "10.42.0.3")] {
+        let pod = pod_object("shop", name, name, "n1", Some(ip));
+        fixture.create(&PODS, &pod).await;
+    }
+    let running = fixture.start_with(false);
+    fixture.settle().await;
+    for ip in ["10.42.0.2", "10.42.0.3"] {
+        assert!(fixture.sets_of(ip).await.is_empty(), "{ip} is nobody's");
+    }
+
+    let client = fixture.pod("shop", "client").await;
+    fixture.announce("s1", &client, "10.42.0.9").await;
+    assert_eq!(fixture.sets_of("10.42.0.9").await, ALLOWED);
+    assert!(fixture.sets_of("10.42.0.2").await.is_empty());
+
+    let other = typed(&pod_object("shop", "other", "other", "n1", None));
+    fixture.announce("s2", &other, "10.42.0.2").await;
+    tokio::time::sleep(REPAIR).await;
+    assert!(fixture.sets_of("10.42.0.2").await.is_empty());
+    assert_eq!(fixture.sets_of("10.42.0.9").await, ALLOWED);
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_reboot_every_pod_is_judged_by_its_new_address() {
+    let fixture = Fixture::new();
+    for namespace in ["shop", "ops"] {
+        fixture.namespace(namespace).await;
+    }
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let pods = [
+        ("shop", "client"),
+        ("shop", "web"),
+        ("ops", "client"),
+        ("shop", "other"),
+        ("ops", "web"),
+    ];
+    let address = |n: usize| format!("10.42.0.{}", n + 2);
+    for (n, (namespace, app)) in pods.iter().enumerate() {
+        let pod = pod_object(namespace, app, app, "n1", Some(&address(n)));
+        fixture.create(&PODS, &pod).await;
+    }
+    let running = fixture.start_with(false);
+    fixture.settle().await;
+
+    for shift in 1..pods.len() {
+        let mut made = Vec::new();
+        for n in 0..pods.len() {
+            // Whose sandbox comes n-th, and gets the n-th address.
+            let (namespace, app) = pods[(n + shift) % pods.len()];
+            let pod = fixture.pod(namespace, app).await;
+            let id = format!("{shift}-{namespace}-{app}");
+            fixture.announce(&id, &pod, &address(n)).await;
+            made.push(match (namespace, app) {
+                ("shop", "client") => &ALLOWED[..],
+                ("shop", "web") => &ISOLATED[..],
+                _ => &[],
+            });
+            for (n, sets) in made.iter().enumerate() {
+                assert_eq!(fixture.sets_of(&address(n)).await, *sets, "{shift} {n}");
+            }
+        }
+        tokio::time::sleep(REPAIR).await;
+        for (n, sets) in made.iter().enumerate() {
+            assert_eq!(fixture.sets_of(&address(n)).await, *sets, "{shift} {n}");
+        }
+    }
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_two_pods_of_other_nodes_claim_is_let_in_when_both_may() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    for (name, app, ip) in [
+        ("stale", "client", "10.42.1.2"),
+        ("holder", "other", "10.42.1.2"),
+        ("one", "client", "10.42.1.3"),
+        ("two", "client", "10.42.1.3"),
+        // What the status of a pod of this node says is no claim.
+        ("alone", "client", "10.42.1.4"),
+    ] {
+        let pod = pod_object("shop", name, app, "n2", Some(ip));
+        fixture.create(&PODS, &pod).await;
+    }
+    let local = pod_object("shop", "local", "other", "n1", Some("10.42.1.4"));
+    fixture.create(&PODS, &local).await;
+    let running = fixture.start_with(false);
+    fixture.settle().await;
+    assert!(fixture.sets_of("10.42.1.2").await.is_empty());
+    assert_eq!(fixture.sets_of("10.42.1.3").await, ALLOWED);
+    assert_eq!(fixture.sets_of("10.42.1.4").await, ALLOWED);
+
+    // Its node says that the other pod has the address no more.
+    let holder = ResourceRef::namespaced(PODS, "shop".to_owned(), "holder".to_owned());
+    let patch = v8s_api::client::Patch::merge(r#"{"status":{"podIPs":null}}"#);
+    let options = WriteOptions::default();
+    fixture
+        .client
+        .patch(&holder, patch, &options)
+        .await
+        .unwrap();
+    fixture.settle().await;
+    assert_eq!(fixture.sets_of("10.42.1.2").await, ALLOWED);
     running.abort();
 }

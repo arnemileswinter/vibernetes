@@ -13,7 +13,7 @@ use v8s_api::meta::StringMap;
 use super::super::cidr::Family;
 use super::super::hostport::Protocol;
 use super::Steps;
-use super::cluster::{Cluster, Key, NamedPort, PodInfo};
+use super::cluster::{Cluster, Key, NamedPort, PodInfo, Sandbox};
 use super::model::{End, Packet, allowed};
 use super::ruleset::{self, Compiled, Ruleset};
 use super::spec::Policy;
@@ -113,6 +113,7 @@ impl World {
                 ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
                 ports: ports.into(),
                 local: false,
+                uid: "".into(),
             },
         );
         self.node_of.insert(key(namespace, name), node);
@@ -139,6 +140,17 @@ impl World {
         let mut cluster = self.cluster.clone();
         for (key, pod) in &mut cluster.pods {
             pod.local = self.node_of[key] == node;
+            if pod.local {
+                let sandbox = Sandbox {
+                    pod: key.clone(),
+                    uid: Some("".into()),
+                    labels: StringMap::default(),
+                    ports: Box::default(),
+                    ips: std::mem::take(&mut pod.ips).into(),
+                };
+                let id = format!("{}/{}", key.0, key.1);
+                cluster.sandboxes.insert(id, sandbox);
+            }
         }
         cluster
     }

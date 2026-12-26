@@ -51,7 +51,7 @@ pub use self::hostport::{HostPort, Protocol, UdpFlows};
 use self::mesh::{Desired, Kernel, LinuxKernel};
 use self::nft::{Nft, NftCommand, Ruleset};
 use self::peers::{ENDPOINT_ANNOTATION, NodeInfo, Own, PUBLIC_KEY_ANNOTATION};
-use self::policy::Policies;
+use self::policy::{Policies, Sandbox};
 pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
 pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
@@ -350,6 +350,28 @@ impl PodNetwork {
         }
     }
 
+    /// One that touches nothing of the machine but `dir`.
+    #[cfg(test)]
+    pub(crate) fn in_memory(node_name: &str, dir: &std::path::Path) -> Self {
+        let mut config = NetworkConfig::new(
+            node_name,
+            "192.168.1.7".parse().unwrap(),
+            vec!["10.88.0.0/16".parse().unwrap()],
+        );
+        config.cni_conf_dir = dir.join("cni/net.d");
+        config.ipam_dir = dir.join("ipam");
+        config.key_file = dir.join("network/wireguard.key");
+        config.udp_flows = None;
+        let nft = Arc::new(nft::fake::Recorded::default());
+        let kernel = mesh::fake::FakeKernel::default();
+        Self::with(config, Box::new(kernel), Box::new(nft))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_under_policies(&self, ip: &str) -> bool {
+        self.policies.is_isolated(ip.parse().unwrap()).await
+    }
+
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -483,7 +505,8 @@ impl PodNetwork {
             .find(|port| self.listeners.own().contains(port))
     }
 
-    /// Forgets a sandbox that is going away.
+    /// Ends what leads to a sandbox that is going away. Call it before the sandbox is
+    /// stopped, and [`PodNetwork::sandbox_stopped`] afterwards.
     ///
     /// # Errors
     /// When the kernel refuses the change; the sandbox is forgotten regardless and leaves
@@ -494,8 +517,12 @@ impl PodNetwork {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|id, link| id != sandbox_id || link.missing_since.is_some());
-        self.policies.withdraw(sandbox_id).await;
         self.remove_host_ports(sandbox_id).await
+    }
+
+    /// Takes a sandbox in which nothing runs any more out of the network policies.
+    pub async fn sandbox_stopped(&self, sandbox_id: &str) {
+        self.policies.withdraw(sandbox_id).await;
     }
 
     /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
@@ -718,6 +745,66 @@ impl PodNetwork {
         Ok(())
     }
 
+    async fn running_sandboxes<R: Runtime>(
+        runtime: &R,
+    ) -> Result<Vec<v1::PodSandbox>, NetworkError> {
+        let ready = v1::PodSandboxFilter {
+            state: Some(v1::PodSandboxStateValue {
+                state: SANDBOX_READY,
+            }),
+            ..v1::PodSandboxFilter::default()
+        };
+        Ok(runtime.list_pod_sandbox(Some(ready)).await?)
+    }
+
+    /// The addresses of a sandbox; none when it is gone or in the host's network.
+    async fn sandbox_ips<R: Runtime>(runtime: &R, id: &str) -> Result<Vec<IpAddr>, NetworkError> {
+        let status = match runtime.pod_sandbox_status(id).await {
+            Ok(status) => status,
+            Err(error) if error.is_not_found() => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let options = status.linux.and_then(|linux| linux.namespaces?.options);
+        if options.is_some_and(|options| options.network == i32::from(v1::NamespaceMode::Node)) {
+            return Ok(Vec::new());
+        }
+        Ok(status
+            .network
+            .into_iter()
+            .flat_map(|network| {
+                std::iter::once(network.ip)
+                    .chain(network.additional_ips.into_iter().map(|ip| ip.ip))
+            })
+            .filter_map(|ip| ip.parse().ok())
+            .collect())
+    }
+
+    /// Tells the policies which sandboxes run already, and which addresses they have.
+    async fn adopt_sandboxes<R: Runtime>(&self, runtime: &R) {
+        loop {
+            match Self::sandboxes_to_adopt(runtime).await {
+                Ok(running) => return self.policies.adopt(running).await,
+                Err(error) => {
+                    tracing::warn!(%error, "the running sandboxes are not known to the network policies");
+                    tokio::time::sleep(RETRY_AFTER).await;
+                }
+            }
+        }
+    }
+
+    async fn sandboxes_to_adopt<R: Runtime>(
+        runtime: &R,
+    ) -> Result<Vec<(String, Sandbox)>, NetworkError> {
+        let mut running = Vec::new();
+        for sandbox in Self::running_sandboxes(runtime).await? {
+            let ips = Self::sandbox_ips(runtime, &sandbox.id).await?;
+            if !ips.is_empty() {
+                running.push((sandbox.id.clone(), Sandbox::found(sandbox, ips)));
+            }
+        }
+        Ok(running)
+    }
+
     /// The host ports of the sandboxes that are running now, from the runtime's sandboxes
     /// and the node's pods.
     async fn running_host_ports<R: Runtime>(
@@ -725,13 +812,7 @@ impl PodNetwork {
         client: &dyn Client,
         runtime: &R,
     ) -> Result<BTreeMap<String, SandboxPorts>, NetworkError> {
-        let ready = v1::PodSandboxFilter {
-            state: Some(v1::PodSandboxStateValue {
-                state: SANDBOX_READY,
-            }),
-            ..v1::PodSandboxFilter::default()
-        };
-        let sandboxes = runtime.list_pod_sandbox(Some(ready)).await?;
+        let sandboxes = Self::running_sandboxes(runtime).await?;
         let mut ports_by_uid: BTreeMap<String, Vec<HostPort>> = BTreeMap::new();
         let mut options = ListOptions {
             field_selector: Some(format!("spec.nodeName={}", self.config.node_name)),
@@ -763,18 +844,7 @@ impl PodNetwork {
             let Some(ports) = ports_by_uid.get(&uid) else {
                 continue;
             };
-            let status = match runtime.pod_sandbox_status(&sandbox.id).await {
-                Ok(status) => status,
-                Err(error) if error.is_not_found() => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let Some(network) = status.network else {
-                continue;
-            };
-            let pod_ips: Vec<IpAddr> = std::iter::once(network.ip)
-                .chain(network.additional_ips.into_iter().map(|ip| ip.ip))
-                .filter_map(|ip| ip.parse().ok())
-                .collect();
+            let pod_ips = Self::sandbox_ips(runtime, &sandbox.id).await?;
             if !pod_ips.is_empty() {
                 found.insert(
                     sandbox.id,
@@ -1122,8 +1192,9 @@ impl PodNetwork {
             self.take_over(),
             self.tables.follow(),
             self.keep_table(),
+            self.adopt_sandboxes(&*runtime),
             self.policies.run(cluster.clone(), &*self.nft),
-            self.follow_nodes(client, cluster, runtime),
+            self.follow_nodes(client, cluster, runtime.clone()),
         );
     }
 

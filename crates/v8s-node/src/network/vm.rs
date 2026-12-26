@@ -56,6 +56,7 @@ fn host_ports(spec: &str) -> Vec<(String, IpAddr, HostPort)> {
 /// Loads the policy table for the namespaces, pods and policies in a file, as the agent
 /// does when it starts, and leaves it in the kernel.
 async fn enforce(network: &PodNetwork, client: &Arc<FakeClient>, file: &str) {
+    let mut sandboxes = Vec::new();
     let objects: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     for object in objects {
@@ -69,7 +70,7 @@ async fn enforce(network: &PodNetwork, client: &Arc<FakeClient>, file: &str) {
             Some(namespace) => ResourceScope::namespaced(resource, namespace),
             None => ResourceScope::all(resource),
         };
-        client
+        let created = client
             .create(
                 &scope,
                 Bytes::from(object.to_string()),
@@ -77,7 +78,23 @@ async fn enforce(network: &PodNetwork, client: &Arc<FakeClient>, file: &str) {
             )
             .await
             .unwrap();
+        if object["spec"]["nodeName"] == *network.config.node_name {
+            let sandbox = v1::PodSandbox {
+                id: format!("sandbox-of-{}", created.meta.uid),
+                metadata: Some(v1::PodSandboxMetadata {
+                    name: created.meta.name.to_string(),
+                    uid: created.meta.uid.to_string(),
+                    namespace: created.meta.namespace.to_string(),
+                    attempt: 0,
+                }),
+                ..v1::PodSandbox::default()
+            };
+            let ips = object["status"]["podIPs"].as_array().unwrap().iter();
+            let ips = ips.map(|entry| entry["ip"].as_str().unwrap().parse().unwrap());
+            sandboxes.push((sandbox.id.clone(), Sandbox::found(sandbox, ips.collect())));
+        }
     }
+    network.policies.adopt(sandboxes).await;
     let started = std::time::Instant::now();
     let api: Arc<dyn Client> = client.clone();
     let running = network.policies.run(api, &*network.nft);

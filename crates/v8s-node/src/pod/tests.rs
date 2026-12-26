@@ -32,6 +32,7 @@ use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, GrpcRuntime, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
+use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, RuntimeHealth};
 use crate::slices::Slices;
 use crate::systemd::fake::FakeSystemd;
@@ -231,6 +232,8 @@ struct Cluster {
     /// The swap the node shares among its pods.
     swap_bytes: u64,
     identity: watch::Sender<()>,
+    /// The pod network of agents started from now on.
+    pod_network: Option<Arc<PodNetwork>>,
     agent: JoinSet<()>,
 }
 
@@ -277,6 +280,7 @@ impl Cluster {
             health: Arc::default(),
             swap_bytes: 0,
             identity: watch::Sender::new(()),
+            pod_network: None,
             agent: JoinSet::new(),
         };
         cluster.start_agent();
@@ -315,6 +319,7 @@ impl Cluster {
             None,
         );
         syncer.shared_swap_bytes = self.swap_bytes;
+        syncer.pod_network.clone_from(&self.pod_network);
         syncer.static_pod_check = Some(crate::pod::static_pods::fixture::check);
         syncer.slices = Arc::new(Slices::managed_by(
             self.config.cgroup_root.clone(),
@@ -335,6 +340,28 @@ impl Cluster {
         let pods = PodManager::new(shared, "6.12.0".to_owned(), self.apparmor)
             .with_identity(Some(self.identity.subscribe()));
         self.agent.spawn(pods.run());
+    }
+
+    /// Starts an agent with a pod network in a cluster that isolates every pod of the
+    /// namespace `default`.
+    async fn start_isolating_agent(&mut self) -> Arc<PodNetwork> {
+        self.stop_agent().await;
+        let network = Arc::new(PodNetwork::in_memory("n1", &self.root));
+        self.pod_network = Some(network.clone());
+        self.start_agent();
+        let (client, runtime) = (self.api.clone(), self.runtime.clone());
+        let running = network.clone();
+        self.agent
+            .spawn(async move { running.run(client, runtime).await });
+        network
+    }
+
+    async fn isolate_default(&self) {
+        let policies =
+            GroupVersionResource::from_static("networking.k8s.io", "v1", "networkpolicies");
+        let deny = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "deny", "namespace": "default"}, "spec": {"podSelector": {}}});
+        self.create(policies, deny).await;
     }
 
     /// Stops the agent the way a crash does: nothing is cleaned up.
@@ -3883,4 +3910,63 @@ async fn the_status_of_a_mirror_pod_is_put_right() {
     assert!((3..=8).contains(&marked), "{marked} times in a minute");
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(is_ready(&cluster.pod("static-n1").await.unwrap()));
+}
+
+fn address(pod: &Pod) -> String {
+    let status = pod.status.as_ref().unwrap();
+    status.pod_ip.clone().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_is_under_its_policies_until_its_sandbox_has_stopped() {
+    let mut cluster = Cluster::start();
+    cluster.isolate_default().await;
+    cluster.start_isolating_agent().await;
+    let spec = json!({"containers": [{"name": "c"}], "terminationGracePeriodSeconds": 1});
+    cluster.create_pod("web", spec).await;
+    let ip = address(&cluster.wait_for_phase("web", "Running").await);
+
+    // The next agent finds the sandbox running.
+    let network = cluster.start_isolating_agent().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(network.is_under_policies(&ip).await);
+
+    let stops = || {
+        let calls = cluster.runtime.calls();
+        let stops = calls
+            .iter()
+            .filter(|call| call.starts_with("StopPodSandbox"));
+        stops.count()
+    };
+    let failures = 5;
+    for _ in 0..failures {
+        let error = RuntimeError::new(ErrorKind::Other, "the sandbox does not stop".to_owned());
+        cluster.runtime.fail_next("StopPodSandbox", error);
+    }
+    cluster.delete_pod("web", Some(1)).await;
+    cluster
+        .wait_until("a stop that fails", || stops() > 0)
+        .await;
+    assert!(network.is_under_policies(&ip).await);
+    assert!(stops() <= failures, "the sandbox may have stopped");
+    cluster.wait_until_gone("web").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!network.is_under_policies(&ip).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_starts_in_a_sandbox_that_was_never_put_under_its_policies() {
+    let mut cluster = Cluster::start();
+    cluster.isolate_default().await;
+    let network = cluster.start_isolating_agent().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let error = RuntimeError::new(ErrorKind::Other, "no answer".to_owned());
+    cluster.runtime.fail_next("PodSandboxStatus", error);
+    let spec = json!({"containers": [{"name": "c"}]});
+    cluster.create_pod("web", spec).await;
+    let pod = cluster.wait_for_phase("web", "Running").await;
+    let made = cluster.runtime.calls();
+    let made = made.iter().filter(|call| call.starts_with("RunPodSandbox"));
+    assert_eq!(made.count(), 1, "the sandbox is used");
+    assert!(network.is_under_policies(&address(&pod)).await);
 }

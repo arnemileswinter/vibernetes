@@ -34,6 +34,14 @@ pub(crate) enum Element {
     Port(IpAddr, u16),
 }
 
+impl Element {
+    fn address(&self) -> IpAddr {
+        match self {
+            Self::Address(ip) | Self::Port(ip, _) => *ip,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PeerMatch {
     Any,
@@ -287,13 +295,13 @@ impl Builder {
         pod: &PodView<'_>,
         cluster: &Cluster,
         families: &[Family],
-    ) -> Vec<Element> {
+    ) -> BTreeSet<Element> {
         let ips = addresses(pod, families);
         match def {
             SetDef::Pods { .. } if self.has(def, pod, cluster) => {
                 ips.map(|ip| Element::Address(*ip)).collect()
             }
-            SetDef::Isolated | SetDef::Pods { .. } => Vec::new(),
+            SetDef::Isolated | SetDef::Pods { .. } => BTreeSet::new(),
             SetDef::NamedPort(name, protocol) => pod
                 .ports
                 .iter()
@@ -424,17 +432,36 @@ pub(crate) fn compile(cluster: &Cluster, families: &[Family], steps: Steps) -> C
 
     let mut elements = vec![BTreeSet::new(); builder.defs.len()];
     let pods = cluster.pod_views();
+    // Addresses that several pods of other nodes have by their statuses: which of them has
+    // it only their node knows, so it is in a set when all of them belong there.
+    let mut claims: BTreeMap<IpAddr, usize> = BTreeMap::new();
+    for ip in pods.iter().flat_map(|pod| &pod.ips) {
+        *claims.entry(*ip).or_default() += 1;
+    }
+    claims.retain(|_, pods| *pods > 1);
+    let mut contested: BTreeMap<(usize, Element), usize> = BTreeMap::new();
     for pod in &pods {
         for (set, def) in builder.defs.iter().enumerate() {
             let found = caught(TASK, pod.namespace, || {
                 builder.elements(def, pod, cluster, families)
             });
             if let Some(found) = found {
-                elements[set].extend(found);
+                for element in found {
+                    if claims.contains_key(&element.address()) {
+                        *contested.entry((set, element)).or_default() += 1;
+                    } else {
+                        elements[set].insert(element);
+                    }
+                }
                 continue;
             }
             let concerned = subjects.iter().filter(|(subjects, _)| *subjects == set);
             panicked.extend(concerned.map(|(_, policy)| (*policy).clone()));
+        }
+    }
+    for ((set, element), pods) in contested {
+        if claims.get(&element.address()) == Some(&pods) {
+            elements[set].insert(element);
         }
     }
     for (isolated, chains) in [(ISOLATED_INGRESS, &ingress), (ISOLATED_EGRESS, &egress)] {

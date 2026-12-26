@@ -523,22 +523,32 @@ impl<R: Runtime> Syncer<R> {
         }
 
         for sandbox in &status.sandboxes {
-            self.remove_host_ports(&sandbox.id).await;
-            match self.runtime.stop_pod_sandbox(&sandbox.id).await {
-                Err(error) if !error.is_not_found() => {
-                    first_error.get_or_insert(error);
-                }
-                _ => {}
+            if let Err(error) = self.stop_sandbox(&sandbox.id).await {
+                first_error.get_or_insert(error);
             }
         }
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn remove_host_ports(&self, sandbox_id: &str) {
+    /// Stops a sandbox, which stays under its network policies until nothing runs in it.
+    async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), RuntimeError> {
         if let Some(network) = &self.pod_network
             && let Err(error) = network.release_sandbox(sandbox_id).await
         {
             tracing::warn!(%error, sandbox = sandbox_id, "host ports still forwarded");
+        }
+        match self.runtime.stop_pod_sandbox(sandbox_id).await {
+            Err(error) if !error.is_not_found() => Err(error),
+            _ => {
+                self.sandbox_stopped(sandbox_id).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn sandbox_stopped(&self, sandbox_id: &str) {
+        if let Some(network) = &self.pod_network {
+            network.sandbox_stopped(sandbox_id).await;
         }
     }
 
@@ -596,12 +606,12 @@ impl<R: Runtime> Syncer<R> {
             self.remove_container(record, None).await;
         }
         for sandbox in &status.sandboxes {
-            self.remove_host_ports(&sandbox.id).await;
-            let _ = self.runtime.stop_pod_sandbox(&sandbox.id).await;
-            if let Err(error) = self.runtime.remove_pod_sandbox(&sandbox.id).await
-                && !error.is_not_found()
-            {
-                tracing::debug!(%error, pod = pod_uid, "removing sandbox failed");
+            let _ = self.stop_sandbox(&sandbox.id).await;
+            match self.runtime.remove_pod_sandbox(&sandbox.id).await {
+                Err(error) if !error.is_not_found() => {
+                    tracing::debug!(%error, pod = pod_uid, "removing sandbox failed");
+                }
+                _ => self.sandbox_stopped(&sandbox.id).await,
             }
         }
         let logs_dir = &self.config.pod_logs_dir;
@@ -861,40 +871,52 @@ impl<R: Runtime> Syncer<R> {
             pod_ips.push(network.ip);
             pod_ips.extend(network.additional_ips.into_iter().map(|ip| ip.ip));
         }
-        if let Some(network) = &self.pod_network {
-            let ips: Vec<IpAddr> = pod_ips.iter().filter_map(|ip| ip.parse().ok()).collect();
-            match network.admit_sandbox(&id, pod, &ips).await {
-                Ok(()) => {}
-                Err(error @ NetworkError::Policy(_)) => {
-                    // Nothing may run in a sandbox that is not under its network policies.
-                    let message = format!("Failed to apply network policies: {error}");
-                    self.events.record(
-                        &pod_reference(pod, None),
-                        WARNING,
-                        "FailedNetworkPolicy",
-                        &*message,
-                    );
-                    if let Err(error) = self.runtime.stop_pod_sandbox(&id).await {
-                        tracing::warn!(sandbox = %id, error = %error.message, "sandbox not stopped");
-                    }
-                    return Err(SyncError(message));
-                }
-                Err(error) => {
-                    let message = format!("Failed to forward host ports: {error}");
-                    self.events.record(
-                        &pod_reference(pod, None),
-                        WARNING,
-                        "FailedHostPorts",
-                        &*message,
-                    );
-                }
-            }
-        }
+        self.admit_sandbox(pod, &id, &pod_ips).await?;
         Ok(Sandbox {
             id,
             config,
             pod_ips,
         })
+    }
+
+    /// Takes a sandbox in which nothing was started yet into the pod network.
+    async fn admit_sandbox(
+        &self,
+        pod: &Pod,
+        id: &str,
+        pod_ips: &[String],
+    ) -> Result<(), SyncError> {
+        let Some(network) = &self.pod_network else {
+            return Ok(());
+        };
+        let ips: Vec<IpAddr> = pod_ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+        match network.admit_sandbox(id, pod, &ips).await {
+            Ok(()) => {}
+            Err(error @ NetworkError::Policy(_)) => {
+                // Nothing may run in a sandbox that is not under its network policies.
+                let message = format!("Failed to apply network policies: {error}");
+                self.events.record(
+                    &pod_reference(pod, None),
+                    WARNING,
+                    "FailedNetworkPolicy",
+                    &*message,
+                );
+                if let Err(error) = self.runtime.stop_pod_sandbox(id).await {
+                    tracing::warn!(sandbox = %id, error = %error.message, "sandbox not stopped");
+                }
+                return Err(SyncError(message));
+            }
+            Err(error) => {
+                let message = format!("Failed to forward host ports: {error}");
+                self.events.record(
+                    &pod_reference(pod, None),
+                    WARNING,
+                    "FailedHostPorts",
+                    &*message,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Writes the pod's hosts file and returns its path.
@@ -1597,6 +1619,11 @@ impl<R: Runtime> Syncer<R> {
             self.keep_limits(pod).await?;
             sandbox
         } else {
+            let id = &plan.sandbox_id;
+            if !status.containers.iter().any(|c| c.sandbox_id == *id) {
+                // Whoever made it may have been stopped before it was admitted.
+                Box::pin(self.admit_sandbox(pod, id, &status.ips)).await?;
+            }
             Sandbox {
                 id: plan.sandbox_id.clone(),
                 config: self.sandbox_config(pod, plan.attempt)?,

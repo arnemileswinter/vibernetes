@@ -33,6 +33,7 @@ use v8s_api::meta::StringMap;
 use v8s_api::selector::Selector;
 use v8s_proxy::{Owner, TableId};
 
+pub(super) use self::cluster::Sandbox;
 use self::cluster::{Cluster, Key, PodInfo};
 use self::ruleset::{Change, Compiled, Ruleset};
 pub(crate) use self::script::TABLE;
@@ -42,6 +43,7 @@ use super::nft::{Nft, is_in_doubt};
 use crate::Clock;
 use crate::api::PODS;
 use crate::events::{EventRecorder, WARNING};
+use crate::pod::static_pods::is_static;
 use crate::supervision::{caught, contained};
 
 pub(super) const NAMESPACES: GroupVersionResource =
@@ -70,7 +72,7 @@ pub(crate) enum PolicyError {
 }
 
 type BlockRanges = fn(&Cidr, &[Cidr]) -> Vec<(IpAddr, IpAddr)>;
-type ReadPod = fn(&StringMap, &[u8], &str, &[IpAddr]) -> Option<PodInfo>;
+type ReadPod = fn(&StringMap, &[u8], &str) -> Option<PodInfo>;
 
 /// The steps that look at what somebody wrote into a policy or a pod. A panic in one is
 /// contained; tests put in steps that panic.
@@ -100,6 +102,10 @@ struct State {
     listed_pods: bool,
     listed_namespaces: bool,
     listed_policies: bool,
+    /// Whether the sandboxes that outlived the last agent are known.
+    adopted: bool,
+    /// Sandboxes that were withdrawn before that.
+    gone: BTreeSet<String>,
     /// What cannot be read of a policy, as last told in an event.
     unread: BTreeMap<Key, Vec<String>>,
     uids: BTreeMap<Key, Box<str>>,
@@ -226,16 +232,17 @@ impl Policies {
     }
 
     /// Brings the kernel to what the state says. Until pods, namespaces and policies have
-    /// all been listed the kernel keeps what it has: after a restart that is what the
-    /// agent before this one enforced. A table that something else took away is written
-    /// whole.
+    /// all been listed and the running sandboxes adopted the kernel keeps what it has: after
+    /// a restart that is what the agent before this one enforced. A table that something else
+    /// took away is written whole.
     async fn write(
         &self,
         state: &mut State,
         nft: &dyn Nft,
         repair: bool,
     ) -> Result<(), PolicyError> {
-        if !(state.listed_pods && state.listed_namespaces && state.listed_policies) {
+        let listed = state.listed_pods && state.listed_namespaces && state.listed_policies;
+        if !(listed && state.adopted) {
             return Err(PolicyError::NotSynced);
         }
         let look = self.owner.look();
@@ -280,22 +287,21 @@ impl Policies {
         (namespace, name): &Key,
         labels: &StringMap,
         bytes: &[u8],
-        ips: &[IpAddr],
     ) -> Result<Option<PodInfo>, PolicyError> {
         let detail = format!("{namespace}/{name}");
         [self.steps.pod, PodInfo::without_ports]
             .into_iter()
-            .find_map(|read| caught(TASK, &detail, || read(labels, bytes, &self.node_name, ips)))
+            .find_map(|read| caught(TASK, &detail, || read(labels, bytes, &self.node_name)))
             .ok_or(PolicyError::Panicked)
     }
 
     /// `known` is what the pod was before. A pod of this node stays that when nothing can
     /// be told of it any more: without it, it would be under no policy.
     fn pod(&self, object: &Object, known: Option<&PodInfo>) -> Option<PodInfo> {
-        self.info(&key(object), &object.meta.labels, &object.bytes, &[])
+        self.info(&key(object), &object.meta.labels, &object.bytes)
             .map_or_else(
                 |_| known.filter(|pod| pod.local).cloned(),
-                |pod| pod.filter(|pod| !pod.ips.is_empty()),
+                |pod| pod.filter(|pod| pod.local || !pod.ips.is_empty()),
             )
     }
 
@@ -512,23 +518,29 @@ impl Policies {
             .flatten()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let bytes = serde_json::to_vec(pod).unwrap_or_default();
+        // Its status is that of an earlier sandbox.
+        let bytes = serde_json::to_vec(&Pod {
+            status: None,
+            ..pod.clone()
+        })
+        .unwrap_or_default();
         let key: Key = (
             metadata.namespace.as_deref().unwrap_or_default().into(),
             metadata.name.as_deref().unwrap_or_default().into(),
         );
-        let Some(info) = self.info(&key, &labels, &bytes, ips)? else {
+        let Some(info) = self.info(&key, &labels, &bytes)? else {
             return Ok(());
         };
-        let info = PodInfo {
-            local: true,
-            ..info
+        let uid = metadata.uid.as_deref().unwrap_or_default();
+        let sandbox = Sandbox {
+            pod: key,
+            uid: (!is_static(pod)).then(|| uid.into()),
+            labels: info.labels,
+            ports: info.ports,
+            ips: ips.to_vec(),
         };
         let mut state = self.state.lock().await;
-        state
-            .cluster
-            .sandboxes
-            .insert(sandbox_id.to_owned(), (key, info));
+        state.cluster.hold(sandbox_id, sandbox);
         let result = self.load(&mut state, nft, false).await;
         if result.is_err() {
             state.cluster.sandboxes.remove(sandbox_id);
@@ -539,6 +551,20 @@ impl Policies {
         result
     }
 
+    /// Takes in the sandboxes that ran when this agent started, by id. No policy is
+    /// enforced anew before.
+    pub(crate) async fn adopt(&self, running: Vec<(String, Sandbox)>) {
+        let mut state = self.state.lock().await;
+        let gone = std::mem::take(&mut state.gone);
+        for (id, sandbox) in running {
+            if !gone.contains(&id) {
+                state.cluster.hold(&id, sandbox);
+            }
+        }
+        state.adopted = true;
+        self.changed.notify_one();
+    }
+
     /// Returns once the kernel holds the cluster's policies.
     #[cfg(test)]
     pub(crate) async fn loaded(&self) {
@@ -546,17 +572,24 @@ impl Policies {
         let _ = synced.wait_for(|synced| *synced).await;
     }
 
-    /// Forgets a sandbox that is gone.
+    /// Whether the kernel has the address among those of isolated pods.
+    #[cfg(test)]
+    pub(crate) async fn is_isolated(&self, ip: IpAddr) -> bool {
+        let state = self.state.lock().await;
+        let isolated = |loaded: &Ruleset| {
+            loaded.elements[ruleset::ISOLATED_INGRESS].contains(&ruleset::Element::Address(ip))
+        };
+        state.loaded.as_ref().is_some_and(isolated)
+    }
+
+    /// Forgets a sandbox that has stopped. While anything runs in it, it is to stay under
+    /// its policies.
     pub(crate) async fn withdraw(&self, sandbox_id: &str) {
-        if self
-            .state
-            .lock()
-            .await
-            .cluster
-            .sandboxes
-            .remove(sandbox_id)
-            .is_some()
-        {
+        let mut state = self.state.lock().await;
+        if !state.adopted {
+            state.gone.insert(sandbox_id.to_owned());
+        }
+        if state.cluster.sandboxes.remove(sandbox_id).is_some() {
             self.changed.notify_one();
         }
     }

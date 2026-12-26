@@ -167,4 +167,5 @@ commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE). What comes from other projects is in
+[THIRD_PARTY.md](THIRD_PARTY.md).

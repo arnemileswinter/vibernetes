@@ -315,8 +315,9 @@ fn read_hello(frame: Bytes) -> Result<(Kind, Identity, String), WireError> {
         cluster: r.u64()?,
         node: r.u64()?,
     };
+    // Whatever follows is from a version that says more about itself; the
+    // length of the frame bounds it.
     let address = text(&mut r)?;
-    r.end()?;
     if address.len() > MAX_ADDRESS {
         return Err(WireError::Invalid("address"));
     }

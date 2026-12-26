@@ -9,7 +9,6 @@ use crate::wire::{Reader, WireError, Writer};
 /// outbid again.
 pub const MAX_TERM: Term = 1 << 62;
 
-/// What servers say to each other. The sender is known from the connection.
 /// The last entry a server knows as agreed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -19,6 +18,7 @@ pub struct Held {
     pub origin: Digest,
 }
 
+/// What servers say to each other. The sender is known from the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     /// `pre` asks whether the sender would win at `term` without anyone

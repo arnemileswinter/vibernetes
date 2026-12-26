@@ -720,3 +720,17 @@ async fn frames_that_break_the_rules_end_the_connection() {
         .await
         .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_greeting_may_say_more_than_this_version_knows() {
+    let wire = Arc::new(Wire::default());
+    let [_first, _second] = two(&wire).await;
+    let port = wire.port("s9:6444", 2);
+    for (more, heard) in [(0, true), (1, true), (400, true), (600, false)] {
+        let (mut stream, _) = port.dial("s1:6444").await.unwrap();
+        let mut greeting = hello(PROTOCOL, CALL, 2);
+        greeting.extend(vec![0xEE; more]);
+        stream.write_all(&frame(&greeting)).await.unwrap();
+        assert_eq!(!closed(stream).await.is_empty(), heard, "{more} bytes more");
+    }
+}

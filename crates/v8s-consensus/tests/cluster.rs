@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
 //! Whole nodes over an in-memory transport: the driver, its workers and the
-//! public API. Most run on tokio's paused clock, which also moves on while the thread
-//! of a log saves: a test that a jump past a timeout would fail runs on the real one.
+//! public API. They run on the real clock, but for those that wait for minutes: tokio's
+//! paused clock also moves on while the thread of a log saves, past any timeout.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -427,7 +427,7 @@ impl Cluster {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn writes_go_through_the_leader_and_reach_everyone() {
     let cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
@@ -454,7 +454,7 @@ async fn writes_go_through_the_leader_and_reach_everyone() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_read_barrier_on_a_follower_sees_every_acknowledged_write() {
     let cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
@@ -474,7 +474,7 @@ async fn a_read_barrier_on_a_follower_sees_every_acknowledged_write() {
     assert!(cluster.node(leader).read_barrier().await.is_err());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn leadership_moves_on_request_and_the_watch_follows() {
     let cluster = Cluster::new(3).await;
     let first = cluster.leader().await;
@@ -495,7 +495,7 @@ async fn leadership_moves_on_request_and_the_watch_follows() {
 
 /// Nothing says that a question was lost: with a leader that is gone, and
 /// with a connection that broke.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_read_whose_question_was_lost_does_not_wait_until_it_gives_up() {
     for comes_back in [false, true] {
         let cluster = Cluster::new(3).await;
@@ -558,9 +558,10 @@ async fn an_answer_to_an_earlier_process_confirms_no_read() {
     assert!(read.await.unwrap().unwrap() >= index);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_leader_that_stops_hands_over_to_a_voter_that_answers() {
     const WITHIN: Duration = Duration::from_secs(2);
+    const AT_ONCE: Duration = Duration::from_secs(1);
     let mut cluster = Cluster::new(3).await;
     let first = cluster.leader().await;
     let index = cluster.put("a", "1").await;
@@ -574,7 +575,7 @@ async fn a_leader_that_stops_hands_over_to_a_voter_that_answers() {
     let asked = tokio::time::Instant::now();
     let heir = cluster.node(first).hand_over(WITHIN).await;
     assert_eq!(heir, Some(others[0]));
-    assert!(asked.elapsed() < Duration::from_millis(500));
+    assert!(asked.elapsed() < AT_ONCE);
     cluster.hub.cut.lock().unwrap().clear();
     cluster.stop(first).await;
     let index = cluster.put("a", "2").await;
@@ -586,16 +587,16 @@ async fn a_leader_that_stops_hands_over_to_a_voter_that_answers() {
     cluster.hub.cut.lock().unwrap().extend(left);
     let asked = tokio::time::Instant::now();
     assert_eq!(cluster.node(second).hand_over(WITHIN).await, None);
-    assert!(asked.elapsed() <= WITHIN);
+    assert!(asked.elapsed() < WITHIN + AT_ONCE);
 
     let alone = Cluster::new(1).await;
     alone.leader().await;
     let asked = tokio::time::Instant::now();
     assert_eq!(alone.node(1).hand_over(WITHIN).await, None);
-    assert_eq!(asked.elapsed(), Duration::ZERO);
+    assert!(asked.elapsed() < AT_ONCE);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_removed() {
     let mut cluster = Cluster::new(1).await;
     let mut last = 0;
@@ -685,7 +686,7 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
 
 /// A log that begins at zero over a state that does not: the entries alone
 /// would make the newcomer a voter with nothing from before them.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_newcomer_gets_the_state_from_before_the_log() {
     let mut cluster = Cluster::new(0).await;
     let (mut log, kv) = (Memory::default(), Kv::default());
@@ -724,7 +725,7 @@ async fn a_newcomer_gets_the_state_from_before_the_log() {
 
 /// Two servers without the state elect one of them and agree with each
 /// other. The one that holds it does not follow, and keeps what it has.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_server_that_holds_the_state_follows_no_leader_without_it() {
     let mut cluster = Cluster::new(0).await;
     let mut membership = Membership::default();
@@ -888,7 +889,7 @@ async fn a_disk_that_stalls_is_waited_for() {
 /// More work than a worker's queue holds waits with the driver, which
 /// tells callers to come back and takes on nothing new; no work is lost
 /// and nothing has failed when the worker has caught up.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
     let order = std::sync::atomic::Ordering::Release;
     let mut cluster = Cluster::with_queue(7, 1).await;
@@ -1034,7 +1035,7 @@ async fn a_server_whose_storage_fails_during_an_install_goes_on_after_a_restart(
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     let cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
@@ -1074,7 +1075,7 @@ async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     assert!(!cluster.node(leader).leadership().borrow().is_leader);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_restart_replays_what_the_state_machine_had_not_made_durable() {
     let mut cluster = Cluster::new(3).await;
     let mut last = 0;
@@ -1104,7 +1105,7 @@ async fn a_restart_replays_what_the_state_machine_had_not_made_durable() {
     assert_eq!(kv.reopen().applied(), kv.applied());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
     let cluster = Cluster::new(3).await;
     cluster.put("a", "1").await;
@@ -1166,7 +1167,7 @@ async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
     assert_eq!(status.membership.members.len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
     let mut cluster = Cluster::new(3).await;
     let last = cluster.put("a", "1").await;
@@ -1204,7 +1205,7 @@ async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
     assert_eq!(status.membership.members.len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_server_on_a_disk_from_before_ends_and_says_so() {
     let mut cluster = Cluster::new(3).await;
     let leader = cluster.leader().await;
@@ -1236,7 +1237,7 @@ async fn is_refused(
     matches!(answer, Ok(Err(ChangeError::Rejected(Rejected::NoMajority { silent: named }))) if named == [silent])
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_removal_that_leaves_no_majority_is_refused() {
     let mut cluster = Cluster::new(3).await;
     let first = cluster.leader().await;
@@ -1277,7 +1278,7 @@ async fn a_removal_that_leaves_no_majority_is_refused() {
 }
 
 /// Two of five are gone for good: they can be taken out, one after the other.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_dead_are_removed_while_a_majority_lives() {
     let mut cluster = Cluster::new(5).await;
     for down in [4, 5] {

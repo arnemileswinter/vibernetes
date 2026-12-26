@@ -927,11 +927,13 @@ key of the cluster:
   sooner. So a slow server is not left for a dead one, and keeps its nodes when
   there is no other. A renewal that waits for a slow disk is not given up as long
   as the server says that it is ready and no server at another address does; it
-  has up to 32 s then. The lease is renewed every 10 s and lasts 40 s; after the
-  loss of a server the next renewal arrives about 24 s after the last one (10 s
-  to the next renewal, 13 s without an answer, a moment to connect and repeat
-  it) and at most 34 s after it where the next server needs all of its 10 s to
-  connect, and the Node stays `Ready`.
+  has up to 32 s then. The lease is renewed every 10 s, and a Node stays `Ready`
+  until it was silent for 50 s, so also a renewal that takes nearly 32 s is in
+  time. After the loss of a server the next renewal arrives about 24 s after the
+  last one: 10 s to the next renewal, 13 s without an answer, a moment to connect
+  and repeat it. It is about 34 s where the next server needs all of its 10 s to
+  connect, and about 37 s where the lost server still takes connections and is
+  known under a second name, which is asked first.
   Only those two requests carry the 13 s limit, which leaves time for an
   admission webhook that hangs for its default of 10 s: any other request may
   wait in a server's queue for as long as a request may take, and a vanished

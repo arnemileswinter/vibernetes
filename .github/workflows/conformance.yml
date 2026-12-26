@@ -1,0 +1,75 @@
+name: conformance
+
+# Every [Conformance] test of the Kubernetes version in nix/conformance-tools.nix, with
+# each binary users run: the one of the NixOS module and the one a release has as a file.
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conformance:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'release-please--') &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vibernetes.unstamped, vibernetes-static]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      PACKAGE: ${{ matrix.package }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/binary
+      V8S_CONFORMANCE_BIN: ${{ github.workspace }}/tools/bin
+      V8S_STATE: ${{ github.workspace }}/cluster
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Make room for the machines
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+      - name: Build
+        run: |
+          nix build ".#$PACKAGE" --out-link build --print-build-logs
+          mkdir "$CARGO_TARGET_DIR"
+          ln -s "$(readlink -f build)/bin" "$CARGO_TARGET_DIR/release"
+          nix build .#conformance-tools --out-link tools
+      - name: Start a server and an agent
+        run: nix/tests/vm up --release
+      - name: Run the conformance tests
+        run: |
+          nix/tests/rung full --parallel 4 --kubeconfig "$(nix/tests/vm kubeconfig)" --out results
+          cat results/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: nix/tests/vm down
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-${{ matrix.package }}
+          path: |
+            results/summary.txt
+            results/failures.txt
+            results/junit_*.xml
+            results/e2e.log
+
+  # The check to require: it also has a result where the tests do not run.
+  conformance-passed:
+    needs: conformance
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "$RESULT" = success ] || [ "$RESULT" = skipped ]'
+        env:
+          RESULT: ${{ needs.conformance.result }}

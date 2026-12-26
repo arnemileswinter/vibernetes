@@ -901,7 +901,10 @@ impl Handler for Api {
         request: Request<Incoming>,
         connection: Arc<ConnectionInfo>,
     ) -> Response<Body> {
-        let (mut response, warnings) = remarks::collect(self.answer(request, connection)).await;
+        // Boxed: unboxed, each layer from the connection to here would have the whole work on
+        // a request on the stack, more than once while it is moved.
+        let work = Box::pin(self.answer(request, connection));
+        let (mut response, warnings) = remarks::collect(work).await;
         for value in warning_headers(&warnings) {
             response.headers_mut().append(&WARNING, value);
         }

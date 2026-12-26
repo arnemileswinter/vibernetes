@@ -43,7 +43,7 @@ use v8s_consensus::core::{Config as CoreConfig, RecoverError, Rejected};
 use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
 use v8s_consensus::{
-    ChangeError, Digest, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Redb,
+    ChangeError, Digest, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Part, Redb,
     cluster,
 };
 use v8s_crypto::alg::KeyType;
@@ -83,6 +83,8 @@ const MAX_TOKENS: usize = 16;
 const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
 const JOINING: &str = "joining";
+/// There once the leader knew that this directory is one from before.
+const SET_BACK: &str = "set-back";
 /// Is there from a reset or a restore until the word of every token from before it has
 /// ended.
 const RESET: &str = "peer/reset";
@@ -596,6 +598,10 @@ fn vacant(dir: &Path) -> Result<(), Error> {
 /// directory: a joining server receives them here.
 pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, Error> {
     let dir = &settings.dir;
+    if dir.join(SET_BACK).exists() {
+        // It would vote again until the leader tells it once more.
+        return Err(RecoverError::SetBack.into());
+    }
     if matches!(settings.mode, Mode::Join { .. }) && !is_member(dir) {
         // Before the log is there, which would make the directory a member's.
         vacant(dir)?;
@@ -835,7 +841,7 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
     }
     end_admissions_at_start(dir)?;
     let alone = cluster::force_new_cluster(&mut log, random_id()?, own.address.clone(), key)?;
-    for stale in [JOINING, KNOWN] {
+    for stale in [JOINING, KNOWN, SET_BACK] {
         let _ = std::fs::remove_file(dir.join(stale));
     }
     said.push_str(&format!(
@@ -1400,6 +1406,7 @@ impl Member {
             replica::drive(driver, node.clone(), proposals),
         ));
         let (failing, stored) = (node.clone(), store.clone());
+        let set_back = settings.dir.join(SET_BACK);
         let mut tasks = vec![
             control(&settings.dir, node.clone(), store.clone())?,
             // Without it the other servers do not reach this one.
@@ -1410,11 +1417,15 @@ impl Member {
             ),
             // Without it nothing this server's store originates is proposed.
             fatal("replica", &stopping, end_of(driving)),
-            fatal(
-                "consensus",
-                &stopping,
-                async move { failing.failed().await },
-            ),
+            fatal("consensus", &stopping, async move {
+                let failure = failing.failed().await;
+                if failure.part == Part::SetBack
+                    && let Err(error) = write_private(&set_back, failure.why.as_bytes())
+                {
+                    warn!(%error, "cannot keep this server from starting again");
+                }
+                failure
+            }),
             fatal("store", &stopping, async move { stored.failed().await }),
         ];
         let (leader, held) = (node.clone(), hold.clone());

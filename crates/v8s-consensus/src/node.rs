@@ -272,6 +272,9 @@ pub enum Part {
     /// The log store or the state machine reported an error: the disk, or
     /// data that is not what was written.
     Storage,
+    /// The leader knows that this server confirmed entries its log lacks.
+    /// Started again it would vote on what it forgot: it must not be.
+    SetBack,
     /// The thread that writes the log ended.
     LogThread,
     /// The task that applies entries to the state machine ended.
@@ -802,6 +805,9 @@ impl<T: Transport> Driver<T> {
             );
         }
         self.foreign = foreign.map(|(leader, _)| leader);
+        if self.raft.set_back() {
+            self.fail(Part::SetBack, &RecoverError::SetBack.to_string(), out);
+        }
     }
 
     /// Whether a worker has not taken everything it was given. A slow disk
@@ -926,10 +932,14 @@ impl<T: Transport> Driver<T> {
         }
     }
 
-    /// The one way a member fails for good: its log store or its state
-    /// machine returned an error, or the thread or task that runs one of
-    /// them is gone. Slowness never leads here.
     fn unhealthy(&mut self, why: &str, out: &mut Vec<Effect>) {
+        self.fail(Part::Storage, why, out);
+    }
+
+    /// The one way a member fails for good: its log store or its state
+    /// machine returned an error, the thread or task that runs one of them
+    /// is gone, or its disk is one from before. Slowness never leads here.
+    fn fail(&mut self, part: Part, why: &str, out: &mut Vec<Effect>) {
         if self.healthy {
             self.healthy = false;
             tracing::error!(
@@ -940,7 +950,7 @@ impl<T: Transport> Driver<T> {
             self.failure.send_if_modified(|failure| {
                 failure.is_none() && {
                     *failure = Some(Failure {
-                        part: Part::Storage,
+                        part,
                         why: why.to_owned(),
                     });
                     true

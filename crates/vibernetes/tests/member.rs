@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_apiserver::pki::write_private;
+use v8s_consensus::core::RecoverError;
 use v8s_store::{Config, Expect, Op, Redb, Store, TxnError};
 use vibernetes::member::{self, Member, Mode, Settings};
 
@@ -647,4 +648,19 @@ async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     assert!(founder.store.range(tokens()).unwrap().items.is_empty());
     joined.shutdown().await;
     founder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_that_was_set_back_does_not_start_again() {
+    let dir = Dir::new("set-back");
+    std::fs::create_dir_all(dir.0.join("pki")).unwrap();
+    write_private(&dir.0.join("sealing.key"), &[7; 32]).unwrap();
+    let founder = start(&settings(&dir.0, Mode::Init)).await;
+    founder.settled().await;
+    founder.shutdown().await;
+    std::fs::write(dir.0.join("set-back"), "").unwrap();
+    let again = settings(&dir.0, Mode::Resume);
+    let refused = member::prepare(&again, SystemTime::now()).await;
+    let refused = refused.err().unwrap().downcast::<RecoverError>().unwrap();
+    assert_eq!(*refused, RecoverError::SetBack);
 }

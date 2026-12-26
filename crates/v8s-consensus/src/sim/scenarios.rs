@@ -56,6 +56,7 @@ const ALL: Faults = Faults {
     lying_disk: false,
     steady_disk_ms: 0,
     late_permille: 0,
+    set_back: false,
 };
 
 fn base(seed: u64) -> Options {
@@ -140,6 +141,23 @@ fn a_write_made_under_an_earlier_leadership_never_reaches_the_log() {
         ..base(seed)
     });
     assert!(stats.outlived > 0 && stats.writes > 0, "{stats:?}");
+}
+
+/// A follower that comes back on a disk from before confirms nothing more
+/// and ends, and the others go on without it.
+#[test]
+fn a_member_set_back_to_an_earlier_disk_ends() {
+    let faults = Faults {
+        set_back: true,
+        ..Faults::default()
+    };
+    let count = seeds(100);
+    let stats = sweep(count, |seed| Options {
+        voters: 3 + 2 * (seed as usize % 2),
+        faults,
+        ..base(seed)
+    });
+    assert_eq!(stats.gone, count, "{stats:?}");
 }
 
 #[test]

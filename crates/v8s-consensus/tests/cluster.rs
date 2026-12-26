@@ -1096,3 +1096,25 @@ async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
     let status = cluster.node(3).status().await.unwrap();
     assert_eq!(status.membership.members.len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_server_on_a_disk_from_before_ends_and_says_so() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let old = *cluster.servers.keys().find(|id| **id != leader).unwrap();
+    let last = cluster.put("before", "1").await;
+    cluster.settled(last).await;
+    let (log, kv) = cluster.stop(old).await;
+    let before = (log.fork(), kv.reopen());
+    cluster.start(old, log, kv.reopen()).await;
+    let last = cluster.put("since", "1").await;
+    cluster.settled(last).await;
+    cluster.stop(old).await;
+
+    cluster.start(old, before.0, before.1).await;
+    let failed = tokio::time::timeout(Duration::from_secs(60), cluster.node(old).failed());
+    let failure = failed.await.expect("it goes on");
+    assert_eq!(failure.part, v8s_consensus::Part::SetBack, "{failure}");
+    assert!(cluster.node(old).status().await.unwrap().failed);
+    cluster.put("since", "2").await;
+}

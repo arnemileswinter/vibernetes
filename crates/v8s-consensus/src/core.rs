@@ -257,6 +257,11 @@ pub enum RecoverError {
          another. {KEEP}"
     )]
     OtherState { applied: Index },
+    #[error(
+        "this server confirmed entries to the leader that its data directory does not hold: the \
+         directory is a copy from before, or the disk lost what it had written. {KEEP}"
+    )]
+    SetBack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,6 +366,8 @@ pub struct Raft {
     /// A received snapshot waiting for its intent record, then for the install.
     installing: Option<(SnapshotMeta, Option<u64>)>,
     failed: bool,
+    /// See [`Raft::set_back`].
+    set_back: bool,
     /// The leader of this term whose state is not the one held here.
     foreign: Option<(Term, NodeId, Index)>,
     announced: Leadership,
@@ -448,6 +455,7 @@ impl Raft {
             oversized: 0,
             installing: None,
             failed: false,
+            set_back: false,
             foreign: None,
             announced: Leadership::default(),
             log,
@@ -479,6 +487,13 @@ impl Raft {
             failed: self.failed,
             foreign: self.foreign(),
         }
+    }
+
+    /// Whether the leader knows that this server confirmed entries it does not
+    /// hold: its disk is one from before. It may have voted since then as
+    /// well, so it takes no part any more.
+    pub fn set_back(&self) -> bool {
+        self.set_back
     }
 
     /// See [`Status::foreign`].
@@ -1355,7 +1370,12 @@ impl Raft {
             }
             Message::Heartbeat { term, commit, seq } => {
                 if self.accept_leader(from, term, out) {
-                    self.commit = self.commit.max(commit.min(self.log.last_index()));
+                    // It names no entry that this server has not confirmed.
+                    if commit > self.log.last_index() {
+                        self.set_back = true;
+                        return self.storage_failed(self.now, out);
+                    }
+                    self.commit = self.commit.max(commit);
                     Self::send(out, from, Message::HeartbeatReply { term, seq });
                 }
             }

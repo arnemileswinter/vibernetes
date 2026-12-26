@@ -77,6 +77,23 @@ over is a snapshot. Every step keeps the old data directories.
 3. Look at the same objects again. Only when they are all there, join the other servers, each from an empty data directory.
    Move the old directories aside and delete them when the control plane has all its servers.
 
+## The data directory of a member is never set back
+
+Do not restore the data directory of a member of a replicated control plane from a copy, a disk image or a snapshot of
+its virtual machine. A member confirms writes and gives its vote on what its disk holds; set back to an earlier disk it
+has forgotten both, and a write that was acknowledged can be lost. No check finds every case. Do this instead:
+
+- A member lost its disk, or its disk is an old one: `vibernetes member remove <id>` on another member, then join it
+  from an empty data directory. It gets the state from the others.
+- The control plane is to go back to an earlier state: restore a snapshot made with `vibernetes snapshot save`
+  ([Backup and restore](#backup-and-restore)) and join the other servers afresh.
+
+A member that hears from the leader of entries it confirmed and does not hold ends with
+`this server confirmed entries to the leader that its data directory does not hold`, and with exit code 2 whenever it is
+started again, so that systemd leaves it stopped. Look at the objects on the servers that serve, and when they are all
+there replace it as above. In a control plane of two servers the other one cannot go on alone: `vibernetes member reset`
+there makes it a control plane of its own.
+
 ## A server that does not hold the state
 
 The state has a name, picked at random when a control plane is founded or restored, that changes with every write and

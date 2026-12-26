@@ -35,6 +35,8 @@ pub struct Faults {
     pub steady_disk_ms: u64,
     /// How often a write takes long from the leader that makes it to the log.
     pub late_permille: u64,
+    /// One follower restarts on the disk it had a while before.
+    pub set_back: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,6 +227,9 @@ struct Node {
     disk: Memory,
     /// The disk as it was before the last completed save.
     disk_before: Memory,
+    /// Disk and state machine as they were when somebody made a copy.
+    copy: Option<(Memory, Machine)>,
+    set_back: bool,
     saving: Option<Save>,
     machine: Machine,
     durable: Machine,
@@ -245,6 +250,9 @@ struct Node {
 }
 
 enum Ev {
+    /// See [`Faults::set_back`].
+    Copy,
+    SetBack,
     Tick(usize),
     /// What a leader made of a write reaches the log.
     Propose {
@@ -387,6 +395,8 @@ impl World {
                     id: n as u64 + 1,
                     raft: None,
                     disk_before: disk.fork(),
+                    copy: None,
+                    set_back: false,
                     disk,
                     saving: None,
                     durable: machine.clone(),
@@ -445,6 +455,11 @@ impl World {
         }
         world.schedule(1000, Ev::Fault);
         world.schedule(500, Ev::Admin);
+        if world.opt.faults.set_back {
+            let at = world.rng.between(2000, 5000);
+            world.schedule(at, Ev::Copy);
+            world.schedule(at + 3000, Ev::SetBack);
+        }
         world
     }
 
@@ -523,6 +538,15 @@ impl World {
         let mut out = Vec::new();
         call(&mut raft, now, &mut out);
         self.observe(n, &raft);
+        if raft.set_back() {
+            if !self.nodes[n].set_back {
+                self.fail(format!("node {} takes its disk for an old one", n + 1));
+            }
+            self.nodes[n].gone = true;
+            self.stats.gone += 1;
+            self.nodes[n].incarnation += 1;
+            return;
+        }
         self.nodes[n].raft = Some(raft);
         for effect in out {
             self.effect(n, effect);
@@ -928,6 +952,27 @@ impl World {
                 };
                 self.finish(record, outcome, None);
             }
+            Ev::Copy => {
+                for node in &mut self.nodes {
+                    node.copy = Some((node.disk.fork(), node.durable.clone()));
+                }
+            }
+            Ev::SetBack => {
+                let n = self.rng.below(self.nodes.len() as u64) as usize;
+                if self.nodes[n].was_leader {
+                    self.schedule(10, Ev::SetBack);
+                } else {
+                    self.crash(n);
+                    let node = &mut self.nodes[n];
+                    if let Some((disk, machine)) = node.copy.take() {
+                        node.disk = disk;
+                        node.durable = machine.clone();
+                        node.machine = machine;
+                        node.set_back = true;
+                    }
+                    self.restart(n);
+                }
+            }
             Ev::Fault => {
                 if self.chaos {
                     self.fault();
@@ -1155,6 +1200,7 @@ impl World {
                 node.disk.save(&save).unwrap();
             }
         } else if self.opt.faults.lying_disk {
+            node.set_back = true;
             node.disk = node.disk_before.fork();
         }
         node.machine = node.durable.clone();
@@ -1440,6 +1486,9 @@ impl World {
             let Some(node) = self.place(*id).map(|n| &self.nodes[n]) else {
                 return self.fail(format!("member {id} was removed and is one again"));
             };
+            if node.gone && node.set_back {
+                continue;
+            }
             if node.hollow {
                 if node.machine.applied > 0 {
                     return self.fail(format!("member {id} goes on without the state"));

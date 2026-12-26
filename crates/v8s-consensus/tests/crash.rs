@@ -43,6 +43,16 @@ fn payload(index: u64, term: u64) -> Bytes {
         .into()
 }
 
+/// The state after entry `index`, another one for every place in the log.
+fn state(index: u64, term: u64) -> Digest {
+    let mut name = [0xD5; 16];
+    name[..8].copy_from_slice(&index.to_be_bytes());
+    name[12..].copy_from_slice(&(term as u32).to_be_bytes());
+    Digest(name)
+}
+
+const ORIGIN: Digest = Digest([0x0F; 16]);
+
 fn verify(log: &mut Redb, acked: Option<(u64, u64)>) -> (u64, u64) {
     let recovered = log.load().unwrap();
     let first = recovered.floor.index + 1;
@@ -57,6 +67,11 @@ fn verify(log: &mut Redb, acked: Option<(u64, u64)>) -> (u64, u64) {
             "acknowledged entry {index} is gone, log ends at {last}"
         );
     }
+    let floor = &recovered.floor;
+    if floor.index > 0 {
+        assert_eq!(floor.state, state(floor.index, floor.term));
+        assert_eq!(floor.origin, ORIGIN);
+    }
     let mut at = first;
     while at <= last {
         let entries = log.read(at, last, 1 << 20).unwrap();
@@ -68,6 +83,9 @@ fn verify(log: &mut Redb, acked: Option<(u64, u64)>) -> (u64, u64) {
                 Payload::Command(payload(at, entry.term)),
                 "entry {at}"
             );
+            assert_eq!(entry.state, state(at, entry.term), "entry {at}");
+            let known = recovered.entries[(at - first) as usize];
+            assert_eq!((known.0, known.2), (entry.term, entry.state), "entry {at}");
             at += 1;
         }
     }
@@ -106,7 +124,7 @@ fn crash_child() {
             save.entries.push(Entry {
                 index: last,
                 term,
-                state: Digest::default(),
+                state: state(last, term),
                 payload,
             });
         }
@@ -115,8 +133,8 @@ fn crash_child() {
             save.floor = Some(SnapshotMeta {
                 index: floor,
                 term,
-                state: Digest::default(),
-                origin: Digest::default(),
+                state: state(floor, term),
+                origin: ORIGIN,
                 membership: Membership::default(),
             });
         }
@@ -180,14 +198,14 @@ fn a_save_is_all_or_nothing_and_reads_back() {
     let entry = |index, term| Entry {
         index,
         term,
-        state: Digest::default(),
+        state: state(index, term),
         payload: Payload::Command(payload(index, term)),
     };
     let members = Membership::single(3, "s3:6444".into(), v8s_consensus::KeyPin([3; 48]));
     let config = Entry {
         index: 4,
         term: 2,
-        state: Digest::default(),
+        state: state(4, 2),
         payload: Payload::Membership(members.clone()),
     };
     log.save(&Save {
@@ -203,15 +221,15 @@ fn a_save_is_all_or_nothing_and_reads_back() {
     let floor = SnapshotMeta {
         index: 2,
         term: 1,
-        state: Digest::default(),
-        origin: Digest::default(),
+        state: state(2, 1),
+        origin: ORIGIN,
         membership: Membership::default(),
     };
     let intent = SnapshotMeta {
         index: 90,
         term: 3,
-        state: Digest::default(),
-        origin: Digest::default(),
+        state: state(90, 3),
+        origin: ORIGIN,
         membership: members.clone(),
     };
     log.save(&Save {
@@ -243,8 +261,12 @@ fn a_save_is_all_or_nothing_and_reads_back() {
     assert_eq!(recovered.floor, floor);
     assert_eq!(recovered.intent, Some(intent));
     assert_eq!(
-        recovered.entries.iter().map(|e| e.0).collect::<Vec<_>>(),
-        [2, 2, 3, 3]
+        recovered
+            .entries
+            .iter()
+            .map(|e| (e.0, e.2))
+            .collect::<Vec<_>>(),
+        [(3, 2), (4, 2), (5, 3), (6, 3)].map(|(index, term)| (term, state(index, term)))
     );
     assert_eq!(recovered.memberships, [(4, members)]);
     assert_eq!(
@@ -278,7 +300,7 @@ fn damage_is_reported_and_never_returned_as_data() {
         .map(|index| Entry {
             index,
             term: 1,
-            state: Digest::default(),
+            state: state(index, 1),
             payload: Payload::Command(payload(index, 1)),
         })
         .collect();
@@ -310,6 +332,9 @@ fn damage_is_reported_and_never_returned_as_data() {
                 assert_eq!(recovered.entries.len(), 200);
                 for entry in entries {
                     assert_eq!(entry.payload, Payload::Command(payload(entry.index, 1)));
+                    assert_eq!(entry.state, state(entry.index, 1));
+                    let known = recovered.entries[entry.index as usize - 1];
+                    assert_eq!(known.2, entry.state);
                 }
             }
             Err(

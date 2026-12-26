@@ -3970,3 +3970,73 @@ async fn nothing_starts_in_a_sandbox_that_was_never_put_under_its_policies() {
     assert_eq!(made.count(), 1, "the sandbox is used");
     assert!(network.is_under_policies(&address(&pod)).await);
 }
+
+fn addresses(pod: &Pod) -> usize {
+    let status = pod.status.as_ref();
+    status.map_or(0, |s| s.pod_ips.iter().flatten().count())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_without_a_sandbox_gives_up_its_address_before_its_volumes_are_there() {
+    let mut cluster = Cluster::start();
+    let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "settings", "namespace": "default"}});
+    cluster.create(CONFIGMAPS, settings).await;
+    let spec = json!({"containers": [{"name": "a"}],
+        "volumes": [{"name": "settings", "configMap": {"name": "settings"}}]});
+    cluster.create_pod("web", spec.clone()).await;
+    let pod = cluster.wait_for("web", "ready", is_ready).await;
+    assert_eq!(addresses(&pod), 1);
+
+    cluster.stop_agent().await;
+    for sandbox in cluster.runtime.sandbox_statuses() {
+        cluster.runtime.stop_pod_sandbox(&sandbox.id).await.unwrap();
+    }
+    cluster.runtime.clear_calls();
+    let withhold = &cluster.api.withhold_config_maps;
+    withhold.store(true, Ordering::Relaxed);
+    let new = cluster.create_pod("new", spec).await;
+    cluster.start_agent();
+    let pod = cluster
+        .wait_for("web", "no address", |pod| addresses(pod) == 0)
+        .await;
+    assert!(!is_ready(&pod));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(cluster.calls_of("RunPodSandbox"), Vec::<String>::new());
+    let written = |pod: &Pod| pod.metadata.resource_version.clone();
+    let pods = [&pod, &new].map(written);
+    let now = [
+        cluster.pod("web").await.unwrap(),
+        cluster.pod("new").await.unwrap(),
+    ];
+    assert_eq!(now.each_ref().map(written), pods, "nothing more to tell");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_address_of_a_new_sandbox_is_told_before_a_container_starts() {
+    let cluster = Cluster::start();
+    let hook = json!({"postStart": {"sleep": {"seconds": 600}}});
+    let spec = json!({"containers": [{"name": "a", "lifecycle": hook}]});
+    cluster.create_pod("slow", spec).await;
+    let pod = cluster
+        .wait_for("slow", "an address", |pod| addresses(pod) == 1)
+        .await;
+    assert!(!is_ready(&pod));
+    assert_eq!(phase(&pod), "Pending");
+
+    // The first write gets no answer, the second is refused.
+    cluster.runtime.clear_calls();
+    cluster.api.lost_statuses.store(2, Ordering::Relaxed);
+    cluster
+        .create_pod("web", json!({"containers": [{"name": "b"}]}))
+        .await;
+    let made = || !cluster.calls_of("RunPodSandbox").is_empty();
+    cluster.wait_until("a sandbox", made).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.calls_of("StartContainer"), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(cluster.calls_of("StartContainer").len(), 1);
+    assert_eq!(addresses(&cluster.pod("web").await.unwrap()), 0);
+    let pod = cluster.wait_for("web", "ready", is_ready).await;
+    assert_eq!(addresses(&pod), 1);
+}

@@ -128,6 +128,25 @@ struct Sandbox {
     pod_ips: Vec<String>,
 }
 
+/// The sandbox of a pod that has containers to start in it.
+pub(crate) struct Prepared {
+    plan: PodActions,
+    sandbox: Sandbox,
+    retry: Option<Duration>,
+}
+
+impl Prepared {
+    pub(crate) fn pod_ips(&self) -> &[String] {
+        &self.sandbox.pod_ips
+    }
+}
+
+pub(crate) enum Synced {
+    /// There is nothing to start now; when to sync again, if that is known.
+    Done(Option<Duration>),
+    Sandbox(Box<Prepared>),
+}
+
 /// What every container start of one sync shares.
 struct StartContext<'a> {
     pod: &'a Pod,
@@ -195,7 +214,7 @@ fn sandbox_backoff_key(pod: &Pod) -> String {
     format!("{} sandbox", describe(pod))
 }
 
-fn is_host_network(pod: &Pod) -> bool {
+pub(super) fn is_host_network(pod: &Pod) -> bool {
     pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
 }
 
@@ -1461,16 +1480,15 @@ impl<R: Runtime> Syncer<R> {
     }
 
     /// Brings the runtime to what the pod asks for, or with `restart_all` to nothing but
-    /// its sandbox. Returns when to sync again if this sync left something undone.
+    /// its sandbox, short of starting containers: that is left to [`Syncer::start`].
     pub(crate) async fn sync(
         self: &Arc<Self>,
         pod: &Arc<Pod>,
         status: &RuntimePod,
         probes: &dyn ProbeView,
-        volumes: &PodVolumes,
         failures: &mut HashMap<String, StartFailure>,
         restart_all: bool,
-    ) -> Result<Option<Duration>, SyncError> {
+    ) -> Result<Synced, SyncError> {
         // A running sandbox that was made without the user namespace the pod asks for
         // (by an agent that knew none) is not added to and not kept: the next sync
         // finds it stopped and makes one in a namespace.
@@ -1489,7 +1507,7 @@ impl<R: Runtime> Syncer<R> {
                  be killed and re-created.",
             );
             Box::pin(self.kill_pod(Some(pod), status, None)).await?;
-            return Ok(Some(SANDBOX_RECREATE_DELAY));
+            return Ok(Synced::Done(Some(SANDBOX_RECREATE_DELAY)));
         }
         // The runtime goes on reporting the address of a pod that has lost its link.
         if self.has_lost_link(pod, status) {
@@ -1501,7 +1519,7 @@ impl<R: Runtime> Syncer<R> {
                  re-created.",
             );
             Box::pin(self.kill_pod(Some(pod), status, None)).await?;
-            return Ok(Some(SANDBOX_RECREATE_DELAY));
+            return Ok(Synced::Done(Some(SANDBOX_RECREATE_DELAY)));
         }
         let mut plan = if restart_all {
             actions::reset(pod, status)
@@ -1576,7 +1594,7 @@ impl<R: Runtime> Syncer<R> {
             self.runtime.remove_container(&record.id).await?;
         }
         if !plan.containers_to_reset.is_empty() {
-            return Ok(Some(Duration::ZERO));
+            return Ok(Synced::Done(Some(Duration::ZERO)));
         }
         self.collect_garbage(pod, status).await;
         if !plan.kill_pod && !plan.create_sandbox {
@@ -1603,10 +1621,10 @@ impl<R: Runtime> Syncer<R> {
             && plan.containers_to_start.is_empty()
             && plan.ephemeral_containers_to_start.is_empty();
         if nothing_to_start && !plan.create_sandbox {
-            return Ok(retry);
+            return Ok(Synced::Done(retry));
         }
         if held.is_some() {
-            return Ok(held);
+            return Ok(Synced::Done(held));
         }
         let mut sandbox = if plan.create_sandbox {
             let creating = Box::pin(self.create_sandbox(pod, plan.attempt));
@@ -1641,7 +1659,30 @@ impl<R: Runtime> Syncer<R> {
         if is_host_network(pod) {
             sandbox.pod_ips = self.host_ips().iter().map(ToString::to_string).collect();
         }
+        Ok(Synced::Sandbox(Box::new(Prepared {
+            plan,
+            sandbox,
+            retry,
+        })))
+    }
 
+    /// Starts what the pod lacks in the sandbox that [`Syncer::sync`] prepared. Returns when
+    /// to sync again if something was left undone.
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        pod: &Arc<Pod>,
+        status: &RuntimePod,
+        volumes: &PodVolumes,
+        prepared: Prepared,
+        failures: &mut HashMap<String, StartFailure>,
+    ) -> Result<Option<Duration>, SyncError> {
+        let Prepared {
+            plan,
+            sandbox,
+            mut retry,
+        } = prepared;
+        let default_spec = PodSpec::default();
+        let spec = pod.spec.as_ref().unwrap_or(&default_spec);
         let mut note = |failures: &mut HashMap<String, StartFailure>,
                         name: &str,
                         outcome: Result<(), StartError>| {

@@ -20,13 +20,13 @@ use super::publish::{self, Published, is_terminal};
 use super::runtime_pod::{self, RuntimePod, State, describe, uid};
 use super::static_pods;
 use super::status::{self, Inputs, StartFailure, is_owned_condition};
-use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
+use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Synced, Syncer, is_host_network};
 use crate::api;
 use crate::cri::{ErrorKind, Runtime};
 use crate::events::{WARNING, pod_reference};
 use crate::metrics::Startup;
 use crate::node::Alerts;
-use crate::volume::may_be_abandoned;
+use crate::volume::{PodVolumes, may_be_abandoned};
 
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
@@ -35,6 +35,8 @@ const RETRY: Duration = Duration::from_secs(10);
 /// going down and has no time for more.
 const LAST_REPORT_WITHIN: Duration = Duration::from_secs(3);
 const LAST_REPORT_RETRY: Duration = Duration::from_secs(1);
+/// How long a pod waits at most for the API to take its addresses before it goes on.
+const ADDRESSES_WITHIN: Duration = Duration::from_secs(3);
 /// How long after the API was seen to say something else than the agent reported that is put
 /// right. The news may be older than the last write, whose own is then on the way.
 const SETTLING: Duration = Duration::from_secs(1);
@@ -112,6 +114,10 @@ enum Next {
 
 fn is_alive(runtime: &RuntimePod) -> bool {
     runtime.containers.iter().any(|c| c.state != State::Exited) || runtime.has_ready_sandbox()
+}
+
+fn has_addresses(status: &PodStatus, ips: &[String]) -> bool {
+    status.pod_ips.iter().flatten().map(|ip| &ip.ip).eq(ips)
 }
 
 /// Whether the pod changed in something the node acts on. Writes of the status the
@@ -381,6 +387,135 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    /// The status of the pod with what the runtime holds of it.
+    fn generate(
+        &self,
+        pod: &Pod,
+        runtime: &RuntimePod,
+        restarting_all: bool,
+        recursive_read_only: Option<bool>,
+    ) -> PodStatus {
+        let shared = &self.shared;
+        let syncer = &shared.syncer;
+        let mut status = status::generate(&Inputs {
+            pod,
+            runtime,
+            old: &self.last_status,
+            terminal: self.phase == Phase::Terminated,
+            probes: &*shared.probes,
+            start_failures: &self.failures,
+            host_ips: syncer.host_ips(),
+            runtime_name: &shared.runtime_name,
+            failed: self
+                .failed
+                .as_ref()
+                .map(|(reason, message)| (reason.as_str(), message.as_str())),
+            allocations: Some(&syncer.allocations),
+            restarting_all,
+            recursive_read_only,
+        });
+        syncer.devices.update_status(pod, &mut status);
+        syncer.dra.update_status(pod, &mut status);
+        if let Some(message) = &self.disruption {
+            let conditions = status.conditions.get_or_insert_default();
+            conditions.retain(|c| c.type_ != "DisruptionTarget");
+            let previous = self
+                .last_status
+                .conditions
+                .iter()
+                .flatten()
+                .find(|c| c.type_ == "DisruptionTarget" && c.status == "True");
+            conditions.push(PodCondition {
+                type_: "DisruptionTarget".to_owned(),
+                status: "True".to_owned(),
+                reason: Some(TERMINATION_BY_KUBELET.to_owned()),
+                message: Some(message.clone()),
+                observed_generation: pod.metadata.generation,
+                last_transition_time: previous
+                    .and_then(|c| c.last_transition_time.clone())
+                    .or_else(|| Some(api::time(syncer.clock.unix_seconds()))),
+                ..PodCondition::default()
+            });
+        }
+        status::finalize(
+            &mut status,
+            &self.last_status,
+            pod.metadata.generation,
+            &api::time(syncer.clock.unix_seconds()),
+        );
+        status
+    }
+
+    /// Tells the API which addresses the pod has while the pass that changed them goes on.
+    /// Until the API knows, other nodes take an address for that of the pod whose status
+    /// names it. When it does not answer the end of the pass tells it.
+    async fn report_addresses(
+        &mut self,
+        pod: &Arc<Pod>,
+        runtime: &RuntimePod,
+        restarting_all: bool,
+    ) {
+        let syncer = self.shared.syncer.clone();
+        let recursive_read_only = syncer.recursive_read_only(pod).await.ok();
+        let status = self.generate(pod, runtime, restarting_all, recursive_read_only);
+        // Whether the pod has ended is known at the end of the pass.
+        if is_terminal(status.phase.as_deref()) {
+            return;
+        }
+        let publishing = publish::publish(&*syncer.client, pod, &status, false);
+        match tokio::time::timeout(ADDRESSES_WITHIN, publishing).await {
+            Ok(Ok(Published::Written | Published::UpToDate)) => {
+                self.published = Some(Arc::new(status.clone()));
+                self.last_status = status;
+            }
+            // The end of the pass finds that as well.
+            Ok(Ok(Published::Gone | Published::Ended(_))) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(pod = %describe(pod), %error, "publishing pod addresses failed");
+            }
+            Err(_) => {
+                tracing::debug!(pod = %describe(pod), "the API does not take the pod's addresses");
+            }
+        }
+    }
+
+    /// Starts what the pod lacks, now that its volumes are there. Returns when to sync again
+    /// if something was left undone.
+    async fn start(
+        &mut self,
+        pod: &Arc<Pod>,
+        runtime: &RuntimePod,
+        restarting_all: bool,
+        volumes: &PodVolumes,
+    ) -> Result<Option<Duration>, SyncError> {
+        let shared = self.shared.clone();
+        let syncer = &shared.syncer;
+        if let Err(error) = syncer.dra.prepare(pod).await {
+            syncer.events.record(
+                &pod_reference(pod, None),
+                WARNING,
+                "FailedPrepareDynamicResources",
+                format!("Failed to prepare dynamic resources: {error}"),
+            );
+            return Err(SyncError::new(error.to_string()));
+        }
+        let restart_all = restarting_all && !actions::all_containers_removed(pod, runtime);
+        let failures = &mut self.failures;
+        let sync = syncer.sync(pod, runtime, &*shared.probes, failures, restart_all);
+        let prepared = match Box::pin(sync).await? {
+            Synced::Done(retry) => return Ok(retry),
+            Synced::Sandbox(prepared) => prepared,
+        };
+        if !is_host_network(pod)
+            && !has_addresses(&self.last_status, prepared.pod_ips())
+            && let Some(runtime) = shared.fetch(pod).await
+        {
+            Box::pin(self.report_addresses(pod, &runtime, restarting_all)).await;
+        }
+        let failures = &mut self.failures;
+        Box::pin(syncer.start(pod, runtime, volumes, *prepared, failures)).await
+    }
+
     /// Starts what the pod lacks and keeps it running. Returns when to look again. Tells
     /// `mounted` when no mount for the pod is under way any more.
     async fn keep_running(
@@ -393,6 +528,14 @@ impl<R: Runtime> Worker<R> {
         let shared = self.shared.clone();
         let syncer = &shared.syncer;
         let mut wait = RESYNC;
+        // The worker does not see what the mirror pod of a static pod says.
+        let is_unknown = static_pods::is_static(pod) && self.published.is_none();
+        if !is_host_network(pod)
+            && runtime.ips.is_empty()
+            && (is_unknown || !has_addresses(&self.last_status, &[]))
+        {
+            Box::pin(self.report_addresses(pod, runtime, restarting_all)).await;
+        }
         let set_up = Box::pin(syncer.volumes.set_up(pod)).await;
         mounted.notify_one();
         match set_up {
@@ -412,30 +555,8 @@ impl<R: Runtime> Worker<R> {
                 if let Some(refresh) = volumes.refresh_in {
                     wait = wait.min(refresh);
                 }
-                let restart_all = restarting_all && !actions::all_containers_removed(pod, runtime);
-                let synced = match syncer.dra.prepare(pod).await {
-                    Ok(()) => {
-                        let sync = syncer.sync(
-                            pod,
-                            runtime,
-                            &*shared.probes,
-                            &volumes,
-                            &mut self.failures,
-                            restart_all,
-                        );
-                        Box::pin(sync).await
-                    }
-                    Err(error) => {
-                        syncer.events.record(
-                            &pod_reference(pod, None),
-                            WARNING,
-                            "FailedPrepareDynamicResources",
-                            format!("Failed to prepare dynamic resources: {error}"),
-                        );
-                        Err(SyncError::new(error.to_string()))
-                    }
-                };
-                match synced {
+                let start = self.start(pod, runtime, restarting_all, &volumes);
+                match Box::pin(start).await {
                     Ok(Some(retry)) => wait = wait.min(retry),
                     Ok(None) => {}
                     Err(error) => {
@@ -656,52 +777,7 @@ impl<R: Runtime> Worker<R> {
                 None
             }
         };
-        let mut status = status::generate(&Inputs {
-            pod,
-            runtime: &runtime,
-            old: &self.last_status,
-            terminal: self.phase == Phase::Terminated,
-            probes: &*shared.probes,
-            start_failures: &self.failures,
-            host_ips,
-            runtime_name: &shared.runtime_name,
-            failed: self
-                .failed
-                .as_ref()
-                .map(|(reason, message)| (reason.as_str(), message.as_str())),
-            allocations: Some(&syncer.allocations),
-            restarting_all,
-            recursive_read_only,
-        });
-        syncer.devices.update_status(pod, &mut status);
-        syncer.dra.update_status(pod, &mut status);
-        if let Some(message) = &self.disruption {
-            let conditions = status.conditions.get_or_insert_default();
-            conditions.retain(|c| c.type_ != "DisruptionTarget");
-            let previous = self
-                .last_status
-                .conditions
-                .iter()
-                .flatten()
-                .find(|c| c.type_ == "DisruptionTarget" && c.status == "True");
-            conditions.push(PodCondition {
-                type_: "DisruptionTarget".to_owned(),
-                status: "True".to_owned(),
-                reason: Some(TERMINATION_BY_KUBELET.to_owned()),
-                message: Some(message.clone()),
-                observed_generation: pod.metadata.generation,
-                last_transition_time: previous
-                    .and_then(|c| c.last_transition_time.clone())
-                    .or_else(|| Some(api::time(syncer.clock.unix_seconds()))),
-                ..PodCondition::default()
-            });
-        }
-        status::finalize(
-            &mut status,
-            &self.last_status,
-            pod.metadata.generation,
-            &api::time(syncer.clock.unix_seconds()),
-        );
+        let status = self.generate(pod, &runtime, restarting_all, recursive_read_only);
         self.last_status = status;
         self.startup.generated(&self.last_status);
         let ended = self.phase == Phase::Terminated;

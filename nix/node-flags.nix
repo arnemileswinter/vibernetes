@@ -174,8 +174,10 @@ in
       ) "--shutdown-grace-period-critical-pods=${toString cfg.shutdownGracePeriodCriticalPods}s"
     );
 
-    # Above the time a node takes to stop its pods when the machine goes down.
+    # Above the time a node takes to stop its pods when the machine goes down. A server
+    # serves its API until then, and only after that ends the requests it has.
     systemd.services.vibernetes.serviceConfig.TimeoutStopSec =
-      30 + lib.max defaultShutdownGracePeriod (lib.defaultTo 0 cfg.shutdownGracePeriod);
+      (if cfg.role == "server" && !cfg.disableAgent then 60 else 30)
+      + lib.max defaultShutdownGracePeriod (lib.defaultTo 0 cfg.shutdownGracePeriod);
   };
 }

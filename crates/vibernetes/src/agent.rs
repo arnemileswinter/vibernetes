@@ -558,6 +558,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),
             resolv_conf: options.resolv_conf,
+            stop: Box::pin(node::terminated()),
+            may_leave: Box::pin(std::future::ready(())),
             joined: Box::pin(async move {
                 let _ = joined.await;
             }),

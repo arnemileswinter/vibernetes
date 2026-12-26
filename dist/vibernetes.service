@@ -49,7 +49,9 @@ UMask=0077
 # Pods live in their own cgroups and outlive a restart of the agent.
 Delegate=yes
 KillMode=process
-TimeoutStopSec=60
+# For the pods of a machine that goes down --shutdown-grace-period, 30 s, and after them
+# 60 s for the requests a server has.
+TimeoutStopSec=90
 TasksMax=infinity
 LimitNOFILE=1048576
 OOMScoreAdjust=-999

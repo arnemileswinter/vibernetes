@@ -33,8 +33,11 @@ What a restart does:
 - Containers keep running. The unit stops only the `vibernetes` process
   (`KillMode=process`); the next start takes up the pods, the nftables tables
   and the mesh as they are.
-- When the whole machine goes down (`systemctl is-system-running` says
-  `stopping`), the agent stops its pods first, within 30 s.
+- A server ends watches at once and gives the other requests 30 s. `exec`,
+  `attach`, `port-forward`, logs and proxied connections are cut 1 s after the
+  last of those is answered, so a server without work is down in about a second.
+- When the whole machine goes down, its pods are stopped first, see
+  [When a machine goes down](#when-a-machine-goes-down).
 - A single server does not answer the API while it restarts. Watches opened
   before the restart get 410 and clients list again.
 - A single server keeps Events and Leases in memory and loses them at a
@@ -123,6 +126,58 @@ Neither says which of the two lacks objects. Keep the data directory of every se
    aside and delete it once it has joined.
 3. If they lack some, the server that does not follow holds them. Stop the others, and make that one a control plane of
    its own, as in the next section. `member reset` refuses on a server whose state is not the one of its log.
+
+## When a machine goes down
+
+`systemctl reboot`, `poweroff`, `halt` and `kexec` stop the pods of the machine
+in order. systemd says `stopping` for the whole machine then
+(`systemctl is-system-running`); a stop, restart or upgrade of the unit alone
+leaves the pods running. The times are those of `--shutdown-grace-period=30s`
+and `--shutdown-grace-period-critical-pods=10s`:
+
+1. The node reports not ready and takes no new pod. Ordinary pods get SIGTERM
+   and the time they ask for, at most 20 s, then SIGKILL.
+2. When they have stopped and their volumes are unmounted, or after those 20 s,
+   the same with the critical pods (priority 2000000000 and above,
+   `system-node-critical` and `system-cluster-critical` among them), for at most
+   10 s.
+3. Each pod gets the phase `Failed` with the reason `Terminated` in the API.
+   While the API does not take that, the agent tries again every second, until
+   35 s after the start.
+4. A server that is a node serves its API all that time. Only then it leaves the
+   `kubernetes` Service and ends its requests, which takes 47 s at most.
+
+containerd, the network, name resolution and the mounts of remote filesystems
+stay until the unit has stopped. That holds for a network that is ordered before
+`network.target` or `network-online.target`, as with systemd-networkd,
+NetworkManager, ifupdown, dhcpcd and the interfaces of `networking.interfaces`
+on NixOS. If something else gives the node its address, a VPN for instance, add
+its unit to `After=` of `vibernetes.service`.
+
+The machine goes down in bounded time whether or not the API, containerd or a
+pod answers: systemd ends the unit after `TimeoutStopSec`, 90 s, or 60 s on NixOS
+where no server and node share the unit. If containerd does not answer,
+containers may be left over. systemd ends those at the very end, with SIGTERM
+and, after `DefaultTimeoutStopSec` (90 s), SIGKILL.
+
+What does not hold:
+
+- After a loss of power, a crash, a reset or `systemctl reboot -ff` no pod is
+  stopped and none is reported. A single `-f` leaves out the units too, so that
+  pods get SIGTERM all at once and at the end.
+- A status that did not reach the API within the 35 s is lost. The pod is
+  `Running` in the API until the machine is back or the pod is evicted, and the
+  agent starts it again after the boot.
+- A shutdown in the moment in which the unit is just being started or has just
+  stopped finds no agent to stop the pods. They end as with `-f`.
+- systemd stops a pod slice at the start of the shutdown, with all that runs in
+  it, if the slice was made without the drop-ins
+  `kubepods.slice.d/10-vibernetes.conf` and
+  `kubepods-.slice.d/10-vibernetes.conf` in `/run/systemd/system`. The agent
+  writes them before the first slice, and again with the next slice when they are
+  gone; `vibernetes uninstall` removes them. A slice made without them is cured by
+  `systemctl daemon-reload`, which replacing the unit file needs anyway, or by a
+  boot, not by a restart of the agent.
 
 ## Most servers lost
 

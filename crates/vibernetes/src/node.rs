@@ -23,7 +23,7 @@ use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
 use v8s_node::{
-    Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior, machine_is_stopping,
+    Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior, machine_goes_down,
 };
 use v8s_proxy::ProxyConfig;
 use vibernetes::panics::critical;
@@ -129,6 +129,10 @@ pub struct Options {
     /// Leaves the kubelet port of every node open to pods.
     pub pods_reach_kubelet: bool,
     pub mtu: Option<u32>,
+    /// Resolves when the process is asked to stop.
+    pub stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Resolves, once it was asked to, when the process has nothing left to do but end.
+    pub may_leave: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// Resolves once the clients reach a cluster: for a node that joins, after the join.
     pub joined: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// Changes with the certificate the node is known by, if it has one that does.
@@ -259,7 +263,8 @@ How this node registers and what it lets pods use, under the kubelet's names:
                              files a container log takes (default 5)
   --shutdown-grace-period=<duration>
                              how long the machine's shutdown waits for pods (default
-                             30s); more than the unit's TimeoutStopSec has no effect
+                             30s); the unit's TimeoutStopSec has to be 30s more, on
+                             a server 60s
   --shutdown-grace-period-critical-pods=<duration>
                              the last part of it, for critical pods (default 10s)
 
@@ -654,9 +659,13 @@ pub async fn run(
     let mut running = std::pin::pin!(running);
     tokio::select! {
         ended = &mut running => return ended,
-        () = terminated() => {}
+        () = options.stop => {}
     }
-    if machine_is_stopping().await {
+    let goes_down = tokio::select! {
+        ended = &mut running => return ended,
+        goes_down = machine_goes_down(options.may_leave) => goes_down,
+    };
+    if goes_down {
         info!("the machine is going down: stopping the pods");
         tokio::select! {
             ended = &mut running => return ended,
@@ -666,17 +675,20 @@ pub async fn run(
     Ok(())
 }
 
-/// Resolves when the process is asked to stop.
-pub async fn terminated() {
-    let (Ok(mut interrupt), Ok(mut terminate)) = (
+/// Resolves when the process is asked to stop, from the call on. To be called in a runtime.
+pub fn terminated() -> impl Future<Output = ()> + Send + use<> {
+    let signals = (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+    );
+    async move {
+        let (Ok(mut interrupt), Ok(mut terminate)) = signals else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
     }
 }
 

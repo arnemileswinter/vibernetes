@@ -1035,7 +1035,7 @@ kubelet's, on `server` and `agent`, and concern that node only;
 | `--image-gc-high-threshold`, `--image-gc-low-threshold` | 85, 80 | percent of disk usage at which unused images go, and down to which |
 | `--minimum-image-ttl-duration`, `--maximum-image-ttl-duration` | `2m`, never | how long an unused image stays at least and at most |
 | `--container-log-max-size`, `--container-log-max-files` | `10Mi`, 5 | when a container log is rotated, and into how many files |
-| `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods` | `30s`, `10s` | how long the machine's shutdown waits for pods, and which last part of it is for critical ones; keep it below the unit's `TimeoutStopSec` |
+| `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods` | `30s`, `10s` | how long the machine's shutdown waits for pods, and which last part of it is for critical ones ([order](operations.md#when-a-machine-goes-down)); keep it 30 s below the unit's `TimeoutStopSec`, on a server 60 s |
 
 A node may not give itself every label: in the `kubernetes.io` and `k8s.io`
 namespaces only the well-known ones for zone, region and instance type and

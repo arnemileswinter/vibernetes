@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 use v8s_api::time::Time;
 use v8s_apiserver::admission::{DefaultTolerationSeconds, PluginSelection};
@@ -53,7 +54,7 @@ use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::cert::Validity;
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::seal::{Keyring, SealingKey};
-use v8s_node::{NodeFlags, Policies, Reserved};
+use v8s_node::{NodeFlags, Policies, Reserved, machine_is_stopping};
 use v8s_store::{Backend, Config, Memory, Redb, Sealer, Store};
 
 use vibernetes::backup;
@@ -831,7 +832,9 @@ async fn own_node(
     cluster_cidrs: &[Cidr],
     dns: cluster_dns::Settings,
     now: SystemTime,
+    drained: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
+    let stop = node::terminated();
     let Some(node_name) = options.own_node_name()? else {
         return std::future::pending().await;
     };
@@ -890,6 +893,10 @@ async fn own_node(
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,
             resolv_conf: options.resolv_conf.clone(),
+            stop: Box::pin(stop),
+            may_leave: Box::pin(async move {
+                let _ = drained.await;
+            }),
             joined: Box::pin(std::future::ready(())),
             identity: None,
             cluster_dns: Some(dns),
@@ -1448,6 +1455,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         ready_once.send_replace(true);
         on_first_ready();
     }));
+    let (pods_stopped, no_pods) = oneshot::channel::<()>();
+    let (drained, when_drained) = oneshot::channel::<()>();
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
     let mut registration =
@@ -1461,6 +1470,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let asked_again = std::cell::Cell::new(None);
     let stopping = async {
         node::terminated().await;
+        let runs_pods = !options.disable_agent && *named.borrow();
+        // Until they have stopped, the pods of this machine may need its API.
+        if runs_pods && machine_is_stopping().await {
+            let _ = no_pods.await;
+        }
         info!("asked to stop: leaving the kubernetes Service, then draining connections");
         asked_again.set(Some(tokio::spawn(node::terminated())));
         kubernetes.leave().await;
@@ -1475,6 +1489,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         &cluster_cidrs,
         dns,
         now,
+        when_drained,
     );
     let labelling = supervise::restartable("server-label", {
         let client = Arc::new(InProcess::user(registry.clone(), server_label::IDENTITY));
@@ -1615,12 +1630,20 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let listening = Limits::sized(memory.unwrap_or_default(), node::spare_files());
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
-    tokio::select! {
-        served = serve(listener, tls, listening, api, stopping) => served?,
-        ended = &mut this_node => {
-            node_ended = true;
-            ended?;
+    let serving = async {
+        let mut serving = pin!(serve(listener, tls, listening, api, stopping));
+        tokio::select! {
+            served = &mut serving => return served.map_err(Error::from),
+            ended = &mut this_node => {
+                node_ended = true;
+                ended?;
+            }
         }
+        drop(pods_stopped);
+        serving.await.map_err(Error::from)
+    };
+    tokio::select! {
+        served = serving => served?,
         () = renewal => {}
         () = authorities => {}
         () = following_agent_tokens => {}
@@ -1634,6 +1657,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         }
     }
     info!("shutting down");
+    let _ = drained.send(());
     stop_registration.send_replace(true);
     match tokio::time::timeout(REGISTRATION_ENDS, &mut registration).await {
         Ok(ended) => ended?,

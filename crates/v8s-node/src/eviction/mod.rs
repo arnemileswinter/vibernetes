@@ -39,6 +39,9 @@ const CLEANUP_POLL: Duration = Duration::from_secs(1);
 /// How long one look waits for what the pods hold on disk; the next goes on from there.
 /// The runtime measures the writable layers every ten seconds.
 const MEASURING_TIMEOUT: Duration = Duration::from_secs(10);
+/// After how long with an answering runtime a pod is evicted by the last known figures
+/// although others may hold more.
+const DECIDE_AFTER: Duration = Duration::from_secs(120);
 /// What a pod evicted for a hard threshold gets to stop.
 const IMMEDIATE_GRACE_SECONDS: i64 = 1;
 /// What the API gives a pod that names no grace period.
@@ -265,6 +268,14 @@ fn eviction_message(
     (message, annotations)
 }
 
+/// It is unclear which pod to evict for disk space or inodes.
+#[derive(Debug, Clone, Copy)]
+struct Undecided {
+    since: Moment,
+    /// Since when the runtime has answered every time.
+    answering_since: Instant,
+}
+
 pub(crate) struct EvictionManager<R> {
     config: EvictionConfig,
     thresholds: Vec<Threshold>,
@@ -281,8 +292,7 @@ pub(crate) struct EvictionManager<R> {
     pressures_seen: PressuresSeen,
     /// The thresholds met at the last look whose minimum reclaim is still owed.
     unresolved: Vec<Threshold>,
-    /// Since when it is unclear which pod to evict for disk space or inodes.
-    undecided: Option<Moment>,
+    undecided: Option<Undecided>,
     /// The last eviction was to free disk space or inodes.
     freeing_disk: bool,
 }
@@ -374,13 +384,15 @@ impl<R: Runtime> EvictionManager<R> {
     /// The pods in the order in which they are evicted for disk space or inodes, and the
     /// figures behind it, all measured since the shortage was seen at `seen`. `None` when
     /// nobody is to be evicted now: there is room again, or it is not certain yet who
-    /// comes first. No pod pays for figures that are missing or old.
+    /// comes first. That it is not is held against nobody for [`DECIDE_AFTER`]; then the
+    /// last known figures decide.
     async fn ranked_by_disk(
         &mut self,
         ranking: Ranking,
         seen: Moment,
     ) -> Option<(Vec<Arc<Pod>>, Summary)> {
-        let since = self.undecided.unwrap_or(seen);
+        let before = self.undecided;
+        let since = before.map_or(seen, |undecided| undecided.since);
         let mut pods = self.pods.active();
         let layers = matches!(ranking, Ranking::Disk(parts, _) if parts.rootfs);
         let summary = self
@@ -397,11 +409,30 @@ impl<R: Runtime> EvictionManager<R> {
             self.undecided = None;
             return Some((pods, summary));
         }
-        if self.undecided.replace(since).is_none() {
+        let answering_since = before
+            .filter(|_| !summary.incomplete)
+            .map_or_else(Instant::now, |undecided| undecided.answering_since);
+        if answering_since.elapsed() >= DECIDE_AFTER {
+            let summary = self.stats.summary(&pods).await;
+            if !summary.incomplete {
+                tracing::warn!(
+                    "what some pods hold is still not known: the pod to evict is chosen by \
+                     the last known figures"
+                );
+                rank(&mut pods, &summary, ranking);
+                self.undecided = None;
+                return Some((pods, summary));
+            }
+        }
+        self.undecided = Some(Undecided {
+            since,
+            answering_since,
+        });
+        if before.is_none() {
             tracing::warn!(
                 runtime_answers = !summary.incomplete,
                 "the node is short of disk space or inodes, and what its pods hold is not \
-                 known yet: no pod is evicted until it is"
+                 known yet: no pod is evicted for now"
             );
         }
         None

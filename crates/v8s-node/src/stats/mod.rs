@@ -451,11 +451,11 @@ fn layer_usage(layer: &v1::FilesystemUsage) -> DirectoryUsage {
     }
 }
 
-fn sum(usages: impl Iterator<Item = DirectoryUsage>) -> DirectoryUsage {
-    usages.fold(DirectoryUsage::default(), |sum, usage| DirectoryUsage {
-        bytes: sum.bytes + usage.bytes,
-        inodes: sum.inodes + usage.inodes,
-    })
+/// Whether what the container holds in its writable layer is known as of `since`. One
+/// made after that holds at most what came since.
+fn is_layer_known(used: &Used, since: Moment) -> bool {
+    used.container.created_at >= since.unix_nanos
+        || layer(used).is_some_and(|layer| layer.timestamp >= since.unix_nanos)
 }
 
 impl<R: Runtime> StatsProvider<R> {
@@ -805,13 +805,13 @@ impl<R: Runtime> StatsProvider<R> {
             .iter()
             .filter(|(name, _)| containers.iter().all(|c| c.name != *name));
         let idle = IdleContainers {
-            layers: sum(runs.idle.iter().filter_map(layer).map(layer_usage)),
-            logs: sum(of_idle.map(|(_, usage)| *usage)),
+            layers: disk::sum(runs.idle.iter().filter_map(layer).map(layer_usage)),
+            logs: disk::sum(of_idle.map(|(_, usage)| *usage)),
         };
         let unsure = Unsure {
             layers: wanted.since.is_some_and(|since| {
                 let mut all = runs.containers.iter().chain(&runs.idle);
-                all.any(|c| layer(c).is_none_or(|layer| layer.timestamp < since.unix_nanos))
+                all.any(|container| !is_layer_known(container, since))
             }),
             directories: !whole,
         };

@@ -31,6 +31,13 @@ pub(super) struct PodDisk {
     incomplete: bool,
 }
 
+impl PodDisk {
+    fn total(&self) -> DirectoryUsage {
+        let all = self.logs.iter().chain(&self.volumes);
+        disk::sum(all.map(|(_, usage)| *usage))
+    }
+}
+
 /// Where the pod's data is.
 #[derive(Debug, Clone)]
 pub(super) struct Directories {
@@ -218,7 +225,7 @@ impl PodDisks {
     }
 
     /// The last sizes measured, unless newer ones than [`MAX_AGE`] are there by
-    /// `deadline`.
+    /// `deadline`, or it already holds more than it did then.
     pub(super) async fn recent(
         &self,
         uid: &str,
@@ -231,7 +238,12 @@ impl PodDisks {
             return sizes;
         }
         let pods = lock(&self.pods);
+        let now = sizes.disk.total();
         let last = pods.get(uid).and_then(|entry| entry.last.as_ref());
+        let last = last.filter(|last| {
+            let then = last.disk.total();
+            now.bytes <= then.bytes && now.inodes <= then.inodes
+        });
         last.map_or(sizes, |last| Sizes {
             disk: last.disk.clone(),
             whole: true,
@@ -345,6 +357,18 @@ mod tests {
         let anew = disks.since("u", &tree.directories, since, soon()).await;
         assert!(!anew.whole);
         assert!(anew.disk.volumes.is_empty(), "nothing old among it");
+
+        // Once it is found to hold more, the last sizes do not count any more.
+        let walk = lock(&disks.pods)["u"].running.clone().unwrap();
+        let more = DirectoryUsage {
+            bytes: 1_000_000,
+            inodes: 1,
+        };
+        lock(&walk.so_far).volumes.push(("data".to_owned(), more));
+        let known = disks.recent("u", &tree.directories, soon()).await;
+        assert_eq!((data(&known), known.whole), (1_000_000, false));
+        lock(&walk.so_far).volumes.clear();
+        drop(walk);
 
         // What was begun goes on for the next one who asks.
         drop(busy);

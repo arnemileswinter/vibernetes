@@ -397,7 +397,7 @@ async fn nobody_is_evicted_for_what_is_not_measured() {
     assert_eq!(began.elapsed(), MEASURING_TIMEOUT);
     assert!(f.runtime.list_images().await.unwrap().is_empty());
     assert_eq!(f.alerts.pressures(), [Pressure::Disk]);
-    let since = f.manager.undecided.unwrap().at;
+    let since = f.manager.undecided.unwrap().since.at;
 
     // It does not answer at all: what can be cleared away still is.
     f.runtime.add_local_image("unused");
@@ -410,10 +410,53 @@ async fn nobody_is_evicted_for_what_is_not_measured() {
     f.layers(&[(&db, 0, true), (&hog, 9_000_000, true)]);
     assert!(f.manager.synchronize().await.is_empty());
     assert!(f.runtime.list_images().await.unwrap().is_empty());
-    assert_eq!(f.manager.undecided.unwrap().at, since);
+    assert_eq!(f.manager.undecided.unwrap().since.at, since);
 
     assert_eq!(f.manager.synchronize().await, ["hog"]);
     assert!(f.manager.undecided.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn containers_that_restart_all_the_time_do_not_save_the_hog() {
+    let mut f = fixture("restarts", disk_only());
+    f.pod("db", 0, with_volume());
+    f.volume_file("db", "0", 200_000);
+    f.pod("loops", 0, container(""));
+    f.pod("hog", 0, with_volume());
+    f.volume_file("hog", "0", 2_000_000);
+    let restart = || {
+        for number in 0..30 {
+            let name = format!("c{number}");
+            f.runtime.exit_container(&name, 1);
+            f.runtime.add_running("loops", &name);
+        }
+    };
+
+    // The runtime never gets to measure the newest ones.
+    let began = Instant::now();
+    let evicted = loop {
+        restart();
+        let evicted = f.manager.synchronize().await;
+        if !evicted.is_empty() {
+            break evicted;
+        }
+        assert!(began.elapsed() < DECIDE_AFTER + MONITORING_INTERVAL * 2);
+        tokio::time::sleep(MONITORING_INTERVAL).await;
+    };
+    assert_eq!(evicted, ["hog"]);
+    assert!(began.elapsed() >= DECIDE_AFTER);
+
+    // The time in which the runtime does not answer is no time to decide.
+    assert!(f.manager.synchronize().await.is_empty());
+    tokio::time::sleep(DECIDE_AFTER).await;
+    for _ in 0..3 {
+        let error = RuntimeError::new(ErrorKind::Other, "connection refused");
+        f.runtime.fail_next("ListContainerStats", error);
+    }
+    assert!(f.manager.synchronize().await.is_empty());
+    assert!(f.manager.synchronize().await.is_empty());
+    tokio::time::sleep(DECIDE_AFTER).await;
+    assert_eq!(f.manager.synchronize().await, ["db"]);
 }
 
 #[tokio::test(start_paused = true)]

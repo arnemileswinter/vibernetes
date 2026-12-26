@@ -557,3 +557,27 @@ async fn only_what_runs_is_reported() {
     assert_eq!(containers.len(), 1);
     assert_eq!(containers[0].rootfs.clone().unwrap().used_bytes, Some(2));
 }
+
+#[test]
+fn a_container_made_since_then_holds_nothing_from_before() {
+    let since = Moment::now();
+    let used = |created_at, measured_at: Option<i64>| Used {
+        container: v1::Container {
+            created_at,
+            ..v1::Container::default()
+        },
+        usage: measured_at.map(|timestamp| v1::ContainerStats {
+            writable_layer: Some(v1::FilesystemUsage {
+                timestamp,
+                ..v1::FilesystemUsage::default()
+            }),
+            ..v1::ContainerStats::default()
+        }),
+    };
+    let (before, after) = (since.unix_nanos - 1, since.unix_nanos + 1);
+    assert!(is_layer_known(&used(before, Some(after)), since));
+    assert!(is_layer_known(&used(after, None), since));
+    assert!(is_layer_known(&used(after, Some(0)), since));
+    assert!(!is_layer_known(&used(before, Some(before)), since));
+    assert!(!is_layer_known(&used(before, None), since));
+}

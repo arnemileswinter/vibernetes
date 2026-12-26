@@ -18,6 +18,13 @@ pub(crate) struct DirectoryUsage {
     pub inodes: u64,
 }
 
+pub(super) fn sum(usages: impl Iterator<Item = DirectoryUsage>) -> DirectoryUsage {
+    usages.fold(DirectoryUsage::default(), |sum, usage| DirectoryUsage {
+        bytes: sum.bytes + usage.bytes,
+        inodes: sum.inodes + usage.inodes,
+    })
+}
+
 /// The files met so far that have more than one name.
 struct Linked {
     inodes: HashSet<u64>,

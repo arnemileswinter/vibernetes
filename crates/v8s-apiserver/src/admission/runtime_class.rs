@@ -1,10 +1,9 @@
 use v8s_api::ident::GroupVersionResource;
-use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
 use v8s_api::value::{Map, Value};
 
 use super::tolerations::MAX_MERGED;
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, quantity};
 
 static RUNTIME_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("node.k8s.io", "v1", "runtimeclasses");
@@ -45,18 +44,13 @@ fn non_empty(value: Option<&Value>) -> Option<&Map<String, Value>> {
 /// Resource lists are equal when they name the same resources with equal quantities,
 /// however those are written.
 fn same_resources(a: Option<&Map<String, Value>>, b: Option<&Map<String, Value>>) -> bool {
-    let quantity = |value: &Value| {
-        value
-            .as_str()
-            .and_then(|text| text.parse::<Quantity>().ok())
-    };
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
             a.len() == b.len()
                 && a.iter().all(|(name, value)| {
-                    b.get(name)
-                        .is_some_and(|other| quantity(value) == quantity(other))
+                    let amounts = quantity(value).zip(b.get(name).and_then(quantity));
+                    amounts.is_some_and(|(amount, other)| amount == other)
                 })
         }
         _ => false,

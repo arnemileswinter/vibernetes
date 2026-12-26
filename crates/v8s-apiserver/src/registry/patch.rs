@@ -2,8 +2,10 @@
 //! write path of updates.
 
 use v8s_api::ident::ResourceRef;
-use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher, yaml};
+use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, STRATEGIC_MERGE_PATCH, patcher, yaml};
+use v8s_api::schema::{Floats, fit_numbers};
 use v8s_api::status::Status;
+use v8s_api::status::field::Path;
 use v8s_api::value::{MAX_REQUEST_BODY, Map, Value};
 
 use super::write::{Ownership, Transformed};
@@ -71,7 +73,17 @@ impl Registry {
                 now,
                 max_copy_bytes: MAX_COPY_BYTES,
             };
-            let outcome = patch(current, body, schema, &patch_options)?;
+            let mut outcome = patch(current, body, schema, &patch_options)?;
+            // Upstream reads what this patch makes from values, not from JSON: a whole
+            // float is the integer. What is none is left for the decoder to refuse.
+            if let Some(schema) = schema.filter(|_| content_type == STRATEGIC_MERGE_PATCH) {
+                drop(fit_numbers(
+                    &mut outcome.object,
+                    schema,
+                    &Path::default(),
+                    Floats::Converted,
+                ));
+            }
             if options.field_validation == FieldValidation::Strict && !duplicates.is_empty() {
                 return Err(Status::bad_request(format!(
                     "error strict decoding patch: error converting YAML to JSON: yaml: \

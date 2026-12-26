@@ -2977,3 +2977,47 @@ async fn a_list_that_repeats_an_element_may_go_on_doing_so() {
         refused.message
     );
 }
+
+/// A whole float is an integer of a custom resource, as it is upstream; what judges and
+/// shows the object reads the integer that is stored.
+#[tokio::test]
+async fn a_whole_float_is_the_integer_that_is_stored() {
+    let f = fixture().await;
+    let mut crd = gears_crd();
+    let spec = &mut crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+    spec["properties"]["spokes"] = json!({"type": "integer", "default": 8.0});
+    spec["x-kubernetes-validations"] = json!([
+        {"rule": "self.replicas % 2 == 0 && self.spokes % 2 == 0"},
+    ]);
+    f.define(&crd).await;
+
+    let body = gear("g", 0, "many")
+        .to_string()
+        .replace(r#""replicas":0"#, r#""replicas":4.0"#);
+    let scope = gears("v1");
+    let options = WriteOptions::default();
+    let written = f
+        .registry
+        .create(&f.user, &scope, body.as_bytes(), &options)
+        .await
+        .unwrap();
+    let object = parse(&written.object);
+    assert_eq!(
+        object["spec"],
+        json!({"replicas": 4, "teeth": "many", "spokes": 8})
+    );
+    let target = scope.object("g");
+    assert_eq!(f.get(&target)["spec"], object["spec"]);
+    let scale = f.get(&target.clone().subresource("scale"));
+    assert_eq!(scale["spec"], json!({"replicas": 4}));
+
+    for replicas in ["3.0", "4.5", "4.00000001", "-4.0", "1e300"] {
+        let body = body.replace("4.0", replicas).replace(r#""g""#, r#""h""#);
+        let refused = f
+            .registry
+            .create(&f.user, &scope, body.as_bytes(), &options)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 422, "{replicas}: {}", refused.message);
+    }
+}

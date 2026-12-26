@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use v8s_api::schema::{Tables, find_untyped};
 use v8s_api::value::Value;
 
 use super::api::{Level, LevelVersion, Version};
@@ -189,6 +190,9 @@ pub(super) fn evaluate(policy: LevelVersion, metadata: &Value, spec: &Value) -> 
         Version::Latest => MAX_MINOR,
         Version::Minor(minor) => minor.min(MAX_MINOR),
     };
+    if let Some(finding) = unreadable(metadata, spec) {
+        return vec![finding];
+    }
     let restricted: Vec<&Versioned> = if policy.level == Level::Restricted {
         RESTRICTED
             .iter()
@@ -205,6 +209,21 @@ pub(super) fn evaluate(policy: LevelVersion, metadata: &Value, spec: &Value) -> 
         .chain(restricted.iter().copied())
         .filter_map(|versioned| (versioned.check)(metadata, spec))
         .collect()
+}
+
+/// A value that is not of the type of its field. The checks would take it for one that is
+/// not set, so none of them is asked.
+fn unreadable(metadata: &Value, spec: &Value) -> Option<Finding> {
+    let pod = Tables::builtin().kind("", "v1", "Pod")?;
+    [("metadata", metadata), ("spec", spec)]
+        .into_iter()
+        .find_map(|(field, value)| {
+            let path = find_untyped(value, pod.child(field)?)?;
+            finding(
+                "unreadable field",
+                format!("{path:?} of the pod's {field} is not of its type"),
+            )
+        })
 }
 
 fn is_windows(spec: &Value) -> bool {

@@ -57,8 +57,8 @@ use crate::openapi::OpenApi;
 use crate::query;
 use crate::registry::node_identity::Withdrawal;
 use crate::registry::{
-    Cursor, Deleted, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue,
-    not_served,
+    Cursor, Deleted, FieldValidation, Registry, ResourceInfo, WriteOptions, Written,
+    inconsistent_continue, not_served, strict_error,
 };
 use crate::remarks;
 use crate::request_info::{Operation, RequestInfo};
@@ -521,6 +521,29 @@ fn json_object(parts: &Parts, body: &Bytes, default: (&str, &str)) -> Result<Byt
     Ok(object)
 }
 
+/// The object of a write, and what to warn about that its JSON no longer shows: the keys a
+/// YAML body repeats. The last value of a repeated key is the one that counts.
+fn written_object(
+    parts: &Parts,
+    body: &Bytes,
+    kind: (&str, &str),
+    validation: FieldValidation,
+) -> Result<(Bytes, Vec<String>), Status> {
+    let object = json_object(parts, body, kind)?;
+    let yaml = negotiate::content_type(&parts.headers) == YAML;
+    if !yaml || validation == FieldValidation::Ignore {
+        return Ok((object, Vec::new()));
+    }
+    let repeated = yaml::duplicate_keys(body);
+    if validation == FieldValidation::Strict && !repeated.is_empty() {
+        let (api_version, kind) = kind;
+        let version = api_version.rsplit('/').next().unwrap_or(api_version);
+        let cause = format!("yaml: unmarshal errors:\n  {}", repeated.join("\n  "));
+        return Err(strict_error(kind, version, &cause));
+    }
+    Ok((object, repeated))
+}
+
 /// The options of a write, with the client's name for the fields it comes to manage.
 fn write_options(parts: &Parts, query: Query<'_>, kind: &str) -> Result<WriteOptions, Status> {
     let mut options = query.write(kind)?;
@@ -802,8 +825,11 @@ impl Api {
                 let options = write_options(parts, query, "CreateOptions")?;
                 let body = read_object(account, parts, body).await?;
                 with_memory(account, parts, &body, &[], async {
-                    let body = json_object(parts, &body, kind)?;
-                    rendering.written(registry.create(user, &scope, &body, &options).await?)
+                    let (body, repeated) =
+                        written_object(parts, &body, kind, options.field_validation)?;
+                    let mut written = registry.create(user, &scope, &body, &options).await?;
+                    written.warnings.extend(repeated);
+                    rendering.written(written)
                 })
                 .await
             }
@@ -811,10 +837,12 @@ impl Api {
                 let options = write_options(parts, query, "CreateOptions")?;
                 let body = read_object(account, parts, body).await?;
                 with_memory(account, parts, &body, &stored(), async {
-                    let body = json_object(parts, &body, kind)?;
-                    let written = registry
+                    let (body, repeated) =
+                        written_object(parts, &body, kind, options.field_validation)?;
+                    let mut written = registry
                         .create_subresource(user, &target(), &body, &options)
                         .await?;
+                    written.warnings.extend(repeated);
                     rendering.written(written)
                 })
                 .await
@@ -823,8 +851,11 @@ impl Api {
                 let options = write_options(parts, query, "UpdateOptions")?;
                 let body = read_object(account, parts, body).await?;
                 with_memory(account, parts, &body, &stored(), async {
-                    let body = json_object(parts, &body, kind)?;
-                    rendering.written(registry.update(user, &target(), &body, &options).await?)
+                    let (body, repeated) =
+                        written_object(parts, &body, kind, options.field_validation)?;
+                    let mut written = registry.update(user, &target(), &body, &options).await?;
+                    written.warnings.extend(repeated);
+                    rendering.written(written)
                 })
                 .await
             }

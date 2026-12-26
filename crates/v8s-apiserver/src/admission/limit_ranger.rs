@@ -7,7 +7,7 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{NOT_LISTED, Reported};
 use v8s_api::value::{Map, Value};
 
-use super::{Operation, Outcome, Plugin, Request, by_name};
+use super::{Operation, Outcome, Plugin, Request, by_name, check_readable};
 
 static LIMIT_RANGES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "limitranges");
@@ -566,7 +566,11 @@ fn ranges(request: &Request<'_>) -> Result<Vec<Value>, Status> {
     {
         return Ok(Vec::new());
     }
-    request.list(&LIMIT_RANGES, Some(request.namespace))
+    let ranges = request.list(&LIMIT_RANGES, Some(request.namespace))?;
+    for range in &ranges {
+        check_readable("LimitRange", range)?;
+    }
+    Ok(ranges)
 }
 
 impl Plugin for LimitRanger {

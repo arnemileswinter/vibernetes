@@ -4,6 +4,7 @@ use std::sync::Arc;
 use v8s_api::apply::FieldManager;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::patch::json as json_patch;
+use v8s_api::schema::Floats;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 use v8s_api::value::{MAX_REQUEST_BODY, Value};
@@ -350,9 +351,16 @@ impl MutatingAdmissionPolicy {
             };
             let mut changed = false;
             for param in &params {
-                match Self::mutate(policy, request, inputs, object, param) {
-                    Ok(Some(mut mutated)) => {
-                        request.prune(&mut mutated);
+                let mutated = Self::mutate(policy, request, inputs, object, param);
+                // CEL has numbers of its own: a whole one is an integer.
+                let mutated = mutated.and_then(|mut mutated| {
+                    if let Some(mutated) = &mut mutated {
+                        request.reshape(mutated, Floats::Converted)?;
+                    }
+                    Ok(mutated)
+                });
+                match mutated {
+                    Ok(Some(mutated)) => {
                         changed |= mutated != *object;
                         *object = mutated;
                     }

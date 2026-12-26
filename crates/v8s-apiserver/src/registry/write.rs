@@ -12,7 +12,7 @@ use v8s_api::status::Status;
 use v8s_api::value::{MAX_DEPTH, Value, height, to_canonical_bytes};
 use v8s_store::{Expect, Op, TxnError};
 
-use super::decode::{Decoded, decode, decode_form};
+use super::decode::{Decoded, check_typed, decode, decode_form};
 use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, metadata, set_meta};
 use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
@@ -348,8 +348,10 @@ impl Registry {
         let info = self.resource_in(scope)?;
         if let Some(alias) = self.aliased(&scope.gvr) {
             let options = options.through(&scope.gvr);
-            let (scope, body) = (alias.scope(scope), alias.inward(body, &info.gvk)?);
-            let written = Box::pin(self.create(user, &scope, &body, &options)).await?;
+            let (body, repeated) = alias.inward(body, &info.gvk, options.field_validation)?;
+            let scope = alias.scope(scope);
+            let mut written = Box::pin(self.create(user, &scope, &body, &options)).await?;
+            written.warnings.extend(repeated);
             return Ok(alias.written(written));
         }
         if !info.has_verb("create") {
@@ -471,6 +473,7 @@ impl Registry {
                 prepare(&mut object)?;
             }
         }
+        check_typed(&info.form(None), &object)?;
         let reviewed = settled_with(&mut object, |object| strategy.review(&ctx, object));
         if let Some(result) = reviewed.await? {
             if let Some(chain) = self.admission() {
@@ -614,8 +617,10 @@ impl Registry {
         let info = self.resource_of(target)?;
         if let Some(alias) = self.aliased(&target.gvr) {
             let options = options.through(&target.gvr);
-            let (target, body) = (alias.target(target), alias.inward(body, &info.gvk)?);
-            let written = Box::pin(self.update(user, &target, &body, &options)).await?;
+            let (body, repeated) = alias.inward(body, &info.gvk, options.field_validation)?;
+            let target = alias.target(target);
+            let mut written = Box::pin(self.update(user, &target, &body, &options)).await?;
+            written.warnings.extend(repeated);
             return Ok(alias.written(written));
         }
         let subresource = target.subresource.as_deref();
@@ -706,6 +711,7 @@ impl Registry {
             if outcome.mutated_externally {
                 body = redecode(&info, Some(subresource), &body, namespace)?;
             }
+            check_typed(&form, &body)?;
             chain.validate(&request, &body, &mut outcome).await?;
         }
         limits::in_time()?;
@@ -1018,6 +1024,9 @@ impl Registry {
                 set_meta(&mut object, "generation", Some((generation + 1).into()));
             }
 
+            if !amend {
+                check_typed(&info.form(None), &object)?;
+            }
             let mut errors =
                 objectmeta::validate(&object, info.namespaced, strategy.name_validator());
             errors.append(objectmeta::validate_update(&object, &old));

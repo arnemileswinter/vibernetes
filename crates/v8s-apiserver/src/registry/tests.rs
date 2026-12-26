@@ -2040,3 +2040,90 @@ fn the_served_group_versions_are_those_upstream_enables_by_default() {
         ]
     );
 }
+
+#[tokio::test]
+async fn an_event_of_the_other_group_is_decoded_as_it_came() {
+    let f = fixture().await;
+    let grouped = GroupVersionResource::from_static("events.k8s.io", "v1", "events");
+    let mut float = grouped_event("float", "ctl");
+    float["series"] = json!({"count": 2.0, "lastObservedTime": "2026-01-01T00:00:00.000000Z"});
+    let refused = f.create(&grouped, float).await.unwrap_err();
+    assert_eq!(refused.code, 400);
+    assert!(
+        refused.message.contains("series.count"),
+        "{}",
+        refused.message
+    );
+
+    let twice = grouped_event("twice", "ctl")
+        .to_string()
+        .replacen('{', r#"{"note": "unsaid","#, 1);
+    let create = async |field_validation| {
+        let options = WriteOptions {
+            field_validation,
+            ..WriteOptions::default()
+        };
+        f.registry
+            .create(&f.user, &scope(&grouped), twice.as_bytes(), &options)
+            .await
+    };
+    let refused = create(FieldValidation::Strict).await.unwrap_err();
+    assert!(
+        refused.message.contains(r#"duplicate field "note""#),
+        "{}",
+        refused.message
+    );
+    let written = create(FieldValidation::Warn).await.unwrap();
+    assert_eq!(written.warnings, [r#"duplicate field "note""#]);
+    assert_eq!(parse(&written.object)["note"], "said");
+}
+
+/// The same value is judged and stored, whatever else the body says.
+#[tokio::test]
+async fn what_is_no_value_of_its_type_never_passes_for_one_that_is_not_set() {
+    let f = fixture().await;
+    let pods = GroupVersionResource::from_static("", "v1", "pods");
+    let create = async |name: &str, spec: &str| {
+        let body = format!(
+            r#"{{"metadata": {{"name": "{name}"}}, "spec": {{"containers": [
+                {{"name": "c", "image": "i"}}], {spec}}}}}"#
+        );
+        let options = WriteOptions::default();
+        f.registry
+            .create(&f.user, &scope(&pods), body.as_bytes(), &options)
+            .await
+    };
+    for (name, spec) in [
+        ("bool-as-text", r#""hostNetwork": "true""#),
+        ("bool-as-number", r#""hostNetwork": 1"#),
+        ("text-as-number", r#""nodeName": 5"#),
+        ("null-in-texts", r#""securityContext": {"sysctls": [null]}"#),
+        (
+            "null-in-integers",
+            r#""securityContext": {"supplementalGroups": [null]}"#,
+        ),
+        (
+            "float-in-integers",
+            r#""securityContext": {"supplementalGroups": [0.0]}"#,
+        ),
+    ] {
+        let refused = create(name, spec).await.unwrap_err();
+        assert_eq!(refused.code, 400, "{name}: {}", refused.message);
+    }
+
+    // A null is a field left out, and the last of a repeated field is the only one.
+    let written = create("null", r#""hostNetwork": null"#).await.unwrap();
+    assert!(parse(&written.object)["spec"].get("hostNetwork").is_none());
+    let twice = r#""priorityClassName": "a", "priorityClassName": """#;
+    let written = create("twice", twice).await.unwrap();
+    assert_eq!(
+        written.warnings,
+        [r#"duplicate field "spec.priorityClassName""#]
+    );
+    assert_ne!(parse(&written.object)["spec"]["priorityClassName"], "a");
+    // Names are told apart by case, as strict decoding upstream does.
+    let written = create("case", r#""HostNetwork": true"#).await.unwrap();
+    assert_eq!(written.warnings, [r#"unknown field "spec.HostNetwork""#]);
+    let spec = &parse(&written.object)["spec"];
+    assert!(spec.get("hostNetwork").is_none() && spec.get("HostNetwork").is_none());
+}

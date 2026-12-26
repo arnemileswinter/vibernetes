@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 
+use super::typed::converted;
 use super::{Field, Schema};
 use crate::value::MAX_REQUEST_BODY;
 
@@ -88,6 +89,12 @@ fn fill(value: &mut Value, schema: Schema<'_>, room: &mut Room) {
                 for child in array {
                     default_item(child, schema, items, room);
                 }
+            }
+        }
+        // A default is JSON of its own, where an integer may be written as a float.
+        Value::Number(number) => {
+            if let Some(integer) = converted(number, schema) {
+                *number = integer;
             }
         }
         _ => {}

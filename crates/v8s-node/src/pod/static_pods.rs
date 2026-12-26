@@ -807,6 +807,22 @@ spec:
     }
 
     #[test]
+    fn a_number_is_an_integer_in_range_or_the_manifest_is_refused() {
+        let with = |port: &str| {
+            let port = format!("containerPort: {port}");
+            one(&MANIFEST.replacen("containerPort: 8080", &port, 1))
+        };
+        for (text, expected) in [("80", 80), ("80.0", 80), ("8e1", 80)] {
+            let pod = with(text).unwrap();
+            let ports = pod.spec.as_ref().unwrap().containers[0].ports.as_ref();
+            assert_eq!(ports.unwrap()[0].container_port, expected, "{text}");
+        }
+        for text in ["80.5", "80.00000001", "4294967376", "\"80\""] {
+            assert!(with(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
     fn what_needs_the_api_is_refused() {
         let with = |addition: &str| one(&format!("{MANIFEST}{addition}")).unwrap_err();
         let cases = [

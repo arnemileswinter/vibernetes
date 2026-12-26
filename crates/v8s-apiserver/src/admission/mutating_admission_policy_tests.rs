@@ -364,3 +364,28 @@ async fn a_policy_mutates_the_options_of_a_connect_request() {
         .unwrap();
     assert_eq!(admitted["command"], json!(["rbash", "date"]));
 }
+
+#[tokio::test]
+async fn a_number_a_policy_sets_is_an_integer_or_refused() {
+    for (value, stored) in [("80.0", Some(80)), ("80.5", None), ("'80'", None)] {
+        let f = fixture().await;
+        let patch = format!(
+            "[JSONPatch{{op: 'add', path: '/spec/activeDeadlineSeconds', value: {value}}}]"
+        );
+        bind(
+            &f,
+            "deadline",
+            "pods",
+            json!({"mutations": [json_patch(&patch)]}),
+        )
+        .await;
+        let created = f.create(&PODS, Some("default"), pod("p")).await;
+        match stored {
+            Some(stored) => {
+                let created = created.unwrap();
+                assert_eq!(created["spec"]["activeDeadlineSeconds"], json!(stored));
+            }
+            None => assert_eq!(created.unwrap_err().code, 403, "{value}"),
+        }
+    }
+}

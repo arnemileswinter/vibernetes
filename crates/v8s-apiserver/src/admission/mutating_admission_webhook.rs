@@ -5,6 +5,7 @@ use std::time::Instant;
 use serde_json::json;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::patch::json as json_patch;
+use v8s_api::schema::Floats;
 use v8s_api::status::Status;
 use v8s_api::value::{MAX_REQUEST_BODY, Value};
 
@@ -196,7 +197,14 @@ impl MutatingAdmissionWebhook {
         if let Some(view) = &view {
             patched = view.back(patched).await.map_err(Failure::Rejected)?;
         }
-        request.prune(&mut patched);
+        request
+            .reshape(&mut patched, Floats::Refused)
+            .map_err(|wrong| {
+                Failure::Rejected(Status::internal_error(format_args!(
+                    "admission webhook {:?} made an object that cannot be decoded: {wrong}",
+                    hook.name
+                )))
+            })?;
         outcome.audit_annotations.push((
             format!("{PATCH_PREFIX}{place}"),
             json!({

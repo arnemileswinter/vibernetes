@@ -40,7 +40,7 @@ pub fn prune_metadata(
     pruner.unknown
 }
 
-fn object_meta() -> Option<Schema<'static>> {
+pub(super) fn object_meta() -> Option<Schema<'static>> {
     Tables::builtin()
         .kind("meta.k8s.io", "v1", "PartialObjectMetadata")?
         .child("metadata")

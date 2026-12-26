@@ -38,6 +38,7 @@ use v8s_store::{Config, Limit, Op, Store, TxnError, Volatile};
 
 pub use self::bootstrap::BootstrapError;
 pub use self::convert::{Conversion, ConvertFuture, Target};
+pub(crate) use self::decode::{reshape, strict_error};
 pub use self::delete::Deleted;
 pub use self::list::{Cursor, List, ListOptions, inconsistent_continue};
 pub(crate) use self::objectmeta::{generate_name, new_uid};

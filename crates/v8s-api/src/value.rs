@@ -79,7 +79,8 @@ struct Canonical;
 
 impl serde_json::ser::Formatter for Canonical {
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        writer.write_all(gofmt::float(value, FloatStyle::Json).as_bytes())
+        // Zero loses the sign it may have: no reader of integers takes `-0`.
+        writer.write_all(gofmt::float(value + 0.0, FloatStyle::Json).as_bytes())
     }
 }
 
@@ -187,6 +188,7 @@ mod tests {
         assert_eq!(canonical("1.0"), "1");
         assert_eq!(canonical("1e3"), "1000");
         assert_eq!(canonical("0.1"), "0.1");
+        assert_eq!(canonical("-0"), "0");
         assert_eq!(canonical("-2.50"), "-2.5");
         assert_eq!(canonical("1e21"), "1e+21");
         assert_eq!(canonical("1e-7"), "1e-7");

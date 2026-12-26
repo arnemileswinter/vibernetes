@@ -3323,6 +3323,43 @@ async fn apply_and_field_ownership() {
     let manifest = "metadata:\n  name: yam\ndata:\n  k: v\n";
     let created = client.call(Method::POST, CONFIGMAPS, &yaml, manifest).await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    // The last value of a repeated key counts, and the client hears of it.
+    let twice = "metadata:\n  name: twice\ndata:\n  k: a\n  k: b\n";
+    let strict = format!("{CONFIGMAPS}?fieldValidation=Strict");
+    let refused = client.call(Method::POST, &strict, &yaml, twice).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    let message = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("strict decoding error: yaml: "),
+        "{message}"
+    );
+    let warned = client.call(Method::POST, CONFIGMAPS, &yaml, twice).await;
+    assert_eq!(warned.status, StatusCode::CREATED);
+    assert!(warned.headers.contains_key("warning"));
+    assert_eq!(warned.json()["data"], json!({"k": "b"}));
+
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod = "metadata:\n  name: whole\nspec:\n  activeDeadlineSeconds: 80.0\n  containers:\n  \
+               - {name: c, image: i, ports: [{containerPort: 8e1}]}\n";
+    let created = client.call(Method::POST, pods, &yaml, pod).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let spec = &created.json()["spec"];
+    assert_eq!(spec["activeDeadlineSeconds"], json!(80));
+    assert_eq!(
+        spec["containers"][0]["ports"][0]["containerPort"],
+        json!(80)
+    );
+    let refused = client
+        .call(
+            Method::POST,
+            pods,
+            &[("content-type", "application/json")],
+            r#"{"metadata": {"name": "float"}, "spec": {"activeDeadlineSeconds": 80.0,
+                "containers": [{"name": "c", "image": "i"}]}}"#,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
     let unknown = [("content-type", "text/plain")];
     let refused = client.call(Method::POST, CONFIGMAPS, &unknown, "x").await;
     assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);

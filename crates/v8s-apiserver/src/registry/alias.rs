@@ -7,9 +7,9 @@ use v8s_api::ident::{GroupVersionKind, GroupVersionResource, ResourceRef, Resour
 use v8s_api::status::Status;
 use v8s_api::value::{Value, to_canonical_bytes};
 
-use super::decode::check_type;
+use super::decode::{check_type, repeated_fields};
 use super::strategy::Alias;
-use super::{Deleted, List, Registry, Written};
+use super::{Deleted, FieldValidation, List, Registry, Written};
 
 /// An alias with the resource its objects live in.
 #[derive(Clone, Copy)]
@@ -51,15 +51,27 @@ impl Aliased {
         self.0.as_alias(object)
     }
 
-    /// A request body in the shape it is stored in. A body that is not JSON is left for
-    /// the decoder to refuse.
+    /// A request body in the shape it is stored in, its numbers written as they were, and
+    /// what to warn about that only the body as it came shows. A body that is not JSON is
+    /// left for the decoder to refuse.
     ///
     /// # Errors
-    /// 400 when it says it is of another kind than `kind`, that of the alias.
-    pub fn inward(self, body: &[u8], kind: &GroupVersionKind) -> Result<Bytes, Status> {
+    /// 400 when it says it is of another kind than `kind`, that of the alias, or repeats a
+    /// field and `validation` is strict.
+    pub fn inward(
+        self,
+        body: &[u8],
+        kind: &GroupVersionKind,
+        validation: FieldValidation,
+    ) -> Result<(Bytes, Vec<String>), Status> {
         match serde_json::from_slice::<Value>(body) {
-            Ok(object @ Value::Object(_)) => Ok(to_canonical_bytes(&self.as_stored(object, kind)?)),
-            _ => Ok(Bytes::copy_from_slice(body)),
+            Ok(object @ Value::Object(_)) => {
+                let repeated = repeated_fields(kind, body, validation)?;
+                let stored = self.as_stored(object, kind)?;
+                let stored = serde_json::to_vec(&stored).map_err(Status::internal_error)?;
+                Ok((stored.into(), repeated))
+            }
+            _ => Ok((Bytes::copy_from_slice(body), Vec::new())),
         }
     }
 

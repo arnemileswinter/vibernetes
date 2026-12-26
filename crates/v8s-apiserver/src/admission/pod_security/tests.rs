@@ -762,3 +762,54 @@ async fn the_check_of_existing_pods_is_bounded() {
         "new PodSecurity enforce level only checked against the first 1 of 3 existing pods"
     );
 }
+
+#[test]
+fn a_value_that_cannot_be_read_is_a_finding() {
+    for (path, value) in [
+        ("/containers/0/ports/0/hostPort", json!(80.0)),
+        ("/securityContext/runAsUser", json!(0.0)),
+        ("/containers/0/securityContext/privileged", json!("true")),
+        ("/hostNetwork", json!(1)),
+        ("/containers/0/securityContext/capabilities/add", json!([5])),
+    ] {
+        let mut pod = restricted_pod("p");
+        pod["spec"]["containers"][0]["ports"] = json!([{"hostPort": 0}]);
+        pod["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = json!([]);
+        pod["spec"]["containers"][0]["securityContext"]["privileged"] = false.into();
+        pod["spec"]["securityContext"]["runAsUser"] = 1.into();
+        pod["spec"]["hostNetwork"] = false.into();
+        for level in [Level::Baseline, Level::Restricted] {
+            assert_eq!(detail(latest(level), &pod), "");
+        }
+        *pod["spec"].pointer_mut(path).unwrap() = value;
+        for level in [Level::Baseline, Level::Restricted] {
+            let detail = detail(latest(level), &pod);
+            assert!(detail.starts_with("unreadable field ("), "{path}: {detail}");
+        }
+        assert_eq!(detail(latest(Level::Privileged), &pod), "");
+    }
+}
+
+#[tokio::test]
+async fn a_port_of_the_host_is_refused_however_it_is_written() {
+    let f = fixture(PodSecurityConfiguration::default()).await;
+    let labels = json!({"pod-security.kubernetes.io/enforce": "restricted"});
+    label_namespace(&f, "default", labels).await.unwrap();
+    let create = async |port: &str| {
+        let mut body = restricted_pod("p");
+        body["spec"]["containers"][0]["ports"] = json!([{"containerPort": 1, "hostPort": "HERE"}]);
+        let body = body.to_string().replace("\"HERE\"", port);
+        f.registry
+            .create(
+                &f.user,
+                &ResourceScope::namespaced(PODS.clone(), "default"),
+                body.as_bytes(),
+                &WriteOptions::default(),
+            )
+            .await
+    };
+    for (port, code) in [("80", 403), ("80.0", 400), ("8e1", 400), ("99999.0", 400)] {
+        assert_eq!(create(port).await.unwrap_err().code, code, "{port}");
+    }
+    create("-0").await.unwrap();
+}

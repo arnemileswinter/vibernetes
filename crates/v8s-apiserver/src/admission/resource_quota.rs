@@ -9,7 +9,7 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 pub use self::configuration::{LimitedScope, ResourceQuotaConfiguration};
-use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
+use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request, check_readable};
 use crate::registry::{WriteOptions, system_user};
 
 static QUOTAS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "resourcequotas");
@@ -209,6 +209,7 @@ impl ResourceQuota {
         let mut interesting = Vec::new();
         let mut covered: BTreeSet<String> = BTreeSet::new();
         for quota in quotas {
+            check_readable("ResourceQuota", &quota)?;
             let name = quota
                 .pointer("/metadata/name")
                 .and_then(Value::as_str)

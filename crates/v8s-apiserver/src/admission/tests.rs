@@ -708,6 +708,49 @@ async fn claims_get_the_default_class_the_finalizer_and_grow_only_when_allowed()
 }
 
 #[tokio::test]
+async fn a_claim_grows_only_when_allowed_however_its_size_is_written() {
+    let f = Fixture::new(vec![Step::sync(PersistentVolumeClaimResize)]).await;
+    let class = json!({"metadata": {"name": "fixed"}, "provisioner": "example.com/p"});
+    f.create(&STORAGE_CLASSES, None, class).await.unwrap();
+    let claim = json!({
+        "metadata": {"name": "c"},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": "fixed",
+            "resources": {"requests": {"storage": 1_073_741_824}},
+        },
+    });
+    let mut claim = f.create(&CLAIMS, Some("default"), claim).await.unwrap();
+    let size = |claim: &Value| claim["spec"]["resources"]["requests"]["storage"].clone();
+    assert_eq!(size(&claim), "1073741824");
+    claim["status"] = json!({"phase": "Bound"});
+    let bound = f
+        .registry
+        .update(
+            &f.user,
+            &ResourceScope::namespaced(CLAIMS.clone(), "default")
+                .object("c")
+                .subresource("status"),
+            claim.to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let bound: Value = serde_json::from_slice(&bound.object).unwrap();
+    for storage in [json!("100Gi"), json!(107_374_182_400_i64), json!(1e11)] {
+        let mut grown = bound.clone();
+        grown["spec"]["resources"]["requests"]["storage"] = storage;
+        let refused = f.update(&CLAIMS, Some("default"), grown).await.unwrap_err();
+        assert_eq!(refused.code, 403, "{}", refused.message);
+        assert!(
+            refused.message.contains("must support resize"),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+#[tokio::test]
 async fn ingresses_get_the_default_class() {
     let f = Fixture::new(vec![Step::sync(DefaultIngressClass)]).await;
     let ingress = |name: &str| json!({"metadata": {"name": name}, "spec": {"defaultBackend": {"service": {"name": "s", "port": {"number": 80}}}}});

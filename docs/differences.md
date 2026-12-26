@@ -76,7 +76,8 @@ meets that is not as in a kubeadm cluster:
     `generateName`, are enforced;
   - validation rules on a schema node without a type are refused;
   - an array is not accepted for a string that has a format;
-  - numeric bounds are compared exactly;
+  - numeric bounds are compared exactly, and a number next to an integer, such as
+    `4.00000001`, is not accepted for one;
   - an `ExternalName` that resolves to a loopback, link-local or group address
     is refused.
 - Aggregated APIServices are served and proxied. As upstream, namespace

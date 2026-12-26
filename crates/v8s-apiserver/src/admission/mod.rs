@@ -69,12 +69,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Instant;
 
+use serde::Deserialize;
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
     GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
 };
 use v8s_api::meta::validation::is_qualified_name;
-use v8s_api::schema::{prune, prune_metadata};
+use v8s_api::quantity::Quantity;
+use v8s_api::schema::{Floats, Tables, find_untyped};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
@@ -128,13 +130,31 @@ pub use self::webhook_client::{
 };
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::metrics;
-use crate::registry::{ListOptions, Registry, UserInfo};
+use crate::registry::{ListOptions, Registry, UserInfo, reshape};
 use crate::remarks;
 use crate::settle::settled_with;
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Refuses to judge by a stored object of the core group with a value that is not of its
+/// type: a limit read from it would count as one that is not set.
+fn check_readable(kind: &str, object: &Value) -> Result<(), Status> {
+    let schema = Tables::builtin().kind("", "v1", kind);
+    match schema.and_then(|schema| find_untyped(object, schema)) {
+        Some(path) => Err(Status::internal_error(format!(
+            "{kind} {} cannot be read: {path} is not of its type",
+            object.pointer("/metadata/name").unwrap_or(&Value::Null)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The amount a value stands for, written as a string or as a bare number.
+fn quantity(value: &Value) -> Option<Quantity> {
+    Quantity::deserialize(value).ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -217,23 +237,21 @@ impl Request<'_> {
             && matches!(self.subresource, "" | "dynamic")
     }
 
-    /// Drops from `object` what the schema of its kind does not declare, as decoding
-    /// a request does: a webhook or a policy cannot add such fields either.
-    pub(super) fn prune(&self, object: &mut Value) {
+    /// Holds `object`, as a webhook or a policy made it, to the schema of its kind as
+    /// decoding a request does: what the schema does not declare is dropped.
+    ///
+    /// # Errors
+    /// What is not of the type the schema declares.
+    pub(super) fn reshape(&self, object: &mut Value, floats: Floats) -> Result<(), String> {
         let Ok(info) = self.registry.resource(self.resource) else {
-            return;
+            return Ok(());
         };
         let form = info.form(Some(self.subresource));
         // The options of a connect request are of no form.
         if self.kind != form.kind {
-            return;
+            return Ok(());
         }
-        if let Some(schema) = form.schema {
-            drop(prune(object, schema, form.custom));
-            if form.custom {
-                drop(prune_metadata(object, schema, true));
-            }
-        }
+        reshape(&form, object, floats)
     }
 
     /// A 403 naming the object as upstream names it: by its name, else its `generateName`.

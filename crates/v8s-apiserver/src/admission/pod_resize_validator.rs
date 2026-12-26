@@ -16,8 +16,7 @@ pub struct PodResizeValidator;
 
 fn quantity(list: Option<&Value>, resource: &str) -> Quantity {
     list.and_then(|list| list.get(resource))
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse().ok())
+        .and_then(super::quantity)
         .unwrap_or_default()
 }
 

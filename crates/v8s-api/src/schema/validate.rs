@@ -13,6 +13,7 @@ use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
 use super::format::{declared_type, format_accepts, known_format};
+use super::typed::{is_quantity, whole};
 use super::{Correlated, Kind, ListType, Schema, Tables};
 use crate::gofmt::{self, FloatStyle};
 use crate::meta::object_meta::validate_object_meta;
@@ -197,7 +198,7 @@ fn is_json_integer(n: f64) -> bool {
 }
 
 fn is_integer(value: &Value) -> bool {
-    Number::of(value).is_some_and(|n| n.integer.is_some() || is_json_integer(n.float))
+    Number::of(value).is_some_and(|n| n.integer.is_some() || whole(n.float).is_some())
 }
 
 /// Whether a value is one that an enumeration allows. `1` and `1.0` are the same.
@@ -219,7 +220,8 @@ fn expected_type(kind: Kind, value: &Value) -> Option<(&'static str, bool)> {
         Kind::Int32 | Kind::Int64 => ("integer", is_integer(value)),
         Kind::Double => ("number", value.is_number()),
         Kind::String | Kind::Bytes | Kind::Time | Kind::MicroTime => ("string", value.is_string()),
-        Kind::Quantity => ("string", value.is_string() || value.is_number()),
+        // A string that is no quantity is refused for its format.
+        Kind::Quantity => ("string", value.is_string() || is_quantity(value)),
         Kind::IntOrString => ("integer,string", is_integer(value) || value.is_string()),
         Kind::Struct | Kind::Map | Kind::RawExtension => ("object", value.is_object()),
         Kind::List => ("array", value.is_array()),

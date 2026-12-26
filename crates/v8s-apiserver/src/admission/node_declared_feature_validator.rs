@@ -5,7 +5,7 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 use super::pod_resize_validator::changes_bound_pod;
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, quantity};
 
 static NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
 const NODE_ALLOCATABLE_FEATURE: &str = "DRAExtraNodeAllocatableResources";
@@ -53,10 +53,6 @@ fn memory_volume(volume: &Value) -> Option<&Value> {
     volume
         .get("emptyDir")
         .filter(|dir| dir.get("medium").and_then(Value::as_str) == Some("Memory"))
-}
-
-fn quantity(value: Option<&Value>) -> Option<v8s_api::quantity::Quantity> {
-    value?.as_str()?.parse().ok()
 }
 
 /// A feature of a node a pod can depend on: whether the pod as it is to be placed
@@ -167,7 +163,8 @@ const FEATURES: &[Feature] = &[
                     .copied()
                     .and_then(memory_volume);
                 before.is_some_and(|before| {
-                    quantity(before.get("sizeLimit")) != quantity(after.get("sizeLimit"))
+                    before.get("sizeLimit").and_then(quantity)
+                        != after.get("sizeLimit").and_then(quantity)
                 })
             })
         },

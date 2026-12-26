@@ -492,7 +492,8 @@ fn decimal(text: &str) -> Option<Value> {
         return None;
     }
     let number: f64 = text.parse().ok().filter(|n: &f64| n.is_finite())?;
-    let json = float(number, FloatStyle::Json);
+    // Zero has no sign as an integer.
+    let json = float(number + 0.0, FloatStyle::Json);
     serde_json::from_str::<Number>(&json)
         .ok()
         .map(Value::Number)

@@ -3,7 +3,7 @@ use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, quantity};
 
 static STORAGE_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
@@ -14,8 +14,7 @@ pub struct PersistentVolumeClaimResize;
 fn size(claim: &Value) -> Quantity {
     claim
         .pointer("/spec/resources/requests/storage")
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse().ok())
+        .and_then(quantity)
         .unwrap_or_default()
 }
 

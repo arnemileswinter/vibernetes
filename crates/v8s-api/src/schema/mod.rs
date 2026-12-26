@@ -16,6 +16,7 @@ mod format;
 mod prune;
 mod strict;
 mod table;
+mod typed;
 mod validate;
 
 use serde_json::Value;
@@ -28,6 +29,7 @@ pub use format::known_format;
 pub use prune::{prune, prune_metadata};
 pub use strict::{StrictError, strict_errors};
 pub use table::{Kind, ListType, ProtoType, Tables};
+pub use typed::{Floats, find_untyped, fit_metadata_numbers, fit_numbers};
 pub use validate::{
     compiled_pattern, validate, validate_embedded_meta, validate_lists, validate_resources,
     validate_update,

@@ -1674,3 +1674,44 @@ async fn an_image_policy_that_takes_no_more_calls_does_not_answer() {
         assert_eq!(dialed.available_permits(), 0);
     }
 }
+
+#[tokio::test]
+async fn what_a_webhook_adds_is_of_the_type_of_its_field() {
+    let server = Server::start(
+        Duration::ZERO,
+        Arc::new(|_, request| {
+            let value = &request["object"]["metadata"]["annotations"]["value"];
+            let value: Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+            patch(&json!([
+                {"op": "add", "path": "/spec/activeDeadlineSeconds", "value": value},
+            ]))
+        }),
+    )
+    .await;
+    let f = fixture(&server).await;
+    let mut hook = server.webhook("mutate.example.com", "/mutate");
+    hook["rules"][0]["resources"] = json!(["pods"]);
+    f.create(&MUTATING, None, config("m", &[hook]))
+        .await
+        .unwrap();
+    for (at, (value, code)) in [
+        ("80", None),
+        ("80.0", Some(500)),
+        ("\"80\"", Some(500)),
+        ("99999999999999999999", Some(500)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = pod(&format!("p{at}"));
+        body["metadata"]["annotations"] = json!({"value": value});
+        let created = f.create(&PODS, Some("default"), body).await;
+        match code {
+            Some(code) => {
+                let refused = created.unwrap_err();
+                assert_eq!(refused.code, code, "{value}: {}", refused.message);
+            }
+            None => assert_eq!(created.unwrap()["spec"]["activeDeadlineSeconds"], json!(80)),
+        }
+    }
+}

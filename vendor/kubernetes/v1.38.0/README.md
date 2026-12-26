@@ -2,7 +2,7 @@
 
 Files from <https://github.com/kubernetes/kubernetes> at tag
 `v1.38.0` (commit `bc998a1c03da86cbfa27d4904077a94ac827033f`), licensed under
-the Apache License 2.0. They are the input the schema tables of `krusty-api`
+the Apache License 2.0. They are the input the schema tables of `v8s-api`
 are generated from, and its test fixtures.
 
 | Directory | Upstream path | Content |

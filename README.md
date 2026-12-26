@@ -6,7 +6,8 @@ node agent (CRI to containerd), the pod network and the service proxy.
 
 ## Status
 
-Pre-1.0. File formats and flags may change between commits. What is measured:
+1.0.0-rc.1, a release candidate: until 1.0.0 file formats and flags may still
+change. What is measured:
 
 - Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 pass,
   over protobuf, on two nodes (one server, one agent, x86-64 virtual machines),
@@ -19,9 +20,11 @@ Pre-1.0. File formats and flags may change between commits. What is measured:
   the Raft core through loss, reordering, partitions, crashes and membership
   changes and checks linearizability.
 
-Not measured: aarch64 (built, never run in a cluster test) and the
-plain-Linux install path below; the NixOS module is the tested install. What is
-missing against upstream is in [docs/differences.md](docs/differences.md).
+Not measured: the static binary, which is the one a release carries, the
+plain-Linux install path below, and aarch64 (built, never run in a cluster
+test). The NixOS module, whose binary is linked against glibc, is the tested
+install. What is missing against upstream is in
+[docs/differences.md](docs/differences.md).
 
 ## Quick start
 

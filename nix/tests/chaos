@@ -33,6 +33,7 @@ import time
 FAILOVER_BOUND = 12.0
 PAUSE = 9.0
 CONTROLLER_BOUND = 30.0
+READY_AGAIN_BOUND = 10.0
 SETTLE = 60.0
 
 
@@ -465,6 +466,8 @@ class Workload:
 
 def controllers_follow(c, tag):
     """A new namespace gets its default ServiceAccount: the control loops run somewhere, once."""
+    # Just after an election the readiness of every server may still be that from before it.
+    c.wait("a server that is ready", lambda: any(c.ready(n) for n in c.procs), READY_AGAIN_BOUND)
     via = next(n for n in c.procs if c.ready(n))
     status, _ = c.call(via, "POST", "/api/v1/namespaces", {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": tag}})
     if status != 201:

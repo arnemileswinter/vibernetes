@@ -150,7 +150,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 
 | Option | Role | Flag or effect |
 | --- | --- | --- |
-| `enable`, `package` | both | |
+| `enable`, `package` | both | for aarch64 see [Building for aarch64 on x86-64](#building-for-aarch64-on-x86-64) |
 | `role` | both | `server` (default) or `agent` |
 | `disableAgent` | server | `--disable-agent`; no containerd, no kernel modules, no node ports in the firewall, and a unit with far fewer rights ([security](security.md#the-systemd-unit)) |
 | `slice.enable`, `slice.cpuWeight`, `slice.ioWeight`, `slice.memoryLow` | both | run the unit in `vibernetes.slice` beside the pods, with these shares; see [One small machine](#one-small-machine) |
@@ -232,6 +232,20 @@ and for clients from outside, and in `podHostPorts` for the pods of that machine
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
   firewall on is not tested; the test cluster runs with the firewall off.
+
+### Building for aarch64 on x86-64
+
+`packages.x86_64-linux.vibernetes-aarch64` is the package for aarch64,
+cross-compiled. The default on an aarch64 machine is compiled on aarch64: on an
+x86-64 machine that means through QEMU, many times slower. In the configuration
+of the aarch64 machine, with `vibernetes` the flake input:
+
+```nix
+services.vibernetes.package = vibernetes.packages.x86_64-linux.vibernetes-aarch64;
+```
+
+Small files of the system are still built for aarch64, so the x86-64 machine
+needs `boot.binfmt.emulatedSystems = [ "aarch64-linux" ]` or an aarch64 builder.
 
 ### Registries and images
 

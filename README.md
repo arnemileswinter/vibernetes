@@ -141,7 +141,8 @@ nix build .#vibernetes-static   # linked statically against musl
 nix develop -c cargo build -p vibernetes --release
 ```
 
-Both packages exist for `x86_64-linux` and `aarch64-linux`. Development
+Both packages exist for `x86_64-linux` and `aarch64-linux`;
+`.#vibernetes-aarch64` cross-compiles the first for aarch64 on x86-64. Development
 commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Layout

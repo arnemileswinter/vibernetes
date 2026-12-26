@@ -79,6 +79,12 @@
           default = vibernetes;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+          # For aarch64 machines that an x86-64 one builds for, without emulation.
+          vibernetes-aarch64 =
+            let
+              cross = pkgs.pkgsCross.aarch64-multiplatform;
+            in
+            withCommit cross (mkPackage cross false);
           # Upstream conformance binaries at the Kubernetes version under test.
           conformance-tools = pkgs.callPackage ./nix/conformance-tools.nix { };
         }

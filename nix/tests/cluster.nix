@@ -404,6 +404,18 @@ in
               m.succeed("test $(stat -c %a /run/vibernetes-registries) = 700")
               m.succeed("crictl images | grep -q localhost/probe")
 
+          with subtest(f"{m.name}: preloaded images are pinned for as long as they are listed"):
+              images = "${pkgs.containerd}/bin/ctr --namespace k8s.io images"
+              pins = f"{images} ls --quiet 'labels.\"io.cri-containerd.pinned\"==pinned'"
+              m.succeed(
+                  f"{images} tag localhost/probe:1 localhost/unlisted:1",
+                  f"{images} label localhost/unlisted:1 vibernetes.io/preloaded=true io.cri-containerd.pinned=pinned",
+                  f"{pins} | grep -x localhost/unlisted:1",
+                  "systemctl restart vibernetes-images.service",
+                  f"{pins} | grep -x localhost/probe:1",
+              )
+              m.fail(f"{pins} | grep -x localhost/unlisted:1")
+
       kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
 
       with subtest("a pod runs on every node, with its volumes and its network"):

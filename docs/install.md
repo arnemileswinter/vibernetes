@@ -259,7 +259,8 @@ services.vibernetes.registries = {
 `preloadImages` is a list of image archives (`docker save` or OCI layout, plain
 or `.gz` or `.zst`), for example from `pkgs.dockerTools.pullImage`.
 `vibernetes-images.service` imports them before the node starts, so that a
-machine without a registry can run them. For a machine that never reaches one,
+machine without a registry can run them, and pins them, so that image collection
+leaves them. For a machine that never reaches one,
 include the pause image containerd names (`containerd config default | grep
 sandbox`) and CoreDNS.
 

@@ -16,6 +16,8 @@ let
   runtimeDirectory = "vibernetes-registries";
   hostsDir = "/run/${runtimeDirectory}/hosts";
 
+  pinLabel = "vibernetes.io/preloaded";
+
   # Options of one address images are pulled from.
   source = {
     caFile = mkOption {
@@ -158,8 +160,9 @@ in
       description = ''
         Image archives, plain or compressed with gzip or zstd, imported into
         containerd at every start before pods run. A pod finds them unless its
-        imagePullPolicy is Always. They count as pulled images: when the disk
-        is full, unused ones are removed until the next start.
+        imagePullPolicy is Always. They are pinned: a full disk does not remove
+        them. An image that leaves the list loses its pin at the next start and
+        is then like one that was pulled.
       '';
     };
   };
@@ -239,7 +242,8 @@ in
       };
     };
 
-    systemd.services.vibernetes-images = lib.mkIf (cfg.preloadImages != [ ]) {
+    # There with an empty list too: it takes the pins of what was listed before.
+    systemd.services.vibernetes-images = {
       description = "Images of Vibernetes from the Nix store";
       wantedBy = [ "vibernetes.service" ];
       before = [ "vibernetes.service" ];
@@ -252,6 +256,14 @@ in
       ];
       script = ''
         failed=0
+        images() {
+          ctr --namespace k8s.io images "$@"
+        }
+        # The first label tells these pins from those that containerd or others set.
+        pinned=$(images ls --quiet 'labels."${pinLabel}"==true') || failed=1
+        while read -r image; do
+          [ -z "$image" ] || images label "$image" ${pinLabel}= io.cri-containerd.pinned= >/dev/null || failed=1
+        done <<<"$pinned"
         for image in ${lib.escapeShellArgs (map (image: "${image}") cfg.preloadImages)}; do
           case $image in
             *.gz | *.tgz) unpack="gzip -dc" ;;
@@ -259,7 +271,7 @@ in
             *) unpack=cat ;;
           esac
           # One bad archive keeps no other out.
-          $unpack "$image" | ctr --namespace k8s.io images import - || {
+          $unpack "$image" | images import --label ${pinLabel}=true --label io.cri-containerd.pinned=pinned - || {
             echo "<3>$image is not imported" >&2
             failed=1
           }

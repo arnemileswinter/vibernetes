@@ -1371,7 +1371,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         max_mutating_requests_inflight: options.max_mutating_requests_inflight,
         ..v8s_apiserver::limits::Config::default()
     };
-    if let Some(bytes) = memory::usable() {
+    let memory = memory::usable();
+    if let Some(bytes) = memory {
         limits.max_decoded_bytes = bytes / MEMORY_PART_OF_WRITES;
     }
     let api = Api {
@@ -1609,10 +1610,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
             None => std::future::pending().await,
         }
     };
+    let listening = Limits::sized(memory.unwrap_or_default(), node::spare_files());
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
-        served = serve(listener, tls, Limits::default(), api, stopping) => served?,
+        served = serve(listener, tls, listening, api, stopping) => served?,
         ended = &mut this_node => {
             node_ended = true;
             ended?;

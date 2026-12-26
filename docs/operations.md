@@ -672,12 +672,18 @@ kubectl top nodes
   Webhooks of other targets are not held up.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections of authenticated clients, 256 more of nodes
-  and 64 more of programs on its own machine. While there is room nobody is
+  and 64 more of programs on its own machine. For every 8 MiB of memory above
+  2 GiB, that of the machine or its cgroup limit, it holds two more of
+  authenticated clients and one more of nodes, as far as `LimitNOFILE` has nine
+  open files for these three beside the first 8192. While there is room nobody is
   held to a share. When they are all taken, whoever has the most loses the
   newest one to a client that has fewer; the service accounts of a namespace
   count as one client. Who has the most itself is answered 429.
   Every node has three connections, its agent's, its lease's and its network's,
-  so these numbers, which are fixed, fit clusters of up to about 200 nodes.
+  so there is room for 256 nodes and nobody else up to 2 GiB, and for 128 more
+  with each further GiB. Leave a fifth to other clients: count 200 nodes up to
+  2 GiB and 100 for each GiB of a larger server, 1600 with 16 GiB. An idle
+  connection takes 40 to 50 KiB of memory.
 - A client certificate counts from the handshake on, a token from the first
   request that is authenticated with it. Until then the server holds 512
   connections, 256 per IPv4 address or IPv6 /64; one more closes the oldest of

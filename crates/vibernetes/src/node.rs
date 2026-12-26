@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustix::process::{Resource, getrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -43,6 +44,12 @@ const KUBELET_PORT: u16 = 10250;
 /// 3500 for connections of the API server and the kubelet, two for each, and the others
 /// for the store and for what is read of pods.
 pub const OPEN_FILES: u64 = 8192;
+
+/// The open files this process is allowed beside [`OPEN_FILES`].
+pub fn spare_files() -> usize {
+    let allowed = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    usize::try_from(allowed.saturating_sub(OPEN_FILES)).unwrap_or(usize::MAX)
+}
 
 /// The ports of a node's own services that no flag moved.
 pub const DEFAULT_PORTS: [u16; 3] = [

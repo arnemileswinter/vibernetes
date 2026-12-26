@@ -276,6 +276,34 @@ pub struct Limits {
     pub shutdown_grace: Duration,
 }
 
+/// A node has three connections: two places of `proven` and one of `reserved`.
+const PROVEN_PER_NODE: usize = 2;
+const RESERVED_PER_NODE: usize = 1;
+/// The nodes there are places for on any machine, other clients aside.
+const LEAST_NODES: usize = 256;
+/// Memory to have for each node, so that the least fit in 2 GiB. An idle connection takes
+/// about 50 KiB, one that sends a body up to [`Limits::connection_window`] besides.
+const MEMORY_PER_NODE: usize = 8 * 1024 * 1024;
+/// Open files for each node: for a connection its socket, the duplicate that ends it, and
+/// the socket to a kubelet or a backend that an upgraded one is relayed to.
+const FILES_PER_NODE: usize = 3 * (PROVEN_PER_NODE + RESERVED_PER_NODE);
+
+impl Limits {
+    /// The defaults, with places for clients that proved who they are in proportion to the
+    /// `memory` the server may use, but for no more of them than it has `spare_files` for:
+    /// those it may open beside what a server with the default places needs.
+    #[must_use]
+    pub fn sized(memory: usize, spare_files: usize) -> Self {
+        let more = (memory / MEMORY_PER_NODE)
+            .saturating_sub(LEAST_NODES)
+            .min(spare_files / FILES_PER_NODE);
+        let mut limits = Self::default();
+        limits.connections.proven += more * PROVEN_PER_NODE;
+        limits.connections.reserved += more * RESERVED_PER_NODE;
+        limits
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -284,8 +312,8 @@ impl Default for Limits {
                 // Behind one address there may be a load balancer, or all pods of a node,
                 // whose connections come at once when the server starts.
                 unproven_per_source: 256,
-                proven: 512,
-                reserved: 256,
+                proven: LEAST_NODES * PROVEN_PER_NODE,
+                reserved: LEAST_NODES * RESERVED_PER_NODE,
                 local: 64,
                 is_local: is_loopback,
             },
@@ -689,6 +717,49 @@ mod tests {
         drop(activity.begin());
         assert!(timeout(Duration::from_secs(9), &mut idle).await.is_err());
         assert!(timeout(Duration::from_secs(2), &mut idle).await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    const GIB: usize = 1024 * 1024 * 1024;
+    /// What the unit's limit of open files leaves.
+    const SPARE: usize = 1_048_576 - 8192;
+
+    fn places(memory: usize, spare_files: usize) -> (usize, usize) {
+        let bounds = Limits::sized(memory, spare_files).connections;
+        (bounds.proven, bounds.reserved)
+    }
+
+    #[test]
+    fn places_grow_with_the_memory_from_2_gib_on() {
+        assert_eq!(places(0, SPARE), (512, 256));
+        assert_eq!(places(GIB / 2, SPARE), (512, 256));
+        assert_eq!(places(2 * GIB, SPARE), (512, 256));
+        assert_eq!(places(16 * GIB, SPARE), (4096, 2048));
+        assert_eq!(places(256 * GIB, SPARE), (65_536, 32_768));
+    }
+
+    #[test]
+    fn places_end_with_the_open_files() {
+        assert_eq!(places(256 * GIB, 0), (512, 256));
+        assert_eq!(places(256 * GIB, 9000), (2512, 1256));
+        let (proven, reserved) = places(usize::MAX, SPARE);
+        assert!((proven + reserved - 768) * 3 <= SPARE);
+        assert!((proven + reserved - 768) * 3 > SPARE - FILES_PER_NODE);
+    }
+
+    #[test]
+    fn places_of_everybody_else_stay_as_they_are() {
+        let default = Limits::default();
+        let large = Limits::sized(256 * GIB, SPARE);
+        assert_eq!(large.connections.unproven, 512);
+        assert_eq!(large.connections.unproven_per_source, 256);
+        assert_eq!(large.connections.local, 64);
+        assert_eq!(large.unproven_idle_timeout, default.unproven_idle_timeout);
+        assert_eq!(large.max_concurrent_streams, default.max_concurrent_streams);
     }
 }
 

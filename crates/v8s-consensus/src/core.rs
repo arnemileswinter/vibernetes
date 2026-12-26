@@ -2377,7 +2377,7 @@ mod tests {
             hint: 0,
         };
         sent(&mut raft, began, |raft, out| {
-            raft.step(began, 2, reply, out)
+            raft.step(began, 2, reply, out);
         });
         let remove = |raft: &mut Raft, now| {
             let mut out = Vec::new();
@@ -2551,7 +2551,7 @@ mod tests {
             };
             sent(&mut raft, 20, |raft, out| raft.step(20, 2, image, out));
             sent(&mut raft, 20, |raft, out| {
-                raft.snapshot_written(20, true, out)
+                raft.snapshot_written(20, true, out);
             });
             let (term, leader) = if sender_leads { (2, 2) } else { (3, 3) };
             let still = heartbeat(term, if sender_leads { 6 } else { 9 }, 8, None);

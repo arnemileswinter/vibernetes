@@ -104,6 +104,13 @@ let
     ];
   };
 
+  # NixOS's own units for addresses are ordered against no target.
+  scriptedAddresses = lib.optionals (!config.networking.useNetworkd) (
+    map (interface: "network-addresses-${interface.name}.service") (
+      lib.attrValues config.networking.interfaces
+    )
+  );
+
   secretFiles = lib.filter (file: file != null) [
     cfg.tokenFile
     cfg.agentTokenFile
@@ -1044,7 +1051,16 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       requires = lib.optional runsNode "containerd.service";
-      after = [ "network-online.target" ] ++ lib.optional runsNode "containerd.service";
+      # What comes before the unit at boot stays until the unit has stopped: when the
+      # machine goes down, the agent still stops the pods and reports them.
+      after = [
+        "network.target"
+        "network-online.target"
+        "nss-lookup.target"
+        "remote-fs.target"
+      ]
+      ++ scriptedAddresses
+      ++ lib.optional runsNode "containerd.service";
       unitConfig = {
         RequiresMountsFor = [ cfg.dataDir ];
         # A file that is not there is a mistake in the configuration, not one that is late.

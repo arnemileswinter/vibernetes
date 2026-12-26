@@ -21,7 +21,9 @@
 Description=Vibernetes
 Wants=network-online.target
 Requires=containerd.service
-After=network-online.target containerd.service
+# What comes before this unit at boot stays until it has stopped: when the machine
+# goes down, the agent still stops the pods and reports them.
+After=network.target network-online.target nss-lookup.target remote-fs.target containerd.service
 
 [Service]
 EnvironmentFile=/etc/vibernetes/env

@@ -659,7 +659,17 @@ async fn a_directory_that_was_set_back_does_not_start_again() {
     let founder = start(&settings(&dir.0, Mode::Init)).await;
     founder.settled().await;
     founder.shutdown().await;
-    let mut log = v8s_consensus::Redb::open(&dir.0.join("consensus.redb")).unwrap();
+    // Its thread lets go of the file a moment after the server ended.
+    let released = async {
+        loop {
+            if let Ok(log) = v8s_consensus::Redb::open(&dir.0.join("consensus.redb")) {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let released = tokio::time::timeout(Duration::from_secs(60), released).await;
+    let mut log = released.unwrap();
     let node = log.identity().unwrap().unwrap().node;
     drop(log);
     let again = settings(&dir.0, Mode::Resume);

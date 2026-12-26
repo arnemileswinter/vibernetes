@@ -703,7 +703,8 @@ kubectl top nodes
   `nix/tests/monitoring-check` has a configuration with the job names the common
   dashboards expect.
 - `metrics.k8s.io/v1beta1` is served by the API server; no metrics-server is
-  needed.
+  needed. The roles `view`, `edit` and `admin` include reading it, so
+  `kubectl top pods` works for whoever holds one of them in a namespace.
 - CoreDNS: port 9153 of its pods.
 
 ## Load limits

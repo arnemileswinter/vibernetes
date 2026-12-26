@@ -103,6 +103,7 @@ impl Paths<'_> {
             .await;
         let heartbeat = self.nodes().await;
         self.single_syncs().await;
+        self.metrics_of_a_namespace().await;
         self.volumes().await;
         self.devices().await;
         self.custom_scale().await;
@@ -355,6 +356,52 @@ impl Paths<'_> {
             condition(migration, "Succeeded") == "True"
         })
         .await;
+    }
+
+    /// An administrator of one namespace reads the metrics of its pods and no others.
+    async fn metrics_of_a_namespace(&self) {
+        const TENANT: &str = "tenant";
+        let rbac = "rbac.authorization.k8s.io";
+        self.make(
+            rbac,
+            "rolebindings",
+            &json!({
+                "metadata": {"name": TENANT, "namespace": NAMESPACE},
+                "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": "admin"},
+                "subjects": [{
+                    "kind": "ServiceAccount",
+                    "name": TENANT,
+                    "namespace": ACCOUNT_NAMESPACE,
+                }],
+            }),
+        )
+        .await;
+        let metrics = |resource, namespace, name| {
+            let mut target = v1("metrics.k8s.io", resource, namespace, name);
+            target.gvr.version = "v1beta1".into();
+            target
+        };
+        let own = metrics("pods", NAMESPACE, "");
+        eventually("the metrics of an own pod", self.refusals, || async {
+            may(self.registry, TENANT, "get", &own)
+        })
+        .await;
+        for verb in ["get", "list", "watch"] {
+            assert!(may(self.registry, TENANT, verb, &own), "{verb}");
+            for other in [
+                metrics("pods", "default", ""),
+                metrics("pods", "", ""),
+                metrics("nodes", "", NODE),
+            ] {
+                assert!(
+                    !may(self.registry, TENANT, verb, &other),
+                    "{verb} {other:?}"
+                );
+            }
+        }
+        for verb in ["create", "update", "patch", "delete"] {
+            assert!(!may(self.registry, TENANT, verb, &own), "{verb}");
+        }
     }
 
     /// Every service account the default policy has a role for made a request on this walk or

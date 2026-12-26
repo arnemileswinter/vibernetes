@@ -120,7 +120,11 @@ impl Registry {
             objects.extend(items(resource, list)?.map(|object| (resource, object)));
         }
         let mixed = items("pod network", bootstrap_policy::POD_NETWORK)?
-            .chain(items("control loops", bootstrap_policy::CONTROL_LOOPS)?);
+            .chain(items("control loops", bootstrap_policy::CONTROL_LOOPS)?)
+            .chain(items(
+                "resource metrics",
+                bootstrap_policy::RESOURCE_METRICS,
+            )?);
         for object in mixed {
             let resource = match object.get("kind").and_then(Value::as_str) {
                 Some("ClusterRole") => "clusterroles",

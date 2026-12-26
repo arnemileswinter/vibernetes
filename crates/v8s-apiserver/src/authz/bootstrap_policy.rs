@@ -41,6 +41,10 @@ pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
 /// here too, so that the part deploying them grants nothing.
 pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.json");
 
+/// Lets the readers, editors and administrators of a namespace read `metrics.k8s.io` there:
+/// the role that metrics-server's manifest brings, which this server takes the place of.
+pub const RESOURCE_METRICS: &str = include_str!("bootstrap_policy/resource-metrics.json");
+
 /// What CoreDNS reads, as a ClusterRole and its binding. Part of the policy only while
 /// the server deploys the addon: see [`crate::registry::Registry::bootstrap_cluster_dns`].
 pub const CLUSTER_DNS: &str = include_str!("bootstrap_policy/cluster-dns.json");
@@ -152,7 +156,11 @@ impl Policy {
             .into_iter()
             .map(Object::binding)
             .collect();
-        for object in list(POD_NETWORK)?.into_iter().chain(list(CONTROL_LOOPS)?) {
+        let mixed = list(POD_NETWORK)?
+            .into_iter()
+            .chain(list(CONTROL_LOOPS)?)
+            .chain(list(RESOURCE_METRICS)?);
+        for object in mixed {
             match object.kind.as_str() {
                 "ClusterRoleBinding" => cluster_role_bindings.push(object.binding()),
                 "RoleBinding" => namespace_role_bindings.push(object.binding()),
@@ -251,7 +259,7 @@ mod tests {
             own.iter().copied().collect::<BTreeSet<_>>(),
             BTreeSet::from(OWN_CLUSTER_ROLES)
         );
-        assert_eq!(cluster_roles - own.len(), 30 + 40);
+        assert_eq!(cluster_roles - own.len(), 30 + 40 + 1);
         assert_eq!(policy.roles.len() - cluster_roles, 6 + 2 + 5);
         let bindings = policy.cluster_role_bindings.iter();
         let own: Vec<_> = bindings

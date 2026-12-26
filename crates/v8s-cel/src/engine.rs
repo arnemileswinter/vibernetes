@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use cel::common::ast::{EntryExpr, Expr as CelExpr, IdedExpr, LiteralValue};
+use cel::common::ast::{EntryExpr, Expr as CelExpr, IdedExpr, LiteralValue, SourceInfo};
 
 use crate::ast::{Comprehension, Entry, Expr, Node};
 use crate::value::Value;
@@ -23,7 +23,7 @@ pub(crate) struct Parser {
 pub(crate) struct Parsed {
     pub root: Node,
     /// Byte offset of a node in the source, for error positions.
-    source: cel::common::ast::SourceInfo,
+    source: SourceInfo,
 }
 
 impl Parsed {
@@ -75,34 +75,58 @@ impl Parser {
     /// # Errors
     /// The syntax errors, one per line, in cel-go's format.
     pub fn parse(&self, source: &str, max_depth: usize) -> Result<Parsed, String> {
-        let (root, info) = self
+        let (root, mut info) = self
             .env
             .parser()
             .max_recursion_depth(MAX_RECURSION_DEPTH)
             .parse_with_source_info(source)
             .map_err(|errors| errors.to_string())?;
-        let root = convert(root, max_depth).ok_or_else(|| {
+        let root = convert(root, max_depth, &mut info).ok_or_else(|| {
             format!("ERROR: <input>:1:1: expression recursion limit exceeded: {max_depth}")
         })?;
         Ok(Parsed { root, source: info })
     }
 }
 
+fn is_negative(literal: &LiteralValue) -> bool {
+    match literal {
+        LiteralValue::Int(value) => value.inner().is_negative(),
+        LiteralValue::Double(value) => value.inner().is_sign_negative(),
+        _ => false,
+    }
+}
+
+/// The parser has a number begin with its digits, cel-go with the sign before them.
+fn start_at_sign(id: u64, source: &mut SourceInfo) {
+    let Some((digits, end)) = source.offset_for(id) else {
+        return;
+    };
+    let before = source.source.get(..digits as usize);
+    if let Some(sign) = before.and_then(|text| text.rfind('-')) {
+        source.add_offset(id, sign as u32, end);
+    }
+}
+
 /// `None` when the tree nests deeper than `depth`.
-fn convert(node: IdedExpr, depth: usize) -> Option<Node> {
+fn convert(node: IdedExpr, depth: usize, source: &mut SourceInfo) -> Option<Node> {
     let depth = depth.checked_sub(1)?;
-    let convert = |node: IdedExpr| convert(node, depth);
+    let mut convert = |node: IdedExpr| convert(node, depth, source);
     let expr = match node.expr {
         CelExpr::Unspecified => Expr::Literal(Value::Null),
-        CelExpr::Literal(literal) => Expr::Literal(match literal {
-            LiteralValue::Boolean(b) => Value::Bool(b.into_inner()),
-            LiteralValue::Bytes(b) => Value::Bytes(b.into_inner().into()),
-            LiteralValue::Double(d) => Value::Double(d.into_inner()),
-            LiteralValue::Int(i) => Value::Int(i.into_inner()),
-            LiteralValue::Null => Value::Null,
-            LiteralValue::String(s) => Value::String(Arc::from(s.into_inner())),
-            LiteralValue::UInt(u) => Value::Uint(u.into_inner()),
-        }),
+        CelExpr::Literal(literal) => {
+            if is_negative(&literal) {
+                start_at_sign(node.id, source);
+            }
+            Expr::Literal(match literal {
+                LiteralValue::Boolean(b) => Value::Bool(b.into_inner()),
+                LiteralValue::Bytes(b) => Value::Bytes(b.into_inner().into()),
+                LiteralValue::Double(d) => Value::Double(d.into_inner()),
+                LiteralValue::Int(i) => Value::Int(i.into_inner()),
+                LiteralValue::Null => Value::Null,
+                LiteralValue::String(s) => Value::String(Arc::from(s.into_inner())),
+                LiteralValue::UInt(u) => Value::Uint(u.into_inner()),
+            })
+        }
         CelExpr::Ident(name) => Expr::Ident(name),
         CelExpr::Select(select) => Expr::Select {
             operand: Box::new(convert(*select.operand)?),
@@ -115,13 +139,17 @@ fn convert(node: IdedExpr, depth: usize) -> Option<Node> {
                 Some(target) => Some(Box::new(convert(*target)?)),
                 None => None,
             },
-            args: call.args.into_iter().map(convert).collect::<Option<_>>()?,
+            args: call
+                .args
+                .into_iter()
+                .map(&mut convert)
+                .collect::<Option<_>>()?,
         },
         CelExpr::List(list) => Expr::List {
             elements: list
                 .elements
                 .into_iter()
-                .map(convert)
+                .map(&mut convert)
                 .collect::<Option<_>>()?,
             optional: list.optional_indices,
         },

@@ -421,6 +421,28 @@ async fn a_server_that_was_given_the_authority_joins_no_other_cluster() {
     }
     drop(member::prepare(&join(&own), now).await.unwrap());
     assert!(two.0.join("pki/server-ca.key").exists());
+
+    // A join that ended before the server knew who it is is done again, but not over the
+    // keys or the state of a control plane.
+    let log = two.0.join("consensus.redb");
+    let sealing = two.0.join("sealing.key");
+    std::fs::remove_file(&log).unwrap();
+    drop(member::prepare(&join(&own), now).await.unwrap());
+    std::fs::remove_file(&log).unwrap();
+    let ran_alone = |mark: &str| {
+        std::fs::remove_file(two.0.join("joining")).ok();
+        std::fs::remove_file(&sealing).ok();
+        std::fs::write(two.0.join(mark), [9; 32]).unwrap();
+    };
+    for mark in ["sealing.key", "store.redb"] {
+        ran_alone(mark);
+        for _ in 0..2 {
+            let refused = member::prepare(&join(&own), now).await.err().unwrap();
+            assert!(refused.to_string().contains("--data-dir"), "{refused}");
+            assert_eq!(std::fs::read(two.0.join(mark)).unwrap(), [9; 32]);
+            assert!(!member::is_member(&two.0));
+        }
+    }
     founder.shutdown().await;
 }
 

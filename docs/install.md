@@ -854,6 +854,9 @@ key of the cluster:
   it anew from an empty data directory.
 - A server that has joined is a member by its data directory: later starts
   need neither `--cluster-init` nor `--join`, and repeating them does no harm.
+- `--join` refuses a data directory that holds `store.redb` or `sealing.key`
+  of a server that ran alone, and changes nothing in it: joining would replace
+  the key its state is sealed with. Name an empty directory.
 - A joining server that is not a voting member yet logs
   `not a voting member yet; trying again` with the reason every five minutes
   and goes on. A token lets it ask for an hour. After that it reads

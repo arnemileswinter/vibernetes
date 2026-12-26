@@ -572,12 +572,34 @@ pub struct Prepared {
     known: Option<Membership>,
 }
 
+/// Refuses to join with a directory that belongs to a control plane already:
+/// joining puts the keys of the other one in the place of its own, and
+/// without its own nothing it stored can be read.
+fn vacant(dir: &Path) -> Result<(), Error> {
+    // A join that ended half way left a key and has nothing stored under it.
+    let key = dir.join(SEALING_KEY).exists() && !dir.join(JOINING).exists();
+    if !key && !dir.join(STORE).exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: --join needs a data directory of its own, and this one holds the keys or the state of \
+         a control plane that joining would destroy. Nothing was changed. Name an empty directory \
+         with --data-dir, or move this one aside and keep it",
+        dir.display()
+    )
+    .into())
+}
+
 /// Makes the data directory that of a member: has [`Member::start`] found a
 /// cluster, or is let into one, or finds that it already is one. Run this
 /// before anything reads the authorities or the sealing key from the
 /// directory: a joining server receives them here.
 pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, Error> {
     let dir = &settings.dir;
+    if matches!(settings.mode, Mode::Join { .. }) && !is_member(dir) {
+        // Before the log is there, which would make the directory a member's.
+        vacant(dir)?;
+    }
     let mut log = Redb::open(&dir.join(LOG))?;
     if let Some(identity) = log.identity()? {
         let peers = Peers::load(dir)?;
@@ -635,6 +657,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             token,
             authority,
         } => {
+            vacant(dir)?;
             let credential = Credential::load(token, dir).map_err(JoinFailure::Token)?;
             let expected = authority
                 .as_deref()
@@ -662,13 +685,13 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             }
             private_dir(&dir.join("peer"))?;
             private_dir(&dir.join(PKI))?;
+            write_private(&dir.join(JOINING), seed.as_bytes())?;
             for (name, contents) in &files {
                 write_private(&dir.join(name), contents)?;
             }
             let peers = Peers::load(dir)?;
             let identity = Identity { cluster, node };
             write_private(&dir.join(KNOWN), &members.to_bytes())?;
-            write_private(&dir.join(JOINING), seed.as_bytes())?;
             cluster::prepare_join(&mut log, identity)?;
             info!(cluster, node = identity.node, %seed, "let into the cluster");
             Ok(Prepared {

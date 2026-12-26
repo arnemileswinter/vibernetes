@@ -1398,6 +1398,7 @@ mod tests {
             shared.clone(),
             Arc::new(EndpointResolver::new(shared)),
             pki.issue_front_proxy_client(now).unwrap(),
+            StartHook::finished(),
         ));
         let (leading, served) = (watch::channel(true).1, watch::channel(false).1);
         Settings {

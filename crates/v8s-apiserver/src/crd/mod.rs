@@ -244,7 +244,8 @@ impl CustomResources {
         self
     }
 
-    /// Calls `listener` after a pass that changed what the catalog serves.
+    /// Calls `listener` after the first pass and each one that changed what the catalog
+    /// serves.
     #[must_use]
     pub fn on_served_change(mut self, listener: impl Fn() + Send + Sync + 'static) -> Self {
         self.served_changed = Some(Box::new(listener));
@@ -437,13 +438,14 @@ impl CustomResources {
             *current = Arc::new(published);
         }
         drop(current);
-        if self.catalog_touched.swap(false, Ordering::Relaxed)
+        // One that failed is served as it is stored: it holds up nobody's start.
+        let first = self.loaded.check().is_err();
+        self.loaded.finish();
+        if (self.catalog_touched.swap(false, Ordering::Relaxed) || first)
             && let Some(listener) = &self.served_changed
         {
             listener();
         }
-        // One that failed is served as it is stored: it holds up nobody's start.
-        self.loaded.finish();
         failed
     }
 

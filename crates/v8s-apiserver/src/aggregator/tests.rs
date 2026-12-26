@@ -37,6 +37,7 @@ use super::autoregister::API_SERVICES;
 use super::proxy::{Proxy, Requester, Route};
 use super::*;
 use crate::authn::RequestHeaderConfig;
+use crate::crd::CustomResources;
 use crate::egress::{Destination, EndpointResolver, ResolveError, ServiceResolver};
 use crate::pki::{Identity, pem_encode};
 use crate::registry::{Registry, WriteOptions, system_user};
@@ -723,13 +724,16 @@ async fn unreachable_or_untrusted_backends_answer_service_unavailable() {
     assert_eq!(text(response).await, "service unavailable\n");
 }
 
-async fn registry() -> Arc<Registry> {
-    let store = Store::open(
+fn store() -> Store {
+    Store::open(
         Box::new(Memory::new()),
         Registry::store_config(Config::default()),
     )
-    .unwrap();
-    let registry = Registry::new(store);
+    .unwrap()
+}
+
+async fn registry() -> Arc<Registry> {
+    let registry = Registry::new(store());
     registry.bootstrap().await.unwrap();
     Arc::new(registry)
 }
@@ -751,6 +755,95 @@ fn condition(registry: &Registry, name: &str) -> (String, String, String) {
     (field("status"), field("reason"), field("message"))
 }
 
+/// A server's start over what is stored: its custom resources, not loaded yet, and its
+/// aggregator, running.
+fn started(store: &Store) -> (Arc<Registry>, CustomResources, Arc<Aggregator>) {
+    let registry = Arc::new(Registry::new(store.clone()));
+    let custom = CustomResources::new(Registry::clone(&registry));
+    let front_proxy = Authority::new("front-proxy-ca");
+    let aggregator = Arc::new(Aggregator::new(
+        registry.clone(),
+        Fixed::new(Err(not_found())),
+        front_proxy.issue("front-proxy-client", Usage::Client, &[]),
+        custom.loaded(),
+    ));
+    let custom = custom.on_served_change({
+        let aggregator = aggregator.clone();
+        move || aggregator.served_changed()
+    });
+    let running = aggregator.clone();
+    tokio::spawn(async move { running.run().await });
+    (registry, custom, aggregator)
+}
+
+#[tokio::test]
+async fn a_start_keeps_the_apiservices_of_custom_resources_it_has_yet_to_load() {
+    const KEPT: &str = "v1.example.com";
+    const ORPHAN: &str = "v1.gone.example.com";
+    let store = store();
+    let registry = Registry::new(store.clone());
+    registry.bootstrap().await.unwrap();
+    let user = system_user("test");
+    let create = async |scope: &ResourceScope, object: Value| {
+        let body = object.to_string();
+        let options = WriteOptions::default();
+        let created = registry.create(&user, scope, body.as_bytes(), &options);
+        created.await.unwrap();
+    };
+    let api_services = ResourceScope::all(API_SERVICES.clone());
+    let definitions = ResourceScope::all(GroupVersionResource::from_static(
+        "apiextensions.k8s.io",
+        "v1",
+        "customresourcedefinitions",
+    ));
+    let definition = json!({
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "scope": "Cluster",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object"}}}],
+        },
+    });
+    create(&definitions, definition).await;
+    for (name, group) in [(KEPT, "example.com"), (ORPHAN, "gone.example.com")] {
+        let service = json!({
+            "metadata": {"name": name, "labels": {AUTOMANAGED_LABEL: "true"}},
+            "spec": {"group": group, "version": "v1", "groupPriorityMinimum": 1000,
+                "versionPriority": 100},
+        });
+        create(&api_services, service).await;
+    }
+    let identity = |registry: &Registry| {
+        let metadata = stored(registry, KEPT).unwrap()["metadata"].clone();
+        (
+            metadata["uid"].clone(),
+            metadata["creationTimestamp"].clone(),
+        )
+    };
+    let before = identity(&registry);
+
+    let (registry, custom, aggregator) = started(&store);
+    // The second round begins when the first is over.
+    eventually("two rounds without the definitions", || {
+        aggregator.served_changed();
+        aggregator.generation() >= 2
+    })
+    .await;
+    assert_eq!(identity(&registry), before);
+    assert!(stored(&registry, ORPHAN).is_some());
+    assert!(aggregator.registered().check().is_err());
+
+    custom.sync().await.unwrap();
+    eventually("the orphan goes", || stored(&registry, ORPHAN).is_none()).await;
+    eventually("the start is over", || {
+        aggregator.registered().check().is_ok()
+    })
+    .await;
+    assert_eq!(identity(&registry), before);
+}
+
 #[tokio::test]
 async fn the_controller_registers_local_group_versions_and_checks_remote_ones() {
     let registry = registry().await;
@@ -761,6 +854,7 @@ async fn the_controller_registers_local_group_versions_and_checks_remote_ones() 
         registry.clone(),
         resolver.clone(),
         front_proxy.issue("front-proxy-client", Usage::Client, &[]),
+        StartHook::finished(),
     ));
     let running = aggregator.clone();
     let controller = tokio::spawn(async move { running.run().await });

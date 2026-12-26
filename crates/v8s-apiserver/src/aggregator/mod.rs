@@ -154,15 +154,19 @@ pub struct Aggregator {
     remote: Mutex<Remote>,
     generation: AtomicU64,
     serial: AtomicU64,
+    definitions: StartHook,
     registered: StartHook,
 }
 
 impl Aggregator {
-    /// `identity` is the front-proxy client certificate.
+    /// `identity` is the front-proxy client certificate. `definitions` is finished once
+    /// the custom resources stored before the start are served: until then, APIServices
+    /// of theirs look like those of group-versions that are gone.
     pub fn new(
         registry: Arc<Registry>,
         resolver: Arc<dyn ServiceResolver>,
         identity: Identity,
+        definitions: StartHook,
     ) -> Self {
         Self {
             registry,
@@ -172,6 +176,7 @@ impl Aggregator {
             remote: Mutex::default(),
             generation: AtomicU64::new(0),
             serial: AtomicU64::new(0),
+            definitions,
             registered: StartHook::default(),
         }
     }
@@ -439,6 +444,9 @@ impl Aggregator {
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(services);
         self.generation.fetch_add(1, Ordering::Relaxed);
 
+        if self.definitions.check().is_err() {
+            return;
+        }
         let served: BTreeSet<(String, String)> = self
             .registry
             .catalog()

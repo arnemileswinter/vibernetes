@@ -224,6 +224,12 @@ pub trait Handler: Send + Sync + 'static {
     fn deadline(&self, _request: &Request<Incoming>) -> Option<Duration> {
         None
     }
+
+    /// Whether `request` stays open by design, so that a server that stops does not wait
+    /// for its end.
+    fn is_long_running(&self, _request: &Request<Incoming>) -> bool {
+        false
+    }
 }
 
 /// Tells a handler that its client has been answered in its place, or has gone.
@@ -283,8 +289,12 @@ pub struct Limits {
     /// when the answer takes longer than `keep_alive_timeout`.
     pub keep_alive_interval: Duration,
     pub keep_alive_timeout: Duration,
-    /// How long in-flight requests may finish after shutdown is requested.
+    /// How long in-flight requests may finish after shutdown is requested, except for
+    /// those that are long-running.
     pub shutdown_grace: Duration,
+    /// How long connections get to end by themselves when no other request is in flight
+    /// after shutdown is requested: the streams that end then are written out.
+    pub farewell: Duration,
 }
 
 /// A node has three connections: two places of `proven` and one of `reserved`.
@@ -348,6 +358,7 @@ impl Default for Limits {
             keep_alive_interval: Duration::from_secs(30),
             keep_alive_timeout: Duration::from_secs(20),
             shutdown_grace: Duration::from_secs(30),
+            farewell: Duration::from_secs(1),
         }
     }
 }
@@ -364,6 +375,8 @@ pub async fn serve<H: Handler>(
     let gate = Gate::new(limits.connections.clone());
     let (phase, phases) = watch::channel(Phase::Serving);
     let limits = Arc::new(limits);
+    let (ordinary, in_flight) = watch::channel(0);
+    let ordinary = Activity(ordinary);
     let mut shutdown = pin!(shutdown);
 
     loop {
@@ -389,6 +402,7 @@ pub async fn serve<H: Handler>(
             limits: limits.clone(),
             handler: handler.clone(),
             phases: phases.clone(),
+            ordinary: ordinary.clone(),
         };
         tokio::spawn(connection.run(stream, remote_addr, place));
     }
@@ -396,13 +410,13 @@ pub async fn serve<H: Handler>(
     drop(listener);
     let _ = phase.send(Phase::Draining);
     // Every connection holds its place until its last user is gone.
-    if timeout(limits.shutdown_grace, gate.emptied())
-        .await
-        .is_err()
-    {
-        let _ = phase.send(Phase::Closed);
-        gate.close();
+    tokio::select! {
+        () = gate.emptied() => return Ok(()),
+        () = idle(in_flight, || limits.farewell) => {}
+        () = tokio::time::sleep(limits.shutdown_grace) => {}
     }
+    let _ = phase.send(Phase::Closed);
+    gate.close();
     Ok(())
 }
 
@@ -467,7 +481,7 @@ async fn idle(mut open: watch::Receiver<usize>, limit: impl Fn() -> Duration) {
 /// A response body that keeps its request counted until it is written out.
 struct Counted {
     inner: Body,
-    _busy: Busy,
+    _busy: [Option<Busy>; 2],
 }
 
 impl hyper::body::Body for Counted {
@@ -504,6 +518,8 @@ struct Connection<H> {
     limits: Arc<Limits>,
     handler: Arc<H>,
     phases: watch::Receiver<Phase>,
+    /// The requests of all connections that a server that stops waits for.
+    ordinary: Activity,
 }
 
 /// Drives a hyper connection; `drain` is its `graceful_shutdown`, called when
@@ -557,6 +573,7 @@ async fn contained<H: Handler>(
     handler: Arc<H>,
     mut request: Request<Incoming>,
     info: Arc<ConnectionInfo>,
+    busy: Option<Busy>,
 ) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
@@ -568,7 +585,10 @@ async fn contained<H: Handler>(
     request.extensions_mut().insert(answered.clone());
     let _answered = TellOnDrop(answered);
     let mut task = AbortOnDrop {
-        task: tokio::spawn(async move { handler.handle(request, info).await }),
+        task: tokio::spawn(async move {
+            let _busy = busy;
+            handler.handle(request, info).await
+        }),
         read,
     };
     let joined = match deadline {
@@ -656,13 +676,16 @@ impl<H: Handler> Connection<H> {
                 }
             }
         };
-        let handler = self.handler;
+        let (handler, ordinary) = (self.handler, self.ordinary);
         let service = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
             let (info, refused) = (info.clone(), refused.clone());
-            let busy = activity.begin();
+            let is_ordinary = !handler.is_long_running(&request);
+            let waited_for = || is_ordinary.then(|| ordinary.begin());
+            // The work on a write may outlast its answer.
+            let (working, busy) = (waited_for(), [Some(activity.begin()), waited_for()]);
             async move {
-                let response = contained(handler, request, info.clone()).await;
+                let response = contained(handler, request, info.clone(), working).await;
                 if info.is_refused(response.status()) {
                     refused.notify_one();
                 }

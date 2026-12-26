@@ -942,6 +942,13 @@ impl Handler for Api {
         detached.then(|| self.limits.request_timeout())
     }
 
+    fn is_long_running(&self, request: &Request<Incoming>) -> bool {
+        let uri = request.uri();
+        let info = RequestInfo::resolve(request.method(), uri.path(), uri.query());
+        request.headers().contains_key(UPGRADE)
+            || info.is_ok_and(|info| limits::is_long_running(&info))
+    }
+
     async fn handle(
         &self,
         request: Request<Incoming>,

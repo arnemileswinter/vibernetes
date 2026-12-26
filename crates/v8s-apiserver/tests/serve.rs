@@ -69,6 +69,10 @@ impl Handler for Echo {
         }
     }
 
+    fn is_long_running(&self, request: &Request<Incoming>) -> bool {
+        matches!(request.uri().path(), "/upgrade" | "/watch" | "/stream")
+    }
+
     async fn handle(
         &self,
         mut request: Request<Incoming>,
@@ -102,6 +106,11 @@ impl Handler for Echo {
                 self.release.notified().await;
                 Response::new(full("done"))
             }
+            "/watch" => {
+                connection.draining().await;
+                Response::new(full("over"))
+            }
+            "/stream" => std::future::pending().await,
             // A write whose store does not answer until it is released.
             "/write" | "/write/patient" => {
                 let answered = request.extensions().get::<Answered>().cloned().unwrap();
@@ -670,6 +679,82 @@ async fn graceful_shutdown_finishes_requests_in_flight() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// A connection on which this was asked for, once the server is at it.
+async fn asking(server: &Server, path: &str) -> TlsStream<TcpStream> {
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let mut stream = connect(server.addr, config).await.unwrap();
+    let before = server.handler.requests.load(Ordering::SeqCst);
+    let upgrade = "Connection: Upgrade\r\nUpgrade: test\r\n";
+    let upgrade = if path == "/upgrade" { upgrade } else { "" };
+    let method = if path.starts_with("/write") {
+        "POST"
+    } else {
+        "GET"
+    };
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n{upgrade}\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    while server.handler.requests.load(Ordering::SeqCst) == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stream
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_what_stays_open_by_design() {
+    // A watch ends by itself, as a complete answer, and nothing else is waited for.
+    let limits = Limits {
+        shutdown_grace: Duration::from_secs(60),
+        farewell: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let mut server = start(limits.clone()).await;
+    let mut watch = asking(&server, "/watch").await;
+    server.shutdown.take().unwrap().send(()).unwrap();
+    let ended = timeout(Duration::from_secs(5), h1(&mut watch, "")).await;
+    assert!(ended.unwrap().ends_with("over"));
+    let served = timeout(Duration::from_secs(5), server.task).await;
+    served.unwrap().unwrap().unwrap();
+
+    // What does not end by itself is closed, but not before the last request is done.
+    let limits = Limits {
+        farewell: Duration::from_millis(100),
+        ..limits
+    };
+    let mut server = start(limits).await;
+    let mut slow = asking(&server, "/slow").await;
+    let mut session = asking(&server, "/upgrade").await;
+    let mut stream = asking(&server, "/stream").await;
+    server.shutdown.take().unwrap().send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!server.task.is_finished());
+    server.handler.release.notify_one();
+    assert!(h1(&mut slow, "").await.ends_with("done"));
+    let served = timeout(Duration::from_secs(5), server.task).await;
+    served.unwrap().unwrap().unwrap();
+    for open in [&mut session, &mut stream] {
+        let mut rest = Vec::new();
+        let closed = timeout(Duration::from_secs(5), open.read_to_end(&mut rest)).await;
+        let _ = closed.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_write_whose_client_has_left() {
+    let mut server = start(Limits::default()).await;
+    drop(asking(&server, "/write/patient").await);
+    while server.handler.outlived.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    server.shutdown.take().unwrap().send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!server.task.is_finished());
+    server.handler.release.notify_one();
+    let served = timeout(Duration::from_secs(5), server.task).await;
+    served.unwrap().unwrap().unwrap();
+    assert_eq!(server.handler.finished.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

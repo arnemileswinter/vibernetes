@@ -189,6 +189,10 @@ impl<H: Handler> Handler for Observed<H> {
         self.handler.deadline(request)
     }
 
+    fn is_long_running(&self, request: &Request<Incoming>) -> bool {
+        self.handler.is_long_running(request)
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "seconds until a certificate expires"

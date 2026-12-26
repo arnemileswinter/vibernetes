@@ -475,7 +475,9 @@ mod tests {
                     r#"[JSONPatch{op: "add", path: "/spec/diet/secondary", value: "eucalyptus"}, JSONPatch{op: "replace", path: "/spec/diet/dailyKg", value: "25"}]"#,
                     r#"[JSONPatch{op: "add", path: "/spec/habitat", value: Object.spec.habitat{name: "mountain", protected: true}}]"#,
                     r#"[JSONPatch{op: "replace", path: "/spec/replicas", value: authorizer.group('').resource('endpoints').check('create').allowed() ? 10 : 0}]"#,
-                    r#"[JSONPatch{op: "add", path: "/metadata/labels", value: {"empty": string(Object{} == Object{}), "set": string(has(Object{field: "x"}.field)), "value": Object{field: "x"}.field}}]"#,
+                    r#"[JSONPatch{op: "add", path: "/metadata/labels", value: {"value": Object{field: "x"}.field}}]"#,
+                    r#"[JSONPatch{op: "add", path: "/metadata/labels", value: {"set": string(has(Object{field: "x"}.field)), "unset": string(has(Object{}.field))}}]"#,
+                    r#"[JSONPatch{op: "add", path: "/metadata/labels", value: {"empty": string(Object{} == Object{}), "same": string(Object{field: "x"} == Object{field: "x"})}}]"#,
                     r#"[JSONPatch{op: "replace", path: "/spec/template/spec/containers", value: object.spec.template.spec.containers.map(c, Object.spec.template.spec.containers{name: c.name, image: c.image})}]"#,
                 ],
             ),
@@ -487,7 +489,8 @@ mod tests {
                 ..site(usage)
             };
             for expression in expressions {
-                assert!(check(&site, expression).is_ok(), "{expression}");
+                let checked = check(&site, expression);
+                assert!(checked.is_ok(), "{expression}: {checked:?}");
             }
         }
     }

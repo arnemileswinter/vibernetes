@@ -68,6 +68,8 @@ class Cluster:
         self.root.mkdir(parents=True)
         self.ports = {n: (base_port + 10 * n, base_port + 10 * n + 1) for n in self.ids}
         self.procs, self.ctx = {}, {}
+        # When each server was last started, and how long its log was then.
+        self.began = {}
 
     def dir(self, n):
         return self.root / f"s{n}"
@@ -79,6 +81,7 @@ class Cluster:
         self.dir(n).mkdir(exist_ok=True)
         api, peer = self.ports[n]
         log = open(self.log(n), "ab")
+        self.began[n] = time.time(), log.tell()
         env = dict(os.environ)
         if n in self.clocks:
             env |= {"LD_PRELOAD": self.faketime, "FAKETIME": self.clocks[n], "FAKETIME_DONT_RESET": "1"}
@@ -148,7 +151,9 @@ class Cluster:
     def last(self, n, pattern):
         """The last match of `pattern` in the log of server `n` since its last start."""
         found = None
-        for line in open(self.log(n), errors="replace"):
+        log = open(self.log(n), "rb")
+        log.seek(self.began[n][1])
+        for line in log.read().decode(errors="replace").splitlines():
             if "serving the other control-plane servers" in line:
                 found = None
             match = re.search(pattern, line)
@@ -1032,7 +1037,7 @@ def ask_as_server(c, work, target, cluster, claimed, key, authority):
     ctx.load_verify_locations(pem["ca"])
     ctx.load_cert_chain(pem["certificate"], pem["key"])
     address = f"{HOST}:1".encode()
-    hello = struct.pack("<IBBQQI", 0x72387376, 2, 1, cluster, claimed, len(address)) + address
+    hello = struct.pack("<IBBQQI", 0x72387376, 3, 1, cluster, claimed, len(address)) + address
     try:
         with socket.create_connection((HOST, c.ports[target][1]), timeout=10) as tcp:
             with ctx.wrap_socket(tcp, server_hostname=HOST) as conn:
@@ -1349,9 +1354,10 @@ class Behind:
         image.unlink()
 
     def staged(self):
-        """The size of the image the follower was sent so far."""
+        """The size of the image the follower was sent since it started."""
         with contextlib.suppress(FileNotFoundError):
-            return max((f.stat().st_size for f in self.c.dir(self.n).rglob("incoming-state.*")), default=0)
+            files = [f.stat() for f in self.c.dir(self.n).rglob("incoming-state.*")]
+            return max((f.st_size for f in files if f.st_mtime >= self.c.began[self.n][0]), default=0)
         return 0
 
     def holds(self):
@@ -1415,7 +1421,7 @@ def image_kill(c, w):
             notes.append(f"{share:.0%}+{delay:.2f} s {found}" + ("" if staged else " (done)"))
         c.restart(follower.n)
         follower.catch_up()
-        if follower.staged():
+        if any(c.dir(follower.n).rglob("incoming-state.*")):
             raise Failed("the follower keeps an image it was killed over")
     return None, [f"image of {follower.size >> 20} MiB; killed at, holds: " + ", ".join(notes)]
 

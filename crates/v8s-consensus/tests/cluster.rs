@@ -114,11 +114,11 @@ impl Kv {
     }
 }
 
-/// The key the server `id` has.
 fn term(node: &Node) -> Term {
     node.leadership().borrow().term
 }
 
+/// The key the server `id` has.
 fn pin(id: NodeId) -> v8s_consensus::KeyPin {
     v8s_consensus::KeyPin([id as u8; 48])
 }
@@ -820,7 +820,7 @@ async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
     for _ in 0..2000 {
         let node = cluster.node(leader);
         let moment = Duration::from_millis(10);
-        let write = tokio::time::timeout(moment, node.propose(term(&node), "more=1".into())).await;
+        let write = tokio::time::timeout(moment, node.propose(term(node), "more=1".into())).await;
         assert_ne!(
             write,
             Ok(Err(ProposeError::Unhealthy)),

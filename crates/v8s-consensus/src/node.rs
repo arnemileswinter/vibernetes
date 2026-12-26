@@ -230,7 +230,7 @@ enum Done {
 }
 
 enum LogJob {
-    Save(Save),
+    Save(Box<Save>),
     Load {
         token: Load,
         from: Index,
@@ -871,7 +871,7 @@ impl<T: Transport> Driver<T> {
         let mut machine = |job: MachineJob| self.machine_backlog.push_back(job);
         match effect {
             Effect::Send { to, message } => self.transport.send(to, message),
-            Effect::Save(save) => self.log_backlog.push_back(LogJob::Save(save)),
+            Effect::Save(save) => self.log_backlog.push_back(LogJob::Save(Box::new(save))),
             Effect::Load {
                 token,
                 from,

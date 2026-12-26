@@ -10,6 +10,7 @@ use std::task::ready;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use http::Response;
 use http::header::{CONTENT_LENGTH, HeaderMap};
 use hyper::body::Body;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -23,8 +24,9 @@ use crate::authn::UserInfo;
 use crate::budget::Budgets;
 use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat, Work};
 use crate::request_info::RequestInfo;
-use crate::serve::{BoxError, MAX_REQUEST_BODY};
+use crate::serve::{self, BoxError, ConnectionInfo, MAX_REQUEST_BODY};
 use crate::streaming::Streaming;
+use crate::unread::{Reader, Unread};
 
 const RETRY_AFTER_SECONDS: i32 = 1;
 
@@ -112,6 +114,7 @@ pub struct RequestLimits {
     flow: FlowControl,
     bodies: Budgets,
     decoded: Budgets,
+    unread: Unread,
     /// Polls of heavy work that may run at a time.
     turns: Arc<Semaphore>,
 }
@@ -122,6 +125,10 @@ const LARGE_BODY: usize = 64 * 1024;
 const LARGE_DECODED: usize = 4 * MIB;
 const LEAST_FOR_LARGE: usize = 128 * MIB;
 const LEAST_FOR_LARGE_AND_VITAL: usize = 32 * MIB;
+/// Answers that wait for their clients take one part in so many of what decoded objects
+/// may, and at least as much as follows.
+const UNREAD_PART: usize = 4;
+const LEAST_UNREAD: usize = 64 * MIB;
 /// Work on objects that take as much memory takes a worker for long.
 const HEAVY: usize = MIB;
 /// A request waits for memory for one part in so many of its time, and is then told to come
@@ -173,6 +180,7 @@ impl RequestLimits {
                 LEAST_FOR_LARGE_AND_VITAL,
                 LEAST_FOR_LARGE,
             ),
+            unread: Unread::new((config.max_decoded_bytes / UNREAD_PART).max(LEAST_UNREAD)),
             turns: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
         }
     }
@@ -215,6 +223,27 @@ impl RequestLimits {
             vital: classification.is_vital(),
             holder: holder(&user.name),
         }
+    }
+
+    /// `response` to a request of `user`, which ends early if the client leaves it unread,
+    /// and its `connection` with it if that has no other, as over HTTP/1.1.
+    #[must_use]
+    pub fn bound_unread(
+        &self,
+        user: &UserInfo,
+        classification: &Classification,
+        connection: &Arc<ConnectionInfo>,
+        alone: bool,
+        response: Response<serve::Body>,
+    ) -> Response<serve::Body> {
+        let holder = holder(&user.name);
+        let reader = Reader {
+            holder: &holder,
+            vital: classification.is_vital(),
+            handed: connection.handed(),
+            connection: alone.then(|| connection.clone()),
+        };
+        self.unread.bound(reader, response)
     }
 
     /// Runs the work of one request to its end. If it is `heavy`, the other tasks of the

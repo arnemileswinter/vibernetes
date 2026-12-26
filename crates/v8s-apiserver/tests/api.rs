@@ -1362,6 +1362,60 @@ async fn a_node_renews_its_lease_while_others_never_finish_their_bodies() {
     assert_eq!(renewed.status, StatusCode::CREATED, "{:?}", renewed.body);
 }
 
+#[tokio::test]
+async fn nobody_waits_for_who_leaves_answers_unread() {
+    // The least memory for objects and for answers there is.
+    let limits = RequestLimits::new(&limits::Config {
+        max_decoded_bytes: 0,
+        ..limits::Config::default()
+    });
+    let server = server_on(Box::new(Memory::new()), Config::default(), limits).await;
+    let mut admin = server.admin().await;
+    let large = "x".repeat(900_000);
+    for i in 0..6 {
+        let object = json!({"metadata": {"name": format!("large-{i}")}, "data": {"k": large}});
+        let made = admin.post(CONFIGMAPS, &object).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    }
+
+    let mut unread = Vec::new();
+    for user in ["jane", "joe"] {
+        let grant = json!({
+            "metadata": {"name": user},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "cluster-admin",
+            },
+            "subjects": [{"kind": "User", "name": user}],
+        });
+        let bindings = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
+        let bound = admin.post(bindings, &grant).await;
+        assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+        for _ in 0..12 {
+            let mut reader = server.client(Some((user, "devs"))).await;
+            let accept = [("accept", PROTOBUF)];
+            let answer = reader.send(Method::GET, CONFIGMAPS, &accept, "").await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            unread.push((reader, answer));
+        }
+    }
+
+    let object = json!({"metadata": {"name": "after"}, "data": {"k": large}});
+    let made = admin.post(CONFIGMAPS, &object).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    let accept = [("accept", PROTOBUF)];
+    let listed = admin.call(Method::GET, CONFIGMAPS, &accept, "").await;
+    assert!(listed.body.len() > 7 * large.len());
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    let services = node
+        .call(Method::GET, "/api/v1/services", &accept, "")
+        .await;
+    assert_eq!(services.status, StatusCode::OK, "{:?}", services.body);
+}
+
 /// A server whose audit policy has these rules.
 async fn server_with_audit_rules(rules: &str) -> Server {
     let text = format!("apiVersion: audit.k8s.io/v1\nkind: Policy\n{rules}");

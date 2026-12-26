@@ -66,6 +66,7 @@ use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{Answered, Body, BoxError, ConnectionInfo, Handler, full};
 use crate::settle::settled;
 use crate::streaming::Streaming;
+use crate::unread::Held;
 use crate::version;
 use crate::zpages::Process;
 
@@ -113,6 +114,12 @@ fn response(code: StatusCode, content_type: &'static str, body: Body) -> Respons
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+/// `response`, whose body keeps so much in memory and does not say so itself.
+fn holding(mut response: Response<Body>, bytes: usize) -> Response<Body> {
+    response.extensions_mut().insert(Held(bytes));
     response
 }
 
@@ -252,6 +259,7 @@ impl Rendering<'_> {
         let list = list
             .finish(&gvk.api_version(), &kind, &meta.to_value())
             .map_err(Status::internal_error)?;
+        let kept = held.min(HELD_LIST_BYTES) + length(&items);
         let encodings = self.encodings.clone();
         let sent = items
             .into_iter()
@@ -260,7 +268,8 @@ impl Rendering<'_> {
         let parts = std::iter::once(Ok(list.head))
             .chain(sent)
             .chain(std::iter::once(Ok(Bytes::from_static(list.tail))));
-        Ok(response(StatusCode::OK, PROTOBUF, body::pulled(parts)))
+        let response = response(StatusCode::OK, PROTOBUF, body::pulled(parts));
+        Ok(holding(response, kept))
     }
 
     /// A list that did not end with its first page. It is sent while it is read, so
@@ -299,6 +308,8 @@ impl Rendering<'_> {
         } else {
             None
         };
+        // Of the pages one is read at a time, and one part is encoded.
+        let page = length(&first);
         let mut expected = Sent::default();
         let mut ready = Some(first);
         if protobuf || cursor.is_limited() {
@@ -361,7 +372,7 @@ impl Rendering<'_> {
                 (shape, head, closing(self.pretty), JSON)
             }
         };
-        let (sender, receiver) = mpsc::channel(LIST_PARTS);
+        let (sender, receiver) = mpsc::channel(1);
         let pretty = self.pretty;
         tokio::spawn(async move {
             let fed = feed(&sender, cursor, shape, pretty, ready, head, tail).await;
@@ -372,7 +383,8 @@ impl Rendering<'_> {
                 let _ = sender.send(Err(error)).await;
             }
         });
-        Ok(response(StatusCode::OK, content_type, body::fed(receiver)))
+        let response = response(StatusCode::OK, content_type, body::fed(receiver));
+        Ok(holding(response, LIST_PART_BYTES + page))
     }
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
@@ -399,7 +411,9 @@ impl Rendering<'_> {
                     parts.push(item);
                 }
                 parts.push(Bytes::from_static(b"]}\n"));
-                return Ok(response(StatusCode::OK, JSON, body::parts(parts)));
+                let kept = length(&parts);
+                let response = response(StatusCode::OK, JSON, body::parts(parts));
+                return Ok(holding(response, kept));
             }
             Transform::None => {
                 let items = items
@@ -958,6 +972,7 @@ impl Api {
     ) -> Response<Body> {
         let received = SystemTime::now();
         let (mut parts, body) = request.into_parts();
+        let is_http1 = parts.version < http::Version::HTTP_2;
         let info = match RequestInfo::resolve(&parts.method, parts.uri.path(), parts.uri.query()) {
             Ok(info) => info,
             Err(error_) => return error(&Status::bad_request(error_.to_string())),
@@ -1187,6 +1202,10 @@ impl Api {
         };
         let mut response = result.unwrap_or_else(|status| error(&status));
         classification.stamp(response.headers_mut());
+        if !limits::is_long_running(&info) {
+            let limits = &self.limits;
+            response = limits.bound_unread(&user, &classification, &connection, is_http1, response);
+        }
         audited.respond(match withdrawal {
             Some(withdrawal) => response.map(|body| withdrawal.ending(body)),
             None => response,
@@ -1206,10 +1225,13 @@ async fn client_answered(answered: Option<&Answered>) {
     }
 }
 
-/// Parts of a long list that may wait for a slow client, each of about
-/// [`LIST_PART_BYTES`].
-const LIST_PARTS: usize = 2;
-const LIST_PART_BYTES: usize = 256 * 1024;
+/// About the length of the parts a long list is sent in. Each is made when the client
+/// has taken the one before.
+const LIST_PART_BYTES: usize = 64 * 1024;
+
+fn length(parts: &[Bytes]) -> usize {
+    parts.iter().map(Bytes::len).sum()
+}
 
 /// How many items a protobuf list holds and how long their messages are together.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1351,6 +1373,7 @@ async fn feed(
     tail: Bytes,
 ) -> Result<(), BoxError> {
     let mut out = BytesMut::from(&head[..]);
+    let mut place = place(sender).await?;
     let mut first = true;
     loop {
         let items = match ready.take() {
@@ -1368,18 +1391,23 @@ async fn feed(
             first = false;
             out.extend_from_slice(&shape.item(item, pretty)?);
             if out.len() >= LIST_PART_BYTES {
-                put(sender, out.split().freeze()).await?;
+                place.send(Ok(out.split().freeze()));
+                place = self::place(sender).await?;
             }
         }
     }
     shape.complete()?;
     out.extend_from_slice(&tail);
-    put(sender, out.freeze()).await
+    place.send(Ok(out.freeze()));
+    Ok(())
 }
 
-async fn put(sender: &mpsc::Sender<Result<Bytes, BoxError>>, part: Bytes) -> Result<(), BoxError> {
+/// The place of the next part, once the one before it has been taken.
+async fn place(
+    sender: &mpsc::Sender<Result<Bytes, BoxError>>,
+) -> Result<mpsc::Permit<'_, Result<Bytes, BoxError>>, BoxError> {
     let gone = |_| BoxError::from("the client of a list has gone");
-    sender.send(Ok(part)).await.map_err(gone)
+    sender.reserve().await.map_err(gone)
 }
 
 /// Encoded items a protobuf list keeps from measuring them until they are sent.

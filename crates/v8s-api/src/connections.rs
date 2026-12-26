@@ -412,6 +412,17 @@ impl Place {
         }
     }
 
+    /// Ends the connection.
+    pub fn end(&self) {
+        let close = {
+            let class = self.class();
+            self.gate.0.pools().remove(&class, self.number)
+        };
+        if let Some(close) = close {
+            close();
+        }
+    }
+
     fn class(&self) -> MutexGuard<'_, Class> {
         self.class.lock().unwrap_or_else(PoisonError::into_inner)
     }

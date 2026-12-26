@@ -1462,12 +1462,12 @@ async fn container_exit_is_noticed_and_restarted() {
     assert_eq!(last.reason.as_deref(), Some("OOMKilled"));
 }
 
-/// The threads of a real agent have a stack of twice this size.
+/// The threads of a real agent have a stack of four times this size.
 #[test]
-fn the_work_on_pods_leaves_half_of_the_stack_free() {
+fn the_work_on_pods_leaves_most_of_the_stack_free() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_stack_size(1 << 20)
+        .thread_stack_size(512 << 10)
         .enable_all()
         .build()
         .unwrap();

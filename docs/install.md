@@ -180,7 +180,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `admissionControlConfigFile` | server | `--admission-control-config-file` |
 | `enableAdmissionPlugins`, `disableAdmissionPlugins` | server | `--enable-admission-plugins`, `--disable-admission-plugins` (lists) |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
-| `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
+| `openFirewall`, `openFirewallFrom`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
 | `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
 | `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
 | `protectKernelDefaults` | both | `--protect-kernel-defaults`; refuse to start where the kernel settings under [Requirements](#requirements) differ, and name them, instead of setting them (default: set them). Higher key limits are no difference |
@@ -214,6 +214,16 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 
 Pods are forwarded freely. On the host itself they reach the API, the node
 ports and the TCP ports in `podHostPorts`, nothing else.
+
+`openFirewallFrom = [ "192.0.2.0/24" ]` lets only these source ranges connect to
+the ports above, and pods as before. List the addresses of all nodes and of the
+clients, a VPN's too. It is also what limits node ports: one with endpoints is
+forwarded to a pod before the rules of `networking.firewall` apply, so without
+this option every address reaches it, with `openFirewall` off as well.
+
+A Service whose endpoints are pods with `hostNetwork` leads to a port of the
+machine they run on. Open that port in `networking.firewall` for the other nodes
+and for clients from outside, and in `podHostPorts` for the pods of that machine.
 
 - `nodePortRange` (`from`, `to`; default 30000-32767) is passed to a server as
   `--service-node-port-range` and opened in the firewall. Set it the same on

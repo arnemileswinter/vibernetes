@@ -700,6 +700,10 @@ async fn watcher_count_is_bounded_and_dropped_watchers_free_their_slot() {
     let _second = store.watch(Bytes::new(), store.revision()).unwrap();
     let third = store.watch(Bytes::new(), store.revision()).err().unwrap();
     assert_eq!(third, WatchError::TooManyWatchers);
+    // A reserved watch needs no place and takes none.
+    let _reserved = store
+        .watch_reserved(Bytes::new(), store.revision())
+        .unwrap();
     drop(first);
     store.watch(Bytes::new(), store.revision()).unwrap();
 }

@@ -880,6 +880,7 @@ async fn own_node(
     let network_client = Arc::new(InProcess::node_network(registry.clone(), &node_name));
     let client = Arc::new(InProcess::node(registry, &node_name));
     let reader = client.clone();
+    let mismatch = cluster_settings::mismatch(options.disabled);
     info!(node = node_name, "this server is a node");
     let run = node::run(
         client.clone(),
@@ -895,6 +896,7 @@ async fn own_node(
                 .map(|range| range.to_string().parse())
                 .collect::<Result<_, _>>()?,
             disabled: options.disabled,
+            mismatch: mismatch.subscribe(),
             wireguard_port: options.wireguard_port,
             cluster_port: Some(options.cluster_port),
             api_port: options.secure_port,
@@ -937,7 +939,8 @@ async fn own_node(
         },
     );
     // Another server may have been told otherwise since.
-    let compare = cluster_settings::compare(&*reader, &name, cluster_cidrs, options.disabled);
+    let compare =
+        cluster_settings::compare(&*reader, &name, cluster_cidrs, options.disabled, &mismatch);
     let ended = tokio::select! {
         ended = run => ended,
         () = renew => Ok(()),

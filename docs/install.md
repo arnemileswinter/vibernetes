@@ -1217,8 +1217,9 @@ is always encrypted.
 ## Another pod network
 
 Three switches, off by default, leave a part to a program you install. Each has
-to be the same on every server and agent; a node that differs from the cluster
-says so in its log and gets the event `PodNetworkMismatch`.
+to be the same on every server and agent. A node that differs from the server
+started last is NotReady and takes no pods into the pod network; it says so in its
+log and gets the event `PodNetworkMismatch`.
 
 | Flag | The node then | k3s has |
 | --- | --- | --- |
@@ -1257,11 +1258,13 @@ With the pod network off:
   outside `--cluster-cidr` or with a plugin that goes past the packet filter.
   Both ports authenticate in any case.
 
-To switch a node over, drain it, change the flags and containerd's
+To switch a node over, or back, drain it, change the flags and containerd's
 configuration, and reboot it. When it starts, the agent removes the tables of
-what is off, the mesh interface and its own CNI configuration. Pods that were not
-drained keep links nobody looks after and are under no policy. Nodes of the two
-kinds do not reach each other's pods, so switch a cluster over in one go.
+what is off, the mesh interface and its own CNI configuration. While a pod still
+runs over a link of the other kind, or the servers have other switches, all of
+that stays as the last agent left it, and the node is NotReady with that reason.
+Nodes of the two kinds do not reach each other's pods, so switch a cluster over
+in one go: the servers first, then the agents.
 
 ## Data directories
 

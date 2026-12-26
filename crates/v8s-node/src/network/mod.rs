@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use v8s_api::client::{
     BoxFuture, Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
@@ -91,6 +92,9 @@ pub struct NetworkConfig {
     pub provider: Provider,
     /// Whether this node runs the service proxy. If not, its rules are taken away.
     pub services: bool,
+    /// Why the cluster expects another pod network of this node than it is told to have,
+    /// if it does.
+    pub mismatch: Option<watch::Receiver<Option<String>>>,
     /// The directory the runtime reads CNI configuration from.
     pub cni_conf_dir: PathBuf,
     /// Where pod address leases are recorded; must not survive a boot.
@@ -131,6 +135,7 @@ impl NetworkConfig {
             cluster_cidrs,
             provider: Provider::Node,
             services: true,
+            mismatch: None,
             cni_conf_dir: PathBuf::from("/var/lib/vibernetes/cni/net.d"),
             ipam_dir: PathBuf::from("/run/vibernetes/cni/networks"),
             ipam_position_dir: PathBuf::from("/var/lib/vibernetes/network/addresses"),
@@ -193,6 +198,8 @@ pub enum NetworkError {
     Policy(String),
     #[error("the node's nftables table is gone and the network policies are not back yet")]
     TableLost,
+    #[error("{0}: drain the node and reboot it")]
+    OtherLinks(String),
     #[error("removing {0}, which is of a part of the pod network that is turned off: {1}")]
     Leftover(String, std::io::Error),
     #[error("{0}")]
@@ -419,7 +426,11 @@ impl PodNetwork {
     /// into the node's `Ready` condition next to the runtime's `NetworkReady`.
     #[must_use]
     pub fn not_ready(&self) -> Option<String> {
-        self.status().not_ready.clone()
+        let mismatch = self.config.mismatch.as_ref();
+        let mismatch = mismatch.and_then(|mismatch| mismatch.borrow().clone());
+        let own = self.status().not_ready.clone();
+        let reasons: Vec<String> = mismatch.into_iter().chain(own).collect();
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// The node's pod ranges, empty until they are assigned and in use.
@@ -447,6 +458,12 @@ impl PodNetwork {
         pod: &Pod,
         pod_ips: &[IpAddr],
     ) -> Result<(), NetworkError> {
+        if self.policies.is_none()
+            && let Some(reason) = self.not_ready()
+        {
+            // The sandbox may be from before, when it would have been under policies.
+            return Err(NetworkError::Policy(reason));
+        }
         if !self.config.provider.has_links() {
             return Ok(());
         }
@@ -1249,7 +1266,6 @@ impl PodNetwork {
     /// serves the pods that keep running.
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
         let cluster = self.cluster.clone().unwrap_or_else(|| client.clone());
-        self.leave_parts().await;
         let policies = async {
             if let Some(policies) = &self.policies {
                 tokio::join!(
@@ -1258,13 +1274,16 @@ impl PodNetwork {
                 );
             }
         };
-        tokio::join!(
-            self.take_over(),
-            self.tables.follow(),
-            self.keep_table(),
-            policies,
-            self.follow_nodes(client, cluster, runtime.clone()),
-        );
+        let network = async {
+            self.leave_parts(&*runtime).await;
+            tokio::join!(
+                self.tables.follow(),
+                self.keep_table(),
+                policies,
+                self.follow_nodes(client, cluster.clone(), runtime.clone()),
+            );
+        };
+        tokio::join!(self.take_over(), network);
     }
 
     async fn follow_nodes<R: Runtime>(

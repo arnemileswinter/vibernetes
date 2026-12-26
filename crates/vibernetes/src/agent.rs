@@ -541,9 +541,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let disabled = options.disabled;
     let compared = (client.clone(), node_name.clone(), cluster_cidrs.clone());
+    let mismatch = cluster_settings::mismatch(disabled);
+    let expected = mismatch.subscribe();
     let comparing = async move {
         let (client, node_name, cluster_cidrs) = compared;
-        cluster_settings::compare(&*client, &node_name, &cluster_cidrs, disabled).await;
+        let own = &cluster_cidrs;
+        cluster_settings::compare(&*client, &node_name, own, disabled, &mismatch).await;
     };
     let node = node::run(
         client,
@@ -558,6 +561,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 .unwrap_or_else(|| PathBuf::from(node::DEFAULT_CRI_SOCKET)),
             cluster_cidrs,
             disabled,
+            mismatch: expected,
             wireguard_port: options.wireguard_port,
             cluster_port: None,
             api_port,

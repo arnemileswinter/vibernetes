@@ -866,9 +866,9 @@ async fn a_node_left_to_a_foreign_cni_keeps_nothing_but_what_is_closed_to_pods()
     }
 
     f.nft.fail.store(true, Ordering::Relaxed);
-    assert!(f.network.remove_left_parts().await.is_err());
+    assert!(f.network.remove_left_parts(&*f.runtime).await.is_err());
     f.nft.fail.store(false, Ordering::Relaxed);
-    f.network.remove_left_parts().await.unwrap();
+    f.network.remove_left_parts(&*f.runtime).await.unwrap();
     for table in &left[..3] {
         assert_eq!(f.nft.table(table), TableId::Absent, "{table}");
     }
@@ -902,6 +902,98 @@ async fn a_node_left_to_a_foreign_cni_keeps_nothing_but_what_is_closed_to_pods()
 }
 
 #[tokio::test]
+async fn nothing_is_left_or_built_while_pods_have_links_of_the_other_kind() {
+    let tables = [policy::TABLE, "ip v8s-proxy", "ip v8s-node"];
+    let f = fixture("foreign-late", |config| {
+        config.provider = Provider::Foreign;
+        config.services = false;
+    });
+    for table in tables {
+        f.nft.apply(&format!("add table {table}\n")).await.unwrap();
+    }
+    let conflist = f.dir.join("cni/net.d").join(conflist::FILE_NAME);
+    std::fs::create_dir_all(conflist.parent().unwrap()).unwrap();
+    std::fs::write(&conflist, "{}").unwrap();
+    let (own, ip) = f.pod_with_sandbox("own", json!([])).await;
+    let leases = f.dir.join("ipam/vibernetes");
+    let lease = |id: &str, ip: IpAddr| {
+        std::fs::create_dir_all(&leases).unwrap();
+        std::fs::write(leases.join(ip.to_string()), format!("{id}\r\neth0")).unwrap();
+    };
+    lease(&own, ip);
+    let refused = f.network.remove_left_parts(&*f.runtime).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "pod default/own still runs in the pod network of the node, which is turned off: drain \
+         the node and reboot it"
+    );
+    for table in tables {
+        assert_ne!(f.nft.table(table), TableId::Absent, "{table}");
+    }
+    assert!(conflist.exists());
+    let admitted = f.network.admit_sandbox(&own, &Pod::default(), &[ip]).await;
+    assert!(admitted.is_err(), "under no policies");
+    f.runtime.stop_pod_sandbox(&own).await.unwrap();
+    f.pod_with_sandbox("other", json!([])).await;
+    f.network.remove_left_parts(&*f.runtime).await.unwrap();
+    assert_eq!(f.nft.table(policy::TABLE), TableId::Absent);
+    assert!(!conflist.exists());
+
+    let f = fixture("own-late", |_| {});
+    let (other, ip) = f.pod_with_sandbox("other", json!([])).await;
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        f.network.not_ready().unwrap(),
+        "pod default/other still runs in the pod network of another CNI plugin: drain the node \
+         and reboot it"
+    );
+    assert!(f.nft.scripts.lock().unwrap().is_empty());
+    assert!(f.conflist().is_none());
+    task.abort();
+    let leases = f.dir.join("ipam/vibernetes");
+    std::fs::create_dir_all(&leases).unwrap();
+    std::fs::write(leases.join(ip.to_string()), format!("{other}\r\neth0")).unwrap();
+    f.network.remove_left_parts(&*f.runtime).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_the_cluster_expects_otherwise_is_not_ready() {
+    let (cluster, mismatch) = watch::channel(Some("told otherwise".to_owned()));
+    let f = fixture("mismatch", |config| config.mismatch = Some(mismatch));
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let both = "told otherwise; the pod network is not configured yet";
+    assert_eq!(f.network.not_ready().unwrap(), both);
+    assert!(f.sync().await);
+    assert_eq!(f.network.not_ready().unwrap(), "told otherwise");
+    cluster.send_replace(None);
+    assert_eq!(f.network.not_ready(), None);
+
+    // It takes nothing away before the cluster agrees.
+    let (cluster, mismatch) = watch::channel(Some("told otherwise".to_owned()));
+    let f = fixture("mismatch-parts", |config| {
+        config.provider = Provider::NodeWithoutPolicies;
+        config.mismatch = Some(mismatch);
+    });
+    let table = format!("add table {}\n", policy::TABLE);
+    f.nft.apply(&table).await.unwrap();
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(f.nft.table(policy::TABLE), TableId::Absent);
+    cluster.send_replace(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(f.nft.table(policy::TABLE), TableId::Absent);
+    task.abort();
+}
+
+#[tokio::test]
 async fn policies_that_are_turned_off_leave_no_table_and_hold_no_pod_back() {
     let f = fixture("without-policies", |config| {
         config.provider = Provider::NodeWithoutPolicies;
@@ -910,7 +1002,7 @@ async fn policies_that_are_turned_off_leave_no_table_and_hold_no_pod_back() {
     for table in [policy::TABLE, "ip v8s-proxy"] {
         f.nft.apply(&format!("add table {table}\n")).await.unwrap();
     }
-    f.network.remove_left_parts().await.unwrap();
+    f.network.remove_left_parts(&*f.runtime).await.unwrap();
     assert_eq!(f.nft.table(policy::TABLE), TableId::Absent);
     assert_ne!(f.nft.table("ip v8s-proxy"), TableId::Absent);
     assert!(f.sync().await, "{:?}", f.network.not_ready());

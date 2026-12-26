@@ -347,6 +347,15 @@ impl Cluster {
     async fn start_isolating_agent(&mut self) -> Arc<PodNetwork> {
         self.stop_agent().await;
         let network = Arc::new(PodNetwork::in_memory("n1", &self.root));
+        // The links of the pods that run already are the node's own.
+        let leases = self.root.join("ipam/vibernetes");
+        std::fs::create_dir_all(&leases).unwrap();
+        for sandbox in self.runtime.sandbox_statuses() {
+            let ip = sandbox.network.unwrap().ip;
+            if !ip.is_empty() {
+                std::fs::write(leases.join(ip), format!("{}\r\neth0", sandbox.id)).unwrap();
+            }
+        }
         self.pod_network = Some(network.clone());
         self.start_agent();
         let (client, runtime) = (self.api.clone(), self.runtime.clone());

@@ -121,6 +121,8 @@ pub struct Options {
     /// The ranges of all pods of the cluster.
     pub cluster_cidrs: Vec<Cidr>,
     pub disabled: Disabled,
+    /// Why the cluster expects something else of this node than `disabled`, if it does.
+    pub mismatch: watch::Receiver<Option<String>>,
     pub wireguard_port: Option<u16>,
     /// The consensus port, when this machine has one other than the default.
     pub cluster_port: Option<u16>,
@@ -464,6 +466,7 @@ pub async fn run(
     let mut network = NetworkConfig::new(&options.node_name, node_ip, options.cluster_cidrs);
     network.provider = options.disabled.provider()?;
     network.services = !options.disabled.service_proxy;
+    network.mismatch = Some(options.mismatch);
     network.cni_conf_dir = options.state_dir.join("cni/net.d");
     network.key_file = options.state_dir.join("network/wireguard.key");
     network.ipam_position_dir = options.state_dir.join("network/addresses");

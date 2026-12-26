@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tracing::{error, warn};
 use v8s_api::cidr::Cidr;
 use v8s_api::client::{Client, Patch, PatchType, WriteOptions};
@@ -84,10 +85,24 @@ fn differing(config_map: &Value, own: &[Cidr]) -> Option<String> {
     (!same).then(|| published.to_owned())
 }
 
-/// What the cluster turned off when it is not `own`.
+/// What the cluster turned off when it is not `own`. A server that says nothing knows none
+/// of the switches.
 fn differently_disabled(config_map: &Value, own: Disabled) -> Option<String> {
-    let published = config_map["data"][DISABLED_KEY].as_str()?;
+    let nothing = Disabled::default().to_string();
+    let published = config_map["data"][DISABLED_KEY].as_str();
+    let published = published.unwrap_or(&nothing);
     (published != own.to_string()).then(|| published.to_owned())
+}
+
+/// Where [`compare`] tells why this node is not ready. One that has something turned off is
+/// not until it is known that the cluster has as well.
+pub fn mismatch(disabled: Disabled) -> watch::Sender<Option<String>> {
+    let unknown = disabled != Disabled::default();
+    watch::Sender::new(
+        unknown.then(|| {
+            format!("this node has {disabled}, and whether the cluster has is not known yet")
+        }),
+    )
 }
 
 async fn report(client: &dyn Client, node: &str, reason: &str, note: &str) {
@@ -130,8 +145,14 @@ async fn report(client: &dyn Client, node: &str, reason: &str, note: &str) {
 
 /// Compares the pod ranges `own` this node was started with, and what it was told to turn
 /// off, to the cluster's and reports a difference in the log and as an event about the
-/// node. Never returns.
-pub async fn compare(client: &dyn Client, node: &str, own: &[Cidr], disabled: Disabled) {
+/// node, and of what is turned off in `mismatch` too. Never returns.
+pub async fn compare(
+    client: &dyn Client,
+    node: &str,
+    own: &[Cidr],
+    disabled: Disabled,
+    mismatch: &watch::Sender<Option<String>>,
+) {
     let mut reported = None;
     let mut reported_disabled = None;
     loop {
@@ -155,20 +176,23 @@ pub async fn compare(client: &dyn Client, node: &str, own: &[Cidr], disabled: Di
         }
         reported = differs;
         let differs = differently_disabled(&config_map, disabled);
-        if let Some(cluster) = &differs {
-            let note = format!(
+        let note = differs.as_ref().map(|cluster| {
+            format!(
                 "Of --disable-pod-network, --disable-network-policy and --disable-service-proxy \
                  this node has {disabled} and the cluster {cluster}: pods of this node and of \
                  others may not reach each other, and network policies may not be enforced \
                  here. Start every node and server with the same."
-            );
+            )
+        });
+        mismatch.send_replace(note.clone());
+        if let Some(note) = note.filter(|_| reported_disabled != differs) {
             error!("{note}");
-            if reported_disabled != differs {
-                report(client, node, "PodNetworkMismatch", &note).await;
-            }
+            report(client, node, "PodNetworkMismatch", &note).await;
         }
+        // The node is ready again soon after the cluster agrees.
+        let again = if differs.is_some() { RETRY } else { COMPARE };
         reported_disabled = differs;
-        tokio::time::sleep(COMPARE).await;
+        tokio::time::sleep(again).await;
     }
 }
 
@@ -214,9 +238,10 @@ mod tests {
             .create(&scope, body, &WriteOptions::default())
             .await
             .unwrap();
+        let told = mismatch(Disabled::default());
         let events = async |own: &[&str], disabled: Disabled| {
             let own = ranges(own);
-            let compared = compare(&client, "n1", &own, disabled);
+            let compared = compare(&client, "n1", &own, disabled, &told);
             let _ = tokio::time::timeout(COMPARE * 3, compared).await;
             let scope = ResourceScope::namespaced(EVENTS.clone(), "default");
             let listed = client.list(&scope, &ListOptions::default()).await.unwrap();
@@ -234,10 +259,13 @@ mod tests {
         let note = said[0]["note"].as_str().unwrap();
         assert!(note.contains("--cluster-cidr=10.42.0.0/16"), "{note}");
 
+        assert_eq!(*told.borrow(), None, "ready all the same");
+
         let disabled = Disabled {
             service_proxy: true,
             ..nothing
         };
+        assert!(mismatch(disabled).borrow().is_some());
         let said = events(&["10.42.0.0/16"], disabled).await;
         assert_eq!(said.len(), 2);
         let of_parts = said
@@ -248,5 +276,26 @@ mod tests {
             note.contains("this node has disable-service-proxy and the cluster none"),
             "{note}"
         );
+        assert_eq!(told.borrow().as_deref(), Some(note));
+
+        let cluster = settings(&ranges(&["10.42.0.0/16"]), disabled);
+        let body = Patch::merge(cluster.to_string());
+        let options = WriteOptions::default();
+        client.patch(&target(), body, &options).await.unwrap();
+        assert_eq!(events(&["10.42.0.0/16"], disabled).await.len(), 2);
+        assert_eq!(*told.borrow(), None);
+    }
+
+    #[test]
+    fn a_server_that_knows_no_switches_has_nothing_turned_off() {
+        let before = json!({"data": {KEY: "10.42.0.0/16"}});
+        let nothing = Disabled::default();
+        assert_eq!(differently_disabled(&before, nothing), None);
+        let disabled = Disabled {
+            policy: true,
+            ..nothing
+        };
+        let cluster = differently_disabled(&before, disabled);
+        assert_eq!(cluster.as_deref(), Some("none"));
     }
 }

@@ -4,7 +4,7 @@ use v8s_api::value::Value;
 use super::access::{field, string};
 use super::apimachinery::{dns1123_subdomain, immutable, label_selector};
 use super::resources::quantity;
-use super::{Context, Generation, Strategy};
+use super::{CREATED_AT_COLUMNS, Column, Context, Generation, Strategy, created_at};
 
 pub struct CsiStorageCapacity;
 
@@ -36,6 +36,14 @@ fn validate(object: &Value, allow_invalid_label_values: bool) -> ErrorList {
 impl Strategy for CsiStorageCapacity {
     fn generation(&self) -> Generation {
         Generation::Untracked
+    }
+
+    fn columns(&self) -> &'static [Column] {
+        &CREATED_AT_COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        vec![created_at(object)]
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {

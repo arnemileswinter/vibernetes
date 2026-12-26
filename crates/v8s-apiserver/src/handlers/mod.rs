@@ -206,9 +206,9 @@ impl Rendering<'_> {
             Transform::None if !self.pretty => return Ok(response(code, JSON, full(bytes))),
             Transform::None => serde_json::from_slice(&bytes).map_err(Status::internal_error)?,
             Transform::PartialObjectMetadata => table::metadata(&bytes)?,
-            Transform::Table => table::table(
+            Transform::Table => table::object_table(
                 self.resource,
-                std::slice::from_ref(&bytes),
+                &bytes,
                 &json!({"resourceVersion": resource_version(&bytes)}),
                 self.include,
                 crate::registry::now(),

@@ -5,7 +5,7 @@ use super::access::{at, boolean, existing_mut, field, list, opt_string, remove, 
 use super::apimachinery::{dns1123_label, qualified_name};
 use super::csinode::driver_name;
 use super::deviceclaim::{EFFECTS, label_value, pool_name};
-use super::{Context, Strategy, conditions};
+use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy, conditions, time_since};
 
 const MAX_CONDITIONS: usize = 8;
 
@@ -108,6 +108,50 @@ fn warnings(object: &Value) -> Vec<String> {
 }
 
 impl Strategy for DeviceTaintRule {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 6] = [
+            NAME_COLUMN,
+            Column::new(
+                "Key",
+                "string",
+                "key is the taint key to be applied to a device. Must be a label name.",
+            ),
+            Column::new(
+                "Value",
+                "string",
+                "value is the taint value corresponding to the taint key. Must be a label value.",
+            ),
+            Column::new(
+                "Effect",
+                "string",
+                "effect is the effect of the taint on claims that do not tolerate the taint and \
+                 through such claims on the pods using them.",
+            ),
+            Column::new(
+                "TimeAdded",
+                "string",
+                "timeAdded represents the time at which the taint was added or (only in a \
+                 DeviceTaintRule) the effect was modified. Added automatically during create or \
+                 update if not set.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let taint = at(object, "spec/taint").unwrap_or(&Value::Null);
+        let added = field(taint, "timeAdded");
+        vec![
+            string(taint, "key").into(),
+            string(taint, "value").into(),
+            string(taint, "effect").into(),
+            added
+                .map_or_else(String::new, |_| time_since(added, crate::registry::now()))
+                .into(),
+        ]
+    }
+
     fn prepare_for_create(&self, ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
         if time_added(object).is_none()

@@ -13,7 +13,7 @@ use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::time::Time;
 use v8s_api::value::Value;
 
-use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, SubresourceFuture};
+use super::{Context, Generation, Strategy, SubresourceFuture};
 use crate::authn::{Binding, BoundKind, ObjectRef, ServiceAccountLookup, TokenSpec};
 use crate::registry::objectmeta::{is_deleting, meta_str};
 use crate::registry::{ListOptions, Registry, WriteOptions};
@@ -281,25 +281,6 @@ impl Strategy for ServiceAccount {
             return ErrorList::new();
         }
         self.validate(ctx, object)
-    }
-
-    fn columns(&self) -> &'static [Column] {
-        const COLUMNS: [Column; 3] = [
-            NAME_COLUMN,
-            Column::new(
-                "Secrets",
-                "string",
-                "Secrets is a list of the secrets in the same namespace that pods running using \
-                 this ServiceAccount are allowed to use.",
-            ),
-            AGE_COLUMN,
-        ];
-        &COLUMNS
-    }
-
-    fn cells(&self, object: &Value) -> Vec<Value> {
-        let secrets = object.get("secrets").and_then(Value::as_array);
-        vec![secrets.map_or(0, Vec::len).into()]
     }
 
     fn create_subresource<'a>(

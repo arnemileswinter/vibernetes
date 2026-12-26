@@ -12,7 +12,7 @@ use super::deviceclaim::{
     skip_node_operations, tolerations, validate_spec,
 };
 use super::podspec::validate_node_selector;
-use super::{Context, Generation, Strategy, conditions};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, conditions};
 use crate::authz::{Attributes, Authorizer};
 
 const MAX_RESERVED_FOR: usize = 256;
@@ -492,6 +492,39 @@ fn clean_status(object: &mut Value, old: &Value) {
 }
 
 impl Strategy for ResourceClaim {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 3] = [
+            NAME_COLUMN,
+            Column::new(
+                "State",
+                "string",
+                "A summary of the current state (allocated, pending, reserved, etc.).",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let deleted = at(object, "metadata/deletionTimestamp").is_some();
+        let status = object.get("status").unwrap_or(&Value::Null);
+        let allocated = field(status, "allocation").is_some();
+        let states = [
+            ("deleted", deleted),
+            ("pending", !deleted && !allocated),
+            ("allocated", allocated),
+            (
+                "reserved",
+                allocated && !list(status, "reservedFor").is_empty(),
+            ),
+        ];
+        let states: Vec<_> = states
+            .into_iter()
+            .filter_map(|(state, holds)| holds.then_some(state))
+            .collect();
+        vec![states.join(",").into()]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }

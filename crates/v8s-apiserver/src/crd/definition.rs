@@ -9,7 +9,9 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use super::rules::CelRules;
 use super::types::{CLEANUP_FINALIZER, Definition, Skipped, drop_unreadable_schemas};
 use super::{conditions, validation, warnings};
-use crate::registry::strategy::{Context, Strategy};
+use crate::registry::strategy::{
+    CREATED_AT_COLUMN, Column, Context, NAME_COLUMN, Strategy, created_at,
+};
 
 pub struct CustomResourceDefinition;
 
@@ -95,6 +97,54 @@ where
 }
 
 impl Strategy for CustomResourceDefinition {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 8] = [
+            NAME_COLUMN,
+            Column::new("Scope", "string", "Cluster/Namespaced"),
+            Column::new("Versions", "string", "Served versions"),
+            CREATED_AT_COLUMN,
+            Column::new("Group", "string", "API group").wide(),
+            Column::new("Kind", "string", "CustomResource kind").wide(),
+            Column::new("ShortNames", "string", "Short names").wide(),
+            Column::new("Established", "boolean", "Established status").wide(),
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let text = |path| {
+            let found = object.pointer(path).and_then(Value::as_str);
+            Value::from(found.unwrap_or_default())
+        };
+        let items = |path| {
+            let found = object.pointer(path).and_then(Value::as_array);
+            found.into_iter().flatten()
+        };
+        let mut versions: Vec<String> = items("/spec/versions")
+            .filter(|version| version["served"] == true)
+            .filter_map(|version| {
+                let name = version["name"].as_str()?;
+                let storage = version["storage"] == true;
+                Some(format!("{name}{}", if storage { "(storage)" } else { "" }))
+            })
+            .collect();
+        versions.sort_unstable();
+        let short_names: Vec<&str> = items("/spec/names/shortNames")
+            .filter_map(Value::as_str)
+            .collect();
+        let established = items("/status/conditions")
+            .any(|condition| condition["type"] == "Established" && condition["status"] == "True");
+        vec![
+            text("/spec/scope"),
+            versions.join(",").into(),
+            created_at(object),
+            text("/spec/group"),
+            text("/spec/names/kind"),
+            short_names.join(",").into(),
+            established.into(),
+        ]
+    }
+
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         set_defaults(object);
         if let Some(top) = object.as_object_mut() {

@@ -9,7 +9,7 @@ use super::access::{
 };
 use super::apimachinery::{immutable, nonnegative, qualified_name};
 use super::features::CSI_VOLUME_HEALTH;
-use super::{Context, Generation, Strategy};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 const NODE_ID_MAX_LENGTH: usize = 256;
 const MAX_HEALTH_CONDITIONS: usize = 16;
@@ -172,6 +172,24 @@ fn fixed(driver: &Value) -> Value {
 }
 
 impl Strategy for CsiNode {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 3] = [
+            NAME_COLUMN,
+            Column::new(
+                "Drivers",
+                "integer",
+                "Drivers indicates the number of CSI drivers registered on the node",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let spec = object.get("spec").unwrap_or(&Value::Null);
+        vec![list(spec, "drivers").len().into()]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }

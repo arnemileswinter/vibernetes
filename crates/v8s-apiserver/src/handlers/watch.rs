@@ -100,13 +100,7 @@ impl Rendering {
         }
         let info = self.registry.resource(&self.resource)?;
         let now = crate::registry::now();
-        table::table(
-            &info,
-            std::slice::from_ref(object),
-            &json!({}),
-            self.include,
-            now,
-        )
+        table::object_table(&info, object, &json!({}), self.include, now)
     }
 
     fn bookmark(&self, revision: u64, initial_events_end: bool) -> Vec<Bytes> {

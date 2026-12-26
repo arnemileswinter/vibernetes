@@ -199,6 +199,33 @@ pub const AGE_COLUMN: Column = Column::new(
 
 const DEFAULT_COLUMNS: [Column; 2] = [NAME_COLUMN, AGE_COLUMN];
 
+pub const CREATED_AT_COLUMN: Column = Column {
+    name: "Created At",
+    kind: "date",
+    ..AGE_COLUMN
+};
+
+/// The columns upstream shows for a resource it has no printer for.
+static CREATED_AT_COLUMNS: [Column; 2] = [NAME_COLUMN, CREATED_AT_COLUMN];
+
+pub fn created_at(object: &Value) -> Value {
+    object
+        .pointer("/metadata/creationTimestamp")
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// How long before `now` the timestamp is.
+pub fn time_since(timestamp: Option<&Value>, now: Time) -> String {
+    timestamp
+        .and_then(Value::as_str)
+        .and_then(|at| at.parse::<Time>().ok())
+        .map_or_else(
+            || "<unknown>".to_owned(),
+            |at| human_duration(now.unix() - at.unix()),
+        )
+}
+
 /// A resource whose objects are those of another resource in a different shape.
 pub trait Alias: Send + Sync {
     /// The resource the objects live in.
@@ -307,9 +334,15 @@ pub trait Strategy: Send + Sync + 'static {
         None
     }
 
-    /// Cells for the columns between `Name` and `Age`, then for those after `Age`.
+    /// Cells for the columns other than `Name` and `Age`, in their order.
     fn cells(&self, _object: &Value) -> Vec<Value> {
         Vec::new()
+    }
+
+    /// Whether the object is marked as the default of its kind. In a list, the newest one
+    /// so marked is shown as the default.
+    fn is_default(&self, _object: &Value) -> bool {
+        false
     }
 
     /// How objects get from the version they are stored in to the served one and back.

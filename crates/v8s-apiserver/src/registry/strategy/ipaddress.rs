@@ -6,7 +6,7 @@ use v8s_api::value::Value;
 
 use super::access;
 use super::apimachinery::{IMMUTABLE, parse_ip_sloppy};
-use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
+use super::{Column, Context, Generation, NAME_COLUMN, Strategy};
 
 pub struct IpAddress;
 
@@ -73,7 +73,7 @@ impl Strategy for IpAddress {
     }
 
     fn columns(&self) -> &'static [Column] {
-        const COLUMNS: [Column; 3] = [
+        const COLUMNS: [Column; 2] = [
             NAME_COLUMN,
             Column::new(
                 "ParentRef",
@@ -81,7 +81,6 @@ impl Strategy for IpAddress {
                 "parentRef references the resource that an IPAddress is attached to. An \
                  IPAddress must reference a parent object.",
             ),
-            AGE_COLUMN,
         ];
         &COLUMNS
     }

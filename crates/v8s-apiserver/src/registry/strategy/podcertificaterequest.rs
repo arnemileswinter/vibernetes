@@ -13,7 +13,7 @@ use super::access::{default_to, existing_mut, field, int, list, remove, string, 
 use super::apimachinery::{dns1123_subdomain, immutable};
 use super::signername::{self, is_kubernetes_signer};
 use super::x509::{self, CERTIFICATE};
-use super::{Context, Generation, Strategy, conditions};
+use super::{Column, Context, Generation, NAME_COLUMN, Strategy, conditions};
 use crate::admission::allowed_for_signer;
 
 const DEFAULT_MAX_EXPIRATION_SECONDS: i64 = 86400;
@@ -509,6 +509,71 @@ fn validate_status(object: &Value, old: &Value, now: Time) -> ErrorList {
 }
 
 impl Strategy for PodCertificateRequest {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 7] = [
+            NAME_COLUMN,
+            Column::new(
+                "PodName",
+                "string",
+                "podName is the name of the pod into which the certificate will be mounted.",
+            ),
+            Column::new(
+                "ServiceAccountName",
+                "string",
+                "serviceAccountName is the name of the service account the pod is running as.",
+            ),
+            Column::new(
+                "NodeName",
+                "string",
+                "nodeName is the name of the node the pod is assigned to.",
+            ),
+            Column::new(
+                "SignerName",
+                "string",
+                "signerName indicates the requested signer.",
+            ),
+            Column::new(
+                "State",
+                "string",
+                "Is the request Pending, Issued, Denied, or Failed?",
+            ),
+            Column::new(
+                "UnverifiedUserAnnotations",
+                "string",
+                "unverifiedUserAnnotations allow pod authors to pass additional information to \
+                 the signer implementation.  Kubernetes does not restrict or validate this \
+                 metadata in any way.",
+            ),
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let spec = object.get("spec").unwrap_or(&Value::Null);
+        let status = object.get("status").unwrap_or(&Value::Null);
+        let state = list(status, "conditions")
+            .iter()
+            .map(|condition| string(condition, "type"))
+            .rfind(|kind| ["Issued", "Denied", "Failed"].contains(kind))
+            .unwrap_or("Pending");
+        let mut annotations: Vec<_> = string_map(spec, "unverifiedUserAnnotations")
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        annotations.sort_unstable();
+        let annotations = match &*annotations {
+            [] => "<none>".to_owned(),
+            all => all.join(","),
+        };
+        vec![
+            string(spec, "podName").into(),
+            string(spec, "serviceAccountName").into(),
+            string(spec, "nodeName").into(),
+            string(spec, "signerName").into(),
+            state.into(),
+            annotations.into(),
+        ]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Fixed
     }

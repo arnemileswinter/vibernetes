@@ -11,7 +11,7 @@ use super::resources::{
     RequirementOptions, is_limit_only, is_overcommit_allowed, resource_list,
     validate_container_name, validate_name,
 };
-use super::{Context, Generation, Strategy};
+use super::{CREATED_AT_COLUMNS, Column, Context, Generation, Strategy, created_at};
 
 const STANDARD_TYPES: [&str; 3] = ["Pod", "Container", "PersistentVolumeClaim"];
 const LISTS: [&str; 5] = [
@@ -269,6 +269,14 @@ fn set_defaults(object: &mut Value) {
 impl Strategy for LimitRange {
     fn generation(&self) -> Generation {
         Generation::Untracked
+    }
+
+    fn columns(&self) -> &'static [Column] {
+        &CREATED_AT_COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        vec![created_at(object)]
     }
 
     fn allow_create_on_update(&self) -> bool {

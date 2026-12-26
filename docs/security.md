@@ -14,11 +14,11 @@ Automated:
 
 - Every pull request: `cargo deny check bans licenses sources`, actionlint, zizmor, CodeQL (Rust, Actions).
 - Daily and on every `Cargo.lock` change on `main`: `cargo deny check advisories`. Each finding gets one issue labelled `security` and `advisory`, closed again when the finding is gone.
-- Dependabot: security updates as they appear; weekly version updates grouped as cargo patch, cargo minor and actions, after a 7-day cooldown. Patch updates and security updates merge themselves once CI is green; the rest waits for a maintainer.
+- Dependabot: security updates as they appear; weekly version updates grouped as cargo patch, cargo minor and actions, after a 7-day cooldown. Each pull request waits for the maintainer.
 - Weekly: a pull request moving the nixpkgs pin to the head of its channel.
 - Merged `fix(deps)` commits appear in the release pull request.
 
-Needs a human: triage, minor and major updates, the nixpkgs pull request, merging the release pull request, publishing the advisory. To release dependency fixes without a human, enable auto-merge on the release pull request; this is off.
+Needs a human: triage, every dependency update, the nixpkgs pull request, merging the release pull request, publishing the advisory. To release dependency fixes without a human, enable auto-merge on the release pull request; this is off.
 
 Verify a file that the release workflow published: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
@@ -503,7 +503,7 @@ rejoin a replicated server, restore a single one from a snapshot.
 The workflows depend on these and cannot set them:
 
 - Code security: private vulnerability reporting, Dependabot alerts, Dependabot security updates, grouped security updates, secret scanning with push protection. CodeQL default setup stays off (`codeql.yml` is the advanced setup).
-- Branch protection on `main`: required status checks `check`, `deny`, `workflows`, `analyze (rust)`, `analyze (actions)`; linear history. Without required checks auto-merge has nothing to wait for.
-- General: allow auto-merge; allow squash merging; delete head branches. Immutable releases stay off: assets are attached after release-please creates the release.
+- Branch protection on `main`: required status checks `check`, `deny`, `workflows`, `analyze (rust)`, `analyze (actions)`; linear history.
+- General: allow squash merging; delete head branches. Immutable releases stay off: assets are attached after release-please creates the release.
 - Secret `RELEASE_PLEASE_TOKEN`, as an Actions secret: a GitHub App installation token or fine-grained token with contents and pull-requests write. Pull requests opened with the default workflow token do not start CI; with this secret the release and nixpkgs pull requests do. Without it, close and reopen such a pull request to run CI.
 - Scheduled workflows stop after 60 days without repository activity; re-enable them under Actions.

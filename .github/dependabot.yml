@@ -1,7 +1,6 @@
 version: 2
 updates:
-  # Patch updates and security updates merge themselves once CI is green
-  # (workflows/dependabot-auto-merge.yml). `fix(deps)` makes them releasable.
+  # `fix(deps)` makes the updates releasable.
   - package-ecosystem: cargo
     directory: /
     schedule:

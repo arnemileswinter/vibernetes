@@ -46,7 +46,11 @@ pub enum Message {
     },
     Heartbeat {
         term: Term,
+        /// The first entry of this term.
+        first: Index,
         commit: Index,
+        /// The state at `commit`, if the leader's log still names it.
+        state: Option<Digest>,
         seq: u64,
     },
     HeartbeatReply {
@@ -140,10 +144,19 @@ impl Message {
                 w.u64(*index);
                 w.u64(*hint);
             }
-            Self::Heartbeat { term, commit, seq } => {
+            Self::Heartbeat {
+                term,
+                first,
+                commit,
+                state,
+                seq,
+            } => {
                 w.u8(5);
                 w.u64(*term);
+                w.u64(*first);
                 w.u64(*commit);
+                w.u8(u8::from(state.is_some()));
+                w.array(&state.unwrap_or_default().0);
                 w.u64(*seq);
             }
             Self::HeartbeatReply { term, seq } => {
@@ -239,11 +252,18 @@ impl Message {
                 index: r.u64()?,
                 hint: r.u64()?,
             },
-            5 => Self::Heartbeat {
-                term: r.u64()?,
-                commit: r.u64()?,
-                seq: r.u64()?,
-            },
+            5 => {
+                let (term, first, commit) = (r.u64()?, r.u64()?, r.u64()?);
+                let named = r.u8()? != 0;
+                let state = Digest(r.array()?);
+                Self::Heartbeat {
+                    term,
+                    first,
+                    commit,
+                    state: named.then_some(state),
+                    seq: r.u64()?,
+                }
+            }
             6 => Self::HeartbeatReply {
                 term: r.u64()?,
                 seq: r.u64()?,
@@ -395,8 +415,17 @@ mod tests {
             },
             Message::Heartbeat {
                 term: 4,
+                first: 9,
                 commit: 10,
+                state: Some(Digest([7; 16])),
                 seq: 77,
+            },
+            Message::Heartbeat {
+                term: 4,
+                first: 9,
+                commit: 0,
+                state: None,
+                seq: 78,
             },
             Message::HeartbeatReply { term: 4, seq: 77 },
             Message::Snapshot {

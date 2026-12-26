@@ -379,6 +379,8 @@ pub struct Raft {
     oversized: u64,
     /// A received snapshot waiting for its intent record, then for the install.
     installing: Option<(SnapshotMeta, Option<u64>)>,
+    /// Who sent the image that is installed or was last, and in which term.
+    image_from: Option<(Term, NodeId)>,
     failed: bool,
     /// See [`Raft::set_back`].
     set_back: bool,
@@ -468,6 +470,7 @@ impl Raft {
             incoming: None,
             oversized: 0,
             installing: None,
+            image_from: None,
             failed: false,
             set_back: false,
             foreign: None,
@@ -508,6 +511,16 @@ impl Raft {
     /// well, so it takes no part any more.
     pub fn set_back(&self) -> bool {
         self.set_back
+    }
+
+    #[cfg(test)]
+    pub fn last(&self) -> (Term, Index) {
+        (self.log.last_term(), self.log.last_index())
+    }
+
+    #[cfg(test)]
+    pub fn state_at(&self, index: Index) -> Option<Digest> {
+        self.log.state(index)
     }
 
     /// See [`Status::foreign`].
@@ -693,7 +706,8 @@ impl Raft {
             return Err(Rejected::ChangeInProgress);
         }
         let mut next = self.membership.clone();
-        match change.clone() {
+        let asked_only = matches!(change, Change::MayRemove { .. });
+        match change {
             Change::AddLearner { id, address, key } => {
                 if next.members.contains_key(&id) {
                     return Err(Rejected::AlreadyMember);
@@ -752,7 +766,7 @@ impl Raft {
                         Rejected::NoMajority { silent }
                     });
                 }
-                if matches!(change, Change::MayRemove { .. }) {
+                if asked_only {
                     return Ok((self.commit, self.term));
                 }
                 if id == self.cfg.id {
@@ -1028,7 +1042,7 @@ impl Raft {
                 }
                 if done && let Some(Incoming { meta, .. }) = self.incoming.take() {
                     if self.holds(&meta) {
-                        self.confirm_snapshot(meta.index, out);
+                        self.compare_image(&meta, out);
                     } else {
                         self.intent_dirty = Some(Some(meta.clone()));
                         self.installing = Some((meta, Some(self.saves_issued + 1)));
@@ -1078,11 +1092,36 @@ impl Raft {
 
     /// Whether the log already contains everything a snapshot at `meta` does.
     fn holds(&self, meta: &SnapshotMeta) -> bool {
-        meta.index <= self.commit || self.log.term(meta.index) == Some(meta.term)
+        let held = meta.index <= self.commit || self.log.term(meta.index) == Some(meta.term);
+        // The state a cluster was founded on may be at index 0.
+        held && !self.blank()
+    }
+
+    /// The leader, if the last image is one it sent as the leader it is now.
+    /// Another one has compared nothing with it yet.
+    fn image_sender(&self) -> Option<NodeId> {
+        let (term, from) = self.image_from?;
+        ((term, Some(from)) == (self.term, self.leader)).then_some(from)
+    }
+
+    /// Answers an image of which the log already holds the entries.
+    fn compare_image(&mut self, meta: &SnapshotMeta, out: &mut Vec<Effect>) {
+        match (self.log.term(meta.index), self.log.state(meta.index)) {
+            // From before what this log can still be compared at.
+            (None, _) => {}
+            own if own == (Some(meta.term), Some(meta.state)) => {
+                self.confirm_snapshot(meta.index, out);
+            }
+            _ => {
+                if let Some(from) = self.image_sender() {
+                    self.turn_away(from, meta.index);
+                }
+            }
+        }
     }
 
     fn confirm_snapshot(&mut self, index: Index, out: &mut Vec<Effect>) {
-        if let Some(leader) = self.leader {
+        if let Some(leader) = self.image_sender() {
             let reply = Message::SnapshotReply {
                 term: self.term,
                 index,
@@ -1403,15 +1442,36 @@ impl Raft {
                     self.on_append_reply(from, success, index, hint, out);
                 }
             }
-            Message::Heartbeat { term, commit, seq } => {
+            Message::Heartbeat {
+                term,
+                first,
+                commit,
+                state,
+                seq,
+            } => {
                 if self.accept_leader(from, term, out) {
+                    // Its term begins where something else was agreed on.
+                    if first <= self.commit && self.log.term(self.commit) < Some(term) {
+                        return self.turn_away(from, self.commit);
+                    }
                     // It names no entry that this server has not confirmed.
                     if commit > self.log.last_index() {
                         self.set_back = true;
                         return self.storage_failed(self.now, out);
                     }
-                    self.commit = self.commit.max(commit);
-                    Self::send(out, from, Message::HeartbeatReply { term, seq });
+                    let own = self.log.state(commit).filter(|_| !self.blank());
+                    let same = own.zip(state).map(|(own, state)| own == state);
+                    if same == Some(false) {
+                        return self.turn_away(from, commit);
+                    }
+                    // Without a comparison this says that it is there, and
+                    // confirms no round.
+                    let mut answer = 0;
+                    if same.is_some() {
+                        self.commit = self.commit.max(commit);
+                        answer = seq;
+                    }
+                    Self::send(out, from, Message::HeartbeatReply { term, seq: answer });
                 }
             }
             Message::HeartbeatReply { term, seq } => {
@@ -1581,20 +1641,24 @@ impl Raft {
 
     /// See [`InstallError::Foreign`](crate::InstallError::Foreign).
     pub fn foreign_image(&mut self) {
-        if let Some(leader) = self.leader.filter(|_| self.lead.is_none()) {
-            self.turn_away(leader, self.commit);
+        if let Some(from) = self.image_sender() {
+            self.turn_away(from, self.commit);
         }
     }
 
-    /// The first index at which the leader's state, before and after each of
-    /// `entries`, is another than here.
+    /// The first index at which the leader's log, before and after each of
+    /// `entries`, names another state than the one here, or another term for
+    /// what is committed here: such a leader lacks entries that were agreed
+    /// on, and leads by votes of servers that forgot them.
     fn differs(
         &self,
         (index, term, state): (Index, Term, Digest),
         entries: &[Entry],
     ) -> Option<Index> {
-        let held = |index, term, state| {
-            self.log.term(index) != Some(term) || self.log.state(index) == Some(state)
+        let held = |index, term, state| match self.log.term(index) {
+            None => true,
+            Some(own) if own != term => index > self.commit,
+            Some(_) => self.log.state(index) == Some(state),
         };
         if !held(index, term, state) {
             return Some(index);
@@ -1660,6 +1724,16 @@ impl Raft {
             }
         }
         let matched = prev_index.saturating_add(entries.len() as u64);
+        if matched < self.log.floor_index() {
+            // All of it lies before what this log can still be compared at.
+            let reply = Message::AppendReply {
+                term,
+                success: false,
+                index: prev_index,
+                hint: self.commit,
+            };
+            return Self::send(out, from, reply);
+        }
         for entry in entries {
             if entry.index <= self.commit {
                 continue;
@@ -1719,11 +1793,19 @@ impl Raft {
             }
             self.advance_commit(out);
         } else {
-            let next = index.min(hint.saturating_add(1));
+            // A hint beyond what was sent: the follower has compacted its log
+            // past it. One that is beyond this log as well is asked again at
+            // the pace of the heartbeats.
+            let next = if hint > index {
+                hint.min(last).saturating_add(1)
+            } else {
+                index.min(hint.saturating_add(1))
+            };
+            let paused = hint > last;
             match progress.flow {
-                Flow::Replicate if index > progress.matched => progress.probe(next, false),
+                Flow::Replicate if index > progress.matched => progress.probe(next, paused),
                 Flow::Probe { .. } if progress.next == index.saturating_add(1) => {
-                    progress.probe(next, false);
+                    progress.probe(next, paused);
                 }
                 _ => return,
             }
@@ -1777,14 +1859,8 @@ impl Raft {
         }
         if self.holds(&meta) {
             self.incoming = None;
-            if self
-                .log
-                .state(meta.index)
-                .is_some_and(|state| state != meta.state)
-            {
-                return self.turn_away(from, meta.index);
-            }
-            return self.confirm_snapshot(meta.index, out);
+            self.image_from = Some((self.term, from));
+            return self.compare_image(&meta, out);
         }
         match &mut self.incoming {
             Some(incoming) if incoming.writing.is_some() => return,
@@ -1809,6 +1885,7 @@ impl Raft {
                 return Self::send(out, from, reply);
             }
         }
+        self.image_from = Some((self.term, from));
         if let Some(incoming) = &mut self.incoming {
             incoming.writing = Some((data.len() as u64, done));
         }
@@ -1955,7 +2032,9 @@ impl Raft {
                 *to,
                 Message::Heartbeat {
                     term: self.term,
+                    first: lead.first_index,
                     commit,
+                    state: self.log.state(commit),
                     seq: lead.seq,
                 },
             );
@@ -2242,29 +2321,64 @@ mod tests {
         messages
     }
 
+    /// Server 1 of three, elected in term 2 with the vote of server 2, and
+    /// when.
+    fn elected() -> (Raft, u64) {
+        let mut raft = server(3);
+        let began = 5000;
+        sent(&mut raft, began, |raft, out| raft.tick(began, out));
+        for pre in [true, false] {
+            let vote = Message::VoteReply {
+                term: 2,
+                granted: true,
+                pre,
+            };
+            sent(&mut raft, began, |raft, out| raft.step(began, 2, vote, out));
+        }
+        assert_eq!(raft.status().role, Role::Leader);
+        (raft, began)
+    }
+
+    /// Each round of an answer and the next question would follow the last
+    /// at once.
+    #[test]
+    fn a_follower_that_cannot_compare_is_asked_at_the_pace_of_heartbeats() {
+        for (hint, asked) in [(6, Some(6)), (9, None)] {
+            let (mut raft, now) = elected();
+            let refusal = Message::AppendReply {
+                term: 2,
+                success: false,
+                index: 5,
+                hint,
+            };
+            let first = |messages: Vec<Message>| {
+                messages.iter().find_map(|message| match message {
+                    Message::Append { prev_index, .. } => Some(*prev_index),
+                    _ => None,
+                })
+            };
+            let next = sent(&mut raft, now, |raft, out| raft.step(now, 3, refusal, out));
+            assert_eq!(first(next), asked);
+            let heard = Message::HeartbeatReply { term: 2, seq: 0 };
+            let next = sent(&mut raft, now, |raft, out| raft.step(now, 3, heard, out));
+            assert_eq!(first(next), Some(6));
+        }
+    }
+
     /// Who leads anew has heard of nobody: a voter that only has not answered
     /// yet is not called silent, and one that is silent not alive.
     #[test]
     fn a_new_leader_waits_before_it_says_who_is_silent() {
-        let mut raft = server(3);
-        let from = |raft: &mut Raft, now, message| {
-            sent(raft, now, |raft, out| raft.step(now, 2, message, out));
-        };
-        let began = 5000;
-        sent(&mut raft, began, |raft, out| raft.tick(began, out));
-        for pre in [true, false] {
-            let term = 2;
-            let granted = true;
-            from(&mut raft, began, Message::VoteReply { term, granted, pre });
-        }
-        assert_eq!(raft.status().role, Role::Leader);
+        let (mut raft, began) = elected();
         let reply = Message::AppendReply {
             term: 2,
             success: true,
             index: 6,
             hint: 0,
         };
-        from(&mut raft, began, reply);
+        sent(&mut raft, began, |raft, out| {
+            raft.step(began, 2, reply, out)
+        });
         let remove = |raft: &mut Raft, now| {
             let mut out = Vec::new();
             raft.change_membership(now, Change::MayRemove { id: 2 }, &mut out)
@@ -2278,8 +2392,177 @@ mod tests {
         );
         let heard = Message::HeartbeatReply { term: 2, seq: 1 };
         sent(&mut raft, later, |raft, out| {
-            raft.step(later, 3, heard, out)
+            raft.step(later, 3, heard, out);
         });
         assert!(remove(&mut raft, later).is_ok());
+    }
+
+    fn command(index: Index, term: Term, state: Digest) -> Entry {
+        let payload = Payload::Command(Bytes::from_static(b"x"));
+        Entry {
+            index,
+            term,
+            state: state.after(&payload),
+            payload,
+        }
+    }
+
+    /// Server 1 of three after entries 6 to 8 of term 2, which server 2 led,
+    /// were agreed on, with the state after them.
+    fn agreed() -> (Raft, Digest) {
+        let mut raft = server(3);
+        let mut state = STATE;
+        let entries = (6..9).map(|index| {
+            let entry = command(index, 2, state);
+            state = entry.state;
+            entry
+        });
+        let append = Message::Append {
+            term: 2,
+            prev_index: 5,
+            prev_term: 1,
+            prev_state: STATE,
+            entries: entries.collect(),
+            commit: 8,
+        };
+        sent(&mut raft, 10, |raft, out| raft.step(10, 2, append, out));
+        assert_eq!((raft.status().commit, raft.status().applied), (8, 8));
+        (raft, state)
+    }
+
+    fn heartbeat(term: Term, first: Index, commit: Index, state: Option<Digest>) -> Message {
+        Message::Heartbeat {
+            term,
+            first,
+            commit,
+            state,
+            seq: 7,
+        }
+    }
+
+    /// An answer that confirms something would count for the leadership of a
+    /// server whose state is not this one's.
+    #[test]
+    fn a_leader_without_what_was_agreed_on_gets_no_answer_in_its_term() {
+        let append = |prev_index, prev_term, prev_state, entries| Message::Append {
+            term: 3,
+            prev_index,
+            prev_term,
+            prev_state,
+            entries,
+            commit: prev_index,
+        };
+        let (_, state) = agreed();
+        let other = Digest([9; 16]);
+        let (six, seven) = (command(6, 3, STATE), command(7, 3, STATE));
+        for (what, message) in [
+            ("another state", append(8, 2, other, vec![])),
+            ("another term", append(8, 3, state, vec![])),
+            (
+                "an entry of another term",
+                append(5, 1, STATE, vec![six, seven]),
+            ),
+            ("a term from before", heartbeat(3, 8, 0, None)),
+            (
+                "another state in a heartbeat",
+                heartbeat(3, 9, 8, Some(other)),
+            ),
+        ] {
+            let (mut raft, _) = agreed();
+            let mut ask =
+                |from, message| sent(&mut raft, 20, |raft, out| raft.step(20, from, message, out));
+            assert_eq!(ask(3, message), [], "{what}");
+            assert_eq!(ask(3, heartbeat(3, 9, 8, Some(state))), [], "{what}");
+            assert_eq!(ask(3, append(8, 2, state, vec![])), [], "{what}");
+            let next = ask(2, heartbeat(4, 9, 8, Some(state)));
+            assert_eq!(
+                next,
+                [Message::HeartbeatReply { term: 4, seq: 7 }],
+                "{what}"
+            );
+            assert_eq!(raft.foreign(), None);
+            assert_eq!(
+                (raft.last(), raft.state_at(8)),
+                ((2, 8), Some(state)),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_compared_is_not_confirmed() {
+        let (mut raft, state) = agreed();
+        sent(&mut raft, 20, |raft, out| raft.compact(20, 8, out));
+        assert_eq!(raft.status().first_index, 9);
+        let mut ask = |message| sent(&mut raft, 20, |raft, out| raft.step(20, 3, message, out));
+        let silent = Message::HeartbeatReply { term: 3, seq: 0 };
+        assert_eq!(ask(heartbeat(3, 9, 6, Some(STATE))), [silent]);
+        let below = Message::Append {
+            term: 3,
+            prev_index: 6,
+            prev_term: 2,
+            prev_state: STATE,
+            entries: vec![],
+            commit: 6,
+        };
+        let refusal = Message::AppendReply {
+            term: 3,
+            success: false,
+            index: 6,
+            hint: 8,
+        };
+        assert_eq!(ask(below), [refusal]);
+        let at = Message::Append {
+            term: 3,
+            prev_index: 8,
+            prev_term: 2,
+            prev_state: state,
+            entries: vec![],
+            commit: 8,
+        };
+        let confirmed = Message::AppendReply {
+            term: 3,
+            success: true,
+            index: 8,
+            hint: 0,
+        };
+        assert_eq!(ask(at), [confirmed]);
+    }
+
+    /// The state machine refuses an image after its sender stopped leading.
+    #[test]
+    fn only_the_sender_of_an_image_is_turned_away_for_it() {
+        for sender_leads in [true, false] {
+            let (mut raft, _) = agreed();
+            let meta = SnapshotMeta {
+                index: 20,
+                term: 2,
+                state: Digest([4; 16]),
+                origin: raft.origin,
+                membership: raft.membership.clone(),
+            };
+            let image = Message::Snapshot {
+                term: 2,
+                meta,
+                size: 1,
+                offset: 0,
+                data: Bytes::from_static(b"x"),
+                done: true,
+            };
+            sent(&mut raft, 20, |raft, out| raft.step(20, 2, image, out));
+            sent(&mut raft, 20, |raft, out| {
+                raft.snapshot_written(20, true, out)
+            });
+            let (term, leader) = if sender_leads { (2, 2) } else { (3, 3) };
+            let still = heartbeat(term, if sender_leads { 6 } else { 9 }, 8, None);
+            sent(&mut raft, 20, |raft, out| raft.step(20, leader, still, out));
+            sent(&mut raft, 30, |raft, out| {
+                raft.snapshot_installed(30, false, out);
+                raft.foreign_image();
+            });
+            let away = sender_leads.then_some((2, 8));
+            assert_eq!(raft.foreign(), away);
+            assert_eq!(raft.leadership().leader, (!sender_leads).then_some(3));
+        }
     }
 }

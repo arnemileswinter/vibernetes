@@ -98,13 +98,19 @@ there makes it a control plane of its own.
 
 The state has a name, picked at random when a control plane is founded or restored, that changes with every write and
 reaches another server only together with the state. The servers compare it: a follower with its leader before it confirms
-anything, a voter with the candidate, and a server at start with its own log. Nothing is written on top of a state
-that differs, and the server that holds one keeps it. It shows in one of two ways:
+anything, a voter with the candidate, and a server at start with its own log. A leader that lacks what was agreed on here
+is turned away too. Nothing is written on top of a state that differs, and the server that holds one keeps it. It shows
+in one of two ways:
 
 - A server does not start: `this server does not hold the state that its log goes on from`, exit code 2, so that
   systemd leaves it stopped.
 - A server runs and does not follow the leader: `the two hold different states` in its log, with the id of the leader.
   It confirms nothing to it and serves nothing. The others go on while they are a majority.
+
+One case does not show: most servers were set back to earlier disks, went on without the one that was not, elected a
+leader twice and agreed on more than it holds, and no longer have the log from where they part. The one that comes back
+then takes their state in place of its own. This is one more reason
+[never to set back a data directory](#the-data-directory-of-a-member-is-never-set-back).
 
 Neither says which of the two lacks objects. Keep the data directory of every server until that is known:
 

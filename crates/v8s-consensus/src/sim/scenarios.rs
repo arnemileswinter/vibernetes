@@ -1,4 +1,6 @@
-use super::{Faults, Options, Stats, World};
+use std::collections::BTreeMap;
+
+use super::{Faults, Holder, Options, Stats, World};
 
 /// Seeds per scenario; `V8S_SIM_SEEDS` overrides for long runs.
 fn seeds(default: u64) -> u64 {
@@ -33,6 +35,7 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
                 total.transfers += stats.transfers;
                 total.loads += stats.loads;
                 total.gone += stats.gone;
+                total.refused += stats.refused;
             }
             Err(violation) => {
                 panic!("{violation}\nrerun with V8S_SIM_FIRST={seed} V8S_SIM_SEEDS=1")
@@ -57,6 +60,7 @@ const ALL: Faults = Faults {
     steady_disk_ms: 0,
     late_permille: 0,
     set_back: false,
+    refused_permille: 0,
 };
 
 fn base(seed: u64) -> Options {
@@ -158,6 +162,45 @@ fn a_member_set_back_to_an_earlier_disk_ends() {
         ..base(seed)
     });
     assert_eq!(stats.gone, count, "{stats:?}");
+}
+
+/// The others forgot what they had agreed on, elect one of them and write
+/// on. None of it gets on top of what the one that forgot nothing holds.
+#[test]
+fn servers_that_were_set_back_do_not_change_what_another_one_holds() {
+    let count = seeds(200);
+    let mut became = BTreeMap::<Holder, u64>::new();
+    for seed in first_seed()..first_seed() + count {
+        let options = Options {
+            voters: 3 + 2 * (seed % 2) as usize,
+            faults: Faults {
+                compaction: seed % 3 > 0,
+                ..Faults::default()
+            },
+            ..base(seed)
+        };
+        match World::new(options).run_with_the_others_set_back() {
+            Ok(holder) => *became.entry(holder).or_default() += 1,
+            Err(violation) => panic!("seed {seed}: {violation}"),
+        }
+    }
+    println!("{count} seeds: {became:?}");
+    assert!(count < 100 || became.len() == 3, "{became:?}");
+}
+
+/// An image that is refused is sent again, and nobody is turned away for it.
+#[test]
+fn images_that_are_refused_are_sent_again() {
+    let stats = sweep(seeds(100), |seed| Options {
+        spares: 2,
+        faults: Faults {
+            membership: true,
+            refused_permille: 500,
+            ..ALL
+        },
+        ..base(seed)
+    });
+    assert!(stats.refused > 0 && stats.installs > 0, "{stats:?}");
 }
 
 #[test]

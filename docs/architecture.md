@@ -110,7 +110,9 @@ A server that joins is sent an image of the state in any case, also when the log
 once it holds that. Every entry, every vote request and every image names the state it stands for by a digest: 16 random
 bytes from founding or restoring, then the first 16 bytes of SHA-384 over the last name and the write, at every write. The
 store keeps the name in the transaction that keeps its index. A follower whose name for the same entry differs from the
-leader's confirms nothing of that term and keeps what it has, a voter refuses such a candidate, and a server whose store and
+leader's confirms nothing of that term and keeps what it has, and so does one that knows an entry as agreed on which the
+leader has in another term or lacks. What a follower cannot compare, because its log begins later, it does not confirm. A
+voter refuses a candidate with another state, and a server whose store and
 log differ does not start. An image is taken only from the same founding, except by a server that never held anything.
 A write carries the term its state was read in, and the log takes it in no other.
 The log file and the snapshot file carry a format version, and a server opens only the version it writes: data of another

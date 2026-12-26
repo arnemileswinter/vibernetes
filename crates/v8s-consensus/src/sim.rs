@@ -37,6 +37,8 @@ pub struct Faults {
     pub late_permille: u64,
     /// One follower restarts on the disk it had a while before.
     pub set_back: bool,
+    /// How often a state machine takes a whole image for a damaged one.
+    pub refused_permille: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +75,8 @@ pub struct Stats {
     pub loads: u64,
     /// Servers that found at start that they lack state, and ended for good.
     pub gone: u64,
+    /// Whole images a state machine did not take.
+    pub refused: u64,
 }
 
 const KEYS: u64 = 3;
@@ -153,6 +157,8 @@ struct Machine {
     kv: BTreeMap<u64, u64>,
     applied: Index,
     state: Digest,
+    /// How many writes made it what it is.
+    writes: u64,
 }
 
 impl Machine {
@@ -164,6 +170,7 @@ impl Machine {
 
     fn encode(&self) -> Bytes {
         let mut out = self.applied.to_le_bytes().to_vec();
+        out.extend_from_slice(&self.writes.to_le_bytes());
         for (k, v) in &self.kv {
             out.extend_from_slice(&k.to_le_bytes());
             out.extend_from_slice(&v.to_le_bytes());
@@ -173,15 +180,16 @@ impl Machine {
 
     fn decode(raw: &[u8]) -> Option<Self> {
         let word = |at: usize| Some(u64::from_le_bytes(raw.get(at..at + 8)?.try_into().ok()?));
-        if raw.len() % 16 != 8 {
+        if !raw.len().is_multiple_of(16) {
             return None;
         }
         let mut machine = Self {
             kv: BTreeMap::new(),
             applied: word(0)?,
             state: Digest::default(),
+            writes: word(8)?,
         };
-        for at in (8..raw.len()).step_by(16) {
+        for at in (16..raw.len()).step_by(16) {
             machine.kv.insert(word(at)?, word(at + 8)?);
         }
         Some(machine)
@@ -230,6 +238,8 @@ struct Node {
     /// Disk and state machine as they were when somebody made a copy.
     copy: Option<(Memory, Machine)>,
     set_back: bool,
+    /// Images it took.
+    installs: u64,
     saving: Option<Save>,
     machine: Machine,
     durable: Machine,
@@ -314,6 +324,18 @@ enum Ev {
     Admin,
 }
 
+/// What becomes of the one server that still holds what was agreed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holder {
+    /// The others go on from what it holds.
+    Agrees,
+    /// It follows nobody and keeps what it holds.
+    Apart,
+    /// The leader's log no longer reaches back to where they part, and an
+    /// image does not say what it lacks.
+    Replaced,
+}
+
 pub struct World {
     opt: Options,
     rng: Rng,
@@ -340,6 +362,11 @@ pub struct World {
     next_value: u64,
     next_read: u64,
     violation: Option<String>,
+    /// What was agreed on is lost for a reason that is no fault of the
+    /// protocol: only what [`World::never`] reports counts from then on.
+    excused: bool,
+    /// The content that belongs to each name of a state.
+    named: BTreeMap<[u8; 16], u64>,
     stats: Stats,
 }
 
@@ -397,6 +424,7 @@ impl World {
                     disk_before: disk.fork(),
                     copy: None,
                     set_back: false,
+                    installs: 0,
                     disk,
                     saving: None,
                     durable: machine.clone(),
@@ -442,6 +470,8 @@ impl World {
             next_value: 1,
             next_read: 1,
             violation: None,
+            excused: false,
+            named: BTreeMap::new(),
             stats: Stats::default(),
         };
         for n in 0..world.nodes.len() {
@@ -514,6 +544,13 @@ impl World {
     }
 
     fn fail(&mut self, what: impl std::fmt::Display) {
+        if !self.excused {
+            self.never(what);
+        }
+    }
+
+    /// Reports what must not happen whatever became of the disks.
+    fn never(&mut self, what: impl std::fmt::Display) {
         if self.violation.is_none() {
             self.violation = Some(format!(
                 "seed {} at {} ms: {what}",
@@ -540,7 +577,7 @@ impl World {
         self.observe(n, &raft);
         if raft.set_back() {
             if !self.nodes[n].set_back {
-                self.fail(format!("node {} takes its disk for an old one", n + 1));
+                self.never(format!("node {} takes its disk for an old one", n + 1));
             }
             self.nodes[n].gone = true;
             self.stats.gone += 1;
@@ -554,6 +591,9 @@ impl World {
     }
 
     fn observe(&mut self, n: usize, raft: &Raft) {
+        if raft.foreign().is_some() && !self.differ() {
+            self.never(format!("node {} turned a leader away", n + 1));
+        }
         let status = raft.status();
         let leads = status.role == Role::Leader;
         let state = self.nodes[n].hollow == self.hollow_majority();
@@ -962,15 +1002,7 @@ impl World {
                 if self.nodes[n].was_leader {
                     self.schedule(10, Ev::SetBack);
                 } else {
-                    self.crash(n);
-                    let node = &mut self.nodes[n];
-                    if let Some((disk, machine)) = node.copy.take() {
-                        node.disk = disk;
-                        node.durable = machine.clone();
-                        node.machine = machine;
-                        node.set_back = true;
-                    }
-                    self.restart(n);
+                    self.set_back(n);
                 }
             }
             Ev::Fault => {
@@ -1005,6 +1037,7 @@ impl World {
             }
             machine.applied = entry.index;
             machine.state = entry.state;
+            machine.writes += u64::from(matches!(entry.payload, Payload::Command(_)));
             let mut value = None;
             if let Payload::Command(data) = &entry.payload {
                 let (key, written, made) = parse(data);
@@ -1018,6 +1051,10 @@ impl World {
                 value = Some(written);
             }
             let seen = (entry.term, entry_hash(&entry), machine.digest());
+            self.name(n);
+            if self.excused {
+                continue;
+            }
             match self.committed.get(entry.index as usize - 1) {
                 Some(first) if *first == seen => {}
                 Some(_) => {
@@ -1064,29 +1101,60 @@ impl World {
         self.finish_reads(n);
     }
 
+    /// Whether some server's state is not one that led to that of the others.
+    fn differ(&self) -> bool {
+        self.nodes.iter().any(|node| node.hollow || node.set_back)
+    }
+
+    /// One name stands for one state, on every server.
+    fn name(&mut self, n: usize) {
+        let machine = &self.nodes[n].machine;
+        let (state, digest) = (machine.state, machine.digest());
+        if *self.named.entry(state.0).or_insert(digest) != digest {
+            self.never(format!("node {} holds two states of one name", n + 1));
+        }
+    }
+
     fn install(&mut self, n: usize, meta: &SnapshotMeta) {
         let Some(mut machine) = Machine::decode(&self.nodes[n].sink) else {
             return self.fail(format!("node {} received a damaged snapshot", n + 1));
         };
         machine.state = meta.state;
-        let expected = self
-            .committed
-            .get((meta.index as usize).wrapping_sub(1))
-            .map(|c| c.2);
-        if machine.applied != meta.index || expected != Some(machine.digest()) {
+        let expected = match (meta.index as usize).checked_sub(1) {
+            Some(before) => self.committed.get(before).map(|c| c.2),
+            None => self.named.get(&FOUNDED.0).copied(),
+        };
+        if self.rng.chance(self.opt.faults.refused_permille) {
+            self.stats.refused += 1;
+            return self.with_raft(n, |raft, now, out| raft.snapshot_installed(now, false, out));
+        }
+        if machine.writes < self.nodes[n].machine.writes {
+            self.stats.refused += 1;
+            if !self.differ() {
+                self.never(format!("node {} refuses the state of its leader", n + 1));
+            }
+            return self.with_raft(n, |raft, now, out| {
+                raft.snapshot_installed(now, false, out);
+                raft.foreign_image();
+            });
+        }
+        let whole = machine.applied == meta.index && expected == Some(machine.digest());
+        if !whole && !self.excused {
             return self.fail(format!(
                 "snapshot install: node {} at {}",
                 n + 1,
                 meta.index
             ));
         }
-        if machine.applied < self.nodes[n].machine.applied {
+        if machine.applied < self.nodes[n].machine.applied && !self.excused {
             return self.fail(format!("snapshot install moves node {} backwards", n + 1));
         }
         self.stats.installs += 1;
         self.nodes[n].hollow = false;
         self.nodes[n].durable = machine.clone();
         self.nodes[n].machine = machine;
+        self.nodes[n].installs += 1;
+        self.name(n);
         // What became of proposals the snapshot covers is not visible here.
         let covered: Vec<Index> = self.nodes[n]
             .proposals
@@ -1223,6 +1291,18 @@ impl World {
         2 * self.opt.hollow > self.opt.voters
     }
 
+    fn set_back(&mut self, n: usize) {
+        self.crash(n);
+        let node = &mut self.nodes[n];
+        if let Some((disk, machine)) = node.copy.take() {
+            node.disk = disk;
+            node.durable = machine.clone();
+            node.machine = machine;
+            node.set_back = true;
+        }
+        self.restart(n);
+    }
+
     fn restart(&mut self, n: usize) {
         if self.nodes[n].raft.is_some() || self.nodes[n].gone {
             return;
@@ -1273,7 +1353,7 @@ impl World {
                     }
                 }
             }
-            3 | 4 => self.blocked.clear(),
+            3 | 4 if faults.partitions => self.blocked.clear(),
             5 | 6 if faults.crashes => self.crash(n),
             7 | 8 => {
                 if let Some(dead) =
@@ -1403,6 +1483,91 @@ impl World {
             Some(violation) => Err(violation),
             None => Ok(self.stats),
         }
+    }
+
+    /// All servers but one are set back to an earlier disk and go on without
+    /// that one, which comes back while they serve. Says what became of it,
+    /// if it kept its promise: what it held as agreed on, it holds, unless
+    /// it took an image in its place.
+    pub fn run_with_the_others_set_back(mut self) -> Result<Holder, String> {
+        let begin = self.rng.between(1500, 2500);
+        self.run_for(begin);
+        let holder = self.rng.below(self.nodes.len() as u64) as usize;
+        let others: Vec<_> = (0..self.nodes.len()).filter(|n| *n != holder).collect();
+        for n in &others {
+            let node = &mut self.nodes[*n];
+            node.copy = Some((node.disk.fork(), node.durable.clone()));
+        }
+        let since = self.rng.between(100, 3000);
+        self.run_for(since);
+        self.excused = true;
+        for n in others {
+            self.blocked.extend([(holder, n), (n, holder)]);
+            self.set_back(n);
+        }
+        let without = self.rng.between(500, 15_000);
+        self.run_for(without);
+        // A later term begins above what the one that is away holds.
+        if self.rng.chance(500) {
+            let leads = |node: &Node| {
+                node.raft
+                    .as_ref()
+                    .is_some_and(|raft| raft.status().role == Role::Leader)
+            };
+            if let Some(leader) =
+                (0..self.nodes.len()).find(|n| *n != holder && leads(&self.nodes[*n]))
+            {
+                self.crash(leader);
+                self.run_for(2000);
+                self.restart(leader);
+                self.run_for(without);
+            }
+        }
+        let (held, before) = (
+            self.nodes[holder].machine.clone(),
+            self.nodes[holder].installs,
+        );
+        self.blocked.clear();
+        self.run_for(4000);
+        self.chaos = false;
+        self.run_for(SETTLE_MS);
+        if let Some(violation) = self.violation {
+            return Err(violation);
+        }
+        let node = &self.nodes[holder];
+        let raft = node
+            .raft
+            .as_ref()
+            .ok_or("the one that held everything ended")?;
+        let content = (node.machine.applied, node.machine.digest());
+        if node.installs > before {
+            return Ok(Holder::Replaced);
+        }
+        if raft.foreign().is_some() || !self.nodes.iter().any(|node| node.was_leader) {
+            return if content == (held.applied, held.digest()) {
+                Ok(Holder::Apart)
+            } else {
+                Err("it follows nobody and holds something else".to_owned())
+            };
+        }
+        for (n, other) in self.nodes.iter().enumerate() {
+            let Some(raft) = &other.raft else { continue };
+            let after = raft.state_at(held.applied);
+            if after.is_some_and(|state| state != held.state)
+                || (other.machine.applied, other.machine.digest()) != content
+            {
+                return Err(format!(
+                    "node {} goes on with another state: at {} of term {}, the one that held \
+                     everything is at {} and had {}",
+                    n + 1,
+                    other.machine.applied,
+                    raft.status().term,
+                    content.0,
+                    held.applied
+                ));
+            }
+        }
+        Ok(Holder::Agrees)
     }
 
     /// Runs the chaos, then lets the cluster settle, power-cycles it, and

@@ -933,6 +933,9 @@ async fn nothing_is_left_or_built_while_pods_have_links_of_the_other_kind() {
     assert!(conflist.exists());
     let admitted = f.network.admit_sandbox(&own, &Pod::default(), &[ip]).await;
     assert!(admitted.is_err(), "under no policies");
+    let host: Pod =
+        serde_json::from_value(json!({"spec": {"containers": [], "hostNetwork": true}})).unwrap();
+    f.network.admit_sandbox("host", &host, &[]).await.unwrap();
     f.runtime.stop_pod_sandbox(&own).await.unwrap();
     f.pod_with_sandbox("other", json!([])).await;
     f.network.remove_left_parts(&*f.runtime).await.unwrap();
@@ -959,6 +962,30 @@ async fn nothing_is_left_or_built_while_pods_have_links_of_the_other_kind() {
     std::fs::create_dir_all(&leases).unwrap();
     std::fs::write(leases.join(ip.to_string()), format!("{other}\r\neth0")).unwrap();
     f.network.remove_left_parts(&*f.runtime).await.unwrap();
+}
+
+#[tokio::test]
+async fn sandboxes_in_doubt_do_not_hold_up_a_node_that_had_the_pod_network() {
+    // The second one cannot even be asked for its addresses.
+    for (name, is_silent) in [("no-lease", false), ("silent", true)] {
+        let f = fixture(name, |_| {});
+        f.node("n1", Some("10.42.0.0/24"), None).await;
+        let conflist = f.dir.join("cni/net.d").join(conflist::FILE_NAME);
+        std::fs::create_dir_all(conflist.parent().unwrap()).unwrap();
+        std::fs::write(&conflist, "{}").unwrap();
+        f.pod_with_sandbox("web", json!([])).await;
+        for _ in 0..if is_silent { 100 } else { 0 } {
+            let error = cri::RuntimeError::new(ErrorKind::Other, "no answer");
+            f.runtime.fail_next("PodSandboxStatus", error);
+        }
+        let network = f.network.clone();
+        let client: Arc<dyn Client> = f.client.clone();
+        let runtime = f.runtime.clone();
+        let task = tokio::spawn(async move { network.run(client, runtime).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(f.network.not_ready(), None, "{name}");
+        task.abort();
+    }
 }
 
 #[tokio::test]

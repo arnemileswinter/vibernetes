@@ -458,7 +458,10 @@ impl PodNetwork {
         pod: &Pod,
         pod_ips: &[IpAddr],
     ) -> Result<(), NetworkError> {
-        if self.policies.is_none()
+        let spec = pod.spec.as_ref();
+        let is_host_network = spec.is_some_and(|spec| spec.host_network == Some(true));
+        if !is_host_network
+            && self.policies.is_none()
             && let Some(reason) = self.not_ready()
         {
             // The sandbox may be from before, when it would have been under policies.
@@ -467,8 +470,7 @@ impl PodNetwork {
         if !self.config.provider.has_links() {
             return Ok(());
         }
-        let spec = pod.spec.as_ref();
-        if !spec.is_some_and(|spec| spec.host_network == Some(true)) {
+        if !is_host_network {
             if pod_ips.is_empty() {
                 let message = "the runtime gave the pod no address".to_owned();
                 return Err(NetworkError::Policy(message));

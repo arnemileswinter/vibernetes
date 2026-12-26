@@ -68,7 +68,11 @@ impl PodNetwork {
         runtime: &R,
     ) -> Result<(), NetworkError> {
         let provider = self.config.provider;
-        self.check_links(runtime).await?;
+        let conflist = self.config.cni_conf_dir.join(conflist::FILE_NAME);
+        // Where the node's own configuration is, no other plugin has linked a pod.
+        if !(provider.has_links() && conflist.exists()) {
+            self.check_links(runtime).await?;
+        }
         let mut tables = Vec::new();
         if !provider.has_policies() {
             tables.push(policy::TABLE.to_owned());
@@ -89,7 +93,6 @@ impl PodNetwork {
         }
         let removed = self.kernel().remove_link(MESH_INTERFACE);
         removed.map_err(|error| NetworkError::Leftover(MESH_INTERFACE.to_owned(), error))?;
-        let conflist = self.config.cni_conf_dir.join(conflist::FILE_NAME);
         absent(std::fs::remove_file(&conflist))
             .map_err(|error| NetworkError::Leftover(conflist.display().to_string(), error))
     }

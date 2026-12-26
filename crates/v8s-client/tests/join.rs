@@ -713,6 +713,7 @@ async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
     let file = cluster.state().join("client.pem");
     let first = std::fs::read(&file).unwrap();
 
+    *cluster.decision.lock().unwrap() = Decision::Wait;
     let turned_away = &cluster.server.api.turned_away;
     turned_away
         .lock()
@@ -724,17 +725,20 @@ async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
     let refused = client.list(&requests(), &ListOptions::default()).await;
     assert_eq!(refused.unwrap_err().code, 401);
     tokio::time::timeout(Duration::from_secs(30), async {
-        while std::fs::read(&file).unwrap() == first {
+        while keys_asked_for(&cluster, NODE_SIGNER).await.len() < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap();
+    // Before the new certificate is there: it has the name that is turned away.
     turned_away.lock().unwrap().clear();
+    *cluster.decision.lock().unwrap() = Decision::Sign;
     tokio::time::timeout(Duration::from_secs(5), certificates.changed())
         .await
         .unwrap()
         .unwrap();
+    assert_ne!(std::fs::read(&file).unwrap(), first);
 
     let asked = keys_asked_for(&cluster, NODE_SIGNER).await;
     assert_eq!(asked.len(), 2);

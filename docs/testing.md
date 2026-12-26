@@ -15,10 +15,10 @@ enabled, at the budgets of the target hardware:
 | `agent` | `vibernetes agent` | 1 | 1024 MiB | 192.168.1.1 |
 
 Both run under KVM with the `qemu64` CPU model (x86-64 baseline: no SSSE3,
-SSE4, POPCNT or AVX), share the host's Nix store instead of a disk image of it,
-and have the firewall off. Each boot asserts the CPU flags, cgroup v2, the
-kernel modules, containerd with crun and the CNI plugin directory, and that the
-`vibernetes` unit did not fail.
+SSE4, POPCNT or AVX) and share the host's Nix store instead of a disk image of
+it. The firewall is off in the dev loop, on in the hermetic test. Each boot
+asserts the CPU flags, cgroup v2, the kernel modules, containerd with crun and
+the CNI plugin directory, and that the `vibernetes` unit did not fail.
 
 The topology exists twice:
 
@@ -34,6 +34,13 @@ The topology exists twice:
 `checks.x86_64-linux.server-only` boots one machine of 1 GB with
 `disableAgent` and shows that the server serves, restarts and saves snapshots
 under the limits it then runs with. CI runs it too.
+
+Where the build users of Nix may not open `/dev/kvm`, as by default on Debian
+and Ubuntu, both tests fail for want of it; run their driver as a user who may:
+
+```sh
+nix build .#checks.x86_64-linux.server-only.driver && ./result/bin/nixos-test-driver
+```
 
 ## Dev loop
 

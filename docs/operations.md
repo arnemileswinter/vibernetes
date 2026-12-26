@@ -108,8 +108,9 @@ in one of two ways:
 
 - A server does not start: `this server does not hold the state that its log goes on from`, exit code 2, so that
   systemd leaves it stopped.
-- A server runs and does not follow the leader: `the two hold different states` in its log, with the id of the leader.
-  It confirms nothing to it and serves nothing. The others go on while they are a majority.
+- A server runs and does not follow the leader: `the two hold different states` in its log and in
+  `kubectl get --raw=/readyz/leader`, with the id of the leader and the log entry at which they differ. It confirms
+  nothing to it and serves nothing. The others go on while they are a majority.
 
 One case does not show: most servers were set back to earlier disks, went on without the one that was not, elected a
 leader twice and agreed on more than it holds, and no longer have the log from where they part. The one that comes back

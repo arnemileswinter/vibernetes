@@ -137,6 +137,8 @@ pub enum Load {
 pub struct Leadership {
     pub term: Term,
     pub leader: Option<NodeId>,
+    /// See [`Status::foreign`].
+    pub foreign: Option<(NodeId, Index)>,
     /// This server leads and has applied everything earlier leaders committed.
     pub is_leader: bool,
 }
@@ -537,6 +539,7 @@ impl Raft {
         Leadership {
             term: self.term,
             leader: self.leader,
+            foreign: self.foreign(),
             is_leader: self
                 .lead
                 .as_ref()

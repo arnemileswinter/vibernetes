@@ -44,6 +44,7 @@ use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_apiserver::zpages::Process;
 use v8s_client::{JoinToken, Server};
+use v8s_consensus::core::Leadership;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::kubernetes_service::{
     ControlPorts, KubernetesService, KubernetesServiceConfig,
@@ -749,6 +750,21 @@ fn with_informer_sync(
     health
 }
 
+fn follows(leadership: Leadership) -> Result<(), String> {
+    match leadership {
+        Leadership {
+            leader: Some(_), ..
+        } => Ok(()),
+        Leadership {
+            foreign: Some((leader, index)),
+            ..
+        } => Err(format!(
+            "this server does not follow the leader, member {leader:016x}: the two hold different states at log entry {index}"
+        )),
+        _ => Err("the control plane has no leader".to_owned()),
+    }
+}
+
 /// What `/livez`, `/readyz` and `/healthz` look at, under the names upstream tools know.
 /// Alive is a process whose store can take writes and whose consensus has not failed;
 /// ready is one that also can tell that it is up to date, knows a leader when the control
@@ -784,12 +800,7 @@ fn health_checks(
             None => Ok(()),
         });
         let leadership = member.node.leadership();
-        health.add("leader", &[Readyz], move || {
-            match leadership.borrow().leader {
-                Some(_) => Ok(()),
-                None => Err("the control plane has no leader".to_owned()),
-            }
-        });
+        health.add("leader", &[Readyz], move || follows(*leadership.borrow()));
     }
     let leaving = leaving.clone();
     health.add("shutdown", &[Readyz], move || {
@@ -1673,6 +1684,21 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_turned_the_leader_away_says_which_and_where() {
+        let nobody = Leadership::default();
+        assert_eq!(
+            follows(nobody),
+            Err("the control plane has no leader".to_owned())
+        );
+        let foreign = Some((0xAB, 7));
+        let why = follows(Leadership { foreign, ..nobody }).unwrap_err();
+        assert!(why.contains("00000000000000ab"), "{why}");
+        assert!(why.ends_with("log entry 7"), "{why}");
+        let leader = Some(2);
+        assert_eq!(follows(Leadership { leader, ..nobody }), Ok(()));
+    }
 
     #[test]
     fn the_node_port_range_is_two_ports_in_rising_order() {

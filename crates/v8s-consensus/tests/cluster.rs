@@ -659,6 +659,8 @@ async fn the_server_that_holds_the_state_follows_no_leader_without_it() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let status = cluster.node(1).status().await.unwrap();
         assert!(status.foreign.is_some() && status.leader.is_none());
+        let told = *cluster.node(1).leadership().borrow();
+        assert_eq!(told.foreign, status.foreign);
     }
     let (log, kv) = cluster.stop(1).await;
     assert_eq!(kv.get("before").as_deref(), Some("the log"));

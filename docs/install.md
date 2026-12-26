@@ -920,14 +920,17 @@ key of the cluster:
   file. Every connection is verified against the cluster's authority, whichever
   server it reaches.
 - How fast it turns: a server that refuses or closes connections is left at
-  once. A server that has vanished without closing is left when the node's
-  status update or lease renewal, each on a connection of its own, gets no
-  answer for 13 s; the other servers are
-  then dialled together, each with 3 s to answer. The lease is renewed every
-  10 s and lasts 40 s, so after the loss of a server the next renewal arrives
-  at most 27 s after the last one (10 s to the next renewal, 13 s without an
-  answer, 3 s to connect, under a second to repeat it), and the Node stays
-  `Ready`. Only those two requests carry the 13 s limit, which leaves time for an
+  once. When the node's status update or lease renewal, each on a connection of
+  its own, gets no answer for 13 s, the server has vanished or is slow. The other
+  servers are then dialled together, a quarter of a second apart and each with
+  10 s for it, and the first that is ready takes over, unless the answer comes
+  sooner. So a slow server is not left for a dead one, and keeps its nodes when
+  there is no other. The lease is renewed every 10 s and lasts 40 s; after the
+  loss of a server the next renewal arrives about 24 s after the last one (10 s
+  to the next renewal, 13 s without an answer, a moment to connect and repeat
+  it) and at most 34 s after it where the next server needs all of its 10 s to
+  connect, and the Node stays `Ready`.
+  Only those two requests carry the 13 s limit, which leaves time for an
   admission webhook that hangs for its default of 10 s: any other request may
   wait in a server's queue for as long as a request may take, and a vanished
   server is noticed by them through keepalive, after 45 s at most.

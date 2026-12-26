@@ -46,7 +46,7 @@ const UPDATE_PERIOD: Duration = Duration::from_secs(10);
 /// How long a server has to begin its answer to a status update or a lease renewal. Longer
 /// than an admission webhook that hangs may take by default, 10 s, or no renewal would
 /// ever count as done; and so short that the lease outlives, at the pace of such writes, a
-/// server that is gone: one write, this limit, 3 s to turn to another server, one write.
+/// server that is gone: one write, this limit, another server's handshake, one write.
 const HEARTBEAT_ANSWER: Duration = Duration::from_secs(13);
 /// An unchanged status is still posted this often.
 const REPORT_PERIOD: Duration = Duration::from_secs(300);

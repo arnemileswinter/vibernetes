@@ -263,9 +263,9 @@ tokio::task_local! {
 }
 
 /// Runs `calls` with a limit on how long a server may take to begin its answer to each
-/// request made in them. A client that reaches the API over a network gives up the
-/// server that exceeds it and turns to another one if it knows of any; a read is then
-/// repeated, a write fails. Other clients take no notice.
+/// request made in them. A client that reaches the API over a network then asks another
+/// server as well and goes on with the one that answers first. A read has that answer; a
+/// write fails if it is not the server that has it. Other clients take no notice.
 ///
 /// For the few calls that must not wait for a server that is gone, such as a heartbeat.
 /// The limit does not reach into tasks spawned by `calls`.

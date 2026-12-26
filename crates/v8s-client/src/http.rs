@@ -1,8 +1,8 @@
 //! [`Client`] over one multiplexed HTTP/2 connection.
 //!
 //! Every request and every watch is a stream of the same connection. The connection is
-//! opened on first use, replaced when it breaks or when the credentials change, and
-//! attempts to open it are paced. Failures reach the caller as the [`Status`] a server
+//! opened on first use, replaced when it breaks, when the credentials change or when
+//! another server answers sooner, and attempts to open it are paced. Failures reach the caller as the [`Status`] a server
 //! would have sent: 503 when the server cannot be reached, 504 when it does not answer in
 //! time.
 
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT, WARNING};
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::Deserialize;
@@ -31,7 +31,7 @@ use crate::config::{
     Config, Credentials, Error, Server, Servers, WarningHook, certificates_from_pem,
     private_key_from_pem, read, read_secret, read_token,
 };
-use crate::connection::{Sender, backoff, dial_any, jitter};
+use crate::connection::{Dials, Sender, backoff, dial_any, jitter};
 use crate::request::{self, Target};
 use crate::watch::Events;
 
@@ -144,8 +144,24 @@ struct State {
 /// Why a connection is given up.
 enum Broken {
     Transport(hyper::Error),
-    /// The server did not begin its answer in this time.
+    /// The server did not begin its answer in this time, and another one did.
     Silent(Duration),
+}
+
+/// Why there is no answer.
+enum Failure {
+    /// Not for want of a server: another attempt would not help.
+    Status(Status),
+    Broken(Broken),
+}
+
+/// A connection that is not in use yet.
+struct Opened {
+    sender: Sender,
+    bearer: Option<HeaderValue>,
+    server: Server,
+    credentials: Arc<Credentials>,
+    stamp: Option<Stamp>,
 }
 
 struct Connection {
@@ -170,6 +186,7 @@ struct Inner {
     identity: Arc<Identity>,
     /// Answers of 503 in a row on the current connection.
     unavailable: AtomicU32,
+    dials: Arc<Dials>,
     request_timeout: Duration,
     user_agent: HeaderValue,
     on_warning: WarningHook,
@@ -446,9 +463,9 @@ impl Inner {
     }
 
     /// The servers to try, in order: the one of the last connection first, or the one
-    /// after it when that connection failed, so that a server that went away is not what
+    /// after it when that connection `failed`, so that a server that went away is not what
     /// every new connection waits for.
-    fn candidates(&self, state: &State) -> Vec<Server> {
+    fn candidates(&self, state: &State, failed: bool) -> Vec<Server> {
         let mut servers = self.servers.list();
         if servers.is_empty() {
             servers.push(self.server.clone());
@@ -458,7 +475,7 @@ impl Inner {
             .as_ref()
             .and_then(|last| servers.iter().position(|server| server == last));
         if let Some(last) = last {
-            let first = (last + usize::from(state.failed)) % servers.len();
+            let first = (last + usize::from(failed)) % servers.len();
             servers.rotate_left(first);
         }
         if let Some((avoided, until)) = &state.avoid
@@ -495,52 +512,67 @@ impl Inner {
         if let Some(not_before) = state.not_before.take() {
             tokio::time::sleep_until(not_before.into()).await;
         }
-        let candidates = self.candidates(&state);
-        // After a failure no server is waited for longer than the others.
-        let patient = !state.failed;
-        let opened = async {
-            let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
-            let bearer = Self::bearer(&credentials).map_err(unavailable)?;
-            let (sender, server) = dial_any(candidates, &tls, patient)
-                .await
-                .map_err(unavailable)?;
-            Ok((sender, bearer, stamp, server))
-        };
-        match opened.await {
-            Ok((sender, bearer, stamp, server)) => {
-                if let Some(last) = state.server.as_ref().filter(|last| **last != server) {
-                    let reason = if state.failed { state.left_for } else { "" };
-                    tracing::info!(from = %last, to = %server, reason, "now using another API server");
-                }
-                let authority: Arc<str> = server.authority.as_str().into();
-                state.server = Some(server);
-                state.failed = false;
-                self.unavailable.store(0, Ordering::Relaxed);
-                state.failures = 0;
-                state.next_id += 1;
-                let id = state.next_id;
-                state.live = Some(Live {
-                    id,
-                    sender: sender.clone(),
-                    bearer: bearer.clone(),
-                    authority: authority.clone(),
-                    credentials,
-                    stamp,
-                    refreshed: Instant::now(),
-                });
-                Ok(Connection {
-                    id,
-                    sender,
-                    bearer,
-                    authority,
-                })
-            }
+        let candidates = self.candidates(&state, state.failed);
+        match self.open(candidates, credentials).await {
+            Ok(opened) => Ok(self.install(&mut state, opened)),
             Err(status) => {
                 state.failures = state.failures.saturating_add(1);
                 state.not_before = Some(Instant::now() + backoff(state.failures));
                 Err(status)
             }
         }
+    }
+
+    async fn open(&self, servers: Vec<Server>, credentials: Arc<Credentials>) -> Result<Opened> {
+        let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
+        let bearer = Self::bearer(&credentials).map_err(unavailable)?;
+        let (sender, server) = dial_any(servers, &tls, &self.dials)
+            .await
+            .map_err(unavailable)?;
+        Ok(Opened {
+            sender,
+            bearer,
+            server,
+            credentials,
+            stamp,
+        })
+    }
+
+    /// Makes it the connection of the requests from now on.
+    fn install(&self, state: &mut State, opened: Opened) -> Connection {
+        let Opened {
+            sender,
+            bearer,
+            server,
+            credentials,
+            stamp,
+        } = opened;
+        if let Some(last) = state.server.as_ref().filter(|last| **last != server) {
+            let reason = if state.failed { state.left_for } else { "" };
+            tracing::info!(from = %last, to = %server, reason, "now using another API server");
+        }
+        let authority: Arc<str> = server.authority.as_str().into();
+        state.server = Some(server);
+        state.failed = false;
+        self.unavailable.store(0, Ordering::Relaxed);
+        state.failures = 0;
+        state.next_id += 1;
+        let connection = Connection {
+            id: state.next_id,
+            sender,
+            bearer,
+            authority,
+        };
+        state.live = Some(Live {
+            id: connection.id,
+            sender: connection.sender.clone(),
+            bearer: connection.bearer.clone(),
+            authority: connection.authority.clone(),
+            credentials,
+            stamp,
+            refreshed: Instant::now(),
+        });
+        connection
     }
 
     /// Counts the answers of 503 in a row. A server that gives nothing else is left for
@@ -613,45 +645,117 @@ impl Inner {
         }
     }
 
-    /// One attempt. `Err(Err(_))` is a transport failure, which may be worth another attempt.
+    /// Sends the request on the connection and waits for the head of its answer.
+    async fn ask(
+        &self,
+        call: &Call,
+        connection: Connection,
+    ) -> Result<Response<Incoming>, Failure> {
+        let Connection {
+            mut sender,
+            bearer,
+            authority,
+            ..
+        } = connection;
+        let request = self
+            .request(call, bearer, &authority)
+            .map_err(Failure::Status)?;
+        let broken = |e| Failure::Broken(Broken::Transport(e));
+        sender.ready().await.map_err(broken)?;
+        sender.send_request(request).await.map_err(broken)
+    }
+
+    /// One attempt, with the id of the connection the answer came on.
     async fn attempt(
         &self,
         call: &Call,
         connection: Connection,
-    ) -> Result<(Reply, HeaderMap), Result<Status, (Broken, u64)>> {
-        let Connection {
-            id,
-            mut sender,
-            bearer,
-            authority,
-        } = connection;
-        let request = self.request(call, bearer, &authority).map_err(Ok)?;
-        let answered = async {
-            sender.ready().await?;
-            sender.send_request(request).await
-        };
+    ) -> Result<(Reply, HeaderMap, u64), Failure> {
+        let mut id = connection.id;
+        let mut asked = std::pin::pin!(self.ask(call, connection));
         // Only for callers that asked: a request may rightly wait in a server's queue.
         let response = match answer_limit() {
-            Some(deadline) => match tokio::time::timeout(deadline, answered).await {
-                Ok(answered) => answered,
-                Err(_) => return Err(Err((Broken::Silent(deadline), id))),
+            None => asked.await?,
+            Some(limit) => match tokio::time::timeout(limit, &mut asked).await {
+                Ok(answered) => answered?,
+                // One that is slow and one that is gone look alike from here. The request
+                // stays where it is, and whoever answers first is the server from then on.
+                Err(_) => tokio::select! {
+                    biased;
+                    answered = &mut asked => answered?,
+                    (opened, response) = self.ask_beside(call, limit) => {
+                        id = self.replace(id, opened).await;
+                        // A write is where it was sent: whether it was carried out is open.
+                        response.ok_or(Failure::Broken(Broken::Silent(limit)))?
+                    }
+                },
             },
-            None => answered.await,
-        }
-        .map_err(|e| Err((Broken::Transport(e), id)))?;
+        };
         let (parts, body) = response.into_parts();
         let payload = if call.streaming && parts.status.is_success() {
             Payload::Stream(body)
         } else {
-            Payload::Whole(collect(body).await.map_err(Ok)?)
+            Payload::Whole(collect(body).await.map_err(Failure::Status)?)
         };
-        Ok((
-            Reply {
-                status: parts.status,
-                payload,
-            },
-            parts.headers,
-        ))
+        let reply = Reply {
+            status: parts.status,
+            payload,
+        };
+        Ok((reply, parts.headers, id))
+    }
+
+    /// Asks one server after the other until one answers, each on a new connection: a read
+    /// is asked for itself, instead of a write whether the server is ready. Only the answer
+    /// to a read is handed on.
+    async fn ask_beside(
+        &self,
+        call: &Call,
+        limit: Duration,
+    ) -> (Opened, Option<Response<Incoming>>) {
+        let ready = Call::new(Method::GET, format!("{}/readyz", self.server.base_path));
+        let reads = call.method == Method::GET;
+        let asked = if reads { call } else { &ready };
+        let mut left = Vec::new();
+        let mut failures = 0;
+        loop {
+            if left.is_empty() {
+                let state = self.state.lock().await;
+                left = self.candidates(&state, true);
+            }
+            if let Ok(opened) = self.open(left.clone(), self.credentials()).await {
+                left.retain(|server| *server != opened.server);
+                let connection = Connection {
+                    id: 0,
+                    sender: opened.sender.clone(),
+                    bearer: opened.bearer.clone(),
+                    authority: opened.server.authority.as_str().into(),
+                };
+                let answer = tokio::time::timeout(limit, self.ask(asked, connection)).await;
+                if let Ok(Ok(response)) = answer
+                    && !response.status().is_server_error()
+                {
+                    return (opened, reads.then_some(response));
+                }
+            } else {
+                left.clear();
+            }
+            if left.is_empty() {
+                failures += 1;
+                tokio::time::sleep(backoff(failures)).await;
+            }
+        }
+    }
+
+    /// Puts the connection in the place of the one with that id, unless another has taken
+    /// it already.
+    async fn replace(&self, id: u64, opened: Opened) -> u64 {
+        let mut state = self.state.lock().await;
+        if state.live.as_ref().is_some_and(|live| live.id != id) {
+            return id;
+        }
+        state.failed = true;
+        state.left_for = "it did not answer in time";
+        self.install(&mut state, opened).id
     }
 
     async fn send(&self, call: &Call) -> Result<Reply> {
@@ -672,18 +776,16 @@ impl Inner {
         loop {
             let connection = self.connection().await?;
             let authority = connection.authority.clone();
-            let connection_id = connection.id;
+            let id = connection.id;
             let attempt =
                 tokio::time::timeout(self.request_timeout, self.attempt(call, connection));
-            let (reply, headers) = match attempt.await {
+            let (reply, headers, id) = match attempt.await {
                 Ok(Ok(answer)) => answer,
-                Ok(Err(Ok(status))) => return Err(status),
-                Ok(Err(Err((broken, id)))) => {
-                    let reason = match &broken {
-                        Broken::Transport(_) => "its connection broke",
-                        Broken::Silent(_) => "it did not answer in time",
-                    };
-                    self.discard(id, reason).await;
+                Ok(Err(Failure::Status(status))) => return Err(status),
+                Ok(Err(Failure::Broken(broken))) => {
+                    if matches!(broken, Broken::Transport(_)) {
+                        self.discard(id, "its connection broke").await;
+                    }
                     // A cancelled request never left; anything else may have been acted on.
                     let repeatable = call.method == Method::GET
                         || matches!(&broken, Broken::Transport(error) if error.is_canceled());
@@ -702,6 +804,10 @@ impl Inner {
                     });
                 }
                 Err(_) => {
+                    // The next one does not wait for it again before it looks elsewhere.
+                    if answer_limit().is_some() {
+                        self.discard(id, "it did not answer in time").await;
+                    }
                     return Err(Status::timeout(
                         &format!(
                             "no response from {authority} within {:?}",
@@ -712,7 +818,7 @@ impl Inner {
                 }
             };
             self.warn(&headers);
-            self.observe(connection_id, reply.status).await;
+            self.observe(id, reply.status).await;
             if let Some(wait) = retry_after(reply.status, &headers)
                 && retries_after < MAX_RETRY_AFTER
             {
@@ -847,6 +953,7 @@ impl HttpClient {
             inner: Arc::new(Inner {
                 servers: config.servers.unwrap_or_default(),
                 unavailable: AtomicU32::new(0),
+                dials: Arc::default(),
                 server: config.server,
                 identity: Arc::new(Identity {
                     trust: Mutex::new(Arc::new(config.trust)),
@@ -875,6 +982,7 @@ impl HttpClient {
                 servers: inner.servers.clone(),
                 identity: inner.identity.clone(),
                 unavailable: AtomicU32::new(0),
+                dials: Arc::default(),
                 request_timeout: inner.request_timeout,
                 user_agent: inner.user_agent.clone(),
                 on_warning: inner.on_warning.clone(),

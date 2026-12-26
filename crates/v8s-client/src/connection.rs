@@ -1,6 +1,9 @@
 //! One HTTP/2 connection to the API server, and the pacing of attempts to open it.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,6 +11,8 @@ use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 
@@ -15,11 +20,9 @@ use crate::config::Server;
 
 pub(crate) type Sender = http2::SendRequest<Full<Bytes>>;
 
-/// Time allowed for name resolution, TCP, TLS and the HTTP/2 preface together.
+/// Time allowed for name resolution, TCP, TLS and the HTTP/2 preface together. A server
+/// short of CPU needs seconds for it, and one that is gone holds up no other.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// The same for a server turned to because another one failed: the node's lease does
-/// not wait for a server that may be gone as well.
-const FAILOVER_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// The head start each server has over the next one in the list.
 const DIAL_STAGGER: Duration = Duration::from_millis(250);
 
@@ -43,9 +46,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DialError {
     #[error("connecting to {0}: {1}")]
-    Connect(String, std::io::Error),
-    #[error("connecting to {0}: timed out")]
-    Timeout(String),
+    Connect(String, io::Error),
+    #[error("connecting to {0}: timed out, {1}")]
+    Timeout(String, &'static str),
     #[error("no API server is known")]
     NoServer,
     #[error("server {0} does not speak HTTP/2")]
@@ -54,35 +57,52 @@ pub(crate) enum DialError {
     Handshake(String, hyper::Error),
 }
 
+/// The addresses a client dials now. Several names may lead to one server, and one that is
+/// slow to shake hands is not helped by being asked to do it more than once at a time.
+#[derive(Default)]
+pub(crate) struct Dials(Mutex<BTreeMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Dials {
+    /// Waits until nobody else dials the address.
+    async fn turn(&self, address: SocketAddr) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            turns.entry(address).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+}
+
 /// Connects to the first of `servers` that completes the handshake. They are tried at
 /// once, each a moment after the one before it, so that one that does not answer costs
-/// the others nothing. `patient` gives the first the full time to answer.
+/// the others nothing.
 pub(crate) async fn dial_any(
     servers: Vec<Server>,
     tls: &Arc<ClientConfig>,
-    patient: bool,
+    dials: &Arc<Dials>,
 ) -> Result<(Sender, Server), DialError> {
     let mut attempts = tokio::task::JoinSet::new();
     for (place, server) in servers.into_iter().enumerate() {
-        let tls = tls.clone();
-        let within = if place == 0 && patient {
-            DIAL_TIMEOUT
-        } else {
-            FAILOVER_DIAL_TIMEOUT
-        };
+        let (tls, dials) = (tls.clone(), dials.clone());
         let head_start = DIAL_STAGGER.saturating_mul(u32::try_from(place).unwrap_or(u32::MAX));
         attempts.spawn(async move {
             tokio::time::sleep(head_start).await;
-            let dialed = dial(&server, tls, within).await;
-            (server, dialed)
+            let began = Instant::now();
+            let dialed = dial(&server, tls, &dials).await;
+            (server, began.elapsed(), dialed)
         });
     }
     let mut failed = DialError::NoServer;
     while let Some(attempt) = attempts.join_next().await {
         match attempt {
-            Ok((server, Ok(sender))) => return Ok((sender, server)),
-            Ok((_, Err(error))) => {
-                tracing::debug!(%error, "API server not reached");
+            // The turn ends after the attempts that wait for it.
+            Ok((server, _, Ok((sender, _turn)))) => {
+                attempts.abort_all();
+                return Ok((sender, server));
+            }
+            Ok((_, took, Err(error))) => {
+                tracing::info!(%error, ?took, "API server not reached");
                 failed = error;
             }
             Err(_) => {}
@@ -94,47 +114,73 @@ pub(crate) async fn dial_any(
 async fn dial(
     server: &Server,
     tls: Arc<ClientConfig>,
-    within: Duration,
+    dials: &Dials,
+) -> Result<(Sender, OwnedMutexGuard<()>), DialError> {
+    let step = Mutex::new("resolving its name");
+    let at = |now| *step.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    let refused = |error| DialError::Connect(server.authority.clone(), error);
+    let open = async {
+        let addresses = tokio::net::lookup_host((server.host.as_str(), server.port))
+            .await
+            .map_err(refused)?;
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "its name has no address");
+        for address in addresses {
+            at("waiting for another attempt at its address");
+            let turn = dials.turn(address).await;
+            at("connecting");
+            match TcpStream::connect(address).await {
+                Ok(tcp) => {
+                    at("in the TLS handshake");
+                    let sender = shake_hands(server, tls, tcp).await?;
+                    return Ok((sender, turn));
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(refused(last))
+    };
+    let opened = tokio::time::timeout(DIAL_TIMEOUT, open).await;
+    opened.unwrap_or_else(|_| {
+        let step = *step.lock().unwrap_or_else(PoisonError::into_inner);
+        Err(DialError::Timeout(server.authority.clone(), step))
+    })
+}
+
+async fn shake_hands(
+    server: &Server,
+    tls: Arc<ClientConfig>,
+    tcp: TcpStream,
 ) -> Result<Sender, DialError> {
     let authority = || server.authority.clone();
-    let open = async {
-        let tcp = TcpStream::connect((server.host.as_str(), server.port))
-            .await
-            .map_err(|e| DialError::Connect(authority(), e))?;
-        tcp.set_nodelay(true)
-            .map_err(|e| DialError::Connect(authority(), e))?;
-        let stream = TlsConnector::from(tls)
-            .connect(server.tls_name.clone(), tcp)
-            .await
-            .map_err(|e| DialError::Connect(authority(), e))?;
-        if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-            return Err(DialError::NoHttp2(authority()));
-        }
-        let (sender, connection) = http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .adaptive_window(false)
-            .initial_stream_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .max_frame_size(MAX_FRAME)
-            .max_header_list_size(MAX_HEADER_LIST)
-            .max_send_buf_size(MAX_SEND_BUFFER)
-            .keep_alive_interval(KEEP_ALIVE_INTERVAL)
-            .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
-            .keep_alive_while_idle(true)
-            .handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| DialError::Handshake(authority(), e))?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::debug!(%error, "API server connection closed");
-            }
-        });
-        Ok(sender)
-    };
-    match tokio::time::timeout(within, open).await {
-        Ok(result) => result,
-        Err(_) => Err(DialError::Timeout(authority())),
+    tcp.set_nodelay(true)
+        .map_err(|e| DialError::Connect(authority(), e))?;
+    let stream = TlsConnector::from(tls)
+        .connect(server.tls_name.clone(), tcp)
+        .await
+        .map_err(|e| DialError::Connect(authority(), e))?;
+    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Err(DialError::NoHttp2(authority()));
     }
+    let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .adaptive_window(false)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_frame_size(MAX_FRAME)
+        .max_header_list_size(MAX_HEADER_LIST)
+        .max_send_buf_size(MAX_SEND_BUFFER)
+        .keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| DialError::Handshake(authority(), e))?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "API server connection closed");
+        }
+    });
+    Ok(sender)
 }
 
 /// How long to wait before attempt number `failures + 1`: exponential, capped, and spread

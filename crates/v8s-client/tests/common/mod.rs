@@ -106,6 +106,8 @@ pub enum Fault {
     },
     /// Never answers.
     Hang,
+    /// Answers after this time.
+    Late(Duration),
 }
 
 impl Fault {
@@ -526,6 +528,10 @@ impl Handler for Api {
         request: Request<Incoming>,
         connection: Arc<ConnectionInfo>,
     ) -> Response<Body> {
+        // Asked by the client itself, not by its caller.
+        if request.uri().path() == "/readyz" {
+            return respond(200, "ok");
+        }
         let (parts, body) = request.into_parts();
         let seen = Seen {
             method: parts.method,
@@ -550,6 +556,10 @@ impl Handler for Api {
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
             Some(Fault::Hang) => std::future::pending().await,
+            Some(Fault::Late(by)) => {
+                tokio::time::sleep(by).await;
+                self.api(&seen).await
+            }
             Some(Fault::Respond {
                 code,
                 headers,

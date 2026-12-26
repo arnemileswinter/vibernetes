@@ -3,11 +3,14 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::{Fault, TestServer};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
 use v8s_api::client::{
     Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions, answered_within,
 };
@@ -142,7 +145,7 @@ const LIMIT: Duration = Duration::from_secs(1);
 
 /// A machine that takes connections and says nothing on them, not even a handshake.
 async fn mute() -> Server {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = Server::at(listener.local_addr().unwrap()).unwrap();
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -186,6 +189,86 @@ async fn a_server_that_stops_answering_without_closing_costs_one_deadline() {
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(2500), "{took:?}");
     assert_eq!(second.api.seen().len(), before + 1);
+}
+
+/// What a server short of CPU sees of its clients' attempts to connect.
+#[derive(Default)]
+struct Handshakes {
+    begun: AtomicUsize,
+    running: AtomicUsize,
+    /// The most that ran at the same time.
+    together: AtomicUsize,
+}
+
+/// `server` under two names, with handshakes that take `delay`.
+async fn short_of_cpu(server: &TestServer, delay: Duration) -> (Vec<Server>, Arc<Handshakes>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let by_name = Server::parse(&format!("https://localhost:{}", at.port()), None).unwrap();
+    let (server, handshakes) = (server.addr, Arc::new(Handshakes::default()));
+    let seen = handshakes.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                seen.begun.fetch_add(1, Ordering::Relaxed);
+                let running = seen.running.fetch_add(1, Ordering::Relaxed) + 1;
+                seen.together.fetch_max(running, Ordering::Relaxed);
+                let mut hello = Vec::new();
+                let given_up =
+                    async { while client.read_buf(&mut hello).await.is_ok_and(|read| read > 0) {} };
+                let given_up = tokio::time::timeout(delay, given_up).await.is_ok();
+                seen.running.fetch_sub(1, Ordering::Relaxed);
+                if !given_up {
+                    let mut server = TcpStream::connect(server).await.unwrap();
+                    server.write_all(&hello).await.unwrap();
+                    let _ = copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    (vec![by_name, Server::at(at).unwrap()], handshakes)
+}
+
+#[tokio::test]
+async fn a_slow_server_is_waited_for_and_keeps_its_connection() {
+    let slow = TestServer::start().await;
+    let (names, handshakes) = short_of_cpu(&slow, Duration::from_secs(4)).await;
+    let mut config = slow.config(Credentials::Anonymous);
+    config.servers = Some(Servers::new(names));
+    let client = HttpClient::new(config).unwrap();
+    create(&client, "a").await;
+    assert_eq!(handshakes.begun.load(Ordering::Relaxed), 1);
+
+    // As the renewals of a lease: every answer comes after the limit, and each arrives.
+    let late = LIMIT + Duration::from_millis(1500);
+    for name in ["b", "c", "d"] {
+        slow.api.fault(Fault::Late(late));
+        answered_within(LIMIT, create(&client, name)).await;
+    }
+    slow.api.fault(Fault::Late(late));
+    assert_eq!(answered_within(LIMIT, listed(&client)).await, 4);
+    assert_eq!(common::connections(&slow), 1);
+    assert_eq!(slow.api.seen().len(), 5);
+    // Another connection was asked for beside it, never by both names at the same time.
+    assert!(handshakes.begun.load(Ordering::Relaxed) > 1);
+    assert_eq!(handshakes.together.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_ready_is_not_turned_to() {
+    let first = TestServer::start().await;
+    let second = first.replica().await;
+    let third = first.replica().await;
+    let servers = vec![address(&first), address(&second), address(&third)];
+    let client = impatient(&first, servers);
+    create(&client, "a").await;
+    first.api.fault(Fault::Hang);
+    second.api.fault(Fault::status(503, &[]));
+    assert_eq!(answered_within(LIMIT, listed(&client)).await, 1);
+    assert_eq!(third.api.seen().len(), 1);
+    assert_eq!(listed(&client).await, 1);
+    assert_eq!(third.api.seen().len(), 2);
 }
 
 #[tokio::test]

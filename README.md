@@ -180,6 +180,12 @@ commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 | `nix/module.nix` | NixOS module |
 | `dist/vibernetes.service` | systemd unit for other distributions |
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md)
+has the setup and the rules. Report a vulnerability in private, as described in
+[SECURITY.md](SECURITY.md).
+
 ## Licence
 
 Apache-2.0, see [LICENSE](LICENSE). What comes from other projects is in

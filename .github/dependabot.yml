@@ -9,6 +9,10 @@ updates:
       default-days: 7
     allow:
       - dependency-type: all
+    ignore:
+      # k8s-openapi has jiff 0.2 in its public types.
+      - dependency-name: jiff
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: fix(deps)
     groups:

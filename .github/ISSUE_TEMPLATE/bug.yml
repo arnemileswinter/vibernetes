@@ -1,0 +1,41 @@
+name: Bug
+description: Something does not work, or not as in upstream Kubernetes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        For a vulnerability use "Report a vulnerability" under Security instead. What
+        differs from upstream on purpose is in
+        [docs/differences.md](https://github.com/arnemileswinter/vibernetes/blob/main/docs/differences.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands and manifests, as small as possible.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `vibernetes --version`
+    validations:
+      required: true
+  - type: textarea
+    id: machines
+    attributes:
+      label: Machines
+      description: Linux distribution, kernel, x86-64 or aarch64, containerd version, number of servers and agents
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "From `journalctl -u vibernetes`. Remove addresses and names you do not want to publish."
+      render: text

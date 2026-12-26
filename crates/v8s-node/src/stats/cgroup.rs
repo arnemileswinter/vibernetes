@@ -1,8 +1,14 @@
 //! The figures of one cgroup, from the files the kernel keeps in its directory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The cgroup crun makes in the scope of a container for its processes.
+pub(crate) const CRUN_CGROUP: &str = "container";
+/// A container may make cgroups of its own; its processes are not searched for in more.
+const MAX_CGROUPS_OF_CONTAINER: usize = 256;
 
 /// The lines of a `key value` file such as `memory.stat`.
 fn keyed(content: &str) -> HashMap<&str, u64> {
@@ -48,6 +54,21 @@ pub(crate) fn cpu(dir: &Path) -> Option<CpuTime> {
         burst_periods: field("nr_bursts"),
         burst_nanos: nanos("burst_usec"),
     })
+}
+
+/// The CPU time of the container with this scope. crun sets the quota a second time on the
+/// cgroup below the scope, where it runs out first: the scope itself counts hardly any of
+/// the throttling.
+pub(crate) fn cpu_of_container(scope: &Path) -> Option<CpuTime> {
+    let mut time = cpu(scope)?;
+    if let Some(inner) = cpu(&scope.join(CRUN_CGROUP)) {
+        time.periods = time.periods.max(inner.periods);
+        time.throttled_periods = time.throttled_periods.max(inner.throttled_periods);
+        time.throttled_nanos = time.throttled_nanos.max(inner.throttled_nanos);
+        time.burst_periods = time.burst_periods.max(inner.burst_periods);
+        time.burst_nanos = time.burst_nanos.max(inner.burst_nanos);
+    }
+    Some(time)
 }
 
 /// Memory of a cgroup and everything below it.
@@ -223,10 +244,84 @@ pub(crate) fn io(dir: &Path) -> Vec<DeviceIo> {
         .collect()
 }
 
+fn oom_kills_in(file: &Path) -> u64 {
+    let events = std::fs::read_to_string(file).unwrap_or_default();
+    keyed(&events).get("oom_kill").copied().unwrap_or(0)
+}
+
 /// Processes of this cgroup, not of those below it, that an OOM kill ended.
 pub(crate) fn oom_kills(dir: &Path) -> u64 {
-    let events = std::fs::read_to_string(dir.join("memory.events.local")).unwrap_or_default();
-    keyed(&events).get("oom_kill").copied().unwrap_or(0)
+    oom_kills_in(&dir.join("memory.events.local"))
+}
+
+/// As [`oom_kills`], of a container, wherever below its scope the processes were.
+pub(crate) fn oom_kills_of_container(scope: &Path) -> u64 {
+    oom_kills_in(&scope.join("memory.events"))
+}
+
+/// The processes of this cgroup, not of those below it.
+pub(crate) fn processes(dir: &Path) -> io::Result<Vec<u32>> {
+    let listed = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+    Ok(listed.lines().filter_map(|pid| pid.parse().ok()).collect())
+}
+
+/// The processes of a container.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Processes {
+    /// The one nearest to the container's scope, which is the one the runtime started
+    /// unless the container moved it.
+    pub first: Option<u32>,
+    /// `None` when not all could be read.
+    pub all: Option<Vec<u32>>,
+}
+
+/// The processes in the scope of a container and in the cgroups below it: runc leaves them
+/// in the scope, crun puts them into a cgroup of their own there.
+pub(crate) fn processes_of_container(scope: &Path) -> Processes {
+    let mut first = None;
+    let mut all = Vec::new();
+    let mut complete = true;
+    let mut seen = 1;
+    let mut left = VecDeque::from([scope.to_path_buf()]);
+    while let Some(dir) = left.pop_front() {
+        match processes(&dir) {
+            Ok(found) => {
+                first = first.or_else(|| found.first().copied());
+                all.extend(found);
+            }
+            // One below went since it was listed, or holds threads of processes that
+            // are listed above it.
+            Err(error)
+                if dir != scope
+                    && (error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error()
+                            == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error())) => {}
+            Err(_) => complete = false,
+        }
+        let mut below: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .take(MAX_CGROUPS_OF_CONTAINER + 1 - seen)
+            .collect();
+        seen += below.len();
+        if seen > MAX_CGROUPS_OF_CONTAINER {
+            complete = false;
+            below.pop();
+            seen -= 1;
+        }
+        below.sort_unstable();
+        left.extend(below);
+    }
+    // One that moved meanwhile is found twice.
+    all.sort_unstable();
+    all.dedup();
+    Processes {
+        first,
+        all: complete.then_some(all),
+    }
 }
 
 /// When a cgroup was made, in seconds since the Unix epoch; 0 when it does not exist. Its
@@ -305,5 +400,38 @@ mod tests {
         assert_eq!((io[0].reads, io[0].written_bytes, io[0].cost), (3, 2, None));
         assert_eq!((io[1].major, io[1].cost.unwrap().wait), (259, 10));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn processes_of_a_container_are_found_below_its_scope() {
+        let scope = std::env::temp_dir().join(format!("v8s-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scope);
+        let write = |dir: &str, pids: &str| {
+            let dir = scope.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cgroup.procs"), pids).unwrap();
+        };
+        assert_eq!(processes_of_container(&scope), Processes::default());
+        write("", "9\n4\n");
+        let found = |first: u32, all: &[u32]| Processes {
+            first: Some(first),
+            all: Some(all.to_vec()),
+        };
+        assert_eq!(processes_of_container(&scope), found(9, &[4, 9]));
+        write("", "");
+        write("container", "9\n");
+        write("container/a", "4\n9\n");
+        std::fs::create_dir(scope.join("container/gone")).unwrap();
+        assert_eq!(processes_of_container(&scope), found(9, &[4, 9]));
+
+        for number in 3..MAX_CGROUPS_OF_CONTAINER {
+            write(&format!("container/a/{number}"), "");
+        }
+        std::fs::remove_dir(scope.join("container/gone")).unwrap();
+        assert_eq!(processes_of_container(&scope), found(9, &[4, 9]));
+        write("container/a/b", "");
+        let too_many = processes_of_container(&scope);
+        assert_eq!((too_many.first, too_many.all), (Some(9), None));
+        std::fs::remove_dir_all(&scope).unwrap();
     }
 }

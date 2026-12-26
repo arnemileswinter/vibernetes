@@ -30,8 +30,21 @@ impl Drop for Tree {
     }
 }
 
+/// Where the OCI runtime leaves the processes of a container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// In the scope systemd made.
+    Runc,
+    /// In a cgroup below it.
+    Crun,
+}
+
 impl Tree {
     fn new() -> Self {
+        Self::of(Layout::Runc)
+    }
+
+    fn of(layout: Layout) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!(
             "v8s-cadvisor-{}-{}",
@@ -92,10 +105,16 @@ impl Tree {
         tree.write(&format!("{pod}/cpu.stat"), "usage_usec 3000000\n");
         tree.write(&format!("{pod}/pids.current"), "5\n");
         let sandbox = format!("{pod}/cri-containerd-box.scope");
-        tree.write(&format!("{sandbox}/cgroup.procs"), "70\n");
+        let inner = match layout {
+            Layout::Runc => "",
+            Layout::Crun => "container/",
+        };
+        for scope in [&sandbox, &format!("{pod}/cri-containerd-abc.scope")] {
+            tree.write(&format!("{scope}/cgroup.procs"), "");
+        }
+        tree.write(&format!("{sandbox}/{inner}cgroup.procs"), "70\n");
         let app = format!("{pod}/cri-containerd-abc.scope");
         for (file, content) in [
-            ("cgroup.procs", "71\n72\n"),
             (
                 "cpu.stat",
                 "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n\
@@ -121,12 +140,27 @@ impl Tree {
             ("memory.swap.max", "max\n"),
             ("memory.swap.current", "12\n"),
             ("memory.events", "max 3\noom_kill 1\n"),
-            ("memory.events.local", "oom_kill 1\n"),
             ("io.stat", "8:0 rbytes=100 wbytes=200 rios=3 wios=4\n"),
             ("pids.current", "9\n"),
             ("pids.max", "64\n"),
         ] {
             tree.write(&format!("{app}/{file}"), content);
+        }
+        tree.write(&format!("{app}/{inner}cgroup.procs"), "71\n72\n");
+        tree.write(&format!("{app}/{inner}memory.events.local"), "oom_kill 1\n");
+        if layout == Layout::Crun {
+            // The kernel throttles where the processes are; systemd has the quota rounded.
+            tree.write(
+                &format!("{app}/cpu.stat"),
+                "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n\
+                 nr_periods 9\nnr_throttled 0\nthrottled_usec 0\n",
+            );
+            tree.write(
+                &format!("{app}/{inner}cpu.stat"),
+                "usage_usec 2500000\nnr_periods 10\nnr_throttled 4\nthrottled_usec 1500000\n",
+            );
+            tree.write(&format!("{app}/cpu.max"), "60000 100000\n");
+            tree.write(&format!("{app}/{inner}cpu.max"), "50000 100000\n");
         }
         tree.write(
             "proc/71/limits",
@@ -203,10 +237,22 @@ fn document(cgroups: Cgroups) -> String {
     cgroups.write(&[pod()], Format::Text)
 }
 
+fn scrape(layout: Layout) -> String {
+    document(Tree::of(layout).files().read(Some(&owners()), TIME_MS))
+}
+
 #[test]
 fn a_container_has_every_figure_of_its_cgroup() {
-    let text = document(cgroups());
-    let samples = samples(&text);
+    has_every_figure(&scrape(Layout::Runc));
+}
+
+#[test]
+fn a_container_of_crun_has_every_figure_of_its_cgroup() {
+    has_every_figure(&scrape(Layout::Crun));
+}
+
+fn has_every_figure(text: &str) {
+    let samples = samples(text);
     let id = format!(
         "/{}/cri-containerd-abc.scope",
         pod_cgroup_path(&pod()).display()
@@ -294,8 +340,16 @@ fn a_container_has_every_figure_of_its_cgroup() {
 
 #[test]
 fn a_pod_is_named_by_its_cgroup_and_its_sandbox_has_the_network() {
-    let text = document(cgroups());
-    let samples = samples(&text);
+    is_named_and_has_the_network(&scrape(Layout::Runc));
+}
+
+#[test]
+fn a_pod_of_crun_is_named_by_its_cgroup_and_its_sandbox_has_the_network() {
+    is_named_and_has_the_network(&scrape(Layout::Crun));
+}
+
+fn is_named_and_has_the_network(text: &str) {
+    let samples = samples(text);
     let id = format!("/{}", pod_cgroup_path(&pod()).display());
     let whole = [
         ("container", ""),
@@ -378,6 +432,46 @@ fn what_cannot_be_read_of_one_process_is_not_reported_too_low() {
     let procs = format!("{}/cri-containerd-abc.scope/cgroup.procs", tree.pod());
     std::fs::remove_file(tree.root.join(procs)).unwrap();
     assert_eq!(counted(&tree), [None, None, None]);
+}
+
+#[test]
+fn cgroups_a_container_makes_are_counted_as_its_own() {
+    let tree = Tree::of(Layout::Crun);
+    let inner = format!("{}/cri-containerd-abc.scope/container", tree.pod());
+    tree.write(&format!("{inner}/cgroup.procs"), "");
+    tree.write(&format!("{inner}/init.scope/cgroup.procs"), "71\n");
+    tree.write(
+        &format!("{inner}/system.slice/a.service/cgroup.procs"),
+        "72\n",
+    );
+    // This one moved while the list was made.
+    tree.write(
+        &format!("{inner}/system.slice/b.service/cgroup.procs"),
+        "72\n73\n",
+    );
+    assert_eq!(counted(&tree), [Some(3.0), Some(2.0), Some(1.0)]);
+    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let samples = samples(&text);
+    let app = [("container", "app")];
+    assert_eq!(find(&samples, "container_ulimits_soft", &app).value, -1.0);
+    assert!(
+        !text.contains(".scope/container"),
+        "what is below a scope is no cgroup of its own"
+    );
+    let processes = |id: &str| {
+        let of = |s: &&v8s_metrics::Sample<'_>| s.name == "container_processes";
+        let row = samples
+            .iter()
+            .filter(of)
+            .find(|s| s.label("id") == Some(id));
+        row.map(|s| s.value)
+    };
+    let pod = format!("/{}", pod_cgroup_path(&pod()).display());
+    assert_eq!(
+        processes(&format!("{pod}/cri-containerd-box.scope")),
+        Some(1.0),
+        "not those of the pod's other containers"
+    );
 }
 
 #[test]

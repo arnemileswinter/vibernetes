@@ -10,7 +10,7 @@ use super::machine::{self, Disk, MachineFacts};
 use crate::cri::{Runtime, v1};
 use crate::node::Machine;
 use crate::pod::runtime_pod::{CONTAINER_NAME_LABEL, POD_NAME_LABEL, POD_NAMESPACE_LABEL};
-use crate::stats::cgroup::{self, CpuTime, DeviceIo, Memory, Pressure};
+use crate::stats::cgroup::{self, CpuTime, DeviceIo, Memory, Pressure, Processes};
 use crate::stats::host::{self, Interface};
 use crate::stats::{CONTAINER_SCOPE, PODS_CGROUP, RUNTIME_CGROUP};
 use crate::{Clock, Config, sys};
@@ -119,6 +119,14 @@ fn shares(weight: u64) -> u64 {
     }
 }
 
+/// The container or sandbox whose scope this is.
+fn container_id(dir: &Path) -> Option<&str> {
+    dir.file_name()?
+        .to_str()?
+        .strip_suffix(".scope")?
+        .strip_prefix(CONTAINER_SCOPE)
+}
+
 fn cpu_spec(dir: &Path) -> CpuSpec {
     let max = read(&dir.join("cpu.max"));
     let (quota, period) = max.trim().split_once(' ').unwrap_or_default();
@@ -126,6 +134,20 @@ fn cpu_spec(dir: &Path) -> CpuSpec {
         period: period.parse().unwrap_or(0),
         quota: quota.parse().ok(),
         shares: shares(cgroup::number(&dir.join("cpu.weight")).unwrap_or(0)),
+    }
+}
+
+/// As [`cpu_spec`], of the container with this scope. systemd rounds a quota up; crun
+/// writes the exact one to the cgroup below the scope.
+fn cpu_spec_of_container(scope: &Path) -> CpuSpec {
+    let spec = cpu_spec(scope);
+    let inner = cpu_spec(&scope.join(cgroup::CRUN_CGROUP));
+    if inner.quota.is_none() {
+        return spec;
+    }
+    CpuSpec {
+        shares: spec.shares,
+        ..inner
     }
 }
 
@@ -202,7 +224,8 @@ impl Files {
         format!("/{}", below.display())
     }
 
-    /// The directories to report, each once.
+    /// The directories to report, each once. What is below the scope of a container is
+    /// part of the container, which may make as many cgroups there as it likes.
     fn directories(&self) -> BTreeSet<PathBuf> {
         let own = host::own_cgroup(&self.proc);
         let roots = own
@@ -218,12 +241,14 @@ impl Files {
             if found.contains(&dir) {
                 continue;
             }
-            let children = std::fs::read_dir(&dir).into_iter().flatten().flatten();
-            left.extend(
-                children
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                    .map(|entry| entry.path()),
-            );
+            if container_id(&dir).is_none() {
+                let children = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+                left.extend(
+                    children
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path()),
+                );
+            }
             found.insert(dir);
         }
         found
@@ -276,21 +301,31 @@ impl Files {
 
     fn row(&self, dir: &Path, owner: Owner, time_ms: i64) -> Row {
         let whole_machine = dir == self.cgroup_root;
-        let processes: Option<Vec<u32>> = std::fs::read_to_string(dir.join("cgroup.procs"))
-            .ok()
-            .map(|pids| pids.lines().filter_map(|pid| pid.parse().ok()).collect());
-        let count = processes.as_ref().map(|pids| pids.len() as u64);
-        let descriptors = processes
-            .as_ref()
-            .and_then(|pids| descriptors(&self.proc, pids).ok());
-        // The first process of a container is the one the runtime started.
-        let first = if whole_machine {
-            Some(1)
+        let container = container_id(dir).is_some();
+        let processes = if container {
+            cgroup::processes_of_container(dir)
         } else {
-            processes
-                .and_then(|pids| pids.first().copied())
-                .filter(|_| !owner.id.is_empty())
+            Processes {
+                first: whole_machine.then_some(1),
+                all: cgroup::processes(dir).ok(),
+            }
         };
+        let (cpu, cpu_spec, oom_kills) = if container {
+            (
+                cgroup::cpu_of_container(dir),
+                cpu_spec_of_container(dir),
+                cgroup::oom_kills_of_container(dir),
+            )
+        } else {
+            (cgroup::cpu(dir), cpu_spec(dir), cgroup::oom_kills(dir))
+        };
+        let count = processes.all.as_ref().map(|pids| pids.len() as u64);
+        let descriptors = processes
+            .all
+            .and_then(|pids| descriptors(&self.proc, &pids).ok());
+        let first = processes
+            .first
+            .filter(|_| whole_machine || !owner.id.is_empty());
         let started = cgroup::made(dir).max(self.machine.booted);
         let mut memory = cgroup::memory(dir);
         if whole_machine && let Some(memory) = &mut memory {
@@ -307,14 +342,14 @@ impl Files {
                 started
             },
             started,
-            cpu: cgroup::cpu(dir),
-            cpu_spec: cpu_spec(dir),
+            cpu,
+            cpu_spec,
             memory,
             io: cgroup::io(dir),
             cpu_pressure: cgroup::pressure(dir, "cpu"),
             memory_pressure: cgroup::pressure(dir, "memory"),
             io_pressure: cgroup::pressure(dir, "io"),
-            oom_kills: cgroup::oom_kills(dir),
+            oom_kills,
             processes: count,
             sockets: descriptors.as_ref().and_then(|them| sockets(them).ok()),
             descriptors: descriptors.map(|them| them.len() as u64),
@@ -336,12 +371,7 @@ impl Files {
         let disks = machine::disks(&read(&self.proc.join("diskstats")));
         let mut rows = Vec::new();
         for dir in self.directories() {
-            let scope = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".scope"))
-                .and_then(|name| name.strip_prefix(CONTAINER_SCOPE));
-            let owner = match (scope, owners) {
+            let owner = match (container_id(&dir), owners) {
                 (Some(_), None) => continue,
                 (Some(id), Some(owners)) => owners.get(id).cloned().unwrap_or_default(),
                 (None, _) => Owner::default(),

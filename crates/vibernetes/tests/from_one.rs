@@ -134,11 +134,19 @@ async fn started(settings: &Settings) -> Member {
 
 /// A server that `first` lets in, once it votes.
 async fn joined(first: &Settings, dir: &Dir) -> Member {
-    let asked = first.dir.clone();
-    let token = tokio::task::spawn_blocking(move || member::ask(&asked, "token"))
-        .await
-        .unwrap()
-        .unwrap();
+    let token = loop {
+        let asked = first.dir.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            member::ask(&asked, "token").map_err(|error| error.to_string())
+        });
+        match answer.await.unwrap() {
+            // After a reset, those from before it are ended first.
+            Err(refused) if refused.contains("ask again in a moment") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            answer => break answer.unwrap(),
+        }
+    };
     let shown = first.dir.join(format!("token-{}", first.advertise.port()));
     write_private(&shown, token.as_bytes()).unwrap();
     let join = Mode::Join {

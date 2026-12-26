@@ -34,6 +34,29 @@ EXPECTED_EMPTY = {
     r"kubelet_volume_stats_": "no volume of a CSI driver here; csi-check covers it",
     r'code=~"[45]\.\.|kubelet_\w+_errors_total': "nothing failed",
 }
+# The same for single queries, by their whole text.
+EXPECTED_EMPTY_QUERIES = {
+    **dict.fromkeys(
+        [
+            'sum(rate(rest_client_requests_total{job="kube-controller-manager", instance=~".+",code=~"2.."}[1m]))',
+            'sum(rate(rest_client_requests_total{job="kube-controller-manager", instance=~".+",code=~"3.."}[1m]))',
+            'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{cluster="", job="kube-controller-manager", instance=~".+", verb="POST"}[1m])) by (verb, le))',
+            'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{cluster="", job="kube-controller-manager", instance=~".+", verb="GET"}[1m])) by (verb, le))',
+            'sum(rate(rest_client_requests_total{cluster="", job="kube-scheduler", instance=~".+",code=~"2.."}[1m]))',
+            'sum(rate(rest_client_requests_total{cluster="", job="kube-scheduler", instance=~".+",code=~"3.."}[1m]))',
+            'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{cluster="", job="kube-scheduler", instance=~".+", verb="POST"}[1m])) by (verb, le))',
+            'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{cluster="", job="kube-scheduler", instance=~".+", verb="GET"}[1m])) by (verb, le))',
+        ],
+        "the control loops call the registry in the process and make no HTTP requests",
+    ),
+    **dict.fromkeys(
+        [
+            'sum(rate(rest_client_requests_total{cluster="",job="kubelet", metrics_path="/metrics", instance=~".+",code=~"3.."}[1m]))',
+            'sum(rate(rest_client_requests_total{cluster="",job="kube-proxy", instance=~".+",code=~"3.."}[1m]))',
+        ],
+        "the API server answers neither of them with a redirect",
+    ),
+}
 
 kubectl = Kubectl()
 monitoring = None
@@ -369,6 +392,11 @@ def filled_in(expression, pod):
     return re.sub(r"\$(?:\{(\w+)(?::\w+)?\}|(\w+))", choice, expression)
 
 
+def is_expected_empty(expression):
+    whole = " ".join(expression.split())
+    return whole in EXPECTED_EMPTY_QUERIES or any(re.search(known, expression) for known in EXPECTED_EMPTY)
+
+
 def dashboards():
     """The queries of the Kubernetes dashboards return data."""
     pod = pod_of("web", WORKLOAD)
@@ -387,7 +415,7 @@ def dashboards():
         for expression in list(waiting):
             if ask("query", query=expression)["result"]:
                 del waiting[expression]
-        return not [e for e in waiting if not any(re.search(known, e) for known in EXPECTED_EMPTY)]
+        return not [e for e in waiting if not is_expected_empty(e)]
 
     try:
         # A round of all queries takes minutes, and the first ones are asked before their rules have results.
@@ -396,7 +424,7 @@ def dashboards():
         unexpected = [
             f"  {place}: {' '.join(expression.split())}"
             for expression, place in waiting.items()
-            if not any(re.search(known, expression) for known in EXPECTED_EMPTY)
+            if not is_expected_empty(expression)
         ]
         if not unexpected:
             raise

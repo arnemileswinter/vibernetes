@@ -31,7 +31,7 @@ NAMESPACE = "identity-check"
 DATA = "/var/lib/vibernetes"
 IDENTITY = f"{DATA}/agent"
 ASIDE = f"{DATA}/agent.aside"
-JOIN_TOKEN = "/run/vibernetes-join/token"
+JOIN_TOKEN = "/var/lib/vibernetes-join/token"
 DROP_IN = "/run/systemd/system/vibernetes.service.d/identity-check.conf"
 API = "https://127.0.0.1:16443"
 POD_TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -153,8 +153,8 @@ def write_token(text):
 
 
 def new_token(*flags):
-    """A join token that names the cluster's authority, limited as `flags` say."""
-    made = vm("server", f"vibernetes token create --ttl=1h --ca-file={DATA}/pki/server-ca.crt {' '.join(flags)}")
+    """A join token limited as `flags` say; without any it is good for every free name."""
+    made = vm("server", f"vibernetes token create --ttl=1h {' '.join(flags)}")
     return made.strip().splitlines()[-1]
 
 
@@ -212,7 +212,8 @@ spec:
 
 def talks():
     """A pod runs on the agent's node, and the API server reaches it there."""
-    kubectl("apply", "-f", "-", stdin=workload(ARGS.image))
+    # A new namespace takes no pod before it has its service account.
+    wait("workload", lambda: kubectl("apply", "-f", "-", stdin=workload(ARGS.image), check=False), 30)
     phase = ["-n", NAMESPACE, "get", "pod", "talker", "-o", "jsonpath={.status.phase}"]
     wait("running pod", lambda: kubectl(*phase, check=False) == "Running", 300)
     wait("line in the pod's log", lambda: "tick" in (kubectl("-n", NAMESPACE, "logs", "talker", "--tail=5", check=False) or ""), 60)
@@ -307,7 +308,7 @@ def other_machine(args):
     unit("agent", "stop")
     vm("agent", f"mv {IDENTITY} {ASIDE}")
     try:
-        write_token(new_token("--any-node"))
+        write_token(new_token())
         seconds = start_refused("belongs to another key")
     finally:
         vm("agent", f"systemctl stop vibernetes.service; rm -rf {IDENTITY}; mv {ASIDE} {IDENTITY}")
@@ -385,10 +386,21 @@ def rebooted(args):
         return len(now) == 36 and now != before
 
     _, seconds = wait("restarted machine", is_back, 300, 3)
-    write_token(new_token("--any-node"))
-    start_refused("is revoked")
-    if lease("agent") != renewed:
-        raise Failed("the revoked node renewed its lease")
+    write_token(new_token())
+    since = vm("agent", "date +%s").strip()
+    unit("agent", "restart --no-block")
+
+    # It holds a certificate that has not expired, so it goes on and asks again.
+    def is_turned_away():
+        said = vm("agent", f"journalctl -u vibernetes.service --since=@{since} --no-pager")
+        return "does not take this node's certificate any more" in said and 'node "agent" is revoked' in said
+
+    wait("denial of another certificate", is_turned_away, 90)
+    # Longer than a node renews its lease in.
+    for _ in range(6):
+        time.sleep(10)
+        if lease("agent") != renewed:
+            raise Failed("the revoked node renewed its lease")
     expect_state("agent", "revoked")
     return f"the machine was back after {seconds:.0f} s and is still turned away"
 
@@ -507,7 +519,7 @@ def server_renamed(args):
         expect_state("renamed", "server")
         wait("end of the record of the server's former name", lambda: state_of("server") is None, 90)
         kubectl("get", "node", "server")
-        write_token(new_token("--any-node"))
+        write_token(new_token())
         named("agent", "server")
         start_refused("is registered")
         if "NodeExists" not in denials():

@@ -129,10 +129,9 @@ pub(crate) fn sandbox_config(
         .supplemental_groups
         .extend(inputs.volume_groups);
     let (overhead, resources) = sandbox_resources(pod);
-    // The runtime's systemd driver takes the slice by name and derives its place in the
-    // hierarchy from the name itself.
-    let parent = pod_cgroup_parent(pod);
-    let cgroup_parent = parent.rsplit('/').next().unwrap_or_default().to_owned();
+    // The whole path: the runtime makes the scopes by the slice's name alone, but finds no
+    // cgroup by that name when it is asked what the sandbox uses.
+    let cgroup_parent = pod_cgroup_parent(pod);
     Ok(v1::PodSandboxConfig {
         metadata: Some(v1::PodSandboxMetadata {
             name: name(pod).to_owned(),

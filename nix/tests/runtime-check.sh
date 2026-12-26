@@ -41,7 +41,7 @@ cat >"$work/pod.json" <<JSON
 {
   "metadata": { "name": "runtime-check", "namespace": "default", "uid": "runtime-check", "attempt": 1 },
   "log_directory": "$work",
-  "linux": { "cgroup_parent": "runtimecheck.slice" }
+  "linux": { "cgroup_parent": "/runtimecheck.slice" }
 }
 JSON
 cat >"$work/container.json" <<JSON

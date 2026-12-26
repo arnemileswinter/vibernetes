@@ -610,7 +610,10 @@ async fn pod_starts_and_reports_running() {
     let linux = sandbox.linux.as_ref().unwrap();
     assert_eq!(
         linux.cgroup_parent,
-        format!("kubepods-besteffort-pod{}.slice", uid.replace('-', "_"))
+        format!(
+            "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod{}.slice",
+            uid.replace('-', "_")
+        )
     );
     assert_eq!(sandbox.port_mappings[0].host_port, 8080);
     let dns = sandbox.dns_config.as_ref().unwrap();
@@ -2281,10 +2284,8 @@ async fn a_slice_removed_while_its_sandbox_is_made_gets_its_limits_before_a_cont
     let cluster = Cluster::start();
     let (root, systemd) = (cluster.config.cgroup_root.clone(), cluster.systemd.clone());
     cluster.runtime.on_sandbox(move |config| {
-        let unit = &config.linux.as_ref().unwrap().cgroup_parent;
-        let slice = root
-            .join("kubepods.slice/kubepods-burstable.slice")
-            .join(unit);
+        let parent = &config.linux.as_ref().unwrap().cgroup_parent;
+        let slice = root.join(parent.trim_start_matches('/'));
         std::fs::remove_dir_all(&slice).unwrap();
         std::fs::create_dir_all(&slice).unwrap();
         systemd.refuse(true);

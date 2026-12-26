@@ -547,6 +547,15 @@ impl Runtime for FakeRuntime {
         let mut state = self.state();
         let name = config.metadata.as_ref().map(|m| m.name.clone());
         state.enter("RunPodSandbox", name.as_deref().unwrap_or_default())?;
+        // containerd takes such a parent and fails later, when it is asked for the figures
+        // of any sandbox.
+        let parent = config.linux.as_ref().map(|linux| &*linux.cgroup_parent);
+        if let Some(parent) = parent.filter(|it| !it.is_empty() && !it.starts_with('/')) {
+            return Err(RuntimeError::new(
+                ErrorKind::Other,
+                format!("invalid group path {parent:?}"),
+            ));
+        }
         let host_network = config
             .linux
             .as_ref()

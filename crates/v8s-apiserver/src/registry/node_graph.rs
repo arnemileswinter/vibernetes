@@ -155,6 +155,9 @@ impl Used {
     }
 }
 
+/// Marks the pods that a kubelet itself creates to show its static pods.
+const MIRROR_ANNOTATION: &str = "/metadata/annotations/kubernetes.io~1config.mirror";
+
 #[derive(PartialEq, Eq)]
 struct PodRelations {
     node: Box<str>,
@@ -162,10 +165,11 @@ struct PodRelations {
 }
 
 impl PodRelations {
-    /// `None` for a pod that has no node.
+    /// `None` for a pod that gives no node a right: one without a node, or one that the
+    /// node could have made to get at what it names.
     fn of(pod: &Value) -> Option<Self> {
         let node = text(pod, "/spec/nodeName");
-        if node.is_empty() {
+        if node.is_empty() || pod.pointer(MIRROR_ANNOTATION).is_some() {
             return None;
         }
         let namespace = text(pod, "/metadata/namespace");
@@ -620,6 +624,19 @@ mod tests {
         store(&registry, "pods", &pod("a", "n2")).await;
         assert!(!related("n1", NodeObject::Secret, "a"));
         assert!(related("n2", NodeObject::Secret, "a"));
+    }
+
+    #[tokio::test]
+    async fn a_mirror_pod_gives_its_node_no_rights() {
+        let registry = registry(Config::default());
+        let mut mirror = pod("a", "n1");
+        mirror["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": "hash"});
+        store(&registry, "pods", &mirror).await;
+        assert!(registry.is_related("n1", NodeObject::Pod, "apps", "a"));
+        for kind in [NodeObject::Secret, NodeObject::ConfigMap] {
+            assert!(!registry.is_related("n1", kind, "apps", "a"));
+        }
+        assert!(!registry.is_related("n1", NodeObject::ServiceAccount, "apps", "default"));
     }
 
     /// Upstream too leaves a finished pod its rights until it is deleted: a node may still

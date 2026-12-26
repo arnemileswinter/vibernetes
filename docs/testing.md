@@ -195,6 +195,7 @@ prints a row per step and ends at the first that fails:
 | `kernel-log` | the agent has the kernel log open, for reading only, and no `CAP_SYSLOG` |
 | `system-oom` | a process the kernel killed for want of memory is a `SystemOOM` event on the node |
 | `secret-not-swapped` | the tmpfs of a Secret is mounted with `noswap` |
+| `container-oom` | the nodes have the kernel settings of the kubelet; a container whose first process or a child of it goes over the memory limit is `OOMKilled` and restarted, and the node stays up |
 | `figures` | `/metrics/cadvisor` and `/metrics/resource` have the network, processes, CPU and memory of a pod, and `kubectl top pod` shows it |
 | `iscsi-target` | the server offers a disk |
 | `iscsi-volume` | the agent logs in, formats and mounts the disk, logs out after the pod, and a second pod finds the data |

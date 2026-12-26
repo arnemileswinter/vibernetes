@@ -13,6 +13,7 @@ mod events;
 mod eviction;
 mod flags;
 mod image_gc;
+pub mod kernel_settings;
 pub mod kubelet_api;
 mod log_rotation;
 pub mod metrics;

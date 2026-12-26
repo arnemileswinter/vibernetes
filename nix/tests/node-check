@@ -23,6 +23,15 @@ TARGET = "iqn.2003-01.org.linux-iscsi.server:node-check"
 DISK = "/var/lib/node-check.img"
 WRITTEN = "written once"
 
+SETTINGS = {
+    "vm/overcommit_memory": 1,
+    "vm/panic_on_oom": 0,
+    "kernel/panic": 10,
+    "kernel/panic_on_oops": 1,
+    "kernel/keys/root_maxkeys": 1000000,
+    "kernel/keys/root_maxbytes": 25000000,
+}
+
 kubectl = Kubectl()
 
 
@@ -148,6 +157,38 @@ def secret_not_swapped():
     return options
 
 
+def container_oom():
+    """A container over its own memory limit is killed and restarted; the machine stays up."""
+    for node in nodes():
+        for setting, wanted in SETTINGS.items():
+            value = int(vm(node, f"cat /proc/sys/{setting}"))
+            if value < wanted or ("keys" not in setting and value != wanted):
+                raise Failed(f"{node}: {setting} is {value}")
+    boot = vm(NODE, "cat /proc/sys/kernel/random/boot_id")
+    takes = "dd if=/dev/zero of=/dev/null bs=32M"
+    for name, command in (
+        ("oom-first", takes.split()),
+        ("oom-child", ["sh", "-c", f"{takes} & sleep infinity"]),
+    ):
+        body = pod(name, {"emptyDir": {}}, "/data")
+        body["spec"]["containers"][0].update(command=command, resources={"limits": {"memory": "16Mi"}})
+        kubectl.apply(body)
+
+        def killed(name=name):
+            statuses = kubectl.get("-n", NAMESPACE, "pod", name)["status"].get("containerStatuses", [])
+            return [s["lastState"]["terminated"] for s in statuses if s["restartCount"] and s["lastState"]]
+
+        ended = wait(f"the container of {name} is restarted", killed, 120)[0]
+        if (ended["reason"], ended["exitCode"]) != ("OOMKilled", 137):
+            raise Failed(f"{name}: {ended['reason']}, exit {ended['exitCode']}")
+        delete_pod(name)
+    if vm(NODE, "cat /proc/sys/kernel/random/boot_id") != boot:
+        raise Failed("the machine has started again")
+    conditions = kubectl.get("node", NODE)["status"]["conditions"]
+    if not any(c["type"] == "Ready" and c["status"] == "True" for c in conditions):
+        raise Failed("the node is not ready")
+
+
 def figures():
     """What a pod uses is told by the kubelet's metrics and by `kubectl top`."""
     kubectl.apply(pod("figures", {"emptyDir": {}}, "/data"))
@@ -223,6 +264,6 @@ def cleanup():
 
 main(
     __doc__.splitlines()[0],
-    [kernel_log, system_oom, secret_not_swapped, figures, iscsi_target, iscsi_volume],
+    [kernel_log, system_oom, secret_not_swapped, container_oom, figures, iscsi_target, iscsi_volume],
     cleanup,
 )

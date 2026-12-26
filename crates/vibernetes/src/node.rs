@@ -587,6 +587,7 @@ pub async fn run(
         tokio::spawn(critical("node-announcement", announced));
     }
     agent.check_swap()?;
+    v8s_node::kernel_settings::apply();
     agent.check_cgroups().await?;
     let healthz_port = options.kubelet_healthz_port;
     let healthz = async move {

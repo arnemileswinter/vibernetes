@@ -1,10 +1,8 @@
-use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// How many files with several names are remembered while a tree is measured.
-const MAX_LINKED: usize = 65_536;
+use rustix::io::Errno;
+
 /// How many directories a walk has open, one per level. What is deeper is walked later.
 const MAX_OPEN: usize = 64;
 /// How much a walk remembers of what it is to do later.
@@ -32,12 +30,11 @@ pub(crate) enum Extent {
 
 impl Extent {
     fn after(error: &std::io::Error) -> Self {
-        if error.kind() == ErrorKind::NotFound {
-            Self::Whole
-        } else if error.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()) {
-            Self::Unmeasurable
-        } else {
-            Self::Part
+        match Errno::from_io_error(error) {
+            // Gone, or a FUSE filesystem mounted there, which may answer nobody else.
+            Some(Errno::NOENT | Errno::ACCESS | Errno::NOTCONN) => Self::Whole,
+            Some(Errno::NAMETOOLONG) => Self::Unmeasurable,
+            _ => Self::Part,
         }
     }
 }
@@ -49,26 +46,41 @@ pub(super) fn sum(usages: impl Iterator<Item = DirectoryUsage>) -> DirectoryUsag
     })
 }
 
-/// The files met so far that have more than one name.
-struct Linked {
-    inodes: HashSet<u64>,
-    room: usize,
+/// Sums up what the names in a tree hold. Each name of a file has an equal share of it, in
+/// units of 1 / [`Shares::ONE`], so that all together make up the file.
+#[derive(Default)]
+struct Shares {
+    bytes: u128,
+    inodes: u128,
 }
 
-impl Linked {
-    /// Whether the file counts: at its first name only. Without room to remember it, it
-    /// does not count at all, since too much would get a pod evicted.
-    fn is_new(&mut self, metadata: &std::fs::Metadata) -> bool {
-        if metadata.is_dir() || metadata.nlink() < 2 {
-            return true;
+impl Shares {
+    const ONE: u128 = 1 << 32;
+
+    fn add(&mut self, metadata: &std::fs::Metadata) {
+        let names = if metadata.is_dir() {
+            1
+        } else {
+            u128::from(metadata.nlink().max(1))
+        };
+        self.bytes += u128::from(metadata.blocks()) * 512 * Self::ONE / names;
+        self.inodes += Self::ONE / names;
+    }
+
+    fn total(&self) -> DirectoryUsage {
+        let rounded = |sum: u128| u64::try_from((sum + Self::ONE / 2) / Self::ONE);
+        DirectoryUsage {
+            bytes: rounded(self.bytes).unwrap_or(u64::MAX),
+            inodes: rounded(self.inodes).unwrap_or(u64::MAX),
         }
-        self.inodes.len() < self.room && self.inodes.insert(metadata.ino())
     }
 }
 
 /// Measures the tree at `root` as `du` does: allocated blocks, a file with several names
 /// once, symbolic links not followed, other filesystems mounted inside left out. What
-/// cannot be read counts as nothing.
+/// cannot be read counts as nothing. A file with names outside the tree counts in part. A
+/// pod cannot link out of an emptyDir, which is a mount of its own, nor make links among
+/// its logs; for the volumes that can have such files no limit goes by the size.
 pub(crate) fn usage(root: &Path) -> DirectoryUsage {
     usage_while(root, |_, _| true).0
 }
@@ -79,38 +91,32 @@ pub(crate) fn usage_while(
     root: &Path,
     wanted: impl FnMut(DirectoryUsage, Extent) -> bool,
 ) -> (DirectoryUsage, Extent) {
-    measure(root, MAX_LINKED, MAX_LATER_BYTES, wanted)
+    measure(root, MAX_LATER_BYTES, wanted)
 }
 
 fn measure(
     root: &Path,
-    max_linked: usize,
     max_later: usize,
     mut wanted: impl FnMut(DirectoryUsage, Extent) -> bool,
 ) -> (DirectoryUsage, Extent) {
-    let mut total = DirectoryUsage::default();
+    let mut found = Shares::default();
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
-        Err(error) => return (total, Extent::after(&error)),
+        Err(error) => return (found.total(), Extent::after(&error)),
     };
     let device = metadata.dev();
-    total.bytes = metadata.blocks() * 512;
-    total.inodes = 1;
-    let mut linked = Linked {
-        inodes: HashSet::new(),
-        room: max_linked,
-    };
+    found.add(&metadata);
     let size = |path: &PathBuf| path.as_os_str().len() + size_of::<PathBuf>();
     let mut later = vec![root.to_path_buf()];
     let mut later_bytes = size(&later[0]);
     let mut open: Vec<std::fs::ReadDir> = Vec::new();
     let mut extent = Extent::Whole;
-    let (mut told, mut tell_at) = (extent, TELL_EVERY);
+    let (mut told, mut untold) = (extent, 1);
     loop {
-        if extent > told || total.inodes >= tell_at {
-            (told, tell_at) = (extent, total.inodes + TELL_EVERY);
-            if !wanted(total, extent) {
-                return (total, extent.max(Extent::Part));
+        if extent > told || untold >= TELL_EVERY {
+            (told, untold) = (extent, 0);
+            if !wanted(found.total(), extent) {
+                return (found.total(), extent.max(Extent::Part));
             }
         }
         let dir = if let Some(entries) = open.last_mut() {
@@ -125,11 +131,11 @@ fn measure(
                     continue;
                 }
             };
-            if metadata.dev() != device || !linked.is_new(&metadata) {
+            if metadata.dev() != device {
                 continue;
             }
-            total.bytes += metadata.blocks() * 512;
-            total.inodes += 1;
+            found.add(&metadata);
+            untold += 1;
             if !metadata.is_dir() {
                 continue;
             }
@@ -138,7 +144,7 @@ fn measure(
             later_bytes -= size(&dir);
             dir
         } else {
-            return (total, extent);
+            return (found.total(), extent);
         };
         if open.len() < MAX_OPEN {
             match std::fs::read_dir(dir) {
@@ -240,18 +246,21 @@ pub(crate) mod tests {
         assert_eq!(before.inodes, 6);
         assert!(before.bytes >= 300_000);
 
-        for name in ["a", "b"] {
-            for link in ["1", "2", "3"] {
+        for (name, links) in [("a", 2), ("b", 6), ("c", 2999)] {
+            for link in 0..links {
                 let link = root.join("copy").join(format!("{name}{link}"));
                 std::fs::hard_link(root.join("store").join(name), link).unwrap();
             }
         }
-        assert_eq!(usage(&root).inodes, 6);
-        assert!(usage(&root).bytes < before.bytes + 100_000);
-
-        // Beyond what is remembered such a file is left out rather than counted again.
-        assert_eq!(measure(&root, 1, 0, |_, _| true).0.inodes, 5);
-        assert_eq!(measure(&root, 0, 0, |_, _| true).0.inodes, 4);
+        let of = |path: &str| std::fs::metadata(root.join(path)).unwrap().blocks() * 512;
+        let paths = ["", "store", "copy", "store/a", "store/b", "store/c"];
+        let all = DirectoryUsage {
+            bytes: paths.into_iter().map(of).sum(),
+            inodes: 6,
+        };
+        assert_eq!(usage(&root), all);
+        // A part of the tree has its share: here 2/3, 6/7 and 2999/3000 of the files.
+        assert_eq!(usage(&root.join("copy")).inodes, 4);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -278,7 +287,7 @@ pub(crate) mod tests {
         assert_eq!((total.inodes, extent, told), (all, Extent::Whole, 3));
 
         // Wide directories need no room; what is too deep is left out, and that is told.
-        let (total, extent) = measure(&root, 0, 0, |_, _| true);
+        let (total, extent) = measure(&root, 0, |_, _| true);
         assert_eq!(
             (total.inodes, extent),
             (all - MAX_OPEN as u64 - 3, Extent::Unmeasurable)

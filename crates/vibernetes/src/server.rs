@@ -663,6 +663,9 @@ fn sealing_key(dir: &Path) -> Result<SealingKey, Error> {
 
 const READYZ: health::Endpoint = health::Endpoint::Readyz;
 const HEALTHZ: health::Endpoint = health::Endpoint::Healthz;
+/// How long a stop waits for the end of the registration: with no majority to
+/// agree on it, a write that is under way never ends.
+const REGISTRATION_ENDS: Duration = Duration::from_secs(5);
 /// How often a starting server looks whether it is ready.
 const READINESS_POLL: Duration = Duration::from_millis(200);
 
@@ -1444,7 +1447,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }));
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
-    let registration =
+    let mut registration =
         supervise::restartable_until("kubernetes-service", registration_stopped.clone(), {
             let kubernetes = kubernetes.clone();
             move || {
@@ -1628,7 +1631,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     info!("shutting down");
     stop_registration.send_replace(true);
-    registration.await?;
+    match tokio::time::timeout(REGISTRATION_ENDS, &mut registration).await {
+        Ok(ended) => ended?,
+        Err(_) => {
+            warn!("this server stays in the kubernetes Service until its lease runs out");
+            registration.abort();
+        }
+    }
     // The node stops its pods first when the machine is going down; they need the API.
     if !node_ended && !options.disable_agent && *named.borrow() {
         this_node.await?;

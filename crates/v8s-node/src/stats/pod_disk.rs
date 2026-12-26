@@ -45,6 +45,14 @@ impl PodDisk {
     fn total(&self) -> DirectoryUsage {
         disk::sum(self.parts().map(|part| part.usage))
     }
+
+    /// The volumes with directories the agent may not read.
+    fn refused(&self) -> impl Iterator<Item = &str> {
+        let volumes = self.volumes.iter();
+        volumes
+            .filter(|volume| volume.extent == Extent::Refused)
+            .map(|volume| volume.name.as_str())
+    }
 }
 
 /// Where the pod's data is.
@@ -171,18 +179,27 @@ struct Entry {
 }
 
 impl Entry {
-    fn take_result(&mut self) {
+    /// Returns the volumes of which it is new that the agent may not read all of them.
+    fn take_result(&mut self) -> Vec<String> {
         let ended = self.running.as_ref().and_then(|walk| *walk.ended.borrow());
         if let Some(ended) = ended
             && let Some(walk) = self.running.take()
             && ended.whole
         {
-            self.last = Some(Measured {
+            let disk = walk.so_far().disk;
+            let last = self.last.replace(Measured {
                 began: walk.began,
                 ended: ended.at,
-                disk: walk.so_far().disk,
+                disk: disk.clone(),
             });
+            let known = |name: &str| {
+                let last = last.as_ref();
+                last.is_some_and(|last| last.disk.refused().any(|known| known == name))
+            };
+            let new = disk.refused().filter(|name| !known(name));
+            return new.map(str::to_owned).collect();
         }
+        Vec::new()
     }
 }
 
@@ -215,7 +232,14 @@ impl PodDisks {
             let walk = {
                 let mut pods = lock(&self.pods);
                 let entry = pods.entry(uid.to_owned()).or_default();
-                entry.take_result();
+                for volume in entry.take_result() {
+                    tracing::warn!(
+                        pod = uid,
+                        volume,
+                        "the agent may not read a directory in this volume: what lies there \
+                         does not count for the pod's storage limits"
+                    );
+                }
                 if let Some(last) = entry.last.as_ref().filter(|last| fresh(last)) {
                     return Sizes {
                         disk: last.disk.clone(),
@@ -284,6 +308,8 @@ impl PodDisks {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     struct Tree {
@@ -350,6 +376,39 @@ mod tests {
         assert_eq!(data(&known), data(&anew));
         let same = disks.since("u", &tree.directories, now, soon()).await;
         assert_eq!(data(&same), data(&anew));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_directory_is_told_once() {
+        let tree = Tree::new("refused");
+        let refused = tree.directories.volumes.join("data/refused");
+        std::fs::create_dir(&refused).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&refused, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        // Root may read it all the same.
+        if std::fs::read_dir(&refused).is_ok() {
+            return;
+        }
+        let mut entry = Entry::default();
+        let mut measure = async || {
+            let walk = Walk::begin(Arc::new(Semaphore::new(1)), tree.directories.clone());
+            let mut ended = walk.ended.subscribe();
+            entry.running = Some(walk);
+            ended.wait_for(Option::is_some).await.unwrap();
+            entry.take_result()
+        };
+        assert_eq!(measure().await, ["data"]);
+        assert!(measure().await.is_empty());
+
+        // It leaves nothing uncertain.
+        let disks = PodDisks::default();
+        let sizes = disks.recent("u", &tree.directories, soon()).await;
+        assert!(sizes.whole);
+        assert_eq!(sizes.disk.volumes[0].usage.inodes, 2);
+        set_mode(0o700);
+        assert!(measure().await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

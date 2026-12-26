@@ -22,6 +22,9 @@ pub(crate) struct DirectoryUsage {
 pub(crate) enum Extent {
     #[default]
     Whole,
+    /// All but what lies in directories the agent may not read. They count as another
+    /// filesystem, which a FUSE mount that answers nobody else is.
+    Refused,
     /// The walk ended early, or something could not be read.
     Part,
     /// It has more or deeper directories than a walk can follow.
@@ -31,8 +34,9 @@ pub(crate) enum Extent {
 impl Extent {
     fn after(error: &std::io::Error) -> Self {
         match Errno::from_io_error(error) {
-            // Gone, or a FUSE filesystem mounted there, which may answer nobody else.
-            Some(Errno::NOENT | Errno::ACCESS | Errno::NOTCONN) => Self::Whole,
+            // Gone, or a FUSE filesystem whose server is.
+            Some(Errno::NOENT | Errno::NOTCONN) => Self::Whole,
+            Some(Errno::ACCESS) => Self::Refused,
             Some(Errno::NAMETOOLONG) => Self::Unmeasurable,
             _ => Self::Part,
         }

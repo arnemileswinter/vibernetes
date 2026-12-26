@@ -13,14 +13,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # Not a check of the flake: the sandbox of a build forbids owners and setgid bits.
+  tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix flake check --print-build-logs
+      - run: nix develop -c cargo nextest run --workspace --no-fail-fast
+        env:
+          TMPDIR: /tmp # the runner's own is too long for the path of a socket
+
+  parts:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: lint
+            checks: fmt clippy
+          - part: machines
+            checks: server-only cluster
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix flake check --no-build
+      - run: |
+          for check in $CHECKS; do
+            nix build ".#checks.x86_64-linux.$check" --no-link --print-build-logs
+          done
+        env:
+          CHECKS: ${{ matrix.checks }}
+
+  # The one to require, whatever the parts are.
+  check:
+    needs: [tests, parts]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - if: needs.tests.result != 'success' || needs.parts.result != 'success'
+        run: exit 1
 
   # Advisories are checked against main by advisories.yml, so that an advisory
   # published against an unchanged tree does not block unrelated changes.

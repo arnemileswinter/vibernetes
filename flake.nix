@@ -40,10 +40,9 @@
             V8S_VERSION = version;
           }
           // lib.optionalAttrs stamped { V8S_COMMIT = commit; };
-          # Tests run in checks.package, not on every install.
+          # The tests set owners and setgid bits, which the sandbox of a build forbids: CI runs
+          # them in the dev shell.
           doCheck = false;
-          # It ends a test that hangs, see .config/nextest.toml.
-          useNextest = true;
           meta = {
             description = "Kubernetes distribution in one Rust binary";
             license = lib.licenses.asl20;
@@ -96,9 +95,6 @@
           package = self.packages.${pkgs.stdenv.hostPlatform.system}.vibernetes.unstamped;
         in
         {
-          # Builds the release binary and runs the tests in its checkPhase.
-          package = package.overrideAttrs { doCheck = true; };
-
           clippy = package.overrideAttrs (old: {
             pname = "vibernetes-clippy";
             nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];

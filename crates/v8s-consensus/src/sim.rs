@@ -16,6 +16,7 @@ use crate::core::{Change, Config, Effect, Load, Raft, RecoverError, Role, Save};
 use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::message::Message;
 use crate::storage::{LogStore, Memory};
+use crate::vouch::Word;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Faults {
@@ -39,6 +40,12 @@ pub struct Faults {
     pub set_back: bool,
     /// How often a state machine takes a whole image for a damaged one.
     pub refused_permille: u64,
+    /// Removed servers go on and claim in every election to hold a log
+    /// longer than anybody's.
+    pub liars: bool,
+    /// Sabotage: a member has a word for another only while it can confirm
+    /// it with the majority.
+    pub only_confirmed_words: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +84,13 @@ pub struct Stats {
     pub gone: u64,
     /// Whole images a state machine did not take.
     pub refused: u64,
+    /// Messages of servers that nobody the receiver knows had a word for.
+    pub unheard: u64,
+    /// Lies about a log that a server heard.
+    pub lies: u64,
+    /// Runs that broke a promise after a server that was set back took part
+    /// in an election.
+    pub limit: u64,
 }
 
 const KEYS: u64 = 3;
@@ -240,6 +254,8 @@ struct Node {
     set_back: bool,
     /// Images it took.
     installs: u64,
+    /// The members as it was told when it was let in.
+    known: Membership,
     saving: Option<Save>,
     machine: Machine,
     durable: Machine,
@@ -352,6 +368,11 @@ pub struct World {
     written: HashMap<(Index, Term), u64>,
     /// Every key pin a server was ever proposed with.
     issued: BTreeSet<(NodeId, KeyPin)>,
+    /// Every member whose removal committed.
+    removed: BTreeSet<NodeId>,
+    /// A leader was elected while a server that was set back could vote, or
+    /// such a server became a voter.
+    tainted: bool,
     admissions: u64,
     /// The pins of the last committed configuration, and those that a
     /// committed configuration dropped.
@@ -425,6 +446,7 @@ impl World {
                     copy: None,
                     set_back: false,
                     installs: 0,
+                    known: Membership::default(),
                     disk,
                     saving: None,
                     durable: machine.clone(),
@@ -463,6 +485,8 @@ impl World {
             written: HashMap::new(),
             issued: pinned.iter().map(|(id, key)| (*id, *key)).collect(),
             admissions: 0,
+            removed: BTreeSet::new(),
+            tainted: false,
             pinned,
             retired: BTreeSet::new(),
             leaders: BTreeMap::new(),
@@ -540,10 +564,18 @@ impl World {
             }
         }
         self.pinned = agreed.members.iter().map(|(id, m)| (*id, m.key)).collect();
+        if !agreed.removed.is_superset(&self.removed) {
+            return Err("a configuration forgot a removed member".to_owned());
+        }
+        self.removed.clone_from(&agreed.removed);
         Ok(())
     }
 
     fn fail(&mut self, what: impl std::fmt::Display) {
+        if self.tainted && !self.excused {
+            self.stats.limit = 1;
+            self.excused = true;
+        }
         if !self.excused {
             self.never(what);
         }
@@ -602,6 +634,11 @@ impl World {
         }
         if leads && !self.nodes[n].was_leader {
             self.stats.terms += 1;
+            if self.removed.contains(&status.id) {
+                self.fail(format!("{} was removed and leads", status.id));
+            }
+            // Whoever was set back may have voted against what it had promised.
+            self.tainted |= self.nodes.iter().any(|node| node.set_back && !node.gone);
             if let Some(other) = self.leaders.insert(status.term, status.id) {
                 self.fail(format!(
                     "election safety: {other} and {} lead term {}",
@@ -785,7 +822,60 @@ impl World {
         node.disk_before = node.disk.fork();
         node.durable = Machine::default();
         node.machine = Machine::default();
+        node.set_back = false;
+        node.gone = false;
+        node.known = Membership::default();
         self.restart(n);
+    }
+
+    fn linked(&self, a: usize, b: usize) -> bool {
+        a == b || !(self.blocked.contains(&(a, b)) || self.blocked.contains(&(b, a)))
+    }
+
+    /// Whether `n` hears the server `from`, which no configuration needs to
+    /// name: what the transport does, with a read barrier in no time.
+    fn hears(&self, n: usize, from: NodeId) -> bool {
+        let Some(raft) = &self.nodes[n].raft else {
+            return false;
+        };
+        let own = match raft.membership() {
+            none if none.members.is_empty() => &self.nodes[n].known,
+            own => own,
+        };
+        let asked = own.members.keys().filter_map(|id| self.place(*id));
+        own.members.contains_key(&from)
+            || asked
+                .filter(|other| *other != n && self.linked(n, *other))
+                .any(|other| self.word(other, from).opens(own.removed.contains(&from)))
+    }
+
+    fn word(&self, n: usize, of: NodeId) -> Word {
+        let Some(raft) = &self.nodes[n].raft else {
+            return Word::No;
+        };
+        let leader = raft.leadership().leader;
+        let confirming = leader.and_then(|id| self.place(id)).filter(|leader| {
+            let Some(leads) = self.nodes[*leader].raft.as_ref() else {
+                return false;
+            };
+            let term = leads.leadership().term;
+            let follows = |id: NodeId| {
+                self.place(id).is_some_and(|voter| {
+                    let raft = self.nodes[voter].raft.as_ref();
+                    self.linked(*leader, voter)
+                        && raft.is_some_and(|raft| raft.leadership().term == term)
+                })
+            };
+            let voters = leads.membership().voters().filter(|id| follows(*id));
+            self.leads(*leader).is_some()
+                && self.linked(n, *leader)
+                && voters.count() >= leads.membership().quorum()
+        });
+        // Past the barrier a member holds what the leader holds.
+        let holds = confirming.and_then(|leader| self.nodes[leader].raft.as_ref());
+        let listed = holds.unwrap_or(raft).membership().members.contains_key(&of);
+        let led = !raft.status().leaderless || self.opt.faults.only_confirmed_words;
+        Word::of(listed, confirming.is_some(), led)
     }
 
     fn transmit(&mut self, from: usize, to: NodeId, message: &Message) {
@@ -869,7 +959,24 @@ impl World {
                 let (Some(to), Some(source)) = (self.place(to), self.place(from)) else {
                     return true;
                 };
+                if !self.hears(to, from) {
+                    self.stats.unheard += 1;
+                    return true;
+                }
                 if !self.blocked.contains(&(source, to)) {
+                    let mut message = message;
+                    if self.opt.faults.liars
+                        && self.removed.contains(&from)
+                        && let Message::Vote {
+                            term,
+                            last_index,
+                            last_term,
+                            ..
+                        } = &mut message
+                    {
+                        (*last_index, *last_term) = (1 << 40, *term);
+                        self.stats.lies += 1;
+                    }
                     self.with_raft(to, |raft, now, out| raft.step(now, from, message, out));
                 }
             }
@@ -1103,7 +1210,8 @@ impl World {
 
     /// Whether some server's state is not one that led to that of the others.
     fn differ(&self) -> bool {
-        self.nodes.iter().any(|node| node.hollow || node.set_back)
+        let nodes = &mut self.nodes.iter();
+        self.tainted || nodes.any(|node| node.hollow || node.set_back)
     }
 
     /// One name stands for one state, on every server.
@@ -1414,6 +1522,9 @@ impl World {
                 Some(_) => return,
             };
             let promoted = matches!(change, Change::Promote { .. });
+            if matches!(change, Change::AddLearner { .. }) {
+                self.nodes[n].known = status.membership.clone();
+            }
             let mut accepted = false;
             self.with_raft(leader, |raft, now, out| {
                 accepted = raft.change_membership(now, change, out).is_ok();
@@ -1439,6 +1550,8 @@ impl World {
         let last = log.floor.index + log.entries.len() as u64;
         let founded = self.nodes[n].durable.kv.get(&FOUNDING.0) == Some(&FOUNDING.1);
         if !founded || last + 1 < first_index {
+            // A learner is promoted for what it confirmed before.
+            self.tainted |= self.nodes[n].set_back;
             self.fail(format!(
                 "node {} becomes a voter without the whole state: founding state {founded}, log up to {last}, \
                  the leader's from {first_index}",
@@ -1570,6 +1683,90 @@ impl World {
         Ok(Holder::Agrees)
     }
 
+    fn cut(&mut self, a: usize, b: usize, cut: bool) {
+        for link in [(a, b), (b, a)] {
+            if cut {
+                self.blocked.insert(link);
+            } else {
+                self.blocked.remove(&link);
+            }
+        }
+    }
+
+    fn leader(&self) -> Option<usize> {
+        (0..self.nodes.len()).find(|n| self.leads(*n).is_some())
+    }
+
+    fn change(&mut self, change: &Change) {
+        for _ in 0..200 {
+            let mut accepted = false;
+            if let Some(leader) = self.leader() {
+                self.with_raft(leader, |raft, now, out| {
+                    accepted = raft.change_membership(now, change.clone(), out).is_ok();
+                });
+            }
+            self.run_for(50);
+            if accepted {
+                return;
+            }
+        }
+        self.fail("a change of the members was never taken");
+    }
+
+    /// One of three members is away while a fourth joins and leads, and
+    /// comes back when another one is down and the fourth alone holds all
+    /// of the log. Says whether anybody leads then.
+    pub fn run_with_a_member_that_returns(mut self) -> Result<bool, String> {
+        self.run_for(2000);
+        let first = self.leader().ok_or("nobody led")?;
+        let (away, down, behind, new) = ((first + 1) % 3, first, (first + 2) % 3, 3);
+        for other in [down, behind, new] {
+            self.cut(away, other, true);
+        }
+        let key = key_pin(4, 1);
+        self.issued.insert((4, key));
+        self.nodes[new].known = self.nodes[first]
+            .raft
+            .as_ref()
+            .ok_or("down")?
+            .membership()
+            .clone();
+        self.change(&Change::AddLearner {
+            id: 4,
+            address: String::new(),
+            key,
+        });
+        self.change(&Change::Promote { id: 4 });
+        for _ in 0..200 {
+            if self.leader() == Some(new) {
+                break;
+            }
+            if let Some(leader) = self.leader() {
+                self.with_raft(leader, |raft, now, out| {
+                    let _ = raft.transfer(now, 4, out);
+                });
+            }
+            self.run_for(100);
+        }
+        if self.leader() != Some(new) {
+            return Err(format!("the new member never led: {:?}", self.violation));
+        }
+        self.cut(new, behind, true);
+        self.with_raft(new, |raft, now, out| {
+            let term = raft.leadership().term;
+            let _ = raft.propose(now, term, command(term, 0, u64::MAX - 1, 0), out);
+        });
+        self.run_for(60);
+        self.crash(down);
+        self.chaos = false;
+        self.blocked.clear();
+        self.run_for(SETTLE_MS);
+        match self.violation.take() {
+            Some(violation) => Err(violation),
+            None => Ok(self.leader().is_some()),
+        }
+    }
+
     /// Runs the chaos, then lets the cluster settle, power-cycles it, and
     /// checks that it converged on a state that explains what clients saw.
     pub fn run(mut self) -> Result<Stats, String> {
@@ -1599,8 +1796,25 @@ impl World {
         }
     }
 
+    /// Whether servers that ended for good leave no majority of the members
+    /// in the longest log, which only an operator can help.
+    fn short(&self) -> bool {
+        let gone = |id| self.place(id).is_none_or(|n| self.nodes[n].gone);
+        let rafts = self.nodes.iter().filter_map(|node| node.raft.as_ref());
+        rafts
+            .filter(|raft| !self.removed.contains(&raft.status().id))
+            .max_by_key(|raft| raft.last())
+            .is_some_and(|raft| {
+                let members = raft.membership();
+                members.voters().filter(|id| !gone(*id)).count() < members.quorum()
+            })
+    }
+
     fn verify_settled(&mut self) {
         if self.violation.is_some() {
+            return;
+        }
+        if self.short() {
             return;
         }
         let leaders: Vec<usize> = (0..self.nodes.len())

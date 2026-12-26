@@ -311,6 +311,9 @@ pub struct Status {
     /// The leader this server does not follow, because their states differ,
     /// and the entry it saw that at.
     pub foreign: Option<(NodeId, Index)>,
+    /// Whether this server heard of no leader for longer than any follower
+    /// waits before it calls an election.
+    pub leaderless: bool,
 }
 
 struct Ticket {
@@ -376,6 +379,8 @@ pub struct Raft {
 
     election_deadline: u64,
     last_contact: u64,
+    /// When a leader was last known.
+    led_at: u64,
     incoming: Option<Incoming>,
     /// The longest image a leader offered that this server did not take.
     oversized: u64,
@@ -469,6 +474,7 @@ impl Raft {
             slow_ms: 0,
             election_deadline: 0,
             last_contact: 0,
+            led_at: now,
             incoming: None,
             oversized: 0,
             installing: None,
@@ -505,6 +511,10 @@ impl Raft {
                 .collect(),
             failed: self.failed,
             foreign: self.foreign(),
+            leaderless: self.leader.is_none()
+                && self.foreign.is_none()
+                && !self.failed
+                && self.now.saturating_sub(self.led_at) > self.patience(),
         }
     }
 
@@ -1136,6 +1146,9 @@ impl Raft {
     }
 
     fn flush(&mut self, out: &mut Vec<Effect>) {
+        if self.leader.is_some() {
+            self.led_at = self.now;
+        }
         self.maybe_apply(out);
         self.maybe_save(out);
         self.log
@@ -2567,5 +2580,32 @@ mod tests {
             assert_eq!(raft.foreign(), away);
             assert_eq!(raft.leadership().leader, (!sender_leads).then_some(3));
         }
+    }
+
+    /// Only then does a member vouch for another without asking a majority.
+    #[test]
+    fn a_leader_counts_as_there_for_as_long_as_followers_wait_for_one() {
+        let (mut raft, state) = agreed();
+        let patience = raft.patience();
+        let there = 10 + patience;
+        sent(&mut raft, there, |raft, out| raft.tick(there, out));
+        assert!(!raft.status().leaderless);
+        sent(&mut raft, there + 1, |raft, out| raft.tick(there + 1, out));
+        assert!(raft.status().leaderless);
+        let later = there + 2;
+        let heard = heartbeat(9, 9, 8, Some(state));
+        sent(&mut raft, later, |raft, out| {
+            raft.step(later, 3, heard, out);
+        });
+        assert!(!raft.status().leaderless);
+        // One that was turned away still leads the others.
+        let foreign = heartbeat(9, 9, 8, Some(STATE));
+        sent(&mut raft, later, |raft, out| {
+            raft.step(later, 3, foreign, out);
+        });
+        let long = later + 10 * patience;
+        let still = heartbeat(9, 9, 8, Some(state));
+        sent(&mut raft, long, |raft, out| raft.step(long, 3, still, out));
+        assert!(raft.foreign().is_some() && !raft.status().leaderless);
     }
 }

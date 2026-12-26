@@ -16,6 +16,7 @@ pub mod snapshot;
 mod storage;
 pub mod tls;
 mod transport;
+mod vouch;
 mod wire;
 
 pub use entry::{

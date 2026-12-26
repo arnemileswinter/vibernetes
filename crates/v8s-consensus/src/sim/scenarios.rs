@@ -36,6 +36,9 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
                 total.loads += stats.loads;
                 total.gone += stats.gone;
                 total.refused += stats.refused;
+                total.unheard += stats.unheard;
+                total.lies += stats.lies;
+                total.limit += stats.limit;
             }
             Err(violation) => {
                 panic!("{violation}\nrerun with V8S_SIM_FIRST={seed} V8S_SIM_SEEDS=1")
@@ -61,6 +64,8 @@ const ALL: Faults = Faults {
     late_permille: 0,
     set_back: false,
     refused_permille: 0,
+    liars: false,
+    only_confirmed_words: false,
 };
 
 fn base(seed: u64) -> Options {
@@ -201,6 +206,58 @@ fn images_that_are_refused_are_sent_again() {
         ..base(seed)
     });
     assert!(stats.refused > 0 && stats.installs > 0, "{stats:?}");
+}
+
+/// The member that returns does not know the only server that can lead, and
+/// nobody can confirm anything before it does.
+#[test]
+fn a_member_that_returns_hears_a_leader_it_never_heard_of() {
+    let count = seeds(50);
+    let led = |only_confirmed_words| {
+        let led = (first_seed()..first_seed() + count).filter(|seed| {
+            let faults = Faults {
+                only_confirmed_words,
+                ..Faults::default()
+            };
+            let options = Options {
+                spares: 1,
+                faults,
+                ..base(*seed)
+            };
+            let led = World::new(options).run_with_a_member_that_returns();
+            led.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"))
+        });
+        led.count() as u64
+    };
+    assert_eq!(led(false), count);
+    assert!(count < 50 || led(true) < count / 2);
+}
+
+/// Removed servers that missed their removal find members that missed it as
+/// well, and lie about their logs.
+#[test]
+fn a_removed_server_that_lies_never_leads() {
+    for set_back in [false, true] {
+        let faults = Faults {
+            membership: true,
+            liars: true,
+            set_back,
+            ..ALL
+        };
+        let count = seeds(100);
+        let stats = sweep(count, |seed| Options {
+            voters: 3 + seed as usize % 3,
+            spares: 2,
+            faults,
+            ..base(seed)
+        });
+        assert!(
+            count == 1 || (stats.lies > 0 && stats.unheard > 0),
+            "{stats:?}"
+        );
+        assert!(set_back || stats.limit == 0, "{stats:?}");
+        assert!(stats.limit <= count / 10, "{stats:?}");
+    }
 }
 
 #[test]

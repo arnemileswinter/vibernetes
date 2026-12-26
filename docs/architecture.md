@@ -140,7 +140,12 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   authority alone: a server is heard, and spoken to, only while the agreed configuration lists its id as voter or learner
   and the certificate is for the key the configuration pins for that id. Every server holds the authority's key; none holds
   another's own key. A removed server's connections are closed and its questions refused from the moment the removal is
-  known, before anything they carry is read. A new server presents a join token: the secret it proves, the authority it trusts and the pinned keys of the
+  known, before anything they carry is read. The configuration keeps the ids of removed servers for good, and no server is
+  given one of them again. A server that was away while the configuration changed may not know the one that leads now: it
+  asks the members it knows, and one of them has a word for a server if the majority confirms the membership, or if it
+  has heard of no leader for longer than an election takes and its own configuration lists the server. That word opens the
+  stream of the protocol's messages and nothing else, and does not count for a server whose removal the listener holds
+  unless the majority confirms it. A new server presents a join token: the secret it proves, the authority it trusts and the pinned keys of the
   members it may show the secret to, so it trusts nothing on first contact. A token lets one server in within an hour
   (`vibernetes member token`); the server that takes it accepts the newcomer's request to be added, with the key the
   newcomer named, and passes it to the leader. The newcomer receives the cluster's authorities, the sealing key and the

@@ -11,7 +11,7 @@
 //! connection then carries protocol messages one way, from the server that
 //! dialled; a request connection carries one question and its answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -29,6 +29,7 @@ use crate::message::Message;
 use crate::node::Node;
 use crate::storage::Identity;
 use crate::transport::{Reply, Transport, TransportError};
+use crate::vouch::Word;
 use crate::wire::{Reader, WireError, Writer, crc32c};
 
 pub const DEFAULT_PORT: u16 = 6444;
@@ -188,6 +189,8 @@ enum Standing {
     Admitted,
     /// Not in the configuration this server knows.
     Stranger,
+    /// Taken out of the configuration this server knows.
+    Removed,
     /// Names a member and proves another key than that member's.
     Impostor,
 }
@@ -199,6 +202,7 @@ struct Shared<C: Channel> {
     address: String,
     limits: Limits,
     members: Mutex<BTreeMap<NodeId, KeyPin>>,
+    removed: Mutex<BTreeSet<NodeId>>,
     /// Where the members are, to ask them about a server unknown here.
     addresses: Mutex<Vec<(NodeId, String)>>,
     admitted: Mutex<BTreeMap<NodeId, (tokio::time::Instant, KeyPin)>>,
@@ -459,6 +463,11 @@ impl<C: Channel> Shared<C> {
                 Standing::Impostor
             };
         }
+        drop(members);
+        let removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        if removed.contains(&peer.node) {
+            return Standing::Removed;
+        }
         let admitted = self
             .admitted
             .lock()
@@ -475,7 +484,8 @@ impl<C: Channel> Shared<C> {
     /// Whether a member this server knows says that `peer` is a member
     /// too, with the key it proved. A server that was away while the
     /// configuration changed learns of the new one only from a leader it
-    /// may never have heard of.
+    /// may never have heard of. That opens the stream of messages and
+    /// nothing else, and makes nobody a member here.
     async fn vouched(&self, peer: Peer) -> bool {
         let addresses = self
             .addresses
@@ -493,13 +503,12 @@ impl<C: Channel> Shared<C> {
                 self.ask(&mut stream, address, Some(&question), 1).await
             };
             let answer = tokio::time::timeout(self.limits.request, asked).await;
-            if matches!(answer, Ok(Ok(answer)) if answer.first() == Some(&1)) {
-                self.members
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entry(peer.node)
-                    .or_insert(peer.key);
-                return self.standing(peer) == Standing::Member;
+            let word = answer.ok().and_then(Result::ok);
+            let word = word.and_then(|word| word.first().copied());
+            let removed = self.standing(peer) == Standing::Removed;
+            if Word::decode(word.unwrap_or_default()).opens(removed) {
+                // Meanwhile the configuration may name it with another key.
+                return self.standing(peer) != Standing::Impostor;
             }
         }
         false
@@ -551,7 +560,9 @@ impl<C: Channel> Shared<C> {
         let member = match self.standing(peer) {
             Standing::Member => true,
             Standing::Impostor => false,
-            Standing::Admitted | Standing::Stranger => self.vouched(peer).await,
+            Standing::Admitted | Standing::Stranger | Standing::Removed => {
+                kind == Kind::Stream && self.vouched(peer).await
+            }
         };
         if member {
             Ok(stream)
@@ -702,6 +713,7 @@ impl<C: Channel> Net<C> {
                 address,
                 limits,
                 members: Mutex::default(),
+                removed: Mutex::default(),
                 addresses: Mutex::default(),
                 admitted: Mutex::default(),
                 idle: Mutex::default(),
@@ -744,6 +756,10 @@ impl<C: Channel> Net<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = pins(membership);
         *shared
+            .removed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = membership.removed.clone();
+        *shared
             .addresses
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = addresses(membership);
@@ -751,9 +767,9 @@ impl<C: Channel> Net<C> {
 
     /// Lets the server `node`, which proved here that it holds a join
     /// token and named `key` as the pin of its key, ask to become a member
-    /// with that key for the next hour, or until a member is removed. Without this, a certificate of the
-    /// cluster's authority alone opens nothing to a server that is not in
-    /// the configuration.
+    /// with that key for the next hour, or until a member is removed. Without
+    /// this, a certificate of the cluster's authority alone opens nothing to
+    /// a server that is not in the configuration.
     pub fn admit(&self, node: NodeId, key: KeyPin) {
         let mut admitted = self
             .shared
@@ -868,8 +884,8 @@ impl<C: Channel> Net<C> {
                     .or_insert_with(|| Arc::new(Semaphore::new(most)))
                     .clone()
                     .try_acquire_owned();
-                let open = (!member).then(|| strangers.clone().try_acquire_owned());
-                let (Ok(own), Ok(open)) = (own, open.transpose()) else {
+                let shared_too = (!member).then(|| strangers.clone().try_acquire_owned());
+                let (Ok(slot), Ok(open)) = (own, shared_too.transpose()) else {
                     tracing::warn!(peer = peer.node, "too many connections; refused one");
                     continue;
                 };
@@ -885,7 +901,7 @@ impl<C: Channel> Net<C> {
                     if let Err(error) = served.await {
                         tracing::debug!(peer = peer.node, %error, "connection ended");
                     }
-                    drop((own, open));
+                    drop((slot, open));
                 });
             }
         })
@@ -930,7 +946,7 @@ async fn serve<C: Channel>(
             let heard = match standing {
                 Standing::Member => true,
                 Standing::Impostor => false,
-                Standing::Admitted | Standing::Stranger => {
+                Standing::Admitted | Standing::Stranger | Standing::Removed => {
                     tokio::time::timeout(limits.request, shared.vouched(peer))
                         .await
                         .map_err(timed_out)?
@@ -963,7 +979,7 @@ async fn serve<C: Channel>(
             }
         }
         Kind::Request => {
-            if standing == Standing::Stranger {
+            if matches!(standing, Standing::Stranger | Standing::Removed) {
                 return Err(stranger());
             }
             let answer = async {
@@ -1021,8 +1037,11 @@ async fn serve<C: Channel>(
                     node: asked.u64()?,
                     key: KeyPin(asked.array()?),
                 };
-                let known = shared.standing(asked) == Standing::Member;
-                write_frame(&mut stream, &[u8::from(known)]).await?;
+                let confirmed = node.read_barrier().await.is_ok();
+                let led = node.status().await.is_none_or(|status| !status.leaderless);
+                let listed = shared.standing(asked) == Standing::Member;
+                let word = Word::of(listed, confirmed, led);
+                write_frame(&mut stream, &[word.encode()]).await?;
                 Ok::<_, FrameError>(stream.flush().await?)
             };
             tokio::time::timeout(limits.handshake, answer)
@@ -1037,7 +1056,7 @@ async fn serve<C: Channel>(
                         .await
                         .map_err(timed_out)?
                 }
-                Standing::Stranger | Standing::Impostor => false,
+                Standing::Stranger | Standing::Impostor | Standing::Removed => false,
             };
             if !allowed {
                 return Err(stranger());
@@ -1124,6 +1143,11 @@ impl<C: Channel> Transport for Net<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|address, _| places.contains(address));
+        *self
+            .shared
+            .removed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = membership.removed.clone();
         *self
             .shared
             .addresses

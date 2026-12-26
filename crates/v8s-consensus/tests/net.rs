@@ -239,6 +239,8 @@ async fn server_at(
 const PROTOCOL: u8 = 3;
 const STREAM: u8 = 0;
 const REQUEST: u8 = 1;
+const BUNDLE: u8 = 2;
+const CALL: u8 = 3;
 
 fn hello(version: u8, kind: u8, id: NodeId) -> Vec<u8> {
     let mut body = 0x7238_7376u32.to_le_bytes().to_vec();
@@ -581,6 +583,65 @@ async fn a_removed_member_does_not_come_back_through_an_open_request() {
     assert!(closed(waiting).await.is_empty());
     let members = first.node.status().await.unwrap().membership.members;
     assert!(!members.contains_key(&2));
+}
+
+/// The word of a member lets a server unknown here speak, and do nothing
+/// else. A member has one if the majority confirms it, or if there is nobody
+/// to ask.
+#[tokio::test(start_paused = true)]
+async fn a_vouch_opens_the_stream_only() {
+    let wire = Arc::new(Wire::default());
+    let [first, second] = two(&wire).await;
+    let third = server(&wire, 3, false).await;
+    let fifth = server(&wire, 5, false).await;
+    let port = wire.port("s9:6444", 5);
+    for id in [3, 5] {
+        let address = format!("s{id}:6444");
+        first.node.add_learner(id, address, pin(id)).await.unwrap();
+    }
+    for new in [&third, &fifth] {
+        let barrier = new.node.read_barrier().await;
+        assert!(barrier.is_ok(), "{barrier:?}");
+    }
+    assert!(third.net.call("s5:6444", 5, Bytes::new()).await.is_ok());
+    // As if it had been away while the fifth was added.
+    let mut before = first.node.status().await.unwrap().membership;
+    before.members.remove(&5);
+    third.net.know(&before);
+
+    let mut heard = greeted(&port, "s3:6444", STREAM).await;
+    assert!(!ended(&mut heard).await);
+    for kind in [REQUEST, BUNDLE, CALL] {
+        let mut asking = greeted(&port, "s3:6444", kind).await;
+        assert!(ended(&mut asking).await, "{kind}");
+    }
+
+    assert!(third.net.call("s5:6444", 5, Bytes::new()).await.is_err());
+    let nobody = wire.port("s8:6444", 8);
+    let mut unheard = greeted(&nobody, "s3:6444", STREAM).await;
+    assert!(ended(&mut unheard).await, "no member has a word for it");
+
+    // Nobody is left to confirm anything.
+    second.node.shutdown().await;
+    let mut unheard = greeted(&port, "s3:6444", STREAM).await;
+    assert!(ended(&mut unheard).await, "there may be a leader elsewhere");
+    let nobody = async {
+        while !first.node.status().await.unwrap().leaderless {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let nobody = tokio::time::timeout(Duration::from_secs(300), nobody).await;
+    nobody.expect("it goes on as if there were a leader");
+    let mut heard = greeted(&port, "s3:6444", STREAM).await;
+    assert!(!ended(&mut heard).await);
+    let mut asking = greeted(&port, "s3:6444", REQUEST).await;
+    assert!(ended(&mut asking).await);
+
+    // Whoever holds the removal takes the word of the majority alone.
+    before.removed.insert(5);
+    third.net.know(&before);
+    let mut unheard = greeted(&port, "s3:6444", STREAM).await;
+    assert!(ended(&mut unheard).await);
 }
 
 #[tokio::test(start_paused = true)]

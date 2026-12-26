@@ -4,7 +4,7 @@ use v8s_api::value::Value;
 use super::access::{field, string};
 use super::apimachinery::qualified_name;
 use super::storageclass::validate_parameters;
-use super::{Context, Generation, Strategy};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 pub struct VolumeAttributesClass;
 
@@ -22,6 +22,23 @@ fn validate(object: &Value) -> ErrorList {
 }
 
 impl Strategy for VolumeAttributesClass {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 3] = [
+            NAME_COLUMN,
+            Column::new(
+                "DriverName",
+                "string",
+                "driverName is the name of the CSI driver This field is immutable.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        vec![string(object, "driverName").into()]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }

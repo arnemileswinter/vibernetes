@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -312,6 +313,13 @@ const DROP_IN: &str = "10-vibernetes.conf";
 /// it, at the start of a shutdown. A drop-in is read in time.
 const OUTLASTS_SHUTDOWN: &str = "[Unit]\nDefaultDependencies=no\n";
 
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    if std::fs::metadata(path)?.permissions().mode() & 0o7777 != mode {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 /// The slices below the cgroup hierarchy at `root`. Paths are relative to it.
 pub(crate) struct Slices {
     root: PathBuf,
@@ -378,14 +386,16 @@ impl Slices {
         for dir in DROP_INS {
             let dir = self.units.join(dir);
             let file = dir.join(DROP_IN);
-            if std::fs::read_to_string(&file).is_ok_and(|text| text == OUTLASTS_SHUTDOWN) {
-                continue;
+            if std::fs::read_to_string(&file).ok().as_deref() != Some(OUTLASTS_SHUTDOWN) {
+                std::fs::create_dir_all(&dir)?;
+                // systemd reads no file of this name.
+                let new = file.with_extension("new");
+                std::fs::write(&new, OUTLASTS_SHUTDOWN)?;
+                std::fs::rename(&new, &file)?;
             }
-            std::fs::create_dir_all(&dir)?;
-            // systemd reads no file of this name.
-            let new = file.with_extension("new");
-            std::fs::write(&new, OUTLASTS_SHUTDOWN)?;
-            std::fs::rename(&new, &file)?;
+            // systemd warns of units that not everybody can read.
+            set_mode(&dir, 0o755)?;
+            set_mode(&file, 0o644)?;
         }
         Ok(())
     }
@@ -931,13 +941,25 @@ mod tests {
             let text = std::fs::read_to_string(units.join(file)).unwrap();
             assert_eq!(text, "[Unit]\nDefaultDependencies=no\n");
         }
+        let modes = || {
+            ours.map(|file| {
+                let file = units.join(file);
+                [file.parent().unwrap(), file.as_path()]
+                    .map(|path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777)
+            })
+        };
+        assert_eq!(modes(), [[0o755, 0o644]; 2]);
 
         // One that is not as it should be is put right with the next slice.
         std::fs::write(units.join(ours[0]), "").unwrap();
+        for (path, mode) in [(ours[1], 0o600), ("kubepods.slice.d", 0o700)] {
+            std::fs::set_permissions(units.join(path), PermissionsExt::from_mode(mode)).unwrap();
+        }
         systemd.refuse(false);
         slices.apply(&pod_path("a"), &some_limits()).await.unwrap();
         assert_eq!(files(), ours);
         assert_ne!(std::fs::read_to_string(units.join(ours[0])).unwrap(), "");
+        assert_eq!(modes(), [[0o755, 0o644]; 2]);
 
         std::fs::write(units.join("kubepods.slice.d/50-other.conf"), "").unwrap();
         assert_eq!(slices.remove_all().await, Vec::<String>::new());

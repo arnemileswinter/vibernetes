@@ -4,9 +4,11 @@ use serde_json::json;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{child_mut, default_to, field, int, list, opt_string, remove, string, strings};
+use super::access::{
+    boolean, child_mut, default_to, field, int, list, opt_string, remove, string, strings,
+};
 use super::apimachinery::immutable;
-use super::{Context, Generation, Strategy};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 const FS_GROUP_POLICIES: [&str; 3] = ["File", "None", "ReadWriteOnceWithFSType"];
 const LIFECYCLE_MODES: [&str; 2] = ["Persistent", "Ephemeral"];
@@ -110,6 +112,81 @@ fn set_defaults(object: &mut Value) {
 }
 
 impl Strategy for CsiDriver {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 8] = [
+            NAME_COLUMN,
+            Column::new(
+                "AttachRequired",
+                "boolean",
+                "attachRequired indicates this CSI volume driver requires an attach operation \
+                 (because it implements the CSI ControllerPublishVolume() method), and that the \
+                 Kubernetes attach detach controller should call the attach volume interface \
+                 which checks the volumeattachment status and waits until the volume is attached \
+                 before proceeding to mounting.",
+            ),
+            Column::new(
+                "PodInfoOnMount",
+                "boolean",
+                "podInfoOnMount indicates this CSI volume driver requires additional pod \
+                 information (like podName, podUID, etc.) during mount operations, if set to \
+                 true. If set to false, pod information will not be passed on mount. Default is \
+                 false.",
+            ),
+            Column::new(
+                "StorageCapacity",
+                "boolean",
+                "storageCapacity indicates that the CSI volume driver wants pod scheduling to \
+                 consider the storage capacity that the driver deployment will report by creating \
+                 CSIStorageCapacity objects with capacity information, if set to true.",
+            ),
+            Column::new(
+                "TokenRequests",
+                "string",
+                "tokenRequests indicates the CSI driver needs pods' service account tokens it is \
+                 mounting volume for to do necessary authentication.",
+            ),
+            Column::new(
+                "RequiresRepublish",
+                "boolean",
+                "requiresRepublish indicates the CSI driver wants `NodePublishVolume` being \
+                 periodically called to reflect any possible change in the mounted volume. This \
+                 field defaults to false.",
+            ),
+            Column::new(
+                "Modes",
+                "string",
+                "volumeLifecycleModes defines what kind of volumes this CSI volume driver \
+                 supports. The default if the list is empty is \"Persistent\", which is the usage \
+                 defined by the CSI specification and implemented in Kubernetes via the usual \
+                 PV/PVC mechanism.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let spec = object.get("spec").unwrap_or(&Value::Null);
+        let flag = |key, default| Value::from(boolean(spec, key).unwrap_or(default));
+        let audiences: Vec<_> = list(spec, "tokenRequests")
+            .iter()
+            .map(|request| string(request, "audience"))
+            .collect();
+        let modes: Vec<_> = strings(spec, "volumeLifecycleModes").collect();
+        let joined = |all: &[&str], none: &str| match all {
+            [] => Value::from(none),
+            all => all.join(",").into(),
+        };
+        vec![
+            flag("attachRequired", true),
+            flag("podInfoOnMount", false),
+            flag("storageCapacity", false),
+            joined(&audiences, "<unset>"),
+            flag("requiresRepublish", false),
+            joined(&modes, "<none>"),
+        ]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Spec
     }

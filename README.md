@@ -6,7 +6,7 @@ node agent (CRI to containerd), the pod network and the service proxy.
 
 ## Status
 
-1.0.0-rc.1, a release candidate: until 1.0.0 file formats and flags may still
+There are release candidates so far: until 1.0.0 file formats and flags may still
 change. What is measured:
 
 - Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 passed
@@ -21,11 +21,10 @@ change. What is measured:
   the Raft core through loss, reordering, partitions, crashes and membership
   changes and checks linearizability.
 
-Not measured: the static binary, which releases carry from 1.0.0 on, the
-plain-Linux install path below, and aarch64 (built, never run in a cluster
-test). The NixOS module, whose binary is linked against glibc, is the tested
-install. What is missing against upstream is in
-[docs/differences.md](docs/differences.md).
+Not measured: the static binary, the plain-Linux install path below, and
+aarch64 (built, never run in a cluster test). The NixOS module, whose binary is
+linked against glibc, is the tested install. What is missing against upstream is
+in [docs/differences.md](docs/differences.md).
 
 ## Quick start
 
@@ -80,15 +79,13 @@ Needs containerd with crun, the CNI plugins, `nft` and the kernel features
 listed in [docs/install.md § Requirements](docs/install.md#requirements). This
 path is not tested.
 
-A release candidate has no files to download: build the static binary at its tag
-with `nix build .#vibernetes-static`, which makes `result/bin/vibernetes`, and
-take the unit from [dist/vibernetes.service](dist/vibernetes.service). From 1.0.0
-on a release has a static binary for each architecture,
-`vibernetes-<tag>-<arch>-linux`, the unit `vibernetes.service` and `SHA256SUMS`.
-As root, on every machine:
+Releases have no files to download yet. Build the static binary at a release's
+tag with `nix build .#vibernetes-static`, which makes `result/bin/vibernetes`, and
+take the unit from [dist/vibernetes.service](dist/vibernetes.service). With both
+files copied to every machine, there as root:
 
 ```sh
-install -m 0755 vibernetes-<tag>-x86_64-linux /usr/local/bin/vibernetes
+install -m 0755 vibernetes /usr/local/bin/vibernetes
 install -m 0644 vibernetes.service /etc/systemd/system/vibernetes.service
 install -d /etc/vibernetes
 ```
@@ -144,7 +141,8 @@ nix build .#vibernetes-static   # linked statically against musl
 nix develop -c cargo build -p vibernetes --release
 ```
 
-Both packages exist for `x86_64-linux` and `aarch64-linux`. Development
+Both packages exist for `x86_64-linux` and `aarch64-linux`;
+`.#vibernetes-aarch64` cross-compiles the first for aarch64 on x86-64. Development
 commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Layout
@@ -170,4 +168,5 @@ commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE).
+Apache-2.0, see [LICENSE](LICENSE). What comes from other projects is in
+[THIRD_PARTY.md](THIRD_PARTY.md).

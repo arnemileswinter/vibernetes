@@ -14,6 +14,7 @@ use hyper::body::{Body as _, Frame, SizeHint};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::metrics::{Closed, connection_closed};
 use crate::serve::{Body, BoxError, ConnectionInfo};
 
 /// What leaves an answer at a time, and what a client has to take every [`STALL`].
@@ -78,8 +79,13 @@ async fn watch(left: Left, connection: Option<Arc<ConnectionInfo>>) {
     }
     let content = left.state().content.take();
     drop(content);
+    connection_closed(Closed::Unread);
     if let Some(connection) = connection {
+        let remote_addr = connection.remote_addr;
+        tracing::debug!(%remote_addr, "closing connection: the client does not take its answer");
         connection.end();
+    } else {
+        tracing::debug!("ending an answer that its client does not take");
     }
 }
 
@@ -170,6 +176,7 @@ mod tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
     use super::*;
+    use crate::metrics::connections_closed;
     use crate::serve::{full, read_body};
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -220,8 +227,10 @@ mod tests {
         let mut stalled = bound(None, Response::new(body)).into_body();
         assert!(takes_a_piece(&mut stalled).await);
         assert_eq!(Arc::strong_count(&content), 2);
+        let before = connections_closed(Closed::Unread);
         tokio::time::sleep(STALL + SECOND).await;
         assert_eq!(Arc::strong_count(&content), 1);
+        assert!(connections_closed(Closed::Unread) > before);
         assert!(!takes_a_piece(&mut stalled).await);
     }
 

@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use http::HeaderMap;
+use http::header::ACCEPT;
+use http::{HeaderMap, HeaderValue};
 use http_body_util::BodyExt;
 use peak_alloc::PeakAlloc;
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ fn peak_since_reset() -> usize {
 }
 
 const MIB: usize = 1024 * 1024;
+const GNOSTIC: &str = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
 const DEFINITIONS: usize = 24;
 /// Small, so that the history kept for watches is full before measuring starts.
 const RING_BYTES: usize = 256 * 1024;
@@ -112,9 +114,16 @@ impl Cluster {
     /// Reads a document to its end, as a client that takes it uncompressed and keeps
     /// nothing of it.
     async fn fetch(&self, path: &str) -> usize {
+        self.fetch_as(path, "application/json").await
+    }
+
+    async fn fetch_as(&self, path: &str, form: &'static str) -> usize {
+        let mut request = HeaderMap::new();
+        request.insert(ACCEPT, HeaderValue::from_static(form));
         let response = self
             .openapi
-            .respond(path, None, &HeaderMap::new())
+            .respond(path, None, &request, None)
+            .await
             .unwrap()
             .unwrap();
         assert!(response.status().is_success(), "{path}");
@@ -144,6 +153,8 @@ impl Cluster {
         peak = peak.max(peak_since_reset());
 
         assert!(self.fetch("/openapi/v2").await > MIB);
+        peak = peak.max(peak_since_reset());
+        assert!(self.fetch_as("/openapi/v2", GNOSTIC).await > MIB);
         peak = peak.max(peak_since_reset());
         self.fetch("/openapi/v3").await;
         self.fetch("/openapi/v3/apis/memory.example.com/v1").await;

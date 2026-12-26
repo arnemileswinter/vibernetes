@@ -1301,26 +1301,26 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let front_proxy = RequestHeaderConfig::new(vec![FRONT_PROXY_CLIENT.to_owned()]);
     let shared = Arc::new(registry.clone());
     let resolver = Arc::new(EndpointResolver::new(shared.clone()));
+    let custom = CustomResources::new(registry.clone())
+        .with_converters(Arc::new(WebhookConverters::new(resolver.clone())));
+    let definitions = custom.loaded();
     let aggregator = Arc::new(Aggregator::new(
         shared,
-        resolver.clone(),
+        resolver,
         pki.issue_front_proxy_client(now)?,
+        definitions.clone(),
     ));
+    let api_services = aggregator.registered();
     authentication::reconcile(
         &registry,
         &AuthenticationInfo::new(&pki, front_proxy.clone()),
     )
     .await?;
     published::reconcile(&registry, &pki).await?;
-    let custom = Arc::new(
-        CustomResources::new(registry.clone())
-            .with_converters(Arc::new(WebhookConverters::new(resolver)))
-            .on_served_change({
-                let aggregator = aggregator.clone();
-                move || aggregator.served_changed()
-            }),
-    );
-    let (definitions, api_services) = (custom.loaded(), aggregator.registered());
+    let custom = Arc::new(custom.on_served_change({
+        let aggregator = aggregator.clone();
+        move || aggregator.served_changed()
+    }));
     supervise::restartable("custom-resources", {
         let custom = Arc::clone(&custom);
         move || {

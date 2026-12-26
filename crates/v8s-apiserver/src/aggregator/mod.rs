@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::ETAG;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
@@ -79,8 +79,52 @@ struct Remote {
     /// At most four documents per remote APIService, each of at most
     /// [`MAX_DOCUMENT_BYTES`].
     documents: HashMap<(String, &'static str), Arc<Document>>,
-    /// The last merged OpenAPI v2 document and the inputs it was merged from.
-    openapi_v2: Option<(Vec<String>, Bytes)>,
+}
+
+/// The OpenAPI v2 documents of extension API servers.
+#[derive(Default)]
+pub struct RemoteOpenApi(Vec<(Arc<Backend>, Arc<Document>)>);
+
+impl RemoteOpenApi {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Changes whenever one of the documents does.
+    #[must_use]
+    pub fn state(&self) -> String {
+        self.0
+            .iter()
+            .map(|(backend, document)| format!("{}:{} ", backend.api_service, document.serial))
+            .collect()
+    }
+
+    /// The members of a document with these paths and definitions and with what each
+    /// extension API server documents for its group.
+    #[must_use]
+    pub fn merged_into(
+        &self,
+        paths: Map<String, Value>,
+        definitions: Map<String, Value>,
+    ) -> Vec<(&'static str, Map<String, Value>)> {
+        let mut merged = Value::Object(Map::from_iter([
+            ("paths".to_owned(), Value::Object(paths)),
+            ("definitions".to_owned(), Value::Object(definitions)),
+        ]));
+        for (backend, document) in &self.0 {
+            if let Ok(document) = serde_json::from_slice::<Value>(&document.body) {
+                openapi::merge_v2(&mut merged, &document, &backend.group);
+            }
+        }
+        ["paths", "definitions", "parameters"]
+            .into_iter()
+            .filter_map(|section| match merged.get_mut(section).map(Value::take) {
+                Some(Value::Object(entries)) => Some((section, entries)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 enum Discovered {
@@ -110,15 +154,19 @@ pub struct Aggregator {
     remote: Mutex<Remote>,
     generation: AtomicU64,
     serial: AtomicU64,
+    definitions: StartHook,
     registered: StartHook,
 }
 
 impl Aggregator {
-    /// `identity` is the front-proxy client certificate.
+    /// `identity` is the front-proxy client certificate. `definitions` is finished once
+    /// the custom resources stored before the start are served: until then, APIServices
+    /// of theirs look like those of group-versions that are gone.
     pub fn new(
         registry: Arc<Registry>,
         resolver: Arc<dyn ServiceResolver>,
         identity: Identity,
+        definitions: StartHook,
     ) -> Self {
         Self {
             registry,
@@ -128,6 +176,7 @@ impl Aggregator {
             remote: Mutex::default(),
             generation: AtomicU64::new(0),
             serial: AtomicU64::new(0),
+            definitions,
             registered: StartHook::default(),
         }
     }
@@ -287,62 +336,21 @@ impl Aggregator {
             .any(|s| s.spec.service.is_some() && s.is_available())
     }
 
-    /// The OpenAPI v2 document of everything served: this server's own, which `local`
-    /// reads and `local_etag` identifies, with what available extension API servers
-    /// document for their groups. `None` when they document nothing. Merged when asked
-    /// for, and again only when `local_etag` or a remote document changed.
-    pub async fn openapi_v2(
-        &self,
-        local_etag: &str,
-        local: impl FnOnce() -> Bytes,
-    ) -> Result<Option<Bytes>, Status> {
-        let mut inputs = vec![local_etag.to_owned()];
-        let mut remote = Vec::new();
+    /// What the available extension API servers document in OpenAPI v2.
+    pub async fn openapi_v2(&self) -> RemoteOpenApi {
+        let mut remote = RemoteOpenApi::default();
         for backend in self.available_backends() {
             match self
                 .document(&backend, OPENAPI_V2, "application/json")
                 .await
             {
-                Ok(document) => {
-                    inputs.push(format!("{}:{}", backend.api_service, document.serial));
-                    remote.push((backend.group.clone(), document));
-                }
+                Ok(document) => remote.0.push((backend, document)),
                 Err(error) => {
                     tracing::debug!(apiservice = backend.api_service, error, "no OpenAPI v2");
                 }
             }
         }
-        if remote.is_empty() {
-            return Ok(None);
-        }
-        if let Some((cached, merged)) = &self.remote().openapi_v2
-            && *cached == inputs
-        {
-            return Ok(Some(merged.clone()));
-        }
-        // Only what the extension API servers bring is built as values; the local
-        // document, megabytes of JSON, is extended as text.
-        let mut brought = Value::Object(serde_json::Map::new());
-        for (group, document) in &remote {
-            if let Ok(document) = serde_json::from_slice::<Value>(&document.body) {
-                openapi::merge_v2(&mut brought, &document, group);
-            }
-        }
-        let sections = ["paths", "definitions", "parameters"]
-            .into_iter()
-            .filter_map(|section| match brought.get_mut(section).map(Value::take) {
-                Some(Value::Object(entries)) => Some((section, entries)),
-                _ => None,
-            })
-            .collect();
-        let local = local();
-        let mut merged = Vec::with_capacity(local.len() + local.len() / 8);
-        crate::openapi::with_members(&local, sections, &mut merged)
-            .map_err(Status::internal_error)?;
-        drop(local);
-        let merged = Bytes::from(merged);
-        self.remote().openapi_v2 = Some((inputs, merged.clone()));
-        Ok(Some(merged))
+        remote
     }
 
     /// Adds the group-versions of available extension API servers to `local`, this
@@ -436,6 +444,9 @@ impl Aggregator {
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(services);
         self.generation.fetch_add(1, Ordering::Relaxed);
 
+        if self.definitions.check().is_err() {
+            return;
+        }
         let served: BTreeSet<(String, String)> = self
             .registry
             .catalog()

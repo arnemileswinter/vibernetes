@@ -2,10 +2,10 @@ use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{field, int, opt_string, remove, string, string_map};
+use super::access::{at, field, int, opt_string, remove, string, string_map};
 use super::apimachinery::{immutable, inclusive_range_error};
 use super::csinode::driver_name;
-use super::{Context, Generation, Strategy};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 const MAX_METADATA_SIZE: usize = 256 * 1024;
 const MAX_ERROR_MESSAGE_SIZE: usize = 1024;
@@ -83,6 +83,49 @@ fn validate(object: &Value) -> ErrorList {
 }
 
 impl Strategy for VolumeAttachment {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 6] = [
+            NAME_COLUMN,
+            Column {
+                format: "name",
+                ..Column::new(
+                    "Attacher",
+                    "string",
+                    "attacher indicates the name of the volume driver that MUST handle this \
+                     request. This is the name returned by GetPluginName().",
+                )
+            },
+            Column::new(
+                "PV",
+                "string",
+                "persistentVolumeName represents the name of the persistent volume to attach.",
+            ),
+            Column::new(
+                "Node",
+                "string",
+                "nodeName represents the node that the volume should be attached to.",
+            ),
+            Column::new(
+                "Attached",
+                "boolean",
+                "attached indicates the volume is successfully attached. This field must only be \
+                 set by the entity completing the attach operation, i.e. the external-attacher.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        let text = |path| at(object, path).and_then(Value::as_str).unwrap_or_default();
+        vec![
+            text("spec/attacher").into(),
+            text("spec/source/persistentVolumeName").into(),
+            text("spec/nodeName").into(),
+            (at(object, "status/attached") == Some(&Value::Bool(true))).into(),
+        ]
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }

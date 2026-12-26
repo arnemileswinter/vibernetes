@@ -5,10 +5,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LAST_MODIFIED, VARY,
 };
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -18,14 +20,17 @@ use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::inflate::decompress_slice_iter_to_slice;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+use v8s_api::time::Time;
 
-use crate::gzip::{LEVEL, crc32_step, gzip};
+use crate::gzip::{crc32_step, gzip};
 use crate::serve::{Body, BoxError, empty, full};
 
 pub struct Document {
     plain: Option<Bytes>,
     gzip: Bytes,
     etag: HeaderValue,
+    /// Since when this is the content, where clients are told.
+    modified: Option<HeaderValue>,
 }
 
 /// The content of a gzip member written by [`gzip`].
@@ -52,9 +57,13 @@ pub(crate) struct GzipWriter {
     content: DefaultHasher,
 }
 
+/// Deflate effort for what is compressed while a client waits: half the work of
+/// [`crate::gzip::LEVEL`] for a twentieth more bytes.
+const STREAM_LEVEL: i32 = 3;
+
 impl GzipWriter {
     pub(crate) fn new() -> Self {
-        let flags = create_comp_flags_from_zip_params(LEVEL.into(), 0, 0);
+        let flags = create_comp_flags_from_zip_params(STREAM_LEVEL, 0, 0);
         Self {
             compressor: Box::new(CompressorOxide::new(flags)),
             member: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff],
@@ -93,6 +102,7 @@ impl GzipWriter {
         Ok(Document {
             gzip: self.member.into(),
             etag: HeaderValue::from_str(&tag).unwrap_or(HeaderValue::from_static("\"0\"")),
+            modified: None,
             plain: None,
         })
     }
@@ -204,6 +214,22 @@ fn etag_of(data: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&tag).unwrap_or(HeaderValue::from_static("\"0\""))
 }
 
+/// A point in time as HTTP headers have it, such as `Tue, 05 May 1998 05:05:05 GMT`.
+pub(crate) fn http_date(at: SystemTime) -> Option<HeaderValue> {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    let time = Time::from_unix(seconds).to_string();
+    let (date, clock) = time.trim_end_matches('Z').split_once('T')?;
+    let mut date = date.split('-');
+    let (year, month, day) = (date.next()?, date.next()?, date.next()?);
+    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+    let weekday = DAYS.get(usize::try_from(seconds / 86_400 % 7).ok()?)?;
+    HeaderValue::try_from(format!("{weekday}, {day} {month} {year} {clock} GMT")).ok()
+}
+
 pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers.get_all(ACCEPT_ENCODING).iter().any(|value| {
         value.to_str().is_ok_and(|text| {
@@ -220,6 +246,7 @@ impl Document {
         Self {
             gzip: gzip(&json).into(),
             etag: etag_of(&json),
+            modified: None,
             plain: Some(json.into()),
         }
     }
@@ -231,8 +258,31 @@ impl Document {
         Self {
             gzip: gzip(json).into(),
             etag: etag_of(json),
+            modified: None,
             plain: None,
         }
+    }
+
+    /// Tells clients since when this is the content.
+    #[must_use]
+    pub(crate) fn dated(mut self, modified: Option<HeaderValue>) -> Self {
+        self.modified = modified;
+        self
+    }
+
+    /// The same content in the form `convert` writes, with the same entity tag: `Vary`
+    /// keeps the forms apart.
+    pub(crate) fn converted(
+        &self,
+        convert: impl FnOnce(&[u8], &mut GzipWriter) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut form = GzipWriter::new();
+        convert(&self.plain(), &mut form)?;
+        Ok(Self {
+            etag: self.etag.clone(),
+            modified: self.modified.clone(),
+            ..form.finish()?
+        })
     }
 
     /// The bytes this document holds on to.
@@ -248,6 +298,7 @@ impl Document {
             gzip: Bytes::from_static(member),
             etag: HeaderValue::from_str(&format!("\"{hash}\""))
                 .unwrap_or(HeaderValue::from_static("\"0\"")),
+            modified: None,
             plain: None,
         }
     }
@@ -266,16 +317,27 @@ impl Document {
         }
     }
 
+    /// Whether the client says that it has this content. A date only counts without an
+    /// entity tag, and when it is the one this server gave.
+    pub(crate) fn known(&self, request: &HeaderMap) -> bool {
+        if !request.contains_key(IF_NONE_MATCH) {
+            let since = request.get(IF_MODIFIED_SINCE);
+            return since.is_some() && since == self.modified.as_ref();
+        }
+        request.get_all(IF_NONE_MATCH).iter().any(|value| {
+            value.as_bytes().split(|b| *b == b',').any(|tag| {
+                let tag = tag.trim_ascii();
+                tag == b"*"
+                    || tag == self.etag.as_bytes()
+                    || tag.strip_prefix(b"W/") == Some(self.etag.as_bytes())
+            })
+        })
+    }
+
     /// The response to a GET with these request headers.
     #[must_use]
     pub fn respond(&self, request: &HeaderMap, content_type: &'static str) -> Response<Body> {
-        let unchanged = request.get_all(IF_NONE_MATCH).iter().any(|value| {
-            value.as_bytes().split(|b| *b == b',').any(|tag| {
-                let tag = tag.trim_ascii();
-                tag == self.etag.as_bytes() || tag.strip_prefix(b"W/") == Some(self.etag.as_bytes())
-            })
-        });
-        let mut response = if unchanged {
+        let mut response = if self.known(request) {
             let mut response = Response::new(empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             response
@@ -294,6 +356,9 @@ impl Document {
         let headers = response.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
         headers.insert(ETAG, self.etag.clone());
+        if let Some(modified) = &self.modified {
+            headers.insert(LAST_MODIFIED, modified.clone());
+        }
         headers.insert(VARY, HeaderValue::from_static("Accept, Accept-Encoding"));
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("public"));
         response
@@ -342,6 +407,7 @@ mod tests {
         let damaged = Document {
             gzip: damaged.into(),
             etag: HeaderValue::from_static("\"0\""),
+            modified: None,
             plain: None,
         };
         let body = damaged
@@ -374,6 +440,24 @@ mod tests {
         other.write_all(b"{}").unwrap();
         assert_ne!(other.finish().unwrap().etag(), document.etag());
         assert_eq!(GzipWriter::new().finish().unwrap().plain(), "");
+    }
+
+    #[test]
+    fn a_dated_document_is_not_sent_again_for_its_date() {
+        let at = UNIX_EPOCH + std::time::Duration::from_secs(894_344_705);
+        let date = http_date(at).unwrap();
+        assert_eq!(date, "Tue, 05 May 1998 05:05:05 GMT");
+        let document = Document::new(b"{}".to_vec()).dated(Some(date.clone()));
+        let mut request = HeaderMap::new();
+        let answer = document.respond(&request, "application/json");
+        assert_eq!(answer.headers()[LAST_MODIFIED], date);
+        request.insert(IF_MODIFIED_SINCE, date);
+        let answer = document.respond(&request, "application/json");
+        assert_eq!(answer.status(), StatusCode::NOT_MODIFIED);
+        // The entity tag of another content decides, whatever the date.
+        request.insert(IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
+        let answer = document.respond(&request, "application/json");
+        assert_eq!(answer.status(), StatusCode::OK);
     }
 
     #[test]

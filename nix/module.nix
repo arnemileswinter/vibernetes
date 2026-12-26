@@ -11,6 +11,20 @@ let
   # only like this.
   bridgesPassFilter = runsNode && cfg.disablePodNetwork && !cfg.disableServiceProxy;
   isIpv6 = lib.hasInfix ":";
+  # nft reads these when the firewall starts, and one it refuses leaves the machine
+  # without a firewall.
+  isRange =
+    range:
+    range == "::/0"
+    || (
+      if isIpv6 range then
+        (builtins.tryEval (builtins.deepSeq (lib.network.ipv6.fromString range) null)).success
+      else
+        let
+          octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+        in
+        builtins.match "(${octet}\\.){3}${octet}(/(3[0-2]|[12]?[0-9]))?" range != null
+    );
   # One range, or one of each IP family; none leaves the binary's default.
   onePerFamily =
     ranges:
@@ -30,6 +44,55 @@ let
   podLinkGroup = "30264";
   notFromPods = ''iifname != "${meshInterface}" iifgroup != ${podLinkGroup}'';
   podHostPortList = lib.concatMapStringsSep "," toString cfg.podHostPorts;
+
+  # Before address translation: a node port with endpoints is forwarded, and rules
+  # for input never see it.
+  sourcesTable = "vibernetes-sources";
+  sourcesRules =
+    let
+      nodePorts = "${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}";
+      tcp =
+        lib.optionals (cfg.role == "server") [
+          cfg.securePort
+          cfg.clusterPort
+        ]
+        ++ lib.optionals runsNode [
+          10250
+          nodePorts
+        ];
+      udp =
+        lib.optional (runsNode && !cfg.disablePodNetwork) cfg.wireguardPort
+        ++ lib.optional runsNode nodePorts;
+      drop =
+        protocol: ports:
+        lib.optional (ports != [ ])
+          "${protocol} dport { ${lib.concatMapStringsSep ", " toString ports} } counter drop";
+    in
+    lib.concatLines (
+      [
+        "chain prerouting {"
+        "type filter hook prerouting priority mangle; policy accept;"
+        ''iifname { "lo", "${meshInterface}" } accept''
+        "iifgroup ${podLinkGroup} accept"
+        "fib daddr type != local accept"
+        "ct state established,related accept"
+      ]
+      ++ map (range: "${if isIpv6 range then "ip6" else "ip"} saddr ${range} accept") cfg.openFirewallFrom
+      ++ drop "tcp" tcp
+      ++ drop "udp" udp
+      ++ [ "}" ]
+    );
+  # The nftables backend replaces the table by itself; with the iptables backend this does.
+  sourcesCommand =
+    if cfg.openFirewallFrom == [ ] then
+      "${lib.getExe pkgs.nftables} delete table inet ${sourcesTable} 2>/dev/null || true"
+    else
+      "${lib.getExe pkgs.nftables} -f ${pkgs.writeText sourcesTable ''
+        table inet ${sourcesTable}
+        delete table inet ${sourcesTable}
+        table inet ${sourcesTable} {
+        ${sourcesRules}}
+      ''}";
 
   runsNode = cfg.role == "agent" || !cfg.disableAgent;
 
@@ -120,6 +183,8 @@ let
     cfg.serverCaFile
     cfg.joinTokenFile
     cfg.tokenWebhook.configFile
+    cfg.audit.webhookConfigFile
+    cfg.encryption.configFile
   ];
 in
 {
@@ -392,6 +457,13 @@ in
       '';
     };
 
+    clusterDomain = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "k8s.example.org";
+      description = "DNS domain of the cluster, `cluster.local` by default. The same on every machine.";
+    };
+
     systemReserved = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -579,6 +651,12 @@ in
       '';
     };
 
+    securePort = lib.mkOption {
+      type = lib.types.port;
+      default = 6443;
+      description = "TCP port of the Kubernetes API on a server. Agents name it in serverUrl.";
+    };
+
     clusterPort = lib.mkOption {
       type = lib.types.port;
       default = 6444;
@@ -631,7 +709,7 @@ in
         - TCP 10250: the kubelet API, not from pods unless podsReachKubelet
         - TCP and UDP nodePortRange (30000-32767): NodePort services and
           their health checks
-        - on a server, TCP 6443: the Kubernetes API
+        - on a server, TCP securePort (6443): the Kubernetes API
         - on a server, TCP clusterPort (6444): the other servers of the
           control plane, see controlPlanePeers; not from pods
 
@@ -641,6 +719,27 @@ in
         cannot tell them from the node's; the node agent's own rules drop pod
         traffic to the kubelet port, clusterPort and wireguardPort of every
         node where it leaves the pod, with or without this option.
+      '';
+    };
+
+    openFirewallFrom = lib.mkOption {
+      type = lib.types.listOf (lib.types.addCheck lib.types.str isRange);
+      default = [ ];
+      example = [
+        "192.0.2.0/24"
+        "2001:db8:1::/64"
+      ];
+      description = ''
+        Source ranges that the ports of openFirewall take connections from;
+        every other source is dropped, of IPv4 and IPv6 alike. Empty, they take
+        them from everywhere. The ranges have to cover the address of every
+        node, and of the clients of the API and of node ports, also those that
+        come through a VPN. Pods and the machine itself need no entry; with
+        disablePodNetwork the pod range does.
+
+        This also limits node ports, which the rules of networking.firewall
+        cannot: a node port with endpoints is forwarded to a pod before they
+        apply. Host ports of pods are not limited.
       '';
     };
 
@@ -853,6 +952,27 @@ in
       };
     };
 
+    logLevel = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "warn,v8s_store=debug";
+      description = ''
+        `error`, `warn`, `info`, `debug` or `trace`, `info` by default; for a
+        part of the program as `<target>=<level>`, with commas between several.
+      '';
+    };
+
+    loggingFormat = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "text"
+          "json"
+        ]
+      );
+      default = null;
+      description = "How the log is written, `text` by default; `json` is one object per line.";
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -886,6 +1006,19 @@ in
       {
         assertion = cfg.disablePodNetwork -> cfg.podHostPorts == [ ];
         message = "services.vibernetes.podHostPorts knows pods by the links of the built-in pod network; with disablePodNetwork open the ports in networking.firewall.";
+      }
+      {
+        assertion =
+          cfg.openFirewallFrom == [ ]
+          || (
+            cfg.openFirewall
+            && config.networking.firewall.enable
+            && lib.elem config.networking.firewall.backend [
+              "iptables"
+              "nftables"
+            ]
+          );
+        message = "services.vibernetes.openFirewallFrom needs openFirewall and the NixOS firewall, with its iptables or nftables backend.";
       }
       {
         assertion = !(cfg.clusterInit && cfg.join != null);
@@ -991,10 +1124,15 @@ in
         }) cfg.routerAdvertisementsOn
       );
 
+    networking.nftables.tables.${sourcesTable} = lib.mkIf (cfg.openFirewallFrom != [ ]) {
+      family = "inet";
+      content = sourcesRules;
+    };
+
     networking.firewall = lib.mkIf cfg.openFirewall (
       {
         allowedUDPPorts = lib.optional (runsNode && !cfg.disablePodNetwork) cfg.wireguardPort;
-        allowedTCPPorts = lib.optional (cfg.role == "server") 6443;
+        allowedTCPPorts = lib.optional (cfg.role == "server") cfg.securePort;
         # A node port with endpoints is forwarded and never meets the input rules;
         # these admit the health check ports, which the agent itself listens on, and
         # let a node port without endpoints be refused instead of dropped.
@@ -1059,7 +1197,10 @@ in
                       if lib.hasInfix ":" peer then "ip6tables" else "iptables"
                     } -A nixos-fw -s ${peer} -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
                   '') cfg.controlPlanePeers
-              );
+              )
+              + ''
+                ${sourcesCommand}
+              '';
           }
       )
       // {
@@ -1104,6 +1245,12 @@ in
       };
     };
 
+    # containerd watches cniConfDir from its start on. A filesystem mounted over it later,
+    # as one with `nofail` is, would hide what the agent writes there.
+    systemd.services.containerd = lib.mkIf (runsNode && !cfg.disablePodNetwork) {
+      unitConfig.RequiresMountsFor = [ cfg.dataDir ];
+    };
+
     systemd.services.vibernetes = {
       description = "Vibernetes ${cfg.role}";
       wantedBy = [ "multi-user.target" ];
@@ -1120,9 +1267,16 @@ in
       ++ scriptedAddresses
       ++ lib.optional runsNode "containerd.service";
       unitConfig = {
-        RequiresMountsFor = [ cfg.dataDir ];
+        RequiresMountsFor = [ cfg.dataDir ] ++ lib.optional runsNode "/var/lib/kubelet";
         # A file that is not there is a mistake in the configuration, not one that is late.
-        WantsMountsFor = map toString secretFiles;
+        WantsMountsFor = map toString (
+          secretFiles
+          ++ lib.filter (path: path != null && path != "-") [
+            cfg.podManifestPath
+            cfg.audit.logPath
+            cfg.snapshots.directory
+          ]
+        );
       };
       # nft programs the pod network and Services; mount attaches volumes, and the rest
       # brings in and formats disks of a storage network.
@@ -1144,6 +1298,7 @@ in
           ++ flag "node-ip" cfg.nodeIp
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
+          ++ flag "cluster-domain" cfg.clusterDomain
           ++ flag "pod-manifest-path" cfg.podManifestPath
           ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
@@ -1177,6 +1332,7 @@ in
           ++ flag "mtu" cfg.mtu
           ++ lib.optionals (cfg.role == "server") (
             [
+              "--secure-port=${toString cfg.securePort}"
               "--cluster-port=${toString cfg.clusterPort}"
               "--service-node-port-range=${toString cfg.nodePortRange.from}-${toString cfg.nodePortRange.to}"
             ]
@@ -1212,6 +1368,8 @@ in
           ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"
           ++ lib.optional cfg.protectKernelDefaults "--protect-kernel-defaults"
           ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
+          ++ flag "log-level" cfg.logLevel
+          ++ flag "logging-format" cfg.loggingFormat
           ++ cfg.extraFlags
         );
         # Up once the role says so: a server when /readyz passes, an agent

@@ -19,12 +19,14 @@ nodes() {
 
 usage() {
   cat >&2 <<USAGE
-usage: vm up [--release] [--keep] [--servers 3 | --agent-system aarch64-linux]
+usage: vm up [--release] [--keep] [--firewall iptables|nftables]
+             [--servers 3 | --agent-system aarch64-linux]
                                     boot the machines, wait until all are ready;
                                     with --servers 3 a replicated control plane of
                                     server, server2, server3, and the agent; with
-                                    --agent-system an emulated agent of that system
-       V8S_FIREWALL=1 vm up         the same with the NixOS firewall on, as an install has it
+                                    --agent-system an emulated agent of that system;
+                                    with --firewall the NixOS firewall is on, as an
+                                    install has it, with that backend
        vm down                      shut all down
        vm reload [--release]        copy the current binary in and restart vibernetes
        vm ssh <node> [cmd]          run a command (or a shell) in a VM
@@ -105,10 +107,16 @@ cmd_up() {
   keep=
   servers=1
   system=
+  firewall=
   while [ $# -gt 0 ]; do
     case $1 in
       --release) release=--release ;;
       --keep) keep=--keep-machine-state ;;
+      --firewall)
+        [ "${2:-}" = iptables ] || [ "${2:-}" = nftables ] || usage
+        firewall=$2
+        shift
+        ;;
       --servers)
         [ "${2:-}" = 1 ] || [ "${2:-}" = 3 ] || usage
         servers=$2
@@ -151,8 +159,8 @@ cmd_up() {
   printf '%s' "$system" >"$state/agent-system"
   install_binary $release
   [ -f "$state/ssh/id" ] || ssh-keygen -q -t ed25519 -N "" -C vibernetes-vm -f "$state/ssh/id"
-  # shellcheck disable=SC2046
-  nix build $([ "${V8S_FIREWALL:-}" = 1 ] && echo --impure) "$repo#$attr.driver" --out-link "$state/driver"
+  # The configuration reads V8S_FIREWALL, which only an impure evaluation can.
+  V8S_FIREWALL=$firewall nix build ${firewall:+--impure} "$repo#$attr.driver" --out-link "$state/driver"
   echo "$servers" >"$state/servers"
 
   rm -f "$state/ready" "$state/stop" "$state/kubeconfig"

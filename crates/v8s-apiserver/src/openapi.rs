@@ -1,31 +1,44 @@
 //! The published OpenAPI documents. They are embedded gzipped, with their hashes, by the
-//! build script; nothing is decoded or compressed at run time.
+//! build script; what custom resources and extension API servers add, and the protobuf
+//! form of version 2, are made when asked for.
 
-use http::header::{ACCEPT, CACHE_CONTROL, EXPIRES};
+mod gnostic;
+mod made;
+
+use http::header::{CACHE_CONTROL, EXPIRES};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Response};
 use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use v8s_api::status::Status;
 
-use crate::aggregator::Aggregator;
-use crate::crd::{CustomResources, Flavor, Published, document_v3};
-use crate::document::{Document, GzipWriter};
+use self::made::Made;
+use crate::aggregator::{self, Aggregator};
+use crate::crd::{CustomResources, Flavor, OpenApiParts, Published, document_v3};
+use crate::document::{Document, GzipWriter, http_date};
+use crate::handlers::negotiate;
 use crate::query;
 use crate::serve::Body;
 
 include!(concat!(env!("OUT_DIR"), "/openapi.rs"));
 
 const JSON: &str = "application/json";
+/// The version 2 document in protobuf, by the names clients ask for it. Answers are
+/// labelled with the second: the first is no valid media type.
+const PROTOBUF_AS_ASKED: &str = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+const PROTOBUF: &str = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
 
 /// The compressed documents of custom resources may take this much memory; beyond it
 /// they are built again when asked for.
 const CUSTOM_CACHE_BYTES: usize = 32 << 20;
+/// How long a client waits for a version 2 document of the latest state, in either form,
+/// before it is given the last one.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// A built-in document that names every schema custom resources refer to.
 const SHARED_SCHEMAS_FROM: &str = "apis/apps/v1";
 
@@ -33,9 +46,12 @@ pub struct OpenApi {
     root: Document,
     custom: Option<Arc<CustomResources>>,
     cache: Mutex<CustomCache>,
-    /// The last version 2 document with those of extension API servers merged in,
-    /// next to the bytes it was made from.
-    merged_v2: Mutex<Option<(Bytes, Arc<Document>)>>,
+    /// The version 2 document where it is more than the built-in one, and the last one
+    /// asked for in protobuf.
+    v2: Made,
+    v2_protobuf: Made,
+    /// Since when the built-in documents are served.
+    started: Option<HeaderValue>,
     shared: OnceLock<Map<String, Value>>,
 }
 
@@ -44,17 +60,12 @@ pub struct OpenApi {
 #[derive(Default)]
 struct CustomCache {
     root: Option<(String, Arc<Document>)>,
-    v2: Option<(String, Arc<Document>)>,
     v3: HashMap<String, (String, Arc<Document>)>,
 }
 
 impl CustomCache {
     fn size(&self) -> usize {
-        let single = |entry: &Option<(String, Arc<Document>)>| {
-            entry.as_ref().map_or(0, |(_, document)| document.size())
-        };
-        single(&self.root)
-            + single(&self.v2)
+        self.root.iter().map(|(_, d)| d.size()).sum::<usize>()
             + self.v3.values().map(|(_, d)| d.size()).sum::<usize>()
     }
 
@@ -70,9 +81,8 @@ impl CustomCache {
 }
 
 fn to_document(value: &Value) -> Arc<Document> {
-    Arc::new(Document::compressed(
-        &serde_json::to_vec(value).unwrap_or_default(),
-    ))
+    let document = Document::compressed(&serde_json::to_vec(value).unwrap_or_default());
+    Arc::new(document.dated(http_date(SystemTime::now())))
 }
 
 /// The document `base` with the entries of each of `sections` added to its member of
@@ -144,19 +154,6 @@ fn built_in(path: &str) -> Option<&'static (&'static str, &'static str, &'static
     V3.iter().find(|(name, _, _)| *name == path)
 }
 
-/// Whether the request accepts JSON: no preference, a wildcard, or JSON named.
-fn accepts_json(request: &HeaderMap) -> bool {
-    let mut clauses = request
-        .get_all(ACCEPT)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(|clause| clause.split(';').next().unwrap_or_default().trim())
-        .peekable();
-    clauses.peek().is_none()
-        || clauses.any(|media_type| matches!(media_type, JSON | "*/*" | "application/*"))
-}
-
 impl Default for OpenApi {
     fn default() -> Self {
         Self::new()
@@ -174,11 +171,14 @@ impl OpenApi {
             })
             .collect();
         let root = serde_json::to_vec(&json!({"paths": paths})).unwrap_or_default();
+        let started = http_date(SystemTime::now());
         Self {
             root: Document::new(root),
             custom: None,
             cache: Mutex::default(),
-            merged_v2: Mutex::default(),
+            v2: Made::new(PATIENCE),
+            v2_protobuf: Made::new(PATIENCE),
+            started,
             shared: OnceLock::new(),
         }
     }
@@ -304,134 +304,107 @@ impl OpenApi {
         Some(Ok(document))
     }
 
-    /// The v2 document with the paths and definitions of custom resources.
-    fn custom_v2(&self, published: &Published) -> Result<Arc<Document>, Status> {
-        if let Some((hash, document)) = &self.cache().v2
-            && *hash == published.hash
-        {
-            return Ok(Arc::clone(document));
-        }
-        let Some(custom) = &self.custom else {
-            return Err(Status::internal_error("no custom resources"));
+    /// The version 2 document of everything served: the built-in one with the paths and
+    /// definitions of custom resources and of extension API servers.
+    async fn v2(
+        &self,
+        published: Option<&Published>,
+        aggregator: Option<&Aggregator>,
+    ) -> Result<Arc<Document>, Status> {
+        let built_in = || Document::from_gzip(V2.1, V2.0);
+        let remote = match aggregator {
+            Some(aggregator) => aggregator.openapi_v2().await,
+            None => aggregator::RemoteOpenApi::default(),
         };
-        let parts = custom.openapi(None, Flavor::V2)?;
-        let built_in = Document::from_gzip(V2.1, V2.0).plain();
-        let sections = vec![("paths", parts.paths), ("definitions", parts.schemas)];
-        let mut compressed = GzipWriter::new();
-        with_members(&built_in, sections, &mut compressed).map_err(Status::internal_error)?;
-        drop(built_in);
-        let document = Arc::new(compressed.finish().map_err(Status::internal_error)?);
-        let mut cache = self.cache();
-        cache.v2 = Some((published.hash.clone(), Arc::clone(&document)));
-        cache.fit("");
-        Ok(document)
+        if published.is_none() && remote.is_empty() {
+            return Ok(Arc::new(built_in().dated(self.started.clone())));
+        }
+        let state = published.map_or("", |published| published.hash.as_str());
+        let state = format!("{state} {}", remote.state());
+        let custom = published.and(self.custom.clone());
+        let make = move || {
+            let parts = match custom {
+                Some(custom) => custom.openapi(None, Flavor::V2)?,
+                None => OpenApiParts::default(),
+            };
+            let sections = remote.merged_into(parts.paths, parts.schemas);
+            let mut compressed = GzipWriter::new();
+            with_members(&built_in().plain(), sections, &mut compressed)
+                .map_err(Status::internal_error)?;
+            let document = compressed.finish().map_err(Status::internal_error)?;
+            Ok(document.dated(http_date(SystemTime::now())))
+        };
+        self.v2.get(&state, make).await
     }
 
-    /// The answer to a GET of a document that extension API servers add to: version 2
-    /// and the index of version 3. `None` for every other path, and while no extension
-    /// API server is available.
-    ///
-    /// # Errors
-    /// 406 when the client accepts only a form that is not published.
-    pub async fn respond_merged(
+    /// The version 2 document `json` in protobuf.
+    async fn v2_protobuf(&self, json: Arc<Document>) -> Result<Arc<Document>, Status> {
+        let state = String::from_utf8_lossy(json.etag().as_bytes()).into_owned();
+        let make = move || {
+            json.converted(gnostic::write)
+                .map_err(Status::internal_error)
+        };
+        self.v2_protobuf.get(&state, make).await
+    }
+
+    /// The index of version 3, with the group versions of extension API servers.
+    async fn respond_index(
         &self,
-        path: &str,
+        published: Option<&Published>,
         request: &HeaderMap,
-        aggregator: &Aggregator,
-    ) -> Option<Result<Response<Body>, Status>> {
-        let path = path.trim_end_matches('/');
-        if !matches!(path, "/openapi/v2" | "/openapi/v3") || !aggregator.serves_remote() {
-            return None;
-        }
-        let published = self
-            .custom
-            .as_ref()
-            .map(|custom| custom.published())
-            .filter(|published| !published.groups.is_empty());
-        if path == "/openapi/v3" {
-            let root = published.as_ref().map(|p| self.custom_root(p));
-            let root = root.as_deref().unwrap_or(&self.root);
-            let mut index = serde_json::from_slice(&root.plain()).unwrap_or_default();
-            aggregator.openapi_v3_index(&mut index).await;
-            return Some(Ok(to_document(&index).respond(request, JSON)));
-        }
-        if !accepts_json(request) {
-            return Some(Err(Status::not_acceptable(&[JSON])));
-        }
-        let local = match &published {
-            Some(published) => match self.custom_v2(published) {
-                Ok(document) => document,
-                Err(status) => return Some(Err(status)),
-            },
-            None => Arc::new(Document::from_gzip(V2.1, V2.0)),
+        aggregator: Option<&Aggregator>,
+    ) -> Response<Body> {
+        let root = published.map(|published| self.custom_root(published));
+        let root = root.as_deref().unwrap_or(&self.root);
+        let Some(aggregator) = aggregator else {
+            return root.respond(request, JSON);
         };
-        let etag = String::from_utf8_lossy(local.etag().as_bytes()).into_owned();
-        let merged = match aggregator.openapi_v2(&etag, || local.plain()).await {
-            Ok(Some(merged)) => merged,
-            Ok(None) => return Some(Ok(local.respond(request, JSON))),
-            Err(status) => return Some(Err(status)),
-        };
-        let mut kept = self
-            .merged_v2
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let document = match kept.as_ref() {
-            // The aggregator hands out the same bytes until it merges again.
-            Some((from, document)) if from.as_ptr() == merged.as_ptr() => Arc::clone(document),
-            _ => {
-                let document = Arc::new(Document::compressed(&merged));
-                *kept = Some((merged, Arc::clone(&document)));
-                document
-            }
-        };
-        drop(kept);
-        Some(Ok(document.respond(request, JSON)))
+        let mut index = serde_json::from_slice(&root.plain()).unwrap_or_default();
+        aggregator.openapi_v3_index(&mut index).await;
+        to_document(&index).respond(request, JSON)
     }
 
-    /// The answer to a GET below `/openapi/`, or `None` if `path` names no document.
-    ///
-    /// # Errors
-    /// 406 when the client accepts only a form that is not published.
-    pub fn respond(
+    /// The version 2 document of everything served, in the form the client prefers.
+    async fn respond_v2(
         &self,
-        path: &str,
+        published: Option<&Published>,
+        request: &HeaderMap,
+        aggregator: Option<&Aggregator>,
+    ) -> Result<Response<Body>, Status> {
+        let form = negotiate::form(request, &[JSON, PROTOBUF_AS_ASKED, PROTOBUF])?;
+        let document = self.v2(published, aggregator).await?;
+        if form == JSON {
+            return Ok(document.respond(request, JSON));
+        }
+        if document.known(request) {
+            return Ok(document.respond(request, PROTOBUF));
+        }
+        let document = self.v2_protobuf(document).await?;
+        Ok(document.respond(request, PROTOBUF))
+    }
+
+    /// The document of one group version. A URL that names its hash never changes its
+    /// content.
+    fn respond_v3(
+        &self,
+        published: Option<&Published>,
+        name: &str,
         query: Option<&str>,
         request: &HeaderMap,
     ) -> Option<Result<Response<Body>, Status>> {
-        let published = self
-            .custom
-            .as_ref()
-            .map(|custom| custom.published())
-            .filter(|published| !published.groups.is_empty());
-        let document = match path.trim_end_matches('/') {
-            "/openapi/v2" => match &published {
-                Some(published) => match self.custom_v2(published) {
-                    Ok(document) => document,
-                    Err(status) => return Some(Err(status)),
-                },
-                None => Arc::new(Document::from_gzip(V2.1, V2.0)),
+        let document = match built_in(name) {
+            Some((_, hash, member)) => {
+                Arc::new(Document::from_gzip(member, hash).dated(self.started.clone()))
+            }
+            None => match self.custom_v3(published?, name)? {
+                Ok(document) => document,
+                Err(status) => return Some(Err(status)),
             },
-            "/openapi/v3" => {
-                let root = published.as_ref().map(|p| self.custom_root(p));
-                let root = root.as_deref().unwrap_or(&self.root);
-                return Some(Ok(root.respond(request, JSON)));
-            }
-            other => {
-                let name = other.strip_prefix("/openapi/v3/")?;
-                match built_in(name) {
-                    Some((_, hash, member)) => Arc::new(Document::from_gzip(member, hash)),
-                    None => match self.custom_v3(published.as_deref()?, name)? {
-                        Ok(document) => document,
-                        Err(status) => return Some(Err(status)),
-                    },
-                }
-            }
         };
-        if !accepts_json(request) {
-            return Some(Err(Status::not_acceptable(&[JSON])));
+        if let Err(status) = negotiate::form(request, &[JSON]) {
+            return Some(Err(status));
         }
         let mut response = document.respond(request, JSON);
-        // A URL that names the content's hash never changes its content.
         if query.is_some_and(|q| query::values(q, "hash").next().is_some()) {
             let headers = response.headers_mut();
             headers.insert(
@@ -445,11 +418,39 @@ impl OpenApi {
         }
         Some(Ok(response))
     }
+
+    /// The answer to a GET below `/openapi/`, or `None` if `path` names no document. The
+    /// available extension API servers of `aggregator` are described as well.
+    ///
+    /// # Errors
+    /// 406 when the client accepts only a form that is not published.
+    pub async fn respond(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        request: &HeaderMap,
+        aggregator: Option<&Aggregator>,
+    ) -> Option<Result<Response<Body>, Status>> {
+        let path = path.trim_end_matches('/').strip_prefix("/openapi/")?;
+        let published = self
+            .custom
+            .as_ref()
+            .map(|custom| custom.published())
+            .filter(|published| !published.groups.is_empty());
+        let published = published.as_deref();
+        let aggregator = aggregator.filter(|aggregator| aggregator.serves_remote());
+        match path {
+            "v2" => Some(self.respond_v2(published, request, aggregator).await),
+            "v3" => Some(Ok(self.respond_index(published, request, aggregator).await)),
+            _ => self.respond_v3(published, path.strip_prefix("v3/")?, query, request),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
+    use http::header::{ACCEPT, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LAST_MODIFIED, VARY};
     use http_body_util::BodyExt;
     use serde_json::Value;
 
@@ -467,7 +468,8 @@ mod tests {
         let request = HeaderMap::new();
         let root = json_of(
             openapi
-                .respond("/openapi/v3", None, &request)
+                .respond("/openapi/v3", None, &request, None)
+                .await
                 .unwrap()
                 .unwrap(),
         )
@@ -481,7 +483,8 @@ mod tests {
             .unwrap();
         let (path, query) = url.split_once('?').unwrap();
         let response = openapi
-            .respond(path, Some(query), &request)
+            .respond(path, Some(query), &request, None)
+            .await
             .unwrap()
             .unwrap();
         assert!(
@@ -494,7 +497,8 @@ mod tests {
         assert!(document["components"]["schemas"]["io.k8s.api.batch.v1.Job"].is_object());
         assert!(
             openapi
-                .respond("/openapi/v3/apis/nope/v1", None, &request)
+                .respond("/openapi/v3/apis/nope/v1", None, &request, None)
+                .await
                 .is_none()
         );
     }
@@ -505,7 +509,8 @@ mod tests {
         let request = HeaderMap::new();
         let v2 = json_of(
             openapi
-                .respond("/openapi/v2", None, &request)
+                .respond("/openapi/v2", None, &request, None)
+                .await
                 .unwrap()
                 .unwrap(),
         )
@@ -542,23 +547,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enumerations_are_published() {
+    async fn enumerations_are_published_and_defaults_in_version_3_alone() {
         let openapi = OpenApi::new();
         let headers = HeaderMap::new();
         let v3 = json_of(
             openapi
-                .respond("/openapi/v3/api/v1", None, &headers)
+                .respond("/openapi/v3/api/v1", None, &headers, None)
+                .await
                 .unwrap()
                 .unwrap(),
         )
         .await;
         let v2 = json_of(
             openapi
-                .respond("/openapi/v2", None, &headers)
+                .respond("/openapi/v2", None, &headers, None)
+                .await
                 .unwrap()
                 .unwrap(),
         )
         .await;
+        let protocol = "/io.k8s.api.core.v1.ServicePort/properties/protocol/default";
+        assert_eq!(
+            v3["components"]["schemas"].pointer(protocol).unwrap(),
+            "TCP"
+        );
+        assert!(v2["definitions"].pointer(protocol).is_none());
+        let property = "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaProps";
+        assert!(v2["definitions"][property]["properties"]["default"].is_object());
         for schemas in [&v3["components"]["schemas"], &v2["definitions"]] {
             let properties =
                 |name: &str| &schemas[format!("io.k8s.api.core.v1.{name}")]["properties"];
@@ -633,16 +648,36 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&merged).unwrap(), expected);
     }
 
-    #[test]
-    fn protobuf_only_clients_are_told_what_is_published() {
+    #[tokio::test]
+    async fn version_2_is_answered_in_the_form_asked_for() {
         let openapi = OpenApi::new();
         let mut request = HeaderMap::new();
-        let protobuf = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
-        request.insert(ACCEPT, HeaderValue::from_static(protobuf));
-        let refused = openapi
-            .respond("/openapi/v2", None, &request)
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(refused.code, 406);
+        let json = openapi.respond("/openapi/v2", None, &request, None).await;
+        let json = json.unwrap().unwrap();
+        for (accept, answered) in [
+            (PROTOBUF_AS_ASKED, PROTOBUF),
+            (PROTOBUF, PROTOBUF),
+            ("*/*", JSON),
+        ] {
+            request.insert(ACCEPT, HeaderValue::from_static(accept));
+            let answer = openapi.respond("/openapi/v2", None, &request, None).await;
+            let answer = answer.unwrap().unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(answer.headers()[CONTENT_TYPE], answered, "{accept}");
+            for same in [ETAG, LAST_MODIFIED, VARY] {
+                assert_eq!(answer.headers()[&same], json.headers()[&same]);
+            }
+        }
+        request.insert(ACCEPT, HeaderValue::from_static("application/yaml"));
+        let refused = openapi.respond("/openapi/v2", None, &request, None).await;
+        assert_eq!(refused.unwrap().unwrap_err().code, 406);
+
+        // Who has it causes no work.
+        let openapi = OpenApi::new();
+        request.insert(ACCEPT, HeaderValue::from_static(PROTOBUF_AS_ASKED));
+        request.insert(IF_NONE_MATCH, json.headers()[ETAG].clone());
+        let known = openapi.respond("/openapi/v2", None, &request, None).await;
+        assert_eq!(known.unwrap().unwrap().status(), StatusCode::NOT_MODIFIED);
+        assert!(openapi.v2_protobuf.is_empty());
     }
 }

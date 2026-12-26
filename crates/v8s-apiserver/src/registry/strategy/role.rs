@@ -7,34 +7,13 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::{Column, Context, Strategy};
+use super::{CREATED_AT_COLUMNS, Column, Context, Strategy, created_at};
 use crate::authz::Attributes;
 use crate::authz::rbac::{API_GROUP, PolicyRule, confirm_no_escalation, may_escalate};
 use crate::registry::objectmeta::{meta_str, metadata, set_meta};
 
 pub struct Role {
     pub cluster: bool,
-}
-
-pub(super) static CREATED_AT_COLUMNS: [Column; 2] = [
-    super::NAME_COLUMN,
-    Column {
-        name: "Created At",
-        kind: "string",
-        format: "",
-        description: "CreationTimestamp is a timestamp representing the server time when this \
-                      object was created.",
-        priority: 0,
-    },
-];
-
-pub(super) fn created_at(object: &Value) -> Vec<Value> {
-    vec![
-        object
-            .pointer("/metadata/creationTimestamp")
-            .cloned()
-            .unwrap_or_default(),
-    ]
 }
 
 pub(super) fn rules(object: &Value) -> Vec<PolicyRule> {
@@ -107,7 +86,7 @@ impl Strategy for Role {
     }
 
     fn cells(&self, object: &Value) -> Vec<Value> {
-        created_at(object)
+        vec![created_at(object)]
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {

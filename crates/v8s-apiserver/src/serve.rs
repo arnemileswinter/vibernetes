@@ -29,6 +29,7 @@ use tokio_rustls::LazyConfigAcceptor;
 use v8s_api::connections::{Bounds, Crowded, Gate, Place, party};
 
 use crate::authn::{UNAUTHENTICATED_GROUP, UserInfo};
+use crate::metrics::{Closed, connection_closed};
 use crate::tls::{ClientAuthority, PeerCertificate, Tls};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -625,8 +626,17 @@ impl<H: Handler> Connection<H> {
             place.greeted();
             hello.into_stream(self.tls.config()).await
         };
-        let Ok(Ok(stream)) = timeout(self.limits.handshake_timeout, handshake).await else {
-            return;
+        let stream = match timeout(self.limits.handshake_timeout, handshake).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                tracing::debug!(%remote_addr, %error, "TLS handshake failed");
+                return;
+            }
+            Err(_) => {
+                connection_closed(Closed::Handshake);
+                tracing::debug!(%remote_addr, "closing connection: no TLS handshake in time");
+                return;
+            }
         };
         let (_, session) = stream.get_ref();
         let is_h2 = session.alpn_protocol() == Some(b"h2");
@@ -664,7 +674,12 @@ impl<H: Handler> Connection<H> {
                     }
                 };
                 tokio::select! {
-                    () = idle(open, limit) => {}
+                    () = idle(open, limit) => {
+                        if !info.known.load(Ordering::Relaxed) {
+                            connection_closed(Closed::Unproven);
+                            tracing::debug!(%remote_addr, "closing connection: silent, and no request on it was authenticated");
+                        }
+                    }
                     () = refused.notified() => {}
                 }
             }

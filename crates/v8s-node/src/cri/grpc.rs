@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
@@ -15,6 +16,12 @@ use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeErro
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Sandbox creation includes network setup and gets twice the ordinary deadline.
 const SANDBOX_TIMEOUT: Duration = Duration::from_secs(240);
+/// So many sandboxes are begun at once. containerd makes them largely one after another, so
+/// more of them only wait inside it, where a pod that is deleted cannot leave the queue.
+const SANDBOX_PLACES: usize = 10;
+/// A sandbox that takes longer leaves its place to the next, so that some that hang do not
+/// keep every other pod from starting.
+const PLACE_IS_HELD: Duration = Duration::from_secs(10);
 /// Responses up to this size are accepted; container lists of busy nodes exceed the
 /// gRPC default.
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -38,6 +45,7 @@ pub struct GrpcRuntime {
     runtime: RuntimeServiceClient<Channel>,
     images: ImageServiceClient<Channel>,
     creations: Arc<Creations>,
+    sandbox_places: Arc<Semaphore>,
 }
 
 impl GrpcRuntime {
@@ -62,6 +70,7 @@ impl GrpcRuntime {
                 .max_decoding_message_size(MAX_MESSAGE_BYTES),
             images: ImageServiceClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES),
             creations: Arc::default(),
+            sandbox_places: Arc::new(Semaphore::new(SANDBOX_PLACES)),
         })
     }
 }
@@ -98,6 +107,17 @@ fn to_its_end<R: Send + 'static>(
     async move {
         let answer = call.await;
         answer.unwrap_or_else(|error| Err(RuntimeError::new(ErrorKind::Other, error.to_string())))
+    }
+}
+
+/// Runs `call` in `place`, which is free again once the call has ended or has taken long.
+async fn in_place<T>(place: Option<OwnedSemaphorePermit>, call: impl Future<Output = T>) -> T {
+    tokio::pin!(call);
+    let in_time = tokio::time::timeout(PLACE_IS_HELD, &mut call).await;
+    drop(place);
+    match in_time {
+        Ok(answer) => answer,
+        Err(_) => call.await,
     }
 }
 
@@ -190,6 +210,8 @@ impl Runtime for GrpcRuntime {
         config: v1::PodSandboxConfig,
         runtime_handler: String,
     ) -> Result<String> {
+        // A pod that is deleted while it waits here has begun nothing.
+        let place = self.sandbox_places.clone().acquire_owned().await.ok();
         let mut client = self.runtime.clone();
         let pod_uid = config.metadata.as_ref().map_or("", |pod| &pod.uid);
         let creation = self.creations.begin(pod_uid);
@@ -198,10 +220,10 @@ impl Runtime for GrpcRuntime {
             runtime_handler,
         };
         let response = to_its_end(Some(creation), async move {
-            call(request, SANDBOX_TIMEOUT, async |r| {
+            let making = call(request, SANDBOX_TIMEOUT, async |r| {
                 client.run_pod_sandbox(r).await
-            })
-            .await
+            });
+            in_place(place, making).await
         })
         .await?;
         if response.pod_sandbox_id.is_empty() {
@@ -664,6 +686,60 @@ mod tests {
         assert!(runtime.list_containers(None).await.unwrap().is_empty());
         assert!(runtime.list_pod_sandbox(None).await.unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pod_deleted_before_its_turn_makes_no_sandbox() {
+        let fake = FakeRuntime::new(Clock::starting_at(1_000));
+        let dir = std::env::temp_dir().join(format!("v8s-node-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("runtime.sock");
+        crate::cri::socket::serve(&socket, fake.clone());
+        let runtime = GrpcRuntime::connect(&format!("unix://{}", socket.display())).unwrap();
+        let of = |pod: &str| v1::PodSandboxConfig {
+            metadata: Some(v1::PodSandboxMetadata {
+                name: pod.to_owned(),
+                uid: pod.to_owned(),
+                ..v1::PodSandboxMetadata::default()
+            }),
+            ..v1::PodSandboxConfig::default()
+        };
+        let all = u32::try_from(SANDBOX_PLACES).unwrap();
+        let places = runtime.sandbox_places.clone();
+        let taken = places.acquire_many_owned(all).await.unwrap();
+
+        let deleted = runtime.run_pod_sandbox(of("deleted"), String::new());
+        let given_up = tokio::time::timeout(Duration::from_millis(50), deleted).await;
+        assert!(given_up.is_err());
+        runtime.sandboxes_are_made("deleted").await;
+        drop(taken);
+        let next = runtime.run_pod_sandbox(of("next"), String::new());
+        next.await.unwrap();
+        assert_eq!(fake.calls(), ["RunPodSandbox next"]);
+        assert_eq!(runtime.sandbox_places.available_permits(), SANDBOX_PLACES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sandbox_that_hangs_leaves_its_place_and_still_gets_its_answer() {
+        let places = Arc::new(Semaphore::new(1));
+        let place = places.clone().acquire_owned().await.ok();
+        let begun = tokio::time::Instant::now();
+        let hanging = tokio::spawn(in_place(place, async {
+            tokio::time::sleep(SANDBOX_TIMEOUT).await;
+            "made"
+        }));
+        let next = places.clone().acquire_owned().await.ok();
+        assert_eq!(begun.elapsed(), PLACE_IS_HELD);
+
+        assert_eq!(
+            in_place(next, async { "made at once" }).await,
+            "made at once"
+        );
+        assert_eq!(places.available_permits(), 1);
+        assert_eq!(begun.elapsed(), PLACE_IS_HELD);
+        assert_eq!(hanging.await.unwrap(), "made");
+        assert_eq!(begun.elapsed(), SANDBOX_TIMEOUT);
     }
 
     #[tokio::test]

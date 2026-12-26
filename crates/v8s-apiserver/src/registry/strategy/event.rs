@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::field::{Error, ErrorList, Path};
+use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_store::Limit;
 
 use super::access::{field, int, string};
 use super::apimachinery::{immutable, qualified_name};
-use super::{Alias, Context, Generation, Strategy, field_at};
+use super::{Alias, Column, Context, Generation, NAME_COLUMN, Strategy, field_at, time_since};
 use crate::registry::resource::StorageClass;
 
 /// On the events of all namespaces.
@@ -52,6 +53,112 @@ fn renamed(mut object: Value, to_core: bool) -> Value {
     object
 }
 
+static COLUMNS: [Column; 10] = [
+    Column::new(
+        "Last Seen",
+        "string",
+        "lastTimestamp is the time at which the most recent occurrence of this event was \
+         recorded.",
+    ),
+    Column::new(
+        "Type",
+        "string",
+        "type is the type of this event (Normal, Warning), new types could be added in the future",
+    ),
+    Column::new(
+        "Reason",
+        "string",
+        "reason is a short, machine understandable string that gives the reason for the \
+         transition into the object's current status.",
+    ),
+    Column::new(
+        "Object",
+        "string",
+        "involvedObject is the object that this event is about.",
+    ),
+    Column::new(
+        "Subobject",
+        "string",
+        "fieldPath if referring to a piece of an object instead of an entire object, this string \
+         should contain a valid JSON/Go field access statement, such as \
+         desiredState.manifest.containers[2].",
+    )
+    .wide(),
+    Column::new(
+        "Source",
+        "string",
+        "source is the component reporting this event. Should be a short machine understandable \
+         string.",
+    )
+    .wide(),
+    Column::new(
+        "Message",
+        "string",
+        "message is a human-readable description of the status of this operation.",
+    ),
+    Column::new(
+        "First Seen",
+        "string",
+        "firstTimestamp is the time at which the event was first recorded. (Time of server \
+         receipt is in TypeMeta.)",
+    )
+    .wide(),
+    Column::new(
+        "Count",
+        "string",
+        "count is the number of times this event has occurred.",
+    )
+    .wide(),
+    NAME_COLUMN.wide(),
+];
+
+/// The cells of an event in the core shape.
+fn cells(object: &Value, now: Time) -> Vec<Value> {
+    let first = field(object, "firstTimestamp").or_else(|| field(object, "eventTime"));
+    let (last, count) = match field(object, "series") {
+        Some(series) => (
+            field(series, "lastObservedTime"),
+            int(series, "count").unwrap_or(0),
+        ),
+        // An event of `events.k8s.io` that happened once has no count.
+        None => (
+            field(object, "lastTimestamp").or(first),
+            int(object, "count")
+                .filter(|count| *count != 0)
+                .unwrap_or(1),
+        ),
+    };
+    let involved = object.get("involvedObject").unwrap_or(&Value::Null);
+    let mut target = string(involved, "kind").to_lowercase();
+    let name = string(involved, "name");
+    if !name.is_empty() {
+        target.push('/');
+        target.push_str(name);
+    }
+    let source = object.get("source").unwrap_or(&Value::Null);
+    let either = |key, reporting| match string(source, key) {
+        "" => string(object, reporting),
+        found => found,
+    };
+    let mut reporter = either("component", "reportingComponent").to_owned();
+    let instance = either("host", "reportingInstance");
+    if !instance.is_empty() {
+        reporter.push_str(", ");
+        reporter.push_str(instance);
+    }
+    vec![
+        time_since(last, now).into(),
+        string(object, "type").into(),
+        string(object, "reason").into(),
+        target.into(),
+        string(involved, "fieldPath").into(),
+        reporter.into(),
+        string(object, "message").trim().into(),
+        time_since(first, now).into(),
+        count.into(),
+    ]
+}
+
 impl Alias for GroupEvent {
     fn target(&self) -> GroupVersionResource {
         GroupVersionResource::from_static("", "v1", "events")
@@ -76,6 +183,14 @@ impl Alias for GroupEvent {
 impl Strategy for GroupEvent {
     fn alias(&self) -> Option<&'static dyn Alias> {
         Some(&GroupEvent)
+    }
+
+    fn columns(&self) -> &'static [Column] {
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        cells(&renamed(object.clone(), true), crate::registry::now())
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -234,6 +349,14 @@ const CORE_CONTROLLER: &str = "reportingComponent";
 const GROUP_CONTROLLER: &str = "reportingController";
 
 impl Strategy for Event {
+    fn columns(&self) -> &'static [Column] {
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        cells(object, crate::registry::now())
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }
@@ -335,6 +458,95 @@ mod tests {
 
     fn messages(object: &Value) -> Vec<String> {
         texts(&validate(object, CORE_CONTROLLER))
+    }
+
+    #[test]
+    fn rows_read_like_those_of_upstream() {
+        let now = "2001-01-11T00:00:00Z".parse().unwrap();
+        let (two, three) = ("2001-01-09T00:00:00Z", "2001-01-08T00:00:00Z");
+        let (micro_two, micro_three) =
+            ("2001-01-09T00:00:00.000000Z", "2001-01-08T00:00:00.000000Z");
+        let node = json!({"component": "kubelet", "host": "Node1"});
+        let row = |fields: Value, last: &str, source: &str, first: &str, count: i64| {
+            let mut event = json!({
+                "involvedObject": {
+                    "kind": "Deployment",
+                    "name": "Deployment Name",
+                    "fieldPath": "spec.containers{foo}",
+                },
+                "reason": "Event Reason",
+                "message": " Message Data\n",
+                "type": "Warning",
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                event[key] = value.clone();
+            }
+            let expected = json!([
+                last,
+                "Warning",
+                "Event Reason",
+                "deployment/Deployment Name",
+                "spec.containers{foo}",
+                source,
+                "Message Data",
+                first,
+                count,
+            ]);
+            assert_eq!(Value::from(cells(&event, now)), expected, "{event}");
+        };
+        let counted = json!({
+            "source": {"component": "kubelet"},
+            "firstTimestamp": three,
+            "lastTimestamp": two,
+            "count": 6,
+        });
+        row(counted, "2d", "kubelet", "3d", 6);
+        let on_node =
+            json!({"source": node, "firstTimestamp": three, "lastTimestamp": two, "count": 6});
+        row(on_node, "2d", "kubelet, Node1", "3d", 6);
+        let no_first =
+            json!({"source": node, "eventTime": micro_three, "lastTimestamp": three, "count": 1});
+        row(no_first, "3d", "kubelet, Node1", "3d", 1);
+        let no_last =
+            json!({"source": node, "eventTime": micro_three, "firstTimestamp": three, "count": 1});
+        row(no_last, "3d", "kubelet, Node1", "3d", 1);
+        let neither = json!({"source": node, "eventTime": micro_three, "count": 1});
+        row(neither, "3d", "kubelet, Node1", "3d", 1);
+        let series = json!({
+            "source": node,
+            "eventTime": micro_three,
+            "series": {"count": 2, "lastObservedTime": micro_two},
+        });
+        row(series, "2d", "kubelet, Node1", "3d", 2);
+        let single = json!({"source": node, "eventTime": micro_three});
+        row(single, "3d", "kubelet, Node1", "3d", 1);
+        let reported = json!({
+            "reportingComponent": "kubelet",
+            "reportingInstance": "test",
+            "firstTimestamp": three,
+            "lastTimestamp": two,
+            "count": 6,
+        });
+        row(reported, "2d", "kubelet, test", "3d", 6);
+        row(json!({}), "<unknown>", "", "<unknown>", 1);
+
+        let nameless = json!({"involvedObject": {"kind": "Pod"}});
+        assert_eq!(cells(&nameless, now)[3], "pod");
+    }
+
+    #[test]
+    fn a_row_is_the_same_in_either_group() {
+        let event = json!({
+            "involvedObject": {"kind": "Pod", "name": "p"},
+            "message": "m",
+            "source": {"component": "c"},
+            "series": {"count": 3},
+            "reportingComponent": "r",
+            "reportingInstance": "i",
+        });
+        let shown = GroupEvent.cells(&renamed(event.clone(), false));
+        assert_eq!(shown, Event.cells(&event));
+        assert_eq!(shown[3..8], ["pod/p", "", "c, i", "m", "<unknown>"]);
     }
 
     #[test]

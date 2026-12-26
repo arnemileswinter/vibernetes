@@ -62,6 +62,46 @@ pub fn restarts(task: &str) -> u64 {
     RESTARTS.with(&[task]).get()
 }
 
+static CONNECTIONS_CLOSED: CounterVec<1> = CounterVec::new(
+    "vibernetes_apiserver_connections_closed_total",
+    "Counter of connections that the server ended because the client was too slow or silent, by reason. With reason unread also of single HTTP/2 answers.",
+    ["reason"],
+    3,
+    (),
+);
+
+/// Why the server ended a connection of a slow or silent client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// The TLS handshake did not end in time.
+    Handshake,
+    /// No request on it was authenticated, and no further one came.
+    Unproven,
+    /// The client did not take its answer.
+    Unread,
+}
+
+impl Closed {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Handshake => "handshake",
+            Self::Unproven => "unproven",
+            Self::Unread => "unread",
+        }
+    }
+}
+
+/// Counts a connection that the server ends for `reason`.
+pub(crate) fn connection_closed(reason: Closed) {
+    CONNECTIONS_CLOSED.with(&[reason.label()]).inc();
+}
+
+/// How many connections the server ended for `reason`.
+#[must_use]
+pub fn connections_closed(reason: Closed) -> u64 {
+    CONNECTIONS_CLOSED.with(&[reason.label()]).get()
+}
+
 static CONTROL_LOOPS_SYNCED: GaugeVec<0> = GaugeVec::new(
     "v8s_control_loops_synced",
     "1 while the controllers and the scheduler of this server run and have read the cluster, else 0.",
@@ -263,6 +303,7 @@ static FAMILIES: Group = Group(&[
     &AUTHORIZATION_ATTEMPTS,
     &PANICS,
     &RESTARTS,
+    &CONNECTIONS_CLOSED,
     &CONTROL_LOOPS_SYNCED,
     &SNAPSHOT_LAST_SUCCESS,
     &SNAPSHOT_FAILURES,

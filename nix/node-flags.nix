@@ -28,6 +28,11 @@ let
 in
 {
   options.services.vibernetes = {
+    nodeName = unset types.str {
+      example = "worker-1";
+      description = "Name of this machine's node, the host name by default. Under another name it is another node.";
+    };
+
     nodeLabels = mkOption {
       type = types.attrsOf types.str;
       default = { };
@@ -148,7 +153,8 @@ in
 
   config = lib.mkIf cfg.enable {
     services.vibernetes.extraFlags = lib.mkBefore (
-      lib.mapAttrsToList (key: value: "--node-label=${key}=${value}") cfg.nodeLabels
+      flag "node-name" cfg.nodeName
+      ++ lib.mapAttrsToList (key: value: "--node-label=${key}=${value}") cfg.nodeLabels
       ++ each "node-taint" cfg.nodeTaints
       ++ each "node-external-ip" cfg.nodeExternalIps
       ++ flag "max-pods" cfg.maxPods

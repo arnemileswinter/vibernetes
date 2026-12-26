@@ -3,16 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{default_to, field, list, opt_string, string, string_map};
+use super::access::{default_to, field, is_true, list, opt_string, string, string_map};
 use super::apimachinery::{immutable, qualified_name};
 use super::podspec::validate_topology_selector_term;
-use super::{Context, Generation, Strategy};
+use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 const MAX_PARAMETERS: usize = 512;
 const MAX_PARAMETERS_SIZE: usize = 256 * 1024;
 const RECLAIM_POLICIES: [&str; 2] = ["Delete", "Retain"];
 const BINDING_MODES: [&str; 2] = ["Immediate", "WaitForFirstConsumer"];
 
+const IS_DEFAULT: &str = "storageclass.kubernetes.io/is-default-class";
 const BETA_IS_DEFAULT: &str = "storageclass.beta.kubernetes.io/is-default-class";
 
 pub struct StorageClass;
@@ -99,6 +100,55 @@ fn warnings(object: &Value) -> Vec<String> {
 }
 
 impl Strategy for StorageClass {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 6] = [
+            NAME_COLUMN,
+            Column::new(
+                "Provisioner",
+                "string",
+                "provisioner indicates the type of the provisioner.",
+            ),
+            Column::new(
+                "ReclaimPolicy",
+                "string",
+                "reclaimPolicy controls the reclaimPolicy for dynamically provisioned \
+                 PersistentVolumes of this storage class. Defaults to Delete.",
+            ),
+            Column::new(
+                "VolumeBindingMode",
+                "string",
+                "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and \
+                 bound.  When unset, VolumeBindingImmediate is used. This field is only honored \
+                 by servers that enable the VolumeScheduling feature.",
+            ),
+            Column::new(
+                "AllowVolumeExpansion",
+                "string",
+                "allowVolumeExpansion shows whether the storage class allow volume expand.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        vec![
+            string(object, "provisioner").into(),
+            opt_string(object, "reclaimPolicy")
+                .unwrap_or("Delete")
+                .into(),
+            opt_string(object, "volumeBindingMode")
+                .unwrap_or("Immediate")
+                .into(),
+            is_true(object, "allowVolumeExpansion").into(),
+        ]
+    }
+
+    fn is_default(&self, object: &Value) -> bool {
+        let annotations = object.pointer("/metadata/annotations");
+        annotations.is_some_and(|all| string(all, IS_DEFAULT) == "true")
+    }
+
     fn generation(&self) -> Generation {
         Generation::Untracked
     }

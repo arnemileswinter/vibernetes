@@ -82,7 +82,7 @@ def limits(pod):
 
 def differs(what, held, wanted, allowed=()):
     """What is left over, missing, or there more than once."""
-    held = collections.Counter(held)
+    held = collections.Counter(list(held))
     yield from (f"{what} {name} is left over" for name in held.keys() - set(wanted) - set(allowed))
     yield from (f"{what} {name} is missing" for name in set(wanted) - held.keys())
     yield from (f"{what} {name} is there {count} times" for name, count in held.items() if count > 1)

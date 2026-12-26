@@ -78,9 +78,30 @@ fn clauses(headers: &HeaderMap) -> Vec<Clause<'_>> {
             parsed
         })
         .collect();
-    // Stable: clauses of equal quality keep the order the client gave them.
-    clauses.sort_by(|a, b| b.quality.total_cmp(&a.quality));
+    // Of equal quality, what is named goes before a wildcard; otherwise the client's order.
+    clauses.sort_by(|a, b| {
+        let wildcards = |clause: &Clause<'_>| clause.media_type.matches('*').count();
+        let quality = b.quality.total_cmp(&a.quality);
+        quality.then_with(|| wildcards(a).cmp(&wildcards(b)))
+    });
     clauses
+}
+
+/// Picks, for a document published in the forms `offered`, the one the client prefers;
+/// the first where it leaves the choice.
+pub(crate) fn form(headers: &HeaderMap, offered: &[&'static str]) -> Result<&'static str, Status> {
+    let clauses = clauses(headers);
+    let first = offered.first().copied().unwrap_or(JSON);
+    if clauses.is_empty() {
+        return Ok(first);
+    }
+    clauses
+        .iter()
+        .find_map(|clause| match clause.media_type {
+            "*/*" | "*" | "application/*" => Some(first),
+            named => offered.iter().find(|form| **form == named).copied(),
+        })
+        .ok_or_else(|| Status::not_acceptable(offered))
 }
 
 /// Picks the first acceptable clause. `transforms` says whether the endpoint can answer as
@@ -204,6 +225,35 @@ mod tests {
         );
         let beta = "application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
         assert_eq!(negotiate(beta, true).unwrap(), Output::JSON);
+    }
+
+    #[test]
+    fn a_form_is_chosen_by_quality_then_by_name() {
+        let offered = [JSON, PROTOBUF];
+        let form = |accept| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static(accept));
+            form(&headers, &offered).map_err(|refused| refused.code)
+        };
+        for (accept, chosen) in [
+            ("", Ok(JSON)),
+            ("*/*", Ok(JSON)),
+            ("application/*", Ok(JSON)),
+            ("application/vnd.kubernetes.protobuf", Ok(PROTOBUF)),
+            ("*/*, application/vnd.kubernetes.protobuf", Ok(PROTOBUF)),
+            (
+                "application/json;q=0.4, application/vnd.kubernetes.protobuf;q=0.5",
+                Ok(PROTOBUF),
+            ),
+            (
+                "application/vnd.kubernetes.protobuf;q=0.5, application/json",
+                Ok(JSON),
+            ),
+            ("application/yaml, */*;q=0.1", Ok(JSON)),
+            ("application/yaml", Err(406)),
+        ] {
+            assert_eq!(form(accept), chosen, "{accept}");
+        }
     }
 
     #[test]

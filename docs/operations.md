@@ -625,8 +625,13 @@ The unit restarts the process after 5 s, except after exit code 2: a mistake on
 this machine leaves the unit failed, in `systemctl --failed`, until somebody
 corrects it and runs `systemctl restart vibernetes`. A file that is missing at
 boot counts as such a mistake. The NixOS module starts the unit after the file
-systems its token files are on; with `dist/vibernetes.service`, add
-`RequiresMountsFor=<file>` when a file is on a mount of its own.
+systems its files and directories are on, and containerd after that of the state
+directory; with `dist/vibernetes.service`, add `RequiresMountsFor=<path>` when
+one is on a mount of its own. containerd needs it for the state directory: it
+does not find the pod network's configuration in a file system mounted later.
+The unit starts without the file systems of the audit log, the snapshots and the
+static pods if they cannot be mounted, and then writes to the disk below; the
+failed mount is in `systemctl --failed`.
 
 A machine that was turned away (3) goes on asking every 5 s, because what lets
 it in happens elsewhere: a server gets the token, or `vibernetes node allow` frees
@@ -778,6 +783,14 @@ kubectl top nodes
   without a request, and with its second 401, or the first after a client
   certificate. So a flood without credentials does not keep clients out, and
   clients behind one load balancer or node address do not hold each other up.
+- `vibernetes_apiserver_connections_closed_total{reason}` on `/metrics` counts the
+  connections the server ended because the client was slow or silent: `handshake`
+  (no TLS handshake within 10 s), `unproven` (no request authenticated and 10 s
+  without one) and `unread` (less than 64 KiB of an answer taken in 60 s; with
+  HTTP/2 only that answer ends). `unproven` grows with clients that need no
+  credentials, such as health checks that keep their connection. `handshake` that
+  grows with slow nodes means that they are close to the limit. The log names
+  the client's address at level `debug`, except for an HTTP/2 answer.
 - The kubelet port holds 128 connections of the API server, 128 of other callers
   that made a request they are allowed to make, shared in the same way, and 256
   of everybody else, 128 per address or /64. One without a client certificate is
@@ -940,7 +953,8 @@ good one there if that has ended.
 control plane runs, the server is no node. Find out who joined
 (`kubectl get node <name> -o wide`): with a machine you know, change one of the
 names; otherwise replace the join tokens. `vibernetes node allow <name>` gives the
-name to the server, within 5 s.
+name to the server, within 5 s. After an agent was made a server this is
+expected: the other machine is the agent it was.
 
 **Agent ends with `the server cannot be authenticated`.** No pin and no
 `--ca-file`: the token file lacks the `sha384:` word.

@@ -150,14 +150,14 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 
 | Option | Role | Flag or effect |
 | --- | --- | --- |
-| `enable`, `package` | both | |
+| `enable`, `package` | both | for aarch64 see [Building for aarch64 on x86-64](#building-for-aarch64-on-x86-64) |
 | `role` | both | `server` (default) or `agent` |
 | `disableAgent` | server | `--disable-agent`; no containerd, no kernel modules, no node ports in the firewall, and a unit with far fewer rights ([security](security.md#the-systemd-unit)) |
 | `slice.enable`, `slice.cpuWeight`, `slice.ioWeight`, `slice.memoryLow` | both | run the unit in `vibernetes.slice` beside the pods, with these shares; see [One small machine](#one-small-machine) |
 | `dataDir` | both | `--data-dir`, default `/var/lib/vibernetes` |
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; an agent needs it to join; keep it out of the Nix store |
-| `clusterDns` | both | `--cluster-dns` |
+| `clusterDns`, `clusterDomain` | both | `--cluster-dns`, `--cluster-domain` |
 | `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
 | `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
@@ -174,26 +174,33 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
 | `agentTokenFile`, `agentTokenExpires`, `serverCaFile` | server | `--agent-token-file`, `--agent-token-expires`, `--server-ca-file`; see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
+| `securePort` | server | `--secure-port`, default 6443; firewall |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
 | `admissionControlConfigFile` | server | `--admission-control-config-file` |
 | `enableAdmissionPlugins`, `disableAdmissionPlugins` | server | `--enable-admission-plugins`, `--disable-admission-plugins` (lists) |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
-| `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
+| `openFirewall`, `openFirewallFrom`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
 | `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
 | `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
 | `protectKernelDefaults` | both | `--protect-kernel-defaults`; refuse to start where the kernel settings under [Requirements](#requirements) differ, and name them, instead of setting them (default: set them). Higher key limits are no difference |
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `registries`, `preloadImages` | both | where containerd gets images, see [Registries and images](#registries-and-images) |
-| `nodeLabels`, `nodeTaints`, `nodeExternalIps`, `maxPods`, `podMaxPids`, `allowedUnsafeSysctls` | both | `--node-label`, `--node-taint`, `--node-external-ip`, `--max-pods`, `--pod-max-pids`, `--allowed-unsafe-sysctls` |
+| `nodeName`, `nodeLabels`, `nodeTaints`, `nodeExternalIps`, `maxPods`, `podMaxPids`, `allowedUnsafeSysctls` | both | `--node-name`, `--node-label`, `--node-taint`, `--node-external-ip`, `--max-pods`, `--pod-max-pids`, `--allowed-unsafe-sysctls` |
 | `eviction.{hard,soft,softGracePeriod,minimumReclaim,maxPodGracePeriod,pressureTransitionPeriod}` | both | `--eviction-*`; `hard` replaces all defaults |
 | `imageGc.{highThreshold,lowThreshold,minimumAge,maximumAge}` | both | `--image-gc-high-threshold`, `--image-gc-low-threshold`, `--minimum-image-ttl-duration`, `--maximum-image-ttl-duration` |
 | `containerLogMaxSize`, `containerLogMaxFiles` | both | `--container-log-max-size`, `--container-log-max-files` |
 | `shutdownGracePeriod`, `shutdownGracePeriodCriticalPods` | both | `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods`, in seconds; the unit's `TimeoutStopSec` follows |
 | `audit.{policyFile,logPath,maxSize,maxBackups,maxAge,webhookConfigFile}` | server | `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`, `--audit-log-maxbackup`, `--audit-log-maxage`, `--audit-webhook-config-file` |
+| `authenticationConfig` | server | `--authentication-config`; excludes `oidc`, see [Users and permissions from other systems](#users-and-permissions-from-other-systems) |
+| `oidc.{issuerUrl,clientId,caFile,usernameClaim,usernamePrefix,groupsClaim,groupsPrefix,signingAlgs,requiredClaims}` | server | `--oidc-*`; `issuerUrl` and `clientId` both or neither |
+| `anonymousHealthChecks` | server | `--anonymous-health-checks` |
+| `encryption.{configFile,automaticReload}` | server | `--encryption-provider-config`, `--encryption-provider-config-automatic-reload`; keep the file out of the Nix store, see [operations.md § Encryption at rest](operations.md#encryption-at-rest) |
+| `maxRequestsInflight`, `maxMutatingRequestsInflight` | server | `--max-requests-inflight`, `--max-mutating-requests-inflight` |
 | `authorizationConfig`, `tokenWebhook.{configFile,cacheTtl}` | server | `--authorization-config`, `--authentication-token-webhook-*` |
 | `defaultNotReadyTolerationSeconds`, `defaultUnreachableTolerationSeconds` | server | `--default-not-ready-toleration-seconds`, `--default-unreachable-toleration-seconds` |
 | `manifests`, `disableManifests` | server | objects the cluster is to have, as files or Nix values, in `/etc/vibernetes/manifests`; `--manifests-dir`, `--disable-manifests`. No Secrets: the Nix store is readable by every user |
+| `logLevel`, `loggingFormat` | both | `--log-level`, `--logging-format` |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens, for IPv4 and IPv6 alike:
@@ -201,12 +208,22 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 - UDP `wireguardPort`;
 - TCP 10250, not from pods unless `podsReachKubelet`;
 - TCP and UDP 30000-32767, the node ports and their health checks;
-- on a server TCP 6443;
+- on a server TCP `securePort`;
 - on a server TCP `clusterPort`, not from pods, and from the addresses in
   `controlPlanePeers` only when that list is set.
 
 Pods are forwarded freely. On the host itself they reach the API, the node
 ports and the TCP ports in `podHostPorts`, nothing else.
+
+`openFirewallFrom = [ "192.0.2.0/24" ]` lets only these source ranges connect to
+the ports above, and pods as before. List the addresses of all nodes and of the
+clients, a VPN's too. It is also what limits node ports: one with endpoints is
+forwarded to a pod before the rules of `networking.firewall` apply, so without
+this option every address reaches it, with `openFirewall` off as well.
+
+A Service whose endpoints are pods with `hostNetwork` leads to a port of the
+machine they run on. Open that port in `networking.firewall` for the other nodes
+and for clients from outside, and in `podHostPorts` for the pods of that machine.
 
 - `nodePortRange` (`from`, `to`; default 30000-32767) is passed to a server as
   `--service-node-port-range` and opened in the firewall. Set it the same on
@@ -215,6 +232,20 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
   firewall on is not tested; the test cluster runs with the firewall off.
+
+### Building for aarch64 on x86-64
+
+`packages.x86_64-linux.vibernetes-aarch64` is the package for aarch64,
+cross-compiled. The default on an aarch64 machine is compiled on aarch64: on an
+x86-64 machine that means through QEMU, many times slower. In the configuration
+of the aarch64 machine, with `vibernetes` the flake input:
+
+```nix
+services.vibernetes.package = vibernetes.packages.x86_64-linux.vibernetes-aarch64;
+```
+
+Small files of the system are still built for aarch64, so the x86-64 machine
+needs `boot.binfmt.emulatedSystems = [ "aarch64-linux" ]` or an aarch64 builder.
 
 ### Registries and images
 
@@ -251,10 +282,24 @@ services.vibernetes.registries = {
 
 `preloadImages` is a list of image archives (`docker save` or OCI layout, plain
 or `.gz` or `.zst`), for example from `pkgs.dockerTools.pullImage`.
-`vibernetes-images.service` imports them before the node starts, so that a
-machine without a registry can run them. For a machine that never reaches one,
-include the pause image containerd names (`containerd config default | grep
-sandbox`) and CoreDNS.
+`vibernetes-images.service` imports them, so that a machine without a registry
+can run them, and pins them, so that image collection leaves them. An archive
+whose images containerd still has, with the same digests, is not imported again.
+For a machine that never reaches a registry, include the pause image containerd
+names (`containerd config default | grep sandbox`) and CoreDNS.
+
+Neither the API nor pods wait for the import:
+
+- Give new content a new tag. Under a tag that containerd already has, a pod
+  that starts before the import is done gets the old image and keeps it until it
+  is restarted.
+- With `imagePullPolicy: Never`, a pod that comes before its image is tried again
+  every 10 s. With `IfNotPresent` the node asks the registry first, and takes the
+  imported image once that pull has failed.
+- If such a pull succeeds with a secret, the image counts as pulled, and pods
+  without that secret cannot use it. `Never` on the pods avoids the pull.
+- `Always`, also the default for `:latest` and for no tag, asks a registry
+  before every start, and a pod does not start without its answer.
 
 On other distributions write `hosts.toml` files and name their directory in
 containerd's `config_path`, and import images with `ctr -n k8s.io images import`.
@@ -964,6 +1009,15 @@ as before every change of this kind.
   it with `--cluster-init` again: it starts over from the same state. Without
   the flag it does not start, and says so.
 
+An agent can become one of the servers on the data directory it has. Give it the
+role `server` with `--join` and `--join-token-file` in place of the agent's
+options. It joins and serves the API, but its machine's name still belongs to the
+agent it was: the node stays NotReady, and the log says that another machine has
+joined under the name. Run `vibernetes node allow <name>` on a server; the node is
+Ready some seconds later. Its pods keep running throughout. Their tokens are
+replaced, so for some seconds the API refuses them. Do this for one machine at a
+time.
+
 Back to one server: `member remove <id>` for every other server
 ([Members](#members)). The one that is left is a control plane with a single
 member, which needs no other server to accept writes, and others can join it at
@@ -1012,8 +1066,9 @@ running pods keep running.
   ([operations.md § Backup and restore](operations.md#backup-and-restore)).
   Or make a surviving server the first of a new control plane with the state it
   holds: [operations.md § Most servers lost](operations.md#most-servers-lost).
-  Whether `snapshot save` answers on a server without a majority is not tested;
-  rely on snapshots taken before.
+  `snapshot save` also answers on a server without a majority. The snapshot holds
+  what that server had when it lost the others; a write that was acknowledged and
+  had not reached it yet is missing.
 
 ## Cluster DNS
 

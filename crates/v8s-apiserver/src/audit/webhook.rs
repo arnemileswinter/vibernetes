@@ -258,8 +258,12 @@ mod tests {
         for number in 0..1000 {
             webhook.record(event(number));
         }
-        assert_eq!(close(&webhook).await, 0);
+        // A list that is on its way when the server stops is sent once more.
+        while webhook.shared.waiting.bytes.load(Ordering::Relaxed) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(numbers(&server), (0..1000).collect::<Vec<_>>());
+        assert_eq!(close(&webhook).await, 0);
         for received in server.received() {
             assert_eq!(received.path, "/audit");
             assert!(received.body["items"].as_array().unwrap().len() <= LIST_EVENTS);

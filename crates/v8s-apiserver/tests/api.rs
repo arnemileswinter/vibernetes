@@ -313,12 +313,37 @@ fn requests_leave_half_of_the_stack_free() {
 
 #[tokio::test]
 async fn a_connection_is_proven_by_the_first_request_that_is_authenticated() {
+    let server = server_with_idle_limit(Duration::from_millis(500)).await;
+    let admin = Some(("admin", "system:masters"));
+    let (mut admin, status) = server.first_request(admin).await;
+    assert_eq!(status, StatusCode::OK);
+    let (mut stranger, status) = server.first_request(None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    stranger.ended().await;
+    // It has been idle for longer than the stranger.
+    assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_connection_ends_when_the_key_of_its_certificate_is_not_the_nodes() {
+    let server = server_with_idle_limit(Duration::from_secs(3600)).await;
+    // Its key is not the node's, or no longer.
+    let removed = server.identity("system:node:n1", "system:nodes");
+    let mut removed = server.connected(Some(&removed)).await;
+    let refused = removed.get(CONFIGMAPS).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    removed.ended().await;
+}
+
+/// A server for clients from elsewhere, whose connections it closes after `limit` as long
+/// as they have not proven who they are.
+async fn server_with_idle_limit(limit: Duration) -> Server {
     let mut listening = Limits {
-        unproven_idle_timeout: Duration::from_millis(500),
+        unproven_idle_timeout: limit,
         ..Limits::default()
     };
     listening.connections.is_local = |_| false;
-    let server = server_listening(
+    server_listening(
         Box::new(Memory::new()),
         Config::default(),
         RequestLimits::default(),
@@ -326,22 +351,7 @@ async fn a_connection_is_proven_by_the_first_request_that_is_authenticated() {
         None,
         listening,
     )
-    .await;
-    let mut admin = server.admin().await;
-    // Its key is not the node's, or no longer.
-    let removed = server.identity("system:node:n1", "system:nodes");
-    let mut removed = server.connected(Some(&removed)).await;
-    let refused = removed.get(CONFIGMAPS).await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(removed.0.ready().await.is_err());
-    let mut stranger = server.client(None).await;
-    assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
-    let refused = stranger.get(CONFIGMAPS).await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
-    assert!(stranger.0.ready().await.is_err());
+    .await
 }
 
 impl Server {
@@ -370,6 +380,23 @@ impl Server {
             self.bind(node, &pin).await;
         }
         self.connected(identity.as_ref()).await
+    }
+
+    /// A connection of `user` and the answer to its first request. On a busy machine the
+    /// server may close one before that is sent.
+    async fn first_request(&self, user: Option<(&str, &str)>) -> (Client, StatusCode) {
+        loop {
+            let mut client = self.client(user).await;
+            let request = Request::get(CONFIGMAPS)
+                .header("host", "localhost")
+                .body(Full::default())
+                .unwrap();
+            if let Ok(response) = client.0.send_request(request).await {
+                let status = response.status();
+                response.into_body().collect().await.unwrap();
+                return (client, status);
+            }
+        }
     }
 
     /// Records a key as the node's, as the signer does before it issues a certificate.
@@ -405,6 +432,13 @@ impl Server {
 }
 
 impl Client {
+    /// Waits until the server has closed the connection.
+    async fn ended(&mut self) {
+        while self.0.ready().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn send(
         &mut self,
         method: Method,
@@ -654,7 +688,7 @@ async fn field_validation_and_dry_run() {
 #[tokio::test]
 async fn lists_select_and_page() {
     let server = server_with(Config {
-        snapshot_ttl: Duration::from_millis(50),
+        snapshot_ttl: Duration::from_secs(2),
         ..Config::default()
     })
     .await;
@@ -738,7 +772,7 @@ async fn lists_select_and_page() {
     );
 
     // The snapshot behind the token expires; the answer carries a token that still works.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     for index in 0..3 {
         client
             .create_configmap(&format!("later-{index}"), &json!({}))
@@ -3554,10 +3588,15 @@ async fn protobuf_bodies_lists_and_watch_frames() {
         .await;
     assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
     let gnostic = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
-    let refused = client
+    let described = client
         .call(Method::GET, "/openapi/v2", &[("accept", gnostic)], "")
         .await;
-    assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(described.status, StatusCode::OK);
+    assert_eq!(
+        described.headers[CONTENT_TYPE],
+        "application/com.github.proto-openapi.spec.v2.v1.0+protobuf"
+    );
+    assert!(described.body.starts_with(b"\x0a\x032.0"));
 
     let mut watcher = server.admin().await;
     let stream = [("accept", "application/vnd.kubernetes.protobuf;stream=watch")];

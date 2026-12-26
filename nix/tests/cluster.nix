@@ -25,6 +25,20 @@ let
   storageNetwork = dev && !replicated && !emulated;
   joiners = map (n: "server${toString n}") (lib.range 2 servers);
 
+  # The machines of `dev` have the firewall off, since the suites that run on them
+  # have pods listen on arbitrary host ports. V8S_FIREWALL (impure) turns it on,
+  # as an install has it, with the backend it names: iptables or nftables.
+  firewall = if dev then builtins.getEnv "V8S_FIREWALL" else "iptables";
+  # What nix/tests/firewall-check switches the machines to: a port more is open, and
+  # only the nodes and the host reach the cluster.
+  rebuilt = {
+    networking.firewall.allowedTCPPorts = [ 8099 ];
+    services.vibernetes.openFirewallFrom = [
+      "192.168.1.0/29"
+      "10.0.2.0/24"
+    ];
+  };
+
   # nix/tests/vm knows these numbers.
   hostPorts = {
     api = {
@@ -143,6 +157,57 @@ let
     }
   );
 
+  early = pkgs.writeText "early.json" (
+    builtins.toJSON {
+      apiVersion = "v1";
+      kind = "Pod";
+      metadata.name = "early";
+      spec = {
+        nodeName = "agent";
+        containers = [
+          {
+            name = "early";
+            image = "localhost/probe:1";
+            imagePullPolicy = "Never";
+            command = [
+              "/bin/httpd"
+              "-f"
+              "-p"
+              "8080"
+            ];
+          }
+        ];
+      };
+    }
+  );
+
+  # Objects in one stream, the second of a kind that nothing defines.
+  stream = pkgs.writeText "stream.yaml" (
+    lib.concatMapStringsSep "\n---\n" builtins.toJSON [
+      {
+        apiVersion = "v1";
+        kind = "ConfigMap";
+        metadata.name = "before";
+      }
+      {
+        apiVersion = "example.org/v1";
+        kind = "Unknown";
+        metadata.name = "unknown";
+      }
+      {
+        apiVersion = "v1";
+        kind = "ConfigMap";
+        metadata.name = "after";
+      }
+      {
+        apiVersion = "networking.k8s.io/v1";
+        kind = "NetworkPolicy";
+        metadata.name = "after";
+        spec.podSelector.matchLabels.app = "none";
+      }
+    ]
+  );
+
   hermetic = {
     services.vibernetes = {
       preloadImages = [
@@ -203,9 +268,13 @@ let
         };
       };
 
-      # The dev loop runs suites whose pods listen on arbitrary host ports;
-      # V8S_FIREWALL=1 (impure) keeps the firewall of a real install on.
-      networking.firewall.enable = !dev || builtins.getEnv "V8S_FIREWALL" == "1";
+      networking.firewall.enable = firewall != "";
+      # The hermetic test has each backend on one of its machines.
+      networking.nftables.enable =
+        firewall == "nftables" || (!dev && config.networking.hostName == "agent");
+      specialisation = lib.mkIf (dev && firewall != "") {
+        rebuilt.configuration = rebuilt;
+      };
 
       environment.systemPackages = [
         pkgs.cri-tools
@@ -404,6 +473,22 @@ in
               m.succeed("test $(stat -c %a /run/vibernetes-registries) = 700")
               m.succeed("crictl images | grep -q localhost/probe")
 
+          with subtest(f"{m.name}: preloaded images are pinned for as long as they are listed"):
+              images = "${pkgs.containerd}/bin/ctr --namespace k8s.io images"
+              pins = f"{images} ls --quiet 'labels.\"io.cri-containerd.pinned\"==pinned'"
+              m.succeed(
+                  f"{images} tag localhost/probe:1 localhost/unlisted:1",
+                  f"{images} label localhost/unlisted:1 vibernetes.io/preloaded=true io.cri-containerd.pinned=pinned",
+                  f"{pins} | grep -x localhost/unlisted:1",
+                  "systemctl restart vibernetes-images.service",
+                  f"{pins} | grep -x localhost/probe:1",
+              )
+              m.fail(f"{pins} | grep -x localhost/unlisted:1")
+
+          with subtest(f"{m.name}: an image is imported once, and nothing waits for it"):
+              m.succeed("test $(journalctl -u vibernetes-images.service | grep -c 'importing /nix/store') = 2")
+              m.fail("systemctl show -P After vibernetes.service | grep -w vibernetes-images.service")
+
       kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
 
       with subtest("a pod runs on every node, with its volumes and its network"):
@@ -415,11 +500,32 @@ in
           )
           pods = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].metadata.name}}'").split()
           addresses = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].status.podIP}}'").split()
+          server.succeed(f"{kubectl} create service clusterip probe --tcp=80:8080")
+          service = server.succeed(f"{kubectl} get service probe -o jsonpath='{{.spec.clusterIP}}'").strip()
+          targets = [f"{address}:8080" for address in addresses] + [service]
+
+          def pods_reach_each_other():
+              for pod in pods:
+                  for target in targets:
+                      server.wait_until_succeeds(
+                          f"{kubectl} exec {pod} -- wget -T 3 -qO- http://{target}/index.html | grep -q ok", timeout=30
+                      )
+
+          pods_reach_each_other()
           for pod in pods:
-              for address in addresses:
-                  server.succeed(f"{kubectl} exec {pod} -- wget -qO- http://{address}:8080/index.html | grep -q ok")
               owner = server.succeed(f"{kubectl} exec {pod} -- stat -c %g:%a /disk").strip()
               assert owner == "2000:2777", f"{pod}: /disk is {owner}"
+
+      with subtest("pods reach each other after a restart of the firewall"):
+          server.succeed("systemctl restart firewall.service")
+          agent.succeed("systemctl restart nftables.service")
+          pods_reach_each_other()
+
+      for apply in ("apply", "apply --server-side"):
+          with subtest(f"kubectl {apply}: an unknown kind keeps nothing else of the stream back"):
+              said = server.fail(f"{kubectl} {apply} -f ${stream} 2>&1")
+              assert 'no matches for kind "Unknown"' in said, said
+              server.succeed(f"{kubectl} delete configmap/before configmap/after networkpolicy/after")
 
       for m in machines:
           with subtest(f"{m.name}: what a pod uses is told"):
@@ -431,7 +537,7 @@ in
                   f"{metrics}/cadvisor | grep '^container_network_receive_bytes_total{{.*pod=\"{pod}\"'",
                   f"{metrics}/cadvisor | grep '^container_memory_working_set_bytes{of_container}'",
                   f"{metrics}/resource | grep '^container_memory_working_set_bytes{of_container}'",
-                  f"{metrics}/resource | grep -x 'scrape_error 0'",
+                  f"{metrics}/resource | grep -Ex 'scrape_error 0(\\.0)?'",
               )
               server.wait_until_succeeds(f"{kubectl} top pod {pod} --containers | grep -w {pod}", timeout=90)
 
@@ -444,6 +550,22 @@ in
               assert int(bounding, 16) == held, f"CapBnd is {bounding}"
               m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
               m.succeed(f"ls -l /proc/{pid}/fd | grep -q /dev/kmsg")
+
+      with subtest("a pod that comes before its image runs soon after the import"):
+          agent.succeed("${pkgs.containerd}/bin/ctr --namespace k8s.io images rm localhost/probe:1")
+          server.succeed(f"{kubectl} apply -f ${early}")
+          reason = "jsonpath={.status.containerStatuses[0].state.waiting.reason}"
+          server.wait_until_succeeds(f"{kubectl} get pod early -o '{reason}' | grep -x ErrImageNeverPull", timeout=60)
+          agent.succeed("systemctl restart vibernetes-images.service")
+          server.wait_until_succeeds(f"{kubectl} wait --for=condition=Ready --timeout=1s pod/early", timeout=60)
+
+      with subtest("the second boot imports nothing"):
+          agent.shutdown()
+          agent.start()
+          agent.wait_for_unit("vibernetes-images.service")
+          told = agent.succeed("journalctl --sync && journalctl -b -u vibernetes-images.service")
+          assert told.count(" is there") == 2 and "importing" not in told, told
+          agent.wait_until_succeeds("crictl ps --name probe --quiet | grep .", timeout=300)
     ''
     + ''
 

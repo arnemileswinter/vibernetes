@@ -6,14 +6,14 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{
-    boolean, existing_mut, field, int, is_true, list, list_mut, map, opt_string, remove,
+    at, boolean, existing_mut, field, int, is_true, list, list_mut, map, opt_string, remove,
     semantic_eq, string,
 };
 use super::apimachinery::{dns1123_label, dns1123_subdomain, immutable};
 use super::csinode::driver_name;
 use super::deviceclaim::{pool_name, skip_node_operations};
 use super::podspec::validate_node_selector;
-use super::{Context, Strategy};
+use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
 
 const MAX_DEVICES: usize = 128;
 /// The limit when a device has taints, consumes counters or has attributes with several
@@ -357,6 +357,45 @@ fn warnings(object: &Value) -> Vec<String> {
 }
 
 impl Strategy for ResourceSlice {
+    fn columns(&self) -> &'static [Column] {
+        const COLUMNS: [Column; 5] = [
+            NAME_COLUMN,
+            Column::new(
+                "Node",
+                "string",
+                "nodeName identifies the node which provides the resources in this pool. A field \
+                 selector can be used to list only ResourceSlice objects belonging to a certain \
+                 node.",
+            ),
+            Column::new(
+                "Driver",
+                "string",
+                "driver identifies the DRA driver providing the capacity information. A field \
+                 selector can be used to list only ResourceSlice objects with a certain driver \
+                 name.",
+            ),
+            Column::new(
+                "Pool",
+                "string",
+                "name is used to identify the pool. For node-local devices, this is often the \
+                 node name, but this is not required.",
+            ),
+            AGE_COLUMN,
+        ];
+        &COLUMNS
+    }
+
+    fn cells(&self, object: &Value) -> Vec<Value> {
+        ["spec/nodeName", "spec/driver", "spec/pool/name"]
+            .map(|path| {
+                at(object, path)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into()
+            })
+            .to_vec()
+    }
+
     fn selectable_fields(&self) -> &'static [&'static str] {
         &["spec.nodeName", "spec.driver", "spec.pool.name"]
     }

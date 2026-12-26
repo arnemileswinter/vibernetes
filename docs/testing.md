@@ -15,10 +15,11 @@ enabled, at the budgets of the target hardware:
 | `agent` | `vibernetes agent` | 1 | 1024 MiB | 192.168.1.1 |
 
 Both run under KVM with the `qemu64` CPU model (x86-64 baseline: no SSSE3,
-SSE4, POPCNT or AVX), share the host's Nix store instead of a disk image of it,
-and have the firewall off. Each boot asserts the CPU flags, cgroup v2, the
-kernel modules, containerd with crun and the CNI plugin directory, and that the
-`vibernetes` unit did not fail.
+SSE4, POPCNT or AVX) and share the host's Nix store instead of a disk image of
+it. The firewall is off in the dev loop unless `--firewall` turns it on; the
+hermetic test has it on, with a backend of its own on each machine. Each boot
+asserts the CPU flags, cgroup v2, the kernel modules, containerd with crun and
+the CNI plugin directory, and that the `vibernetes` unit did not fail.
 
 The topology exists twice:
 
@@ -27,13 +28,21 @@ The topology exists twice:
   machine, with a memory and a disk volume and an `fsGroup`, and the pods reach
   each other; the kubelet's metrics and `kubectl top` tell what it uses; the unit
   holds the capabilities of `nix/module.nix` and nothing it asked for was
-  refused. CI runs it. Do not build it locally; it builds the Rust package in the
+  refused; a pod that came before its preloaded image runs after the import, and
+  a second boot imports nothing. CI runs it. Do not build it locally; it builds the Rust package in the
   Nix store.
 - `vm-cluster` is the dev loop below.
 
 `checks.x86_64-linux.server-only` boots one machine of 1 GB with
 `disableAgent` and shows that the server serves, restarts and saves snapshots
 under the limits it then runs with. CI runs it too.
+
+Where the build users of Nix may not open `/dev/kvm`, as by default on Debian
+and Ubuntu, both tests fail for want of it; run their driver as a user who may:
+
+```sh
+nix build .#checks.x86_64-linux.server-only.driver && ./result/bin/nixos-test-driver
+```
 
 ## Dev loop
 
@@ -204,6 +213,15 @@ It has the kernel kill a process of its own on the agent. It removes what it
 made; `--keep` leaves it. It has not been run yet.
 
 ## Eviction
+
+`nix/tests/firewall-check` runs against a cluster of
+`vm up --firewall iptables` or `vm up --firewall nftables`, whose machines have
+the NixOS firewall on. It first shows that a port nobody opened is closed, then
+sends traffic between pods, Services, node ports, the API and DNS, also from an
+address on the network that is no node's, and tries what a NetworkPolicy and the
+firewall forbid. It repeats that after a restart and a reload of the firewall,
+after `nft flush ruleset`, and after a switch to a configuration with
+`openFirewallFrom`. It needs the internet for one image.
 
 `nix/tests/eviction-check` runs against the cluster of `vm up`, a server and an
 agent, and takes pods away in every way a node can. It prints a row per step

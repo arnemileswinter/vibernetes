@@ -56,12 +56,22 @@ impl Watch {
         }
     }
 
-    /// The next event, or `None` if every change committed before the call was received.
+    /// The next event, or `None` if every change was received that was committed before
+    /// the call or that any other watch has delivered.
     pub fn try_recv(&mut self) -> Result<Option<Arc<Event>>, WatchClosed> {
         if let Some(event) = self.replay.next() {
             return Ok(Some(event));
         }
-        match self.live.try_recv() {
+        let received = {
+            // While a commit is being published some watches have its events and some not.
+            let _published = self
+                .shared
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.live.try_recv()
+        };
+        match received {
             Ok(event) => {
                 self.pending.fetch_sub(cost(&event), Ordering::AcqRel);
                 Ok(Some(event))

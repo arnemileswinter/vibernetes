@@ -608,6 +608,57 @@ async fn a_watcher_behind_by_too_many_bytes_is_closed() {
 }
 
 #[tokio::test]
+async fn a_watch_can_be_emptied_without_waiting() {
+    let store = open(Config {
+        watch_queue: 2,
+        ..Config::default()
+    });
+    let start = store.revision();
+    store.commit(vec![put("k/0", "x")]).await.unwrap();
+    let mut watch = store.watch(b("k/"), start).unwrap();
+    store.commit(vec![put("k/1", "x")]).await.unwrap();
+    store.commit(vec![put("other", "x")]).await.unwrap();
+    for key in ["k/0", "k/1"] {
+        assert_eq!(watch.try_recv().unwrap().unwrap().key, b(key));
+    }
+    assert_eq!(watch.try_recv(), Ok(None));
+
+    for i in 2..5 {
+        store
+            .commit(vec![put(&format!("k/{i}"), "x")])
+            .await
+            .unwrap();
+    }
+    for key in ["k/2", "k/3"] {
+        assert_eq!(watch.try_recv().unwrap().unwrap().key, b(key));
+    }
+    assert_eq!(watch.try_recv(), Err(WatchClosed::Lagged));
+
+    let mut watch = store.watch(b("k/"), store.revision()).unwrap();
+    store.shutdown().await;
+    assert_eq!(watch.try_recv(), Err(WatchClosed::StoreClosed));
+}
+
+/// What a client does on an event may ask another watch whether it knows of it.
+#[tokio::test]
+async fn an_event_that_one_watch_delivered_waits_in_every_other() {
+    let store = open(Config::default());
+    let mut first = store.watch(Bytes::new(), store.revision()).unwrap();
+    let mut second = store.watch(Bytes::new(), store.revision()).unwrap();
+    let writer = store.clone();
+    let writing = tokio::spawn(async move {
+        for _ in 0..5000 {
+            writer.commit(vec![put("k", "x")]).await.unwrap();
+        }
+    });
+    for _ in 0..5000 {
+        let seen = first.recv().await.unwrap();
+        assert_eq!(second.try_recv(), Ok(Some(seen)));
+    }
+    writing.await.unwrap();
+}
+
+#[tokio::test]
 async fn slow_watcher_is_closed_without_blocking_writes() {
     let store = open(Config {
         watch_queue: 3,

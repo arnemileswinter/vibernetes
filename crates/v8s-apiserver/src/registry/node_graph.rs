@@ -558,27 +558,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_decodes_no_pod_that_did_not_change() {
-        let registry = registry(Config::default());
-        for i in 0..50 {
-            store(&registry, "pods", &pod(&format!("p{i}"), "n1")).await;
-        }
-        let ask_all = || {
-            for i in 0..50 {
-                let name = format!("p{i}");
-                assert!(registry.is_related("n1", NodeObject::Secret, "apps", &name));
-                assert!(registry.is_related("n1", NodeObject::ConfigMap, "apps", &name));
-                assert!(!registry.is_related("n2", NodeObject::Secret, "apps", &name));
+        for pods in [10, 100] {
+            let registry = registry(Config::default());
+            for i in 0..pods {
+                store(&registry, "pods", &pod(&format!("p{i}"), "n1")).await;
             }
-            DECODED.replace(0)
-        };
-        assert_eq!(ask_all(), 50);
-        assert_eq!(ask_all(), 0);
+            let ask_all = || {
+                for i in 0..pods {
+                    let name = format!("p{i}");
+                    assert!(registry.is_related("n1", NodeObject::Secret, "apps", &name));
+                    assert!(registry.is_related("n1", NodeObject::ConfigMap, "apps", &name));
+                    assert!(!registry.is_related("n2", NodeObject::Secret, "apps", &name));
+                }
+                DECODED.replace(0)
+            };
+            assert_eq!(ask_all(), pods);
+            assert_eq!(ask_all(), 0);
 
-        // However often a pod changed, only what it is now counts.
-        for _ in 0..3 {
-            store(&registry, "pods", &pod("p7", "n1")).await;
+            // However often a pod changed, only what it is now counts.
+            for _ in 0..3 {
+                store(&registry, "pods", &pod("p7", "n1")).await;
+            }
+            assert_eq!(ask_all(), 1);
         }
-        assert_eq!(ask_all(), 1);
     }
 
     #[tokio::test]
@@ -620,10 +622,137 @@ mod tests {
         assert!(related("n2", NodeObject::Secret, "a"));
     }
 
+    /// Upstream too leaves a finished pod its rights until it is deleted: a node may still
+    /// have to unmount and to report for it.
+    #[tokio::test]
+    async fn a_reference_counts_as_long_as_a_pod_of_the_node_has_it() {
+        let registry = registry(Config::default());
+        let related = |name: &str| registry.is_related("n1", NodeObject::Secret, "apps", name);
+        store(&registry, "pods", &pod("a", "n1")).await;
+        let mut other = pod("b", "n1");
+        other["spec"]["volumes"][0]["secret"]["secretName"] = json!("a");
+        store(&registry, "pods", &other).await;
+        assert!(related("a"));
+
+        // The one gives up the reference, the other finishes.
+        let mut without = pod("a", "n1");
+        without["spec"]["volumes"] = json!([]);
+        store(&registry, "pods", &without).await;
+        assert!(related("a"));
+        for phase in ["Succeeded", "Failed"] {
+            other["status"] = json!({"phase": phase});
+            store(&registry, "pods", &other).await;
+            assert!(related("a"));
+        }
+        other["spec"]["volumes"] = json!([]);
+        store(&registry, "pods", &other).await;
+        assert!(!related("a"));
+
+        store(&registry, "pods", &pod("a", "n1")).await;
+        assert!(related("a"));
+        remove(&registry, "pods", Some("apps"), "a").await;
+        assert!(!related("a"));
+    }
+
+    /// The node learns of its pods and of their end from a watch and may ask at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_is_never_behind_what_a_watch_has_told() {
+        const PODS: usize = 300;
+        let registry = registry(Config::default());
+        let prefix = registry.catalog().served("", "pods").unwrap().prefix(None);
+        let store_now = registry.store();
+        let mut told = store_now.watch(prefix, store_now.revision()).unwrap();
+        // The index follows after the watch of the node, which is therefore told first.
+        assert!(!registry.is_related("n1", NodeObject::Secret, "apps", "p0"));
+
+        let asking = registry.clone();
+        let asked = tokio::spawn(async move {
+            loop {
+                asking.is_related("n2", NodeObject::Secret, "apps", "p0");
+                tokio::task::yield_now().await;
+            }
+        });
+        let writing = registry.clone();
+        let written = tokio::spawn(async move {
+            for i in 0..PODS {
+                let name = format!("p{i}");
+                let related = || writing.is_related("n1", NodeObject::Secret, "apps", &name);
+                store(&writing, "pods", &pod(&name, "")).await;
+                assert!(!related());
+                store(&writing, "pods", &pod(&name, "n1")).await;
+                assert!(related());
+            }
+        });
+        let mut bound = 0;
+        while bound < PODS {
+            let event = told.recv().await.unwrap();
+            let pod: Value =
+                serde_json::from_slice(&event.current.as_ref().unwrap().bytes).unwrap();
+            if text(&pod, "/spec/nodeName") == "n1" {
+                let name = text(&pod, "/metadata/name");
+                assert!(registry.is_related("n1", NodeObject::Secret, "apps", name));
+                bound += 1;
+            }
+        }
+        written.await.unwrap();
+
+        let deleting = registry.clone();
+        let deleted = tokio::spawn(async move {
+            for i in 0..PODS {
+                remove(&deleting, "pods", Some("apps"), &format!("p{i}")).await;
+            }
+        });
+        for i in 0..PODS {
+            assert!(told.recv().await.unwrap().current.is_none());
+            let name = format!("p{i}");
+            assert!(!registry.is_related("n1", NodeObject::Secret, "apps", &name));
+        }
+        deleted.await.unwrap();
+        asked.abort();
+    }
+
+    #[tokio::test]
+    async fn a_restart_reads_the_index_anew() {
+        let disk = Memory::new();
+        let open = || {
+            let config = Registry::store_config(Config::default());
+            Registry::new(Store::open(Box::new(disk.clone()), config).unwrap())
+        };
+        let before = open();
+        store(&before, "pods", &pod("a", "n1")).await;
+        store(&before, "pods", &pod("b", "n1")).await;
+        assert!(before.is_related("n1", NodeObject::Secret, "apps", "a"));
+        remove(&before, "pods", Some("apps"), "a").await;
+        before.store().shutdown().await;
+        // Its watches are closed; what it answers is still what it has stored.
+        assert!(!before.is_related("n1", NodeObject::Secret, "apps", "a"));
+
+        let after = open();
+        assert!(!after.is_related("n1", NodeObject::Secret, "apps", "a"));
+        assert!(after.is_related("n1", NodeObject::Secret, "apps", "b"));
+    }
+
+    #[tokio::test]
+    async fn state_taken_over_from_another_server_replaces_the_index() {
+        let (leader, joiner) = (registry(Config::default()), registry(Config::default()));
+        store(&joiner, "pods", &pod("a", "n1")).await;
+        assert!(joiner.is_related("n1", NodeObject::Secret, "apps", "a"));
+        for name in ["b", "c"] {
+            store(&leader, "pods", &pod(name, "n1")).await;
+        }
+        let dump = leader.store().dump().await.unwrap();
+        let position = leader.store().durable_position();
+        joiner.store().install(dump, position).await.unwrap();
+        assert!(!joiner.is_related("n1", NodeObject::Secret, "apps", "a"));
+        assert!(joiner.is_related("n1", NodeObject::Secret, "apps", "b"));
+    }
+
+    /// The index fell behind and the history no longer reaches back to where it was.
     #[tokio::test]
     async fn rights_end_also_when_the_index_missed_the_change() {
         let config = Config {
             watch_queue: 2,
+            ring_max_events: 1,
             ..Config::default()
         };
         let registry = registry(config);

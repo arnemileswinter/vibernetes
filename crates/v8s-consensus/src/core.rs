@@ -775,14 +775,8 @@ impl Raft {
                     return Err(Rejected::UnknownMember);
                 }
                 next.removed.insert(id);
-                let answers = |id: &NodeId| {
-                    let peer = lead.peers.get(id);
-                    peer.is_some_and(|p| {
-                        p.heard && now.saturating_sub(p.last_ack) < self.cfg.election_min_ms
-                    })
-                };
                 let left = next.voters().filter(|id| *id != self.cfg.id);
-                let silent: Vec<_> = left.filter(|id| !answers(id)).collect();
+                let silent: Vec<_> = left.filter(|id| !self.answers(*id)).collect();
                 if next.voters().count() - silent.len() < next.quorum() {
                     // A new leader does not know yet who answers.
                     let new = now.saturating_sub(lead.since) < self.cfg.election_min_ms;
@@ -818,6 +812,23 @@ impl Raft {
             out.push(Effect::ReadFailed { id });
         }
         self.flush(out);
+    }
+
+    fn answers(&self, id: NodeId) -> bool {
+        let peer = self.lead.as_ref().and_then(|lead| lead.peers.get(&id));
+        peer.is_some_and(|p| {
+            p.heard && self.now.saturating_sub(p.last_ack) < self.cfg.election_min_ms
+        })
+    }
+
+    /// The voter to hand leadership to: of those that answer, the one that
+    /// lags least.
+    pub fn heir(&self) -> Option<NodeId> {
+        let peers = &self.lead.as_ref()?.peers;
+        self.membership
+            .voters()
+            .filter(|id| self.answers(*id))
+            .max_by_key(|id| peers.get(id).map(|p| p.matched))
     }
 
     /// Hands leadership to `to` once it holds the whole log. Proposals are
@@ -2373,6 +2384,38 @@ mod tests {
         }
         assert_eq!(raft.status().role, Role::Leader);
         (raft, began)
+    }
+
+    #[test]
+    fn leadership_goes_to_who_holds_the_whole_log_and_takes_no_write_meanwhile() {
+        let (mut raft, now) = elected();
+        let told = |messages: Vec<Message>| {
+            let told = |message: &Message| matches!(message, Message::TimeoutNow { .. });
+            messages.iter().any(told)
+        };
+        let holds = |index| Message::AppendReply {
+            term: 2,
+            success: true,
+            index,
+            hint: 0,
+        };
+        assert_eq!(raft.heir(), None);
+        let last = raft.last().1;
+        for (from, index) in [(2, last), (3, last - 1)] {
+            sent(&mut raft, now, |raft, out| {
+                raft.step(now, from, holds(index), out)
+            });
+        }
+        assert_eq!(raft.heir(), Some(2));
+        let next = sent(&mut raft, now, |raft, out| {
+            raft.transfer(now, 3, out).unwrap()
+        });
+        assert!(!told(next));
+        let refused = raft.propose(now, 2, Bytes::from_static(b"x"), &mut Vec::new());
+        assert_eq!(refused, Err(Rejected::Transferring));
+        assert!(told(sent(&mut raft, now, |raft, out| {
+            raft.step(now, 3, holds(last), out);
+        })));
     }
 
     /// Each round of an answer and the next question would follow the last

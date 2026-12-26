@@ -1452,9 +1452,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 async move { kubernetes.run(stopped).await }
             }
         });
+    let asked_again = std::cell::Cell::new(None);
     let stopping = async {
         node::terminated().await;
         info!("asked to stop: leaving the kubernetes Service, then draining connections");
+        asked_again.set(Some(tokio::spawn(node::terminated())));
         kubernetes.leave().await;
     };
 
@@ -1644,6 +1646,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     drop(leadership);
     if let Some(member) = &member {
+        let again = asked_again
+            .take()
+            .unwrap_or_else(|| tokio::spawn(node::terminated()));
+        tokio::select! {
+            () = member.hand_over() => {}
+            _ = again => {}
+        }
         // Ends the leadership signal the loops wait on.
         member.stop_consensus().await;
     }

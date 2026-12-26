@@ -39,6 +39,9 @@ What a restart does:
   before the restart get 410 and clients list again.
 - A single server keeps Events and Leases in memory and loses them at a
   restart. Replicated servers keep them on disk.
+- A replicated server that leads hands the lead to another one before it stops,
+  to one that answers and has caught up. It waits for that 2 s at most, and not
+  at all after a second signal.
 - A restart reissues every certificate the process holds, see
   [Certificates](#certificates).
 - A server start reconciles the default RBAC policy. Objects upstream defines

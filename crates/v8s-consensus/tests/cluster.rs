@@ -493,6 +493,43 @@ async fn leadership_moves_on_request_and_the_watch_follows() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_leader_that_stops_hands_over_to_a_voter_that_answers() {
+    const WITHIN: Duration = Duration::from_secs(2);
+    let mut cluster = Cluster::new(3).await;
+    let first = cluster.leader().await;
+    let index = cluster.put("a", "1").await;
+    cluster.settled(index).await;
+    let mut others: Vec<_> = cluster.servers.keys().copied().collect();
+    others.retain(|id| *id != first);
+    // Of two that hold the same, the one that would be chosen is away.
+    cluster.hub.cut.lock().unwrap().insert(others[1]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(cluster.node(others[0]).hand_over(WITHIN).await, None);
+    let asked = tokio::time::Instant::now();
+    let heir = cluster.node(first).hand_over(WITHIN).await;
+    assert_eq!(heir, Some(others[0]));
+    assert!(asked.elapsed() < Duration::from_millis(500));
+    cluster.hub.cut.lock().unwrap().clear();
+    cluster.stop(first).await;
+    let index = cluster.put("a", "2").await;
+    cluster.settled(index).await;
+
+    // Nobody is there to take it.
+    let second = cluster.leader().await;
+    let left = cluster.servers.keys().copied().find(|id| *id != second);
+    cluster.hub.cut.lock().unwrap().extend(left);
+    let asked = tokio::time::Instant::now();
+    assert_eq!(cluster.node(second).hand_over(WITHIN).await, None);
+    assert!(asked.elapsed() <= WITHIN);
+
+    let alone = Cluster::new(1).await;
+    alone.leader().await;
+    let asked = tokio::time::Instant::now();
+    assert_eq!(alone.node(1).hand_over(WITHIN).await, None);
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_removed() {
     let mut cluster = Cluster::new(1).await;
     let mut last = 0;

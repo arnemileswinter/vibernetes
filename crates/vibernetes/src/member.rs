@@ -63,6 +63,8 @@ use standing::Standing;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long a server that stops waits for another one to lead.
+const HAND_OVER: Duration = Duration::from_secs(2);
 const LOG: &str = "consensus.redb";
 const STORE: &str = "store.redb";
 const PEER_CA: &str = "peer/ca.crt";
@@ -1559,6 +1561,14 @@ impl Member {
             }
             info!("waiting for the control plane to have a leader");
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Lets another server lead before this one stops: the control plane takes
+    /// writes again as soon as it does, and not only when it misses this one.
+    pub async fn hand_over(&self) {
+        if let Some(to) = self.node.hand_over(HAND_OVER).await {
+            info!(to, "handed the lead of the control plane over");
         }
     }
 

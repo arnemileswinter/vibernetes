@@ -29,6 +29,9 @@ pub struct Faults {
     pub membership: bool,
     pub compaction: bool,
     pub transfers: bool,
+    /// The leader hands over, waits for that no longer than a server that is
+    /// told to stop, and is gone.
+    pub stops: bool,
     /// Sabotage: a crash loses the last write the disk acknowledged.
     pub lying_disk: bool,
     /// Every sync of every disk takes about this long, always, and the
@@ -79,6 +82,10 @@ pub struct Stats {
     pub installs: u64,
     pub changes: u64,
     pub transfers: u64,
+    /// Leaders that were told to stop, and those of them that saw another
+    /// one lead before they were gone.
+    pub stops: u64,
+    pub handed: u64,
     pub loads: u64,
     /// Servers that found at start that they lack state, and ended for good.
     pub gone: u64,
@@ -94,6 +101,8 @@ pub struct Stats {
 }
 
 const KEYS: u64 = 3;
+/// How long a server that is told to stop waits for another one to lead.
+const STOP_MS: u64 = 2000;
 /// What the ids of a server that joins again and again are apart.
 const LIVES: u64 = 100;
 /// A register and its value that the servers of the first configuration hold
@@ -269,6 +278,8 @@ struct Node {
     read_ids: BTreeMap<u64, usize>,
     read_waits: Vec<(Index, usize)>,
     was_leader: bool,
+    /// Told to stop, and gone by then.
+    stopping: Option<u64>,
     /// Lacks the state from before the log.
     hollow: bool,
     /// Ended for that reason; whoever starts it again gets nowhere.
@@ -468,6 +479,7 @@ impl World {
                     read_ids: BTreeMap::new(),
                     read_waits: Vec::new(),
                     was_leader: false,
+                    stopping: None,
                     hollow,
                     gone: false,
                 }
@@ -962,6 +974,7 @@ impl World {
         match event {
             Ev::Tick(n) => {
                 self.with_raft(n, Raft::tick);
+                self.finish_stop(n);
                 self.schedule(TICK_MS, Ev::Tick(n));
             }
             Ev::Deliver { to, from, message } => {
@@ -1392,6 +1405,7 @@ impl World {
         self.stats.crashes += 1;
         node.incarnation += 1;
         node.was_leader = false;
+        node.stopping = None;
         // A write in flight either made it to the platter or it did not.
         let landed = self.rng.chance(500);
         if let Some(save) = node.saving.take() {
@@ -1415,6 +1429,34 @@ impl World {
             .collect();
         for record in orphans {
             self.finish(record, Outcome::Unknown, None);
+        }
+    }
+
+    fn stop(&mut self) {
+        let Some(n) = (0..self.nodes.len()).find(|n| self.leads(*n).is_some()) else {
+            return;
+        };
+        if self.nodes[n].stopping.is_some() {
+            return;
+        }
+        self.stats.stops += 1;
+        self.with_raft(n, |raft, now, out| {
+            if let Some(heir) = raft.heir() {
+                let _ = raft.transfer(now, heir, out);
+            }
+        });
+        self.nodes[n].stopping = Some(self.time + STOP_MS);
+    }
+
+    fn finish_stop(&mut self, n: usize) {
+        let node = &self.nodes[n];
+        let (Some(until), Some(raft)) = (node.stopping, &node.raft) else {
+            return;
+        };
+        let handed = raft.leadership().leader.is_some_and(|l| l != node.id);
+        if handed || self.time >= until {
+            self.stats.handed += u64::from(handed);
+            self.crash(n);
         }
     }
 
@@ -1485,6 +1527,7 @@ impl World {
                 }
             }
             3 | 4 if faults.partitions => self.blocked.clear(),
+            5 if faults.stops => self.stop(),
             5 | 6 if faults.crashes => self.crash(n),
             7 | 8 => {
                 if let Some(dead) =

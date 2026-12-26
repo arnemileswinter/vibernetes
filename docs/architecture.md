@@ -137,7 +137,8 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
 - A read that must be current passes a read barrier: the leader confirms its leadership with a majority and the server waits until
   it applied everything committed before. There are no leases; a server whose clock runs wrong cannot serve a stale read.
 - Membership changes one server at a time: a new server receives the state as a learner and becomes a voter once it has caught
-  up. Leadership can be handed over. Messages, snapshot chunks, queues and the in-memory log tail are bounded in bytes.
+  up. A leader that is told to stop hands the lead over first. Messages, snapshot chunks, queues and the in-memory log tail
+  are bounded in bytes.
 - Servers speak to each other on a port of their own (6444) over TLS 1.3 with certificates of an authority that signs nothing but
   control-plane servers. A certificate the API accepts does not open this port, and neither does a certificate of that
   authority alone: a server is heard, and spoken to, only while the agreed configuration lists its id as voter or learner

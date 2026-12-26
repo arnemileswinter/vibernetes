@@ -531,8 +531,28 @@ impl Node {
         result.await.unwrap_or(Err(ChangeError::Stopped))
     }
 
+    /// Hands leadership over before a planned stop, to a voter that answers
+    /// and once it holds the whole log, and returns who leads then. Does not
+    /// wait where this server does not lead or nobody answers, and gives up
+    /// after `within`.
+    pub async fn hand_over(&self, within: Duration) -> Option<NodeId> {
+        let mut leadership = self.leadership.clone();
+        if leadership.borrow().leader != Some(self.id) {
+            return None;
+        }
+        let taken = async {
+            let (reply, result) = oneshot::channel();
+            self.send(Input::Transfer { to: None, reply }).await.ok()?;
+            result.await.ok()?.ok()?;
+            // Until another one leads, it may need this server's vote.
+            let taken = |l: &Leadership| l.leader.is_some_and(|leader| leader != self.id);
+            leadership.wait_for(taken).await.ok()?.leader
+        };
+        tokio::time::timeout(within, taken).await.ok().flatten()
+    }
+
     /// Hands leadership to `to`, or to the voter that lags least, and
-    /// returns once this server no longer leads. For shutdown and upgrade.
+    /// returns once this server no longer leads.
     pub async fn transfer_leadership(&self, to: Option<NodeId>) -> Result<(), Rejected> {
         let (reply, result) = oneshot::channel();
         let stopped = Rejected::NotLeader { leader: None };
@@ -570,7 +590,7 @@ impl Node {
     }
 
     /// Makes the state machine durable and stops. Leadership is not handed
-    /// over; call [`transfer_leadership`](Self::transfer_leadership) first.
+    /// over; call [`hand_over`](Self::hand_over) first.
     pub async fn shutdown(&self) {
         let (reply, stopped) = oneshot::channel();
         if self.send(Input::Shutdown { reply }).await.is_ok() {
@@ -1070,16 +1090,7 @@ impl<T: Transport> Driver<T> {
                 }
             },
             Input::Transfer { to, reply } => {
-                let status = self.raft.status();
-                let target = to.or_else(|| {
-                    status
-                        .matched
-                        .iter()
-                        .filter(|(id, _)| status.membership.is_voter(*id))
-                        .max_by_key(|(_, matched)| *matched)
-                        .map(|(id, _)| *id)
-                });
-                let _ = reply.send(match target {
+                let _ = reply.send(match to.or_else(|| self.raft.heir()) {
                     Some(target) => self.raft.transfer(now, target, out),
                     None => Err(Rejected::NotVoter),
                 });

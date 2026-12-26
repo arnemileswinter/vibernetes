@@ -33,6 +33,8 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
                 total.installs += stats.installs;
                 total.changes += stats.changes;
                 total.transfers += stats.transfers;
+                total.stops += stats.stops;
+                total.handed += stats.handed;
                 total.loads += stats.loads;
                 total.gone += stats.gone;
                 total.refused += stats.refused;
@@ -59,6 +61,7 @@ const ALL: Faults = Faults {
     membership: false,
     compaction: true,
     transfers: true,
+    stops: true,
     lying_disk: false,
     steady_disk_ms: 0,
     late_permille: 0,
@@ -267,6 +270,7 @@ fn everything_at_once_on_three_servers() {
         ..base(seed)
     });
     assert!(stats.installs > 0 && stats.transfers > 0, "{stats:?}");
+    assert!(stats.handed > stats.stops / 2, "{stats:?}");
 }
 
 #[test]

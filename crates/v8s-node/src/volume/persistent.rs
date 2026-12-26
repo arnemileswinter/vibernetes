@@ -315,13 +315,18 @@ impl VolumeManager {
                 .spec
                 .as_ref()
                 .and_then(|s| s.security_context.as_ref())
-                .filter(|_| !read_only);
-            local::set_up(
-                &source.path,
-                block,
-                spec.mount_options.as_deref().unwrap_or_default(),
-                fs_group,
-            )?;
+                .filter(|_| !read_only)
+                .cloned();
+            let options = spec.mount_options.clone().unwrap_or_default();
+            let volume = source.path.clone();
+            // It may go through every file of the volume.
+            let set_up = tokio::task::spawn_blocking(move || {
+                local::set_up(&volume, block, &options, fs_group.as_ref())
+            });
+            set_up.await.unwrap_or_else(|error| {
+                let error = std::io::Error::other(error);
+                Err(io_error("setting up the local volume")(error))
+            })?;
             let path = PathBuf::from(&source.path);
             let meter = if block {
                 Meter::Device(path.clone())

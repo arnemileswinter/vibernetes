@@ -1083,7 +1083,13 @@ impl Csi {
                     .and_then(|target| target.open_dir())
                     .map_err(io_error("opening the volume"))?;
                 if !(on_mismatch && sys::group_owns(&target, gid)) {
-                    sys::set_group_ownership(&target, gid, false)
+                    // It goes through every file of the volume.
+                    let given = tokio::task::spawn_blocking(move || {
+                        sys::set_group_ownership(&target, gid, false)
+                    });
+                    given
+                        .await
+                        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
                         .map_err(io_error("applying fsGroup"))?;
                 }
             }

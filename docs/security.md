@@ -500,10 +500,13 @@ acknowledged write. The operator's path is in [operations.md § Damaged files](o
 rejoin a replicated server, restore a single one from a snapshot.
 
 
+## Repository settings
+
 The workflows depend on these and cannot set them:
 
 - Code security: private vulnerability reporting, Dependabot alerts, Dependabot security updates, grouped security updates, secret scanning with push protection. CodeQL default setup stays off (`codeql.yml` is the advanced setup).
-- Branch protection on `main`: required status checks `check`, `deny`, `workflows`, `conformance-passed`, `analyze (rust)`, `analyze (actions)`; linear history.
-- General: allow squash merging; delete head branches.
+- Rules for `main`: pull requests only, squashed; no force push; required status checks `check`, `deny`, `workflows`, `conformance-passed`, `analyze (rust)`, `analyze (actions)`; linear history.
+- Rules for tags `v*`: never moved or deleted.
+- General: squash merging only; delete head branches.
 - Secret `RELEASE_PLEASE_TOKEN`, as an Actions secret: a GitHub App installation token or fine-grained token with contents and pull-requests write. Pull requests opened with the default workflow token do not start CI; with this secret the release and nixpkgs pull requests do. Without it, close and reopen such a pull request to run CI.
 - Scheduled workflows stop after 60 days without repository activity; re-enable them under Actions.

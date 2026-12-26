@@ -39,8 +39,19 @@ derives version numbers and the changelog from them, so the type matters:
   `controllers`, `scheduler`, `node`, `proxy`, `crypto`, `bin`; or `nix`.
 - Mark a breaking change with `!` after the scope and a `BREAKING CHANGE:` footer.
 
-Keep commits small and atomic. History is linear: rebase on `main`, no merge
-commits. Do not edit `CHANGELOG.md` or version numbers by hand.
+Keep commits small and atomic. Do not edit `CHANGELOG.md` or version numbers by
+hand.
+
+## From a pull request to a release
+
+1. Branch from `main` and open a pull request. Its title is a Conventional Commit:
+   it becomes the one commit on `main` when the pull request is squashed.
+2. It can be merged when the checks are green. The conformance tests do not run here;
+   run the rungs that concern the change ([docs/testing.md](docs/testing.md)).
+3. release-please collects what was merged in a release pull request. All conformance
+   tests run there.
+4. A maintainer merges it and signs the tag. Fixes go to `main` and into the next
+   release; there are no branches for older versions.
 
 No DCO sign-off or CLA is required. Contributions are licensed under Apache-2.0.
 

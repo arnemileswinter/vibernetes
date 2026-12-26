@@ -24,8 +24,10 @@ SLEEP = "sleep infinity"
 STOPS_AT_ONCE = "trap 'exit 0' TERM; sleep infinity & wait"
 # Its last act shows whether it had its time, and whether the API was there to the end.
 LAST_ACTS = "/var/lib/eviction-check"
-SAY_API = "wget --no-check-certificate -T 3 -O - https://$KUBERNETES_SERVICE_HOST/version 2>&1"
-STOPS_LATE = f"trap 'sleep 10; {SAY_API} >/data/last; exit 0' TERM; sleep infinity & wait"
+# The wget of busybox has no TLS 1.3, the only version the API takes.
+CURL = "registry.k8s.io/e2e-test-images/agnhost:2.53"
+SAY_API = "curl -sk -m 3 -w ' HTTP %{http_code}' https://$KUBERNETES_SERVICE_HOST/version 2>&1"
+STOPS_LATE = f'trap "sleep 10; {SAY_API} >/data/last; exit 0" TERM; sleep infinity & wait'
 
 kubectl = Kubectl()
 
@@ -295,6 +297,7 @@ def goes_down(node):
     late, soon = f"ordinary-{node}", f"critical-{node}"
     ordinary = pod(late, STOPS_LATE, terminationGracePeriodSeconds=20)
     ordinary["spec"]["volumes"] = [{"name": "data", "hostPath": {"path": LAST_ACTS, "type": "DirectoryOrCreate"}}]
+    ordinary["spec"]["containers"][0]["image"] = CURL
     critical = pod(soon, STOPS_AT_ONCE, priorityClassName="system-node-critical")
     for each in (ordinary, critical):
         each["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
@@ -313,7 +316,7 @@ def goes_down(node):
     if not said:
         raise Failed(f"{late} was killed before its last act")
     # Any answer will do, a refusal too.
-    if "HTTP/1" not in said and "gitVersion" not in said:
+    if not said.endswith((" HTTP 200", " HTTP 401", " HTTP 403")):
         raise Failed(f"{late} did not reach the API at its end: {said.strip()[-200:]}")
     ended = []
     for name in (late, soon):

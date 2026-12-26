@@ -370,7 +370,9 @@ pub struct World {
     issued: BTreeSet<(NodeId, KeyPin)>,
     /// Every member whose removal committed.
     removed: BTreeSet<NodeId>,
-    /// A leader was elected while a server that was set back could vote, or
+    /// The votes of servers that were set back.
+    forgetful: BTreeSet<(Term, NodeId)>,
+    /// A leader was elected with the vote of a server that was set back, or
     /// such a server became a voter.
     tainted: bool,
     admissions: u64,
@@ -488,6 +490,7 @@ impl World {
             admissions: 0,
             removed: BTreeSet::new(),
             tainted: false,
+            forgetful: BTreeSet::new(),
             pinned,
             retired: BTreeSet::new(),
             leaders: BTreeMap::new(),
@@ -576,6 +579,8 @@ impl World {
         if self.tainted && !self.excused {
             self.stats.limit = 1;
             self.excused = true;
+            let (seed, time) = (self.opt.seed, self.time);
+            println!("seed {seed} at {time} ms, after a server was set back: {what}");
         }
         if !self.excused {
             self.never(what);
@@ -627,6 +632,9 @@ impl World {
         if raft.foreign().is_some() && !self.differ() {
             self.never(format!("node {} turned a leader away", n + 1));
         }
+        if self.nodes[n].set_back {
+            self.forgetful.extend(raft.vote());
+        }
         let status = raft.status();
         let leads = status.role == Role::Leader;
         let state = self.nodes[n].hollow == self.hollow_majority();
@@ -635,11 +643,11 @@ impl World {
         }
         if leads && !self.nodes[n].was_leader {
             self.stats.terms += 1;
+            // Such a vote may be against what the voter had promised.
+            self.tainted |= self.forgetful.contains(&(status.term, status.id));
             if self.removed.contains(&status.id) {
                 self.fail(format!("{} was removed and leads", status.id));
             }
-            // Whoever was set back may have voted against what it had promised.
-            self.tainted |= self.nodes.iter().any(|node| node.set_back && !node.gone);
             if let Some(other) = self.leaders.insert(status.term, status.id) {
                 self.fail(format!(
                     "election safety: {other} and {} lead term {}",

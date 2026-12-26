@@ -526,6 +526,11 @@ impl Raft {
     }
 
     #[cfg(test)]
+    pub fn vote(&self) -> Option<(Term, NodeId)> {
+        Some((self.term, self.vote?))
+    }
+
+    #[cfg(test)]
     pub fn last(&self) -> (Term, Index) {
         (self.log.last_term(), self.log.last_index())
     }

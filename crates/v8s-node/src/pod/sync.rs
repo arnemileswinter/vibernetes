@@ -478,6 +478,26 @@ impl<R: Runtime> Syncer<R> {
         status: &RuntimePod,
         grace_override: Option<i64>,
     ) -> Result<(), RuntimeError> {
+        let stopped = self.stop_containers(pod, status, grace_override).await;
+        stopped.and(self.stop_sandboxes(status).await)
+    }
+
+    pub(crate) async fn stop_sandboxes(&self, status: &RuntimePod) -> Result<(), RuntimeError> {
+        let mut stopped = Ok(());
+        for sandbox in &status.sandboxes {
+            let sandbox_stopped = self.stop_sandbox(&sandbox.id).await;
+            stopped = stopped.and(sandbox_stopped);
+        }
+        stopped
+    }
+
+    /// Stops the pod's containers and leaves its sandboxes, and with them its network.
+    pub(crate) async fn stop_containers(
+        self: &Arc<Self>,
+        pod: Option<&Arc<Pod>>,
+        status: &RuntimePod,
+        grace_override: Option<i64>,
+    ) -> Result<(), RuntimeError> {
         let default_spec = PodSpec::default();
         let spec = pod.and_then(|p| p.spec.as_ref()).unwrap_or(&default_spec);
         let sidecar_position = |name: &str| {
@@ -537,12 +557,6 @@ impl<R: Runtime> Syncer<R> {
                 )
                 .await;
             if let Err(error) = killed {
-                first_error.get_or_insert(error);
-            }
-        }
-
-        for sandbox in &status.sandboxes {
-            if let Err(error) = self.stop_sandbox(&sandbox.id).await {
                 first_error.get_or_insert(error);
             }
         }

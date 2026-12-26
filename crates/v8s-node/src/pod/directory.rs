@@ -44,6 +44,8 @@ struct Entry {
     settled: bool,
     /// The API knows how it ended.
     reported: bool,
+    /// Its network and its slice are gone, too.
+    cleared: bool,
 }
 
 #[derive(Default)]
@@ -88,6 +90,7 @@ impl PodDirectory {
                         grace: None,
                         settled: false,
                         reported: false,
+                        cleared: false,
                     },
                 );
             }
@@ -112,7 +115,7 @@ impl PodDirectory {
         self.lock().get(uid).map(|e| is_terminal(&e.pod))
     }
 
-    /// The worker has stopped the pod for good and cleared up after it.
+    /// The worker has stopped the pod for good, and it uses no volume any more.
     pub(crate) fn settle(&self, uid: &str) {
         if let Some(entry) = self.lock().get_mut(uid) {
             entry.settled = true;
@@ -130,6 +133,17 @@ impl PodDirectory {
         if let Some(entry) = self.lock().get_mut(uid) {
             entry.reported = true;
         }
+    }
+
+    /// The worker has taken down the network of the settled pod, and its slice.
+    pub(crate) fn clear(&self, uid: &str) {
+        if let Some(entry) = self.lock().get_mut(uid) {
+            entry.cleared = true;
+        }
+    }
+
+    pub(crate) fn is_cleared(&self, uid: &str) -> bool {
+        self.lock().get(uid).is_none_or(|e| e.cleared)
     }
 
     /// Whether the pod has settled and there is nothing left to tell the API of it.
@@ -247,6 +261,9 @@ mod tests {
         assert!(!directory.is_over("u1"));
         directory.report("u1");
         assert!(directory.is_over("u1"));
+        assert!(!directory.is_cleared("u1"));
+        directory.clear("u1");
+        assert!(directory.is_cleared("u1"));
         directory.remove("u1");
         assert!(directory.is_over("u1"));
         assert_eq!(directory.is_finished("u1"), None);

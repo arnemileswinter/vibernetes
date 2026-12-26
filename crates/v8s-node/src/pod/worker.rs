@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::Instant;
 use v8s_api::status::Status;
 
@@ -35,6 +35,9 @@ const RETRY: Duration = Duration::from_secs(10);
 /// going down and has no time for more.
 const LAST_REPORT_WITHIN: Duration = Duration::from_secs(3);
 const LAST_REPORT_RETRY: Duration = Duration::from_secs(1);
+/// How many pods' networks are taken down side by side on a machine that is going down:
+/// the plugins need its processors, and so do the pods that have yet to stop.
+pub(crate) const CLEARED_AT_ONCE: usize = 4;
 /// How long a pod waits at most for the API to take its addresses before it goes on.
 const ADDRESSES_WITHIN: Duration = Duration::from_secs(3);
 /// How long after the API was seen to say something else than the agent reported that is put
@@ -56,6 +59,8 @@ pub(crate) struct Shared<R> {
     pub runtime_name: String,
     /// What the kubelet API is shown of the pods.
     pub view: Arc<PodView>,
+    /// Places for [`CLEARED_AT_ONCE`].
+    pub clearing: Semaphore,
 }
 
 impl<R: Runtime> Shared<R> {
@@ -327,7 +332,14 @@ impl<R: Runtime> Worker<R> {
     async fn terminate(&mut self, pod: &Arc<Pod>, status: &RuntimePod) -> Option<bool> {
         let syncer = self.shared.syncer.clone();
         let grace = self.stopping_grace(pod);
-        let mut kill = Box::pin(syncer.kill_pod(Some(pod), status, grace));
+        let containers_only = self.shared.alerts.is_shutting_down();
+        let mut kill = Box::pin(async {
+            let stopped = syncer.stop_containers(Some(pod), status, grace).await;
+            if containers_only {
+                return stopped;
+            }
+            stopped.and(syncer.stop_sandboxes(status).await)
+        });
         let overdue = tokio::time::sleep_until(self.kill_deadline.unwrap_or_else(Instant::now));
         tokio::pin!(overdue);
         let is_shorter = |new: Option<i64>| match (new, grace) {
@@ -444,6 +456,24 @@ impl<R: Runtime> Worker<R> {
             &api::time(syncer.clock.unix_seconds()),
         );
         status
+    }
+
+    /// The last status with the phase the API knows, when that is not an end and the last
+    /// status is one.
+    fn not_ended(&self, pod: &Pod) -> Option<PodStatus> {
+        let known = self.published.as_deref().or(pod.status.as_ref());
+        let is_ended =
+            |status: Option<&PodStatus>| is_terminal(status.and_then(|s| s.phase.as_deref()));
+        if !is_ended(Some(&self.last_status)) || is_ended(known) || is_ended(pod.status.as_ref()) {
+            return None;
+        }
+        let known_phase = known.and_then(|s| s.phase.clone());
+        Some(PodStatus {
+            phase: known_phase.or_else(|| Some("Pending".to_owned())),
+            reason: known.and_then(|s| s.reason.clone()),
+            message: known.and_then(|s| s.message.clone()),
+            ..self.last_status.clone()
+        })
     }
 
     /// Tells the API which addresses the pod has while the pass that changed them goes on.
@@ -669,6 +699,9 @@ impl<R: Runtime> Worker<R> {
         let restarting_all = self.phase == Phase::Syncing
             && actions::should_restart_all(pod, &runtime, &self.last_status);
         let mut wait = RESYNC;
+        let mut to_be_cleared = false;
+        let going_down = shared.alerts.is_shutting_down();
+        let retry = if going_down { LAST_REPORT_RETRY } else { RETRY };
         match self.phase {
             Phase::Syncing => {
                 tokio::select! {
@@ -721,18 +754,50 @@ impl<R: Runtime> Worker<R> {
                         }
                         Err(error) => {
                             tracing::warn!(pod = %describe(pod), %error, "stopped pod keeps its claims");
-                            wait = RETRY;
+                            wait = retry;
                         }
                     },
-                    Some(false) => wait = RETRY,
+                    Some(false) => wait = retry,
                 }
+            }
+            // The pods that stop after this one need its volumes gone, and the API is to know
+            // how it ended, but not before that is so. Its network takes longest and matters
+            // least.
+            Phase::Terminated if going_down && !shared.pods.is_over(pod_uid) => {
+                let grace = Some(ORPHAN_GRACE_SECONDS);
+                let stop = syncer.stop_containers(Some(pod), &runtime, grace);
+                if let Err(error) = Box::pin(stop).await {
+                    tracing::warn!(pod = %describe(pod), %error, "stopping an ended pod failed");
+                    return Next::Wait(retry);
+                }
+                if let Err(error) = Box::pin(syncer.volumes.release(pod_uid)).await {
+                    tracing::warn!(pod = %describe(pod), %error, "releasing volumes failed");
+                    return Next::Wait(retry);
+                }
+                // One that was only created is not stopped, and a start that was given up may
+                // still go through.
+                let is_running = |runtime: RuntimePod| {
+                    runtime.containers.iter().any(|c| c.state == State::Running)
+                };
+                if shared.fetch(pod).await.is_none_or(is_running) {
+                    return Next::Wait(retry);
+                }
+                shared.pods.settle(pod_uid);
+                to_be_cleared = true;
             }
             Phase::Terminated => {
                 // The runtime may finish a sandbox or a container although the sync that asked
                 // for it was given up.
                 let stopped = if is_alive(&runtime) {
-                    let kill = syncer.kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS));
-                    Box::pin(kill).await
+                    let grace = Some(ORPHAN_GRACE_SECONDS);
+                    let stop = syncer.stop_containers(Some(pod), &runtime, grace);
+                    let stopped = Box::pin(stop).await;
+                    let _place = if going_down {
+                        shared.clearing.acquire().await.ok()
+                    } else {
+                        None
+                    };
+                    stopped.and(Box::pin(syncer.stop_sandboxes(&runtime)).await)
                 } else {
                     Ok(())
                 };
@@ -740,15 +805,16 @@ impl<R: Runtime> Worker<R> {
                 // space of the others, however long the pod stays in the API.
                 if let Err(error) = stopped {
                     tracing::warn!(pod = %describe(pod), %error, "stopping an ended pod failed");
-                    wait = RETRY;
+                    wait = retry;
                 } else if let Err(error) = Box::pin(syncer.volumes.release(pod_uid)).await {
                     tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
-                    wait = RETRY;
+                    wait = retry;
                 } else if let Err(error) = syncer.release_slice(pod_uid).await {
                     tracing::warn!(pod = %describe(pod), %error, "removing the pod's slice failed");
-                    wait = RETRY;
+                    wait = retry;
                 } else {
                     shared.pods.settle(pod_uid);
+                    shared.pods.clear(pod_uid);
                 }
             }
         }
@@ -779,17 +845,20 @@ impl<R: Runtime> Worker<R> {
         };
         let status = self.generate(pod, &runtime, restarting_all, recursive_read_only);
         self.last_status = status;
-        self.startup.generated(&self.last_status);
+        // That a pod has ended is told once it uses nothing any more.
+        let in_use = self.phase != Phase::Terminated
+            && (shared.alerts.is_shutting_down()
+                || runtime.containers.iter().any(|c| c.state != State::Exited));
+        let withheld = in_use.then(|| self.not_ended(pod)).flatten();
+        let told = withheld.as_ref().unwrap_or(&self.last_status);
+        self.startup.generated(told);
         let ended = self.phase == Phase::Terminated;
-        let generated = shared
-            .view
-            .feed()
-            .generated(update.pod(), &self.last_status, ended);
+        let generated = shared.view.feed().generated(update.pod(), told, ended);
 
         let refuted = syncer.allocations.is_evaluation_refuted(uid(pod));
         let is_new = refuted
-            || publish::evaluation_outlived(pod, &self.last_status)
-            || self.published.as_deref() != Some(&self.last_status);
+            || publish::evaluation_outlived(pod, told)
+            || self.published.as_deref() != Some(told);
         // The worker does not see the mirror pod of a static pod, so that one is looked at
         // every time.
         let mut correcting = !is_new && (static_pods::is_static(pod) || self.is_contradicted());
@@ -799,7 +868,7 @@ impl<R: Runtime> Worker<R> {
         }
         if is_new || correcting {
             let publishing = async {
-                let publishing = publish::publish(&*syncer.client, pod, &self.last_status, refuted);
+                let publishing = publish::publish(&*syncer.client, pod, told, refuted);
                 if !shared.alerts.is_shutting_down() {
                     return publishing.await;
                 }
@@ -818,8 +887,7 @@ impl<R: Runtime> Worker<R> {
             }
             match published {
                 Ok(Published::Written | Published::UpToDate) => {
-                    self.startup
-                        .published(pod, &self.last_status, syncer.clock.unix_nanos());
+                    self.startup.published(pod, told, syncer.clock.unix_nanos());
                     self.published = Some(generated);
                     if refuted {
                         syncer.allocations.evaluation_withdrawn(uid(pod));
@@ -832,6 +900,10 @@ impl<R: Runtime> Worker<R> {
                     self.last_status.phase = Some(end.phase);
                     self.last_status.reason = end.reason;
                     self.last_status.message = end.message;
+                    // Stopping it has just failed.
+                    if self.phase == Phase::Terminating {
+                        return Next::Wait(retry);
+                    }
                     return Next::Again;
                 }
                 Err(error) => {
@@ -846,6 +918,9 @@ impl<R: Runtime> Worker<R> {
         }
         if ended && self.published.as_deref() == Some(&self.last_status) {
             shared.pods.report(pod_uid);
+        }
+        if to_be_cleared && shared.pods.is_over(pod_uid) {
+            return Next::Again;
         }
         if self.phase == Phase::Syncing && is_terminal(self.last_status.phase.as_deref()) {
             return Next::Again;

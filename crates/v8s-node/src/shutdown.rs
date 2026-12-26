@@ -156,10 +156,14 @@ impl NodeShutdown {
             }
             told.extend(pods);
         }
-        let left = (all + AFTERMATH).saturating_sub(began.elapsed());
+        let left = || (all + AFTERMATH).saturating_sub(began.elapsed());
         let over = || told.iter().all(|pod| self.pods.is_over(uid(pod)));
-        if !within(left, over).await {
+        if !within(left(), over).await {
             tracing::warn!("not every pod was stopped and reported to the API in time");
+        }
+        let cleared = || told.iter().all(|pod| self.pods.is_cleared(uid(pod)));
+        if !within(left(), cleared).await {
+            tracing::info!("the next start clears up what is left of the pods' networks");
         }
     }
 }

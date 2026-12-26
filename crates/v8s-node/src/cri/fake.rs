@@ -81,6 +81,7 @@ struct State {
     /// itself as soon as it has started.
     exit_plans: HashMap<String, VecDeque<i32>>,
     ignore_sigterm: Vec<String>,
+    sandbox_stop_takes: Duration,
     failures: HashMap<&'static str, VecDeque<RuntimeError>>,
     /// How many more calls of a method panic.
     panics: HashMap<&'static str, u32>,
@@ -420,6 +421,11 @@ impl FakeRuntime {
             .insert(name.to_owned(), codes.iter().copied().collect());
     }
 
+    /// Stopping a sandbox takes so long from now on.
+    pub fn stop_sandboxes_in(&self, takes: Duration) {
+        self.state().sandbox_stop_takes = takes;
+    }
+
     /// Containers named `name` do not react to the stop signal and are killed after the
     /// grace period.
     pub fn ignore_sigterm(&self, name: &str) {
@@ -650,9 +656,16 @@ impl Runtime for FakeRuntime {
     }
 
     async fn stop_pod_sandbox(&self, sandbox_id: &str) -> Result<()> {
+        let takes = {
+            let mut state = self.state();
+            state.enter("StopPodSandbox", sandbox_id)?;
+            state.sandbox_stop_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let now = self.clock.unix_nanos();
         let mut state = self.state();
-        state.enter("StopPodSandbox", sandbox_id)?;
         let running: Vec<String> = state
             .containers
             .iter()

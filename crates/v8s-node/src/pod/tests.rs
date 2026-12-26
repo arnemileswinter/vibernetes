@@ -27,7 +27,7 @@ use super::manager::PodManager;
 use super::probe::ProbeManager;
 use super::runtime_pod::POD_UID_LABEL;
 use super::sync::Syncer;
-use super::worker::Shared;
+use super::worker::{CLEARED_AT_ONCE, Shared};
 use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, GrpcRuntime, Runtime, RuntimeError, v1};
@@ -335,6 +335,7 @@ impl Cluster {
             alerts: self.alerts.clone(),
             runtime_name: "fake".to_owned(),
             view: Arc::new(PodView::new(PathBuf::from("/var/log/pods"))),
+            clearing: tokio::sync::Semaphore::new(CLEARED_AT_ONCE),
         });
         self.agent.spawn(write_events);
         let pods = PodManager::new(shared, "6.12.0".to_owned(), self.apparmor)
@@ -1937,11 +1938,7 @@ async fn sidecar_starts_first_and_stops_last() {
         .await;
     let pod = cluster.wait_for_phase("side", "Succeeded").await;
     assert_eq!(exit_code(&pod, "main"), Some(0));
-    cluster
-        .wait_for("side", "sidecar stopped", |p| {
-            exit_code(p, "proxy").is_some()
-        })
-        .await;
+    assert!(exit_code(&pod, "proxy").is_some());
     let created: Vec<String> = cluster
         .calls_of("CreateContainer")
         .iter()
@@ -3411,6 +3408,150 @@ async fn shutdown_tells_the_api_until_it_listens_and_the_time_is_up() {
         for name in ["app", "dns"] {
             let told = phase(&cluster.pod(name).await.unwrap()) == "Failed";
             assert_eq!(told, lost != u32::MAX, "{lost}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_the_networks_of_pods_last_and_no_longer_than_it_may() {
+    let cluster = Cluster::start();
+    let names: Vec<String> = (0..20).map(|n| format!("app-{n}")).collect();
+    for name in names.iter().map(String::as_str).chain(["dns"]) {
+        let priority = if name == "dns" { 2_000_001_000_i64 } else { 0 };
+        let spec = json!({"priority": priority, "containers": [{"name": name}]});
+        cluster.create_pod(name, spec).await;
+        cluster.wait_for(name, "ready", is_ready).await;
+    }
+    cluster.runtime.clear_calls();
+    // Four at a time, the 21 networks take 60 s.
+    cluster.runtime.stop_sandboxes_in(Duration::from_secs(10));
+    let shutdown = crate::shutdown::NodeShutdown::new(
+        cluster.pods.clone(),
+        cluster.alerts.clone(),
+        &cluster.config,
+    );
+    let began = tokio::time::Instant::now();
+    tokio::join!(shutdown.terminate_pods(), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(cluster.calls_of("StopContainer").len(), 21);
+        assert_eq!(cluster.calls_of("StopPodSandbox").len(), CLEARED_AT_ONCE);
+        for name in names.iter().map(String::as_str).chain(["dns"]) {
+            assert_eq!(phase(&cluster.pod(name).await.unwrap()), "Failed", "{name}");
+        }
+    });
+    assert!((35..=36).contains(&began.elapsed().as_secs()));
+    assert!(cluster.calls_of("StopPodSandbox").len() < 21);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_pod_is_reported_at_a_shutdown_while_a_container_or_a_volume_is_in_use() {
+    let cluster = Cluster::start();
+    let mut records = Vec::new();
+    for n in 0..12 {
+        let name = format!("app-{n}");
+        let spec = json!({"containers": [{"name": name}]});
+        let pod = cluster.create_pod(&name, spec).await;
+        cluster.wait_for(&name, "ready", is_ready).await;
+        let uid = pod.metadata.uid.unwrap();
+        let pod_dir = cluster.config.root_dir.join("pods").join(&uid);
+        records.push((name, uid, pod_dir.join("volumes/kubernetes.io~csi/v")));
+    }
+    // What the agent cannot read keeps it from giving the volume back.
+    for (_, _, volume) in &records {
+        std::fs::create_dir_all(volume).unwrap();
+        std::fs::write(volume.join("vol_data.json"), "{").unwrap();
+    }
+    for _ in 0..18 {
+        let error = RuntimeError::new(ErrorKind::Other, "stuck");
+        cluster.runtime.fail_next("StopContainer", error);
+    }
+    cluster.runtime.clear_calls();
+    cluster.runtime.stop_sandboxes_in(Duration::from_secs(10));
+    let shutdown = crate::shutdown::NodeShutdown::new(
+        cluster.pods.clone(),
+        cluster.alerts.clone(),
+        &cluster.config,
+    );
+    tokio::join!(shutdown.terminate_pods(), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for (name, _, _) in &records {
+            assert_eq!(phase(&cluster.pod(name).await.unwrap()), "Running");
+        }
+        // The runtime obeys after two seconds; the volumes stay in use.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for (name, uid, volume) in &records {
+            let exited = i32::from(v1::ContainerState::ContainerExited);
+            let containers = cluster.runtime.containers_named(name);
+            assert!(containers.iter().all(|c| c.state == exited), "{name}");
+            assert_eq!(phase(&cluster.pod(name).await.unwrap()), "Running");
+            assert!(cluster.pods.stopping(uid).is_some());
+            std::fs::remove_file(volume.join("vol_data.json")).unwrap();
+        }
+        assert!(cluster.calls_of("StopPodSandbox").is_empty());
+        // None waits for the network of another.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (name, uid, _) in &records {
+            assert_eq!(phase(&cluster.pod(name).await.unwrap()), "Failed");
+            assert!(cluster.pods.stopping(uid).is_none());
+        }
+        assert_eq!(cluster.calls_of("StopPodSandbox").len(), CLEARED_AT_ONCE);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_start_clears_up_what_a_shutdown_had_no_time_for() {
+    for booted in [false, true] {
+        let mut cluster = Cluster::start();
+        cluster.isolate_default().await;
+        let network = cluster.start_isolating_agent().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut before = Vec::new();
+        for n in 0..6 {
+            let name = format!("app-{n}");
+            let spec = json!({"containers": [{"name": name}]});
+            cluster.create_pod(&name, spec).await;
+            let pod = cluster.wait_for(&name, "ready", is_ready).await;
+            assert!(network.is_under_policies(&address(&pod)).await);
+            before.push((name, pod));
+        }
+        cluster.runtime.clear_calls();
+        cluster.runtime.stop_sandboxes_in(Duration::from_secs(60));
+        crate::shutdown::NodeShutdown::new(
+            cluster.pods.clone(),
+            cluster.alerts.clone(),
+            &cluster.config,
+        )
+        .terminate_pods()
+        .await;
+        assert_eq!(cluster.calls_of("StopPodSandbox").len(), CLEARED_AT_ONCE);
+        cluster.stop_agent().await;
+        let sandboxes = cluster.runtime.sandbox_statuses();
+        assert_eq!(sandboxes.len(), before.len());
+        for sandbox in &sandboxes {
+            assert!(!sandbox.network.as_ref().unwrap().ip.is_empty());
+            if booted {
+                cluster.runtime.lose_sandbox(&sandbox.id);
+            }
+        }
+
+        cluster.runtime.stop_sandboxes_in(Duration::ZERO);
+        cluster.runtime.clear_calls();
+        cluster.alerts = Arc::default();
+        cluster.pods = Arc::default();
+        let network = cluster.start_isolating_agent().await;
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        for sandbox in &sandboxes {
+            let stopped = format!("StopPodSandbox {}", sandbox.id);
+            assert!(cluster.calls_of("StopPodSandbox").contains(&stopped));
+        }
+        for (name, pod) in &before {
+            assert!(!network.is_under_policies(&address(pod)).await, "{name}");
+            let now = cluster.pod(name).await.unwrap();
+            assert_eq!(now.metadata.uid, pod.metadata.uid);
+            assert_eq!(phase(&now), "Failed", "{name}");
+        }
+        for method in ["RunPodSandbox", "CreateContainer", "StartContainer"] {
+            assert!(cluster.calls_of(method).is_empty(), "{method}");
         }
     }
 }

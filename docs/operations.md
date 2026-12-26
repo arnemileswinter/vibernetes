@@ -141,10 +141,15 @@ and `--shutdown-grace-period-critical-pods=10s`:
    the same with the critical pods (priority 2000000000 and above,
    `system-node-critical` and `system-cluster-critical` among them), for at most
    10 s.
-3. Each pod gets the phase `Failed` with the reason `Terminated` in the API.
-   While the API does not take that, the agent tries again every second, until
-   35 s after the start.
-4. A server that is a node serves its API all that time. Only then it leaves the
+3. Each pod gets the phase `Failed` with the reason `Terminated` in the API, once
+   its containers have stopped and its volumes are unmounted. While one of these
+   does not succeed or the API does not take the report, the agent tries again
+   every second, until 35 s after the start. A pod without a report by then starts
+   again on the machine when that is back.
+4. The networks of the pods are taken down after their reports, four pods at a
+   time. What is left of them after the 35 s goes with the machine, and the next
+   start of the agent clears it up.
+5. A server that is a node serves its API all that time. Only then it leaves the
    `kubernetes` Service and ends its requests, which takes 47 s at most.
 
 containerd, the network, name resolution and the mounts of remote filesystems

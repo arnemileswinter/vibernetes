@@ -25,7 +25,7 @@ use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::static_pods::StaticPodCheck;
 use crate::pod::sync::Syncer;
-use crate::pod::worker::Shared;
+use crate::pod::worker::{CLEARED_AT_ONCE, Shared};
 use crate::pod_resources::PodResources;
 use crate::pods_api::PodsApi;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
@@ -399,6 +399,7 @@ impl<R: Runtime> Agent<R> {
                 alerts: alerts.clone(),
                 runtime_name,
                 view: self.pod_view,
+                clearing: tokio::sync::Semaphore::new(CLEARED_AT_ONCE),
             }),
             self.machine.kernel_version.clone(),
             apparmor::is_enabled(std::path::Path::new("/")),

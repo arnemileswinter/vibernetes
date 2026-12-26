@@ -148,6 +148,37 @@ def secret_not_swapped():
     return options
 
 
+def figures():
+    """What a pod uses is told by the kubelet's metrics and by `kubectl top`."""
+    kubectl.apply(pod("figures", {"emptyDir": {}}, "/data"))
+    ready("figures")
+    metrics = f"/api/v1/nodes/{NODE}/proxy/metrics"
+    for path, name, container in (
+        ("cadvisor", "container_network_receive_bytes_total", ""),
+        ("cadvisor", "container_memory_working_set_bytes", "main"),
+        ("cadvisor", "container_processes", "main"),
+        ("resource", "container_cpu_usage_seconds_total", "main"),
+        ("resource", "container_memory_working_set_bytes", "main"),
+    ):
+        labels = (f'container="{container}"', f'namespace="{NAMESPACE}"', 'pod="figures"')
+        lines = kubectl("get", "--raw", f"{metrics}/{path}").splitlines()
+        found = [line for line in lines if line.startswith(name + "{") and all(label in line for label in labels)]
+        if not found:
+            raise Failed(f"/metrics/{path} has no {name} of the pod")
+        if name == "container_processes" and found[0].split("}")[1].split()[0] == "0":
+            raise Failed("the container has no processes")
+    if "scrape_error 0" not in kubectl("get", "--raw", f"{metrics}/resource").splitlines():
+        raise Failed("/metrics/resource has a scrape error")
+
+    def top():
+        rows = kubectl("-n", NAMESPACE, "top", "pod", "figures", "--containers", "--no-headers").splitlines()
+        return [row.split() for row in rows if row.split()[:2] == ["figures", "main"]]
+
+    _, _, cpu, memory = wait("kubectl top has the pod", top, 90)[0]
+    delete_pod("figures")
+    return f"{cpu} {memory}"
+
+
 def iscsi_target():
     """The server offers a disk of 256 MiB to whoever asks."""
     vm("server", f"targetcli clearconfig confirm=True && rm -f {DISK}")
@@ -192,6 +223,6 @@ def cleanup():
 
 main(
     __doc__.splitlines()[0],
-    [kernel_log, system_oom, secret_not_swapped, iscsi_target, iscsi_volume],
+    [kernel_log, system_oom, secret_not_swapped, figures, iscsi_target, iscsi_volume],
     cleanup,
 )

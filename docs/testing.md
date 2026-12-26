@@ -25,9 +25,10 @@ The topology exists twice:
 - `checks.x86_64-linux.cluster` is hermetic: the package comes from the flake
   and the machines have no network. A pod of a preloaded image runs on each
   machine, with a memory and a disk volume and an `fsGroup`, and the pods reach
-  each other; the unit holds the capabilities of `nix/module.nix` and nothing it
-  asked for was refused. CI runs it. Do not build it locally; it builds the Rust
-  package in the Nix store.
+  each other; the kubelet's metrics and `kubectl top` tell what it uses; the unit
+  holds the capabilities of `nix/module.nix` and nothing it asked for was
+  refused. CI runs it. Do not build it locally; it builds the Rust package in the
+  Nix store.
 - `vm-cluster` is the dev loop below.
 
 `checks.x86_64-linux.server-only` boots one machine of 1 GB with
@@ -194,6 +195,7 @@ prints a row per step and ends at the first that fails:
 | `kernel-log` | the agent has the kernel log open, for reading only, and no `CAP_SYSLOG` |
 | `system-oom` | a process the kernel killed for want of memory is a `SystemOOM` event on the node |
 | `secret-not-swapped` | the tmpfs of a Secret is mounted with `noswap` |
+| `figures` | `/metrics/cadvisor` and `/metrics/resource` have the network, processes, CPU and memory of a pod, and `kubectl top pod` shows it |
 | `iscsi-target` | the server offers a disk |
 | `iscsi-volume` | the agent logs in, formats and mounts the disk, logs out after the pod, and a second pod finds the data |
 

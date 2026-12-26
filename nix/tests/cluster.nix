@@ -422,6 +422,20 @@ in
               assert owner == "2000:2777", f"{pod}: /disk is {owner}"
 
       for m in machines:
+          with subtest(f"{m.name}: what a pod uses is told"):
+              mine = f"-l app=probe --field-selector spec.nodeName={m.name}"
+              pod = server.succeed(f"{kubectl} get pods {mine} -o jsonpath='{{.items[0].metadata.name}}'").strip()
+              metrics = f"{kubectl} get --raw /api/v1/nodes/{m.name}/proxy/metrics"
+              of_container = f"{{container=\"probe\",.*pod=\"{pod}\""
+              server.succeed(
+                  f"{metrics}/cadvisor | grep '^container_network_receive_bytes_total{{.*pod=\"{pod}\"'",
+                  f"{metrics}/cadvisor | grep '^container_memory_working_set_bytes{of_container}'",
+                  f"{metrics}/resource | grep '^container_memory_working_set_bytes{of_container}'",
+                  f"{metrics}/resource | grep -x 'scrape_error 0'",
+              )
+              server.wait_until_succeeds(f"{kubectl} top pod {pod} --containers | grep -w {pod}", timeout=90)
+
+      for m in machines:
           with subtest(f"{m.name}: the unit is confined and misses nothing"):
               pid = m.succeed("systemctl show -P MainPID vibernetes.service").strip()
               # chown, dac_override, fowner, fsetid, net_bind_service, net_admin, sys_admin

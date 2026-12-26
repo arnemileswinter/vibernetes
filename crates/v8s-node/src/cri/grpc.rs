@@ -70,7 +70,8 @@ where
 {
     let mut request = Request::new(message);
     request.set_timeout(deadline);
-    let call = tokio::time::timeout(deadline, rpc(request));
+    // Boxed: a call takes several kilobytes, and the work on a pod makes many, layer in layer.
+    let call = Box::pin(tokio::time::timeout(deadline, rpc(request)));
     match crate::metrics::runtime_operation::<M, _, _, _>(call).await {
         Ok(response) => Ok(response?.into_inner()),
         Err(_) => Err(RuntimeError::new(

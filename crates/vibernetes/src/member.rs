@@ -1619,7 +1619,7 @@ mod tests {
         answer
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_answer_that_never_comes_is_no_success() {
         let nothing = asked("nothing", |socket| async move {
             let answer = |_| async { Ok(String::new()) };
@@ -1627,7 +1627,12 @@ mod tests {
         });
         assert_eq!(nothing.await, Ok(String::new()));
         let slow = asked("slow", |socket| async move {
-            socket.answer(64, |_| std::future::pending()).await;
+            let never = |_| {
+                // Not before the request is here: whoever asks is a thread of its own.
+                tokio::time::pause();
+                std::future::pending()
+            };
+            socket.answer(64, never).await;
         });
         assert_eq!(slow.await, Err(NO_ANSWER.to_owned()));
         let gone = asked("gone", |socket| async move {

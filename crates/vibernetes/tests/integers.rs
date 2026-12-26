@@ -358,7 +358,7 @@ async fn a_pod_template_holds_the_integer_everybody_reads_or_is_refused() {
 
             let decoded: Deployment =
                 serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{case}: {error}"));
-            let template = decoded.spec.unwrap().template;
+            let template = decoded.spec.template;
             let containers = template.spec.unwrap().containers;
             assert_eq!(typed(field, &containers[0]), expected, "{case}");
         }

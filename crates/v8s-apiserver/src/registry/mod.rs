@@ -140,6 +140,9 @@ impl Registry {
             .into();
         config.volatile.extend(catalog.volatile());
         config.sealed_prefixes = vec![Bytes::from_static(b"/")];
+        // Those of clients are counted where they are asked for, see `limits::Watches`: the
+        // server cannot do without any of its own.
+        config.max_watchers = usize::MAX;
         config
     }
 

@@ -17,6 +17,7 @@ use super::body;
 use super::negotiate::{Output, Transform};
 use super::protobuf::{self, Encodings, WATCH_CONTENT_TYPE};
 use super::table::{self, IncludeObject};
+use crate::limits::Watching;
 use crate::registry::{Registry, Watch, WatchEvent};
 use crate::serve::{Body, ConnectionInfo};
 
@@ -128,6 +129,7 @@ async fn pump(
     frames: mpsc::Sender<Bytes>,
     deadline: Instant,
     connection: Arc<ConnectionInfo>,
+    mut place: Watching,
 ) {
     let draining = connection.draining();
     tokio::pin!(draining);
@@ -138,12 +140,17 @@ async fn pump(
             () = sleep_until(deadline) => return,
             // The client watches again, from another server or after the restart.
             () = &mut draining => return,
+            () = place.displaced() => return,
         };
         let Some(event) = event else { return };
         let last = matches!(event, WatchEvent::Error(_));
         for frame in rendering.frames(event) {
-            if frames.send(frame).await.is_err() {
-                return;
+            tokio::select! {
+                // Who reads gets an event to its end.
+                biased;
+                sent = frames.send(frame) => if sent.is_err() { return },
+                () = place.displaced() => return,
+                () = sleep_until(deadline) => return,
             }
         }
         if last {
@@ -153,12 +160,14 @@ async fn pump(
 }
 
 /// Starts streaming `watch` and returns the response whose body carries the events. The
-/// stream ends after `timeout`, when the watch ends, or when the client goes away.
+/// stream ends after `timeout`, when the watch ends or loses its `place`, or when the
+/// client goes away.
 pub(super) fn respond(
     watch: Watch,
     rendering: Rendering,
     timeout: Duration,
     connection: Arc<ConnectionInfo>,
+    place: Watching,
 ) -> Response<Body> {
     let (sender, receiver) = mpsc::channel(FRAME_BUFFER);
     let media_type = if rendering.output.protobuf() {
@@ -168,7 +177,7 @@ pub(super) fn respond(
     };
     let now = Instant::now();
     let until = now.checked_add(timeout).unwrap_or(now);
-    tokio::spawn(pump(watch, rendering, sender, until, connection));
+    tokio::spawn(pump(watch, rendering, sender, until, connection, place));
     let mut response = Response::new(body::stream(receiver));
     response
         .headers_mut()

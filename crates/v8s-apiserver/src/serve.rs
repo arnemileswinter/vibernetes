@@ -142,7 +142,7 @@ pub struct ConnectionInfo {
 const NODE_GROUPS: [&str; 2] = ["system:nodes", "system:node-networks"];
 
 /// Has a connection count for a user of these groups.
-fn count(place: &Place, user: &str, groups: &[String]) -> Result<(), Crowded> {
+pub(crate) fn count(place: &Place, user: &str, groups: &[String]) -> Result<(), Crowded> {
     let is_node = groups.iter().any(|group| NODE_GROUPS.contains(&&**group));
     place.prove(party(user), is_node)
 }
@@ -291,7 +291,7 @@ pub struct Limits {
 const PROVEN_PER_NODE: usize = 2;
 const RESERVED_PER_NODE: usize = 1;
 /// The nodes there are places for on any machine, other clients aside.
-const LEAST_NODES: usize = 256;
+pub const LEAST_NODES: usize = 256;
 /// Memory to have for each node, so that the least fit in 2 GiB. An idle connection takes
 /// about 50 KiB, one that sends a body up to [`Limits::connection_window`] besides.
 const MEMORY_PER_NODE: usize = 8 * 1024 * 1024;
@@ -299,13 +299,19 @@ const MEMORY_PER_NODE: usize = 8 * 1024 * 1024;
 /// the socket to a kubelet or a backend that an upgraded one is relayed to.
 const FILES_PER_NODE: usize = 3 * (PROVEN_PER_NODE + RESERVED_PER_NODE);
 
+/// The nodes a server that may use `memory` has places for.
+#[must_use]
+pub fn nodes(memory: usize) -> usize {
+    (memory / MEMORY_PER_NODE).max(LEAST_NODES)
+}
+
 impl Limits {
     /// The defaults, with places for clients that proved who they are in proportion to the
     /// `memory` the server may use, but for no more of them than it has `spare_files` for:
     /// those it may open beside what a server with the default places needs.
     #[must_use]
     pub fn sized(memory: usize, spare_files: usize) -> Self {
-        let more = (memory / MEMORY_PER_NODE)
+        let more = nodes(memory)
             .saturating_sub(LEAST_NODES)
             .min(spare_files / FILES_PER_NODE);
         let mut limits = Self::default();

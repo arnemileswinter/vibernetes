@@ -4,6 +4,8 @@
 //! [`crate::flowcontrol`].
 
 use std::borrow::Cow;
+use std::convert::Infallible;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::ready;
@@ -14,9 +16,10 @@ use http::Response;
 use http::header::{CONTENT_LENGTH, HeaderMap};
 use hyper::body::Body;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
+use v8s_api::connections::{Bounds, Gate, Place};
 use v8s_api::status::Status;
 
 use crate::arrival::{self, Arrived};
@@ -94,6 +97,65 @@ pub struct Config {
     pub max_buffered_body_bytes: usize,
     /// Memory the objects of all writes together may take, decoded.
     pub max_decoded_bytes: usize,
+    pub watches: Watches,
+}
+
+/// How many watches clients may have open. Those of nodes have places of their own, the
+/// others hold nobody to a share while there is room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watches {
+    pub of_nodes: usize,
+    pub of_others: usize,
+}
+
+/// A node has ten: its agent one, its service proxy four and its pod network five. One
+/// more follows the ClusterTrustBundles while a pod mounts one.
+const WATCHES_PER_NODE: usize = 12;
+/// What else runs on every node has watches too.
+const OTHER_WATCHES_PER_NODE: usize = 4;
+const LEAST_OTHER_WATCHES: usize = 4096;
+/// Every change of a pod or a node wakes two watches of each node, which takes some 10 ms
+/// of CPU for 1000 nodes. Beyond so many, writes would suffer.
+const MOST_NODES_WATCHING: usize = 2048;
+
+impl Watches {
+    /// For the nodes that a server which may use `memory` has places for.
+    #[must_use]
+    pub fn sized(memory: usize) -> Self {
+        let nodes = serve::nodes(memory).min(MOST_NODES_WATCHING);
+        Self {
+            of_nodes: nodes * WATCHES_PER_NODE,
+            of_others: LEAST_OTHER_WATCHES + (nodes - serve::LEAST_NODES) * OTHER_WATCHES_PER_NODE,
+        }
+    }
+
+    fn places(self) -> Gate {
+        Gate::new(Bounds {
+            // Only until it is said whose the watch is, which is at once.
+            unproven: UNPROVEN_WATCHES,
+            unproven_per_source: UNPROVEN_WATCHES,
+            proven: self.of_others,
+            reserved: self.of_nodes,
+            local: 0,
+            is_local: |_| false,
+        })
+    }
+}
+
+const UNPROVEN_WATCHES: usize = 1024;
+
+/// The place of a watch for as long as this is held.
+#[derive(Debug)]
+pub struct Watching {
+    _place: Place,
+    lost: oneshot::Receiver<Infallible>,
+}
+
+impl Watching {
+    /// Resolves when the watch has to make room for one of a client that has fewer.
+    pub async fn displaced(&mut self) {
+        let _ = (&mut self.lost).await;
+    }
 }
 
 impl Default for Config {
@@ -104,6 +166,7 @@ impl Default for Config {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_buffered_body_bytes: 64 * MIB,
             max_decoded_bytes: 512 * MIB,
+            watches: Watches::sized(0),
         }
     }
 }
@@ -115,6 +178,7 @@ pub struct RequestLimits {
     bodies: Budgets,
     decoded: Budgets,
     unread: Unread,
+    watches: Gate,
     /// Polls of heavy work that may run at a time.
     turns: Arc<Semaphore>,
 }
@@ -181,6 +245,7 @@ impl RequestLimits {
                 LEAST_FOR_LARGE,
             ),
             unread: Unread::new((config.max_decoded_bytes / UNREAD_PART).max(LEAST_UNREAD)),
+            watches: config.watches.places(),
             turns: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
         }
     }
@@ -324,6 +389,22 @@ impl Account<'_> {
         self.apart(bytes >= HEAVY, std::pin::pin!(work)).await
     }
 
+    /// A place for a watch of `user`, from `peer`.
+    ///
+    /// # Errors
+    /// 429 when all are taken and nobody has more of them than this user.
+    pub fn watch(&self, user: &UserInfo, peer: IpAddr) -> Result<Watching, Status> {
+        let too_many = || Status::too_many_requests("too many watches", RETRY_AFTER_SECONDS);
+        let (keep, lost) = oneshot::channel();
+        let place = self.limits.watches.admit(peer, move || drop(keep));
+        let place = place.ok_or_else(too_many)?;
+        serve::count(&place, &user.name, &user.groups).map_err(|_| too_many())?;
+        Ok(Watching {
+            _place: place,
+            lost,
+        })
+    }
+
     /// See [`RequestLimits::apart`].
     pub async fn apart<F: Future>(&self, heavy: bool, work: Pin<&mut F>) -> F::Output {
         self.limits.apart(heavy, work).await
@@ -366,6 +447,7 @@ mod tests {
             request_timeout: Duration::from_millis(50),
             max_buffered_body_bytes: 0,
             max_decoded_bytes: 0,
+            watches: Watches::sized(0),
         })
     }
 
@@ -411,6 +493,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn places_for_watches_grow_with_the_nodes_a_server_has_places_for() {
+        let sized = |gib: usize| {
+            let watches = Watches::sized(gib * 1024 * MIB);
+            (watches.of_nodes, watches.of_others)
+        };
+        assert_eq!(Watches::sized(512 * MIB), Watches::sized(0));
+        assert_eq!(sized(0), (3072, 4096));
+        assert_eq!(sized(2), (3072, 4096));
+        assert_eq!(sized(16), (24_576, 11_264));
+        assert_eq!(sized(256), sized(16));
+    }
+
+    #[tokio::test]
+    async fn who_has_most_watches_makes_room_for_others_and_nodes_need_none() {
+        let limits = RequestLimits::new(&Config {
+            watches: Watches {
+                of_nodes: 1,
+                of_others: 4,
+            },
+            ..Config::default()
+        });
+        let named = |name: &str, group: &str| UserInfo {
+            name: name.to_owned(),
+            groups: vec![group.to_owned()],
+            ..UserInfo::default()
+        };
+        let watch = |user: &UserInfo| {
+            let account = Account {
+                limits: &limits,
+                vital: false,
+                holder: Cow::Borrowed(""),
+            };
+            account.watch(user, IpAddr::from([192, 0, 2, 1]))
+        };
+        let (greedy, other) = (named("greedy", "g"), named("other", "g"));
+        let mut held: Vec<_> = (0..4).map(|_| watch(&greedy).unwrap()).collect();
+        assert_eq!(watch(&greedy).unwrap_err().code, 429);
+        let node = watch(&named("system:node:a", "system:nodes")).unwrap();
+        let others = [watch(&other).unwrap(), watch(&other).unwrap()];
+        assert_eq!(watch(&other).unwrap_err().code, 429);
+        for mut newest in held.split_off(2) {
+            newest.displaced().await;
+        }
+        for kept in held.iter_mut().chain([node].iter_mut()) {
+            let lost = tokio::time::timeout(Duration::from_millis(1), kept.displaced());
+            assert!(lost.await.is_err());
+        }
+        drop(others);
+        watch(&greedy).unwrap();
+    }
+
     #[tokio::test]
     async fn long_running_requests_and_cluster_admins_always_pass() {
         let limits = limits(1, 0);
@@ -438,6 +572,7 @@ mod tests {
                 .is_ok()
         );
         for path in [
+            "/api/v1/namespaces/a/pods/p/attach",
             "/api/v1/namespaces/a/pods/p/exec",
             "/api/v1/namespaces/a/pods/p/log",
             "/api/v1/namespaces/a/pods/p/portforward",
@@ -447,6 +582,7 @@ mod tests {
                 .admit(&configuration, &info, &jane, || Work::ONE)
                 .await;
             assert!(seat.is_ok(), "{path}");
+            assert!(is_long_running(&info), "{path}");
         }
         let watch = RequestInfo::resolve(&Method::GET, "/api/v1/pods", Some("watch=true"));
         let watch = watch.unwrap();

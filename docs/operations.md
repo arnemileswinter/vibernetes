@@ -687,9 +687,15 @@ kubectl top nodes
   count as one client. Who has the most itself is answered 429.
   Every node has three connections, its agent's, its lease's and its network's,
   so there is room for 256 nodes and nobody else up to 2 GiB, and for 128 more
-  with each further GiB. Leave a fifth to other clients: count 200 nodes up to
-  2 GiB and 100 for each GiB of a larger server, 1600 with 16 GiB. An idle
-  connection takes 40 to 50 KiB of memory.
+  with each further GiB. An idle connection takes 40 to 50 KiB of memory.
+- Clients may have 4096 watches open and nodes 3072 more. For every 8 MiB of
+  memory between 2 GiB and 16 GiB there are 4 more for clients and 12 for nodes,
+  each of which has 10 or 11. When they are all taken, whoever has the most loses
+  the newest one to a client that has fewer, and is itself answered 429; a client
+  that loses one watches again. An idle watch takes 4 to 9 KiB of memory.
+- Count 200 nodes for a server with up to 2 GiB, 100 for each GiB of a larger
+  one, and 1600 at most. Every change of a pod or a node wakes two watches of
+  each node, about 10 ms of CPU for 1000 nodes.
 - A client certificate counts from the handshake on, a token from the first
   request that is authenticated with it. Until then the server holds 512
   connections, 256 per IPv4 address or IPv6 /64; one more closes the oldest of

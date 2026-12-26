@@ -27,7 +27,7 @@ use v8s_apiserver::encryption::{Encryption, EncryptionError, Rules};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::{self, HealthChecks, StartHook};
 use v8s_apiserver::inprocess::InProcess;
-use v8s_apiserver::limits::RequestLimits;
+use v8s_apiserver::limits::{RequestLimits, Watches};
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::retired::{Retired, of_authority};
@@ -1124,6 +1124,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Before there is a store, whose presence says that the key was made.
     let (config, encryption) =
         store_config(dir, options.encryption_provider_config.as_deref()).await?;
+    let memory = memory::usable();
+    let watches = Watches::sized(memory.unwrap_or_default());
     let encryption = encryption.map(Arc::new);
     let backend: Box<dyn Backend> = if options.ephemeral_store {
         warn!("all state is kept in memory and lost on exit");
@@ -1369,9 +1371,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let mut limits = v8s_apiserver::limits::Config {
         max_requests_inflight: options.max_requests_inflight,
         max_mutating_requests_inflight: options.max_mutating_requests_inflight,
+        watches,
         ..v8s_apiserver::limits::Config::default()
     };
-    let memory = memory::usable();
     if let Some(bytes) = memory {
         limits.max_decoded_bytes = bytes / MEMORY_PART_OF_WRITES;
     }

@@ -816,6 +816,7 @@ impl Api {
                 options::pin_name(&mut options, &info.name)?;
                 let timeout = watch_timeout(query.timeout_seconds()?);
                 registry.freshen_for(&options).await?;
+                let place = account.watch(user, connection.remote_addr.ip())?;
                 let mut watch = registry.watch(&scope, &options).await?;
                 let mut encodings = self.encodings.clone();
                 if network_view(options.field_selector.as_deref()) {
@@ -829,7 +830,7 @@ impl Api {
                     output: rendering.output,
                     include: rendering.include,
                 };
-                let response = watch::respond(watch, rendering, timeout, connection.clone());
+                let response = watch::respond(watch, rendering, timeout, connection.clone(), place);
                 if options.allow_watch_bookmarks && options.send_initial_events == Some(true) {
                     return Ok(compressed_stream(&parts.headers, response));
                 }

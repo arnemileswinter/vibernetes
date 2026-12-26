@@ -1416,6 +1416,56 @@ async fn nobody_waits_for_who_leaves_answers_unread() {
     assert_eq!(services.status, StatusCode::OK, "{:?}", services.body);
 }
 
+#[tokio::test]
+async fn the_watches_of_clients_leave_room_for_those_of_nodes_and_of_the_server() {
+    let limits = RequestLimits::new(&limits::Config {
+        watches: limits::Watches {
+            of_nodes: 1,
+            of_others: 2,
+        },
+        ..limits::Config::default()
+    });
+    let server = server_on(Box::new(Memory::new()), Config::default(), limits).await;
+    let watch = format!("{CONFIGMAPS}?watch=true");
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut admin = server.admin().await;
+        let events = Events::new(admin.send(Method::GET, &watch, &[], "").await);
+        held.push((admin, events));
+    }
+    let refused = server.admin().await.get(&watch).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.json()["message"], "too many watches");
+
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    let services = node
+        .send(Method::GET, "/api/v1/services?watch=true", &[], "")
+        .await;
+    assert_eq!(services.status(), StatusCode::OK);
+
+    // More than a store takes by itself.
+    let own: Vec<_> = (0..=Config::default().max_watchers)
+        .map(|_| server.store.watch(Bytes::new(), server.store.revision()))
+        .collect();
+    assert!(own.iter().all(Result::is_ok));
+    drop(own);
+
+    // Who has the most makes room for who has none.
+    let mut admin = server.admin().await;
+    let namespace = json!({"metadata": {"name": "foo"}});
+    let made = admin.post("/api/v1/namespaces", &namespace).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    admin.let_jane_rule_foo().await;
+    let mut jane = server.client(Some(("jane", "devs"))).await;
+    let foo = "/api/v1/namespaces/foo/configmaps?watch=true";
+    let hers = jane.send(Method::GET, foo, &[], "").await;
+    assert_eq!(hers.status(), StatusCode::OK);
+    let (_, newest) = &mut held[1];
+    while newest.next().await.is_some() {}
+}
+
 /// A server whose audit policy has these rules.
 async fn server_with_audit_rules(rules: &str) -> Server {
     let text = format!("apiVersion: audit.k8s.io/v1\nkind: Policy\n{rules}");

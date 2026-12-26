@@ -164,7 +164,11 @@ for case in "hugepages $((4 * mib))" "guaranteed 0" "besteffort 0"; do
   bytes=${case#* }
   dir=$(slice_of "$name")
   id=$(k get pod "$name" -o 'jsonpath={.status.containerStatuses[0].containerID}')
-  for cgroup in "$dir" "$dir/cri-containerd-${id#containerd://}.scope"; do
+  scope=$dir/cri-containerd-${id#containerd://}.scope
+  # The cgroup the container's processes are in: crun makes one below the scope.
+  inner=$(on "find $scope -name cgroup.procs -exec grep -lq . {} \\; -print | head -n 1")
+  [ -n "$inner" ] || fail "no process in $scope"
+  for cgroup in "$dir" "${inner%/cgroup.procs}"; do
     expect "$cgroup" hugetlb.2MB.max "$bytes"
     expect "$cgroup" hugetlb.2MB.rsvd.max "$bytes"
   done
@@ -226,7 +230,7 @@ on sh -s <<SH
 set -eu
 systemctl stop vibernetes.service
 systemctl start kubepods-podorphan_1.slice
-systemd-run --quiet --unit=cgroup-check-orphan \
+systemd-run --quiet --collect --unit=cgroup-check-orphan \
   --slice=kubepods-burstable-podorphan_2.slice sleep infinity
 SH
 [ "$(slices | grep -c orphan)" -eq 2 ] || fail "the slices were not made"
@@ -235,7 +239,7 @@ within 60 "slices without a pod stay" only_kept
 on "! pgrep -xf 'sleep infinity' | xargs -r -I{} grep -l orphan /proc/{}/cgroup | grep ." ||
   fail "what ran in a slice without a pod still runs"
 restarts=$(k get pods -o 'jsonpath={.items[*].status.containerStatuses[*].restartCount}')
-[ "$restarts" = "0 0 0 0" ] || fail "containers of the pods were restarted"
+[ "$restarts" = "0 0 0 0 0" ] || fail "containers of the pods were restarted: $restarts"
 echo "both are gone; the pods still run"
 
 printf '\nall steps passed\n'

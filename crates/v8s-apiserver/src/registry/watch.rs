@@ -66,7 +66,7 @@ async fn requested(requests: Option<&mut tokio::sync::watch::Receiver<()>>) {
     {
         return;
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 impl Watch {

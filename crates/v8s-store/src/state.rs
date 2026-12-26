@@ -41,8 +41,17 @@ pub(crate) struct State {
 
 struct Snapshot {
     revision: Revision,
-    pinned: Instant,
+    /// When the revision stopped being the current one, as its stamp has it;
+    /// `None` while it is current.
+    superseded: Option<Instant>,
     overlay: Overlay,
+}
+
+impl Snapshot {
+    fn readable(&self, limits: &Limits) -> bool {
+        self.superseded
+            .is_none_or(|since| since.elapsed() < limits.snapshot_ttl)
+    }
 }
 
 pub(crate) struct Watcher {
@@ -81,8 +90,15 @@ impl State {
             .snapshots
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        snapshots.retain(|s| s.pinned.elapsed() < limits.snapshot_ttl);
+        snapshots.retain(|s| s.readable(limits));
         self.watchers.retain(|w| !w.queue.is_closed());
+        if revision != self.revision && !events.is_empty() {
+            let now = Instant::now();
+            self.stamps.push_back((self.revision, now));
+            for snapshot in snapshots.iter_mut() {
+                snapshot.superseded.get_or_insert(now);
+            }
+        }
 
         for event in events {
             match &event.current {
@@ -118,9 +134,6 @@ impl State {
                 sent
             });
         }
-        if revision != self.revision && !events.is_empty() {
-            self.stamps.push_back((self.revision, Instant::now()));
-        }
         self.revision = revision;
 
         while self.ring.len() > limits.ring_max_events || self.ring_bytes > limits.ring_max_bytes {
@@ -149,18 +162,18 @@ impl State {
         }
     }
 
-    /// Whether `revision` can be read from the ring: every change after it is still
-    /// there, and it was the current revision not longer ago than a past revision
-    /// stays readable.
-    fn reaches(&self, revision: Revision, limits: &Limits) -> bool {
+    /// When `revision` stopped being the current one, if it can be read from the
+    /// ring: every change after it is still there, and it was the current revision
+    /// not longer ago than a past revision stays readable.
+    fn reaches(&self, revision: Revision, limits: &Limits) -> Option<Instant> {
+        if revision < self.compacted {
+            return None;
+        }
         let at = self
             .stamps
             .partition_point(|(stamped, _)| *stamped < revision);
-        revision >= self.compacted
-            && self
-                .stamps
-                .get(at)
-                .is_some_and(|(_, since)| since.elapsed() < limits.snapshot_ttl)
+        let (_, since) = self.stamps.get(at)?;
+        (since.elapsed() < limits.snapshot_ttl).then_some(*since)
     }
 
     /// What the keys changed after `revision` held at it, from the ring.
@@ -235,15 +248,15 @@ impl State {
             .snapshots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        snapshots.retain(|s| s.pinned.elapsed() < limits.snapshot_ttl);
+        snapshots.retain(|s| s.readable(limits));
         let pinned = snapshots.iter().position(|s| s.revision == revision);
         // A past revision the ring reaches is read without a pin, so that no other
         // reader can take it away; a pin keeps one readable that the ring has left.
+        let mut superseded = None;
         let mut replayed = None;
         if pinned.is_none() && revision != self.revision {
-            if !self.reaches(revision, limits) {
-                return Err(ReadAt::Compacted);
-            }
+            let since = self.reaches(revision, limits).ok_or(ReadAt::Compacted)?;
+            superseded = Some(since);
             replayed = Some(self.undone(revision));
         }
 
@@ -278,7 +291,7 @@ impl State {
             }
             snapshots.push(Snapshot {
                 revision,
-                pinned: Instant::now(),
+                superseded,
                 overlay: replayed.unwrap_or_default(),
             });
         }
@@ -337,5 +350,112 @@ impl<'a> Iterator for Merged<'a> {
                 return Some((key, value));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits {
+        ring_max_events: 100,
+        ring_max_bytes: 1 << 20,
+        max_snapshots: 1,
+        snapshot_ttl: Duration::from_secs(300),
+        watch_queue_bytes: 1 << 20,
+    };
+
+    fn put(state: &mut State, key: &'static str, limits: &Limits) {
+        let revision = state.revision + 1;
+        let key = Bytes::from_static(key.as_bytes());
+        let previous = state.index.get(&key).cloned();
+        let event = Event {
+            revision,
+            current: Some(Value {
+                bytes: Bytes::from_static(b"x"),
+                create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
+                mod_revision: revision,
+            }),
+            key,
+            previous,
+            last: None,
+        };
+        state.publish(&[Arc::new(event)], revision, limits);
+    }
+
+    fn filled(limits: &Limits) -> State {
+        let mut state = State::new(Index::new(), 0);
+        for key in ["p/0", "p/1", "p/2"] {
+            put(&mut state, key, limits);
+        }
+        state
+    }
+
+    /// Reads one key of three, so that the revision is pinned.
+    fn readable(state: &State, revision: Revision, limits: &Limits) -> bool {
+        state
+            .page(b"p/", None, Some(revision), 1, limits)
+            .is_ok_and(|(items, remaining)| items.len() == 1 && remaining > 0)
+    }
+
+    /// Lets time go by, by moving all that has happened into the past.
+    fn pass(state: &mut State, seconds: u64) {
+        let by = Duration::from_secs(seconds);
+        for (_, since) in &mut state.stamps {
+            *since -= by;
+        }
+        for snapshot in state.snapshots.get_mut().unwrap() {
+            if let Some(since) = &mut snapshot.superseded {
+                *since -= by;
+            }
+        }
+    }
+
+    #[test]
+    fn reading_a_past_revision_again_does_not_keep_it() {
+        let mut state = filled(&LIMITS);
+        let first = state.revision;
+        assert!(readable(&state, first, &LIMITS));
+        pass(&mut state, 100);
+        put(&mut state, "p/1", &LIMITS);
+        // The ttl has gone by since the first read, but not since the change.
+        pass(&mut state, 250);
+        assert!(readable(&state, first, &LIMITS));
+        pass(&mut state, 50);
+        assert!(!readable(&state, first, &LIMITS));
+    }
+
+    #[test]
+    fn a_pin_taken_away_and_made_again_does_not_start_anew() {
+        let mut state = filled(&LIMITS);
+        let first = state.revision;
+        assert!(readable(&state, first, &LIMITS));
+        put(&mut state, "p/1", &LIMITS);
+        for _ in 0..2 {
+            pass(&mut state, 100);
+            assert!(readable(&state, state.revision, &LIMITS));
+            assert!(readable(&state, first, &LIMITS));
+        }
+        pass(&mut state, 100);
+        assert!(!readable(&state, first, &LIMITS));
+    }
+
+    #[test]
+    fn a_pin_the_ring_has_left_ends_with_the_ttl() {
+        let limits = Limits {
+            ring_max_events: 0,
+            ..LIMITS
+        };
+        let mut state = filled(&limits);
+        let first = state.revision;
+        assert!(readable(&state, first, &limits));
+        // As long as the revision is the current one, its time does not run.
+        pass(&mut state, 1000);
+        put(&mut state, "p/1", &limits);
+        pass(&mut state, 250);
+        assert!(readable(&state, first, &limits));
+        put(&mut state, "p/2", &limits);
+        pass(&mut state, 50);
+        assert!(!readable(&state, first, &limits));
     }
 }

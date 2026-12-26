@@ -142,6 +142,12 @@ pub trait Runtime: Send + Sync + 'static {
         false
     }
 
+    /// Returns when no sandbox is being made for the pod any more, one that nobody waits for
+    /// included.
+    fn sandboxes_are_made(&self, _pod_uid: &str) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
     fn start_container(&self, container_id: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// Asks the container to stop and kills it after `grace`. Idempotent. Not for a

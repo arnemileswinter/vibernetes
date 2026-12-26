@@ -83,7 +83,9 @@ struct State {
     exit_plans: HashMap<String, VecDeque<i32>>,
     ignore_sigterm: Vec<String>,
     sandbox_stop_takes: Duration,
+    sandbox_creation_takes: Duration,
     container_creation_takes: Duration,
+    container_start_takes: Duration,
     failures: HashMap<&'static str, VecDeque<RuntimeError>>,
     /// How many more calls of a method panic.
     panics: HashMap<&'static str, u32>,
@@ -436,6 +438,16 @@ impl FakeRuntime {
         self.state().container_creation_takes = takes;
     }
 
+    /// Making a sandbox takes so long from now on.
+    pub fn create_sandboxes_in(&self, takes: Duration) {
+        self.state().sandbox_creation_takes = takes;
+    }
+
+    /// Starting a container takes so long from now on.
+    pub fn start_containers_in(&self, takes: Duration) {
+        self.state().container_start_takes = takes;
+    }
+
     /// The runtime knows the sandbox no more, and still its containers.
     pub fn forget_sandbox(&self, sandbox_id: &str) {
         self.state().sandboxes.remove(sandbox_id);
@@ -625,10 +637,17 @@ impl Runtime for FakeRuntime {
         config: v1::PodSandboxConfig,
         runtime_handler: String,
     ) -> Result<String> {
+        let takes = {
+            let mut state = self.state();
+            let name = config.metadata.as_ref().map(|m| m.name.clone());
+            state.enter("RunPodSandbox", name.as_deref().unwrap_or_default())?;
+            state.sandbox_creation_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let now = self.clock.unix_nanos();
         let mut state = self.state();
-        let name = config.metadata.as_ref().map(|m| m.name.clone());
-        state.enter("RunPodSandbox", name.as_deref().unwrap_or_default())?;
         // containerd takes such a parent and fails later, when it is asked for the figures
         // of any sandbox.
         let parent = config.linux.as_ref().map(|linux| &*linux.cgroup_parent);
@@ -820,9 +839,16 @@ impl Runtime for FakeRuntime {
     }
 
     async fn start_container(&self, container_id: &str) -> Result<()> {
+        let takes = {
+            let mut state = self.state();
+            state.enter("StartContainer", container_id)?;
+            state.container_start_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         let now = self.clock.unix_nanos();
         let mut state = self.state();
-        state.enter("StartContainer", container_id)?;
         let container = state
             .containers
             .get_mut(container_id)

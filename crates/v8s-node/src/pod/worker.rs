@@ -31,6 +31,8 @@ use crate::volume::{PodVolumes, may_be_abandoned};
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
+/// How soon a worker that waits for a sandbox sees that the machine is going down.
+const SHUTDOWN_CHECK: Duration = Duration::from_secs(1);
 /// How long the API may take to answer, and when it is told again, on a machine that is
 /// going down and has no time for more.
 const LAST_REPORT_WITHIN: Duration = Duration::from_secs(3);
@@ -633,6 +635,14 @@ impl<R: Runtime> Worker<R> {
         // The pod runs with what it is granted, whatever it asks for meanwhile.
         let pod = &syncer.allocations.allocated_pod(update.pod());
         let pod_uid = uid(pod);
+        // A sandbox that the pod's last pass did not wait for has to be seen by this one,
+        // unless the machine goes down.
+        while !shared.alerts.is_shutting_down() {
+            let made = syncer.runtime.sandboxes_are_made(pod_uid);
+            if tokio::time::timeout(SHUTDOWN_CHECK, made).await.is_ok() {
+                break;
+            }
+        }
         let Some(mut runtime) = shared.fetch(pod).await else {
             return Next::Wait(RETRY);
         };

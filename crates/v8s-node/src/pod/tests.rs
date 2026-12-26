@@ -1838,6 +1838,51 @@ async fn a_pod_deleted_while_its_container_is_made_leaves_no_container() {
     assert!(cluster.calls_of("StartContainer").is_empty());
 }
 
+#[tokio::test]
+async fn a_pod_deleted_while_it_is_started_leaves_nothing() {
+    let slow = Duration::from_millis(1500);
+    let slow_sandbox = |runtime: &FakeRuntime| runtime.create_sandboxes_in(slow);
+    let slow_start = |runtime: &FakeRuntime| runtime.start_containers_in(slow);
+    let cases: [(&str, &dyn Fn(&FakeRuntime)); 2] = [
+        ("RunPodSandbox", &slow_sandbox),
+        ("StartContainer", &slow_start),
+    ];
+    for (method, slow_down) in cases {
+        let mut cluster = Cluster::start();
+        cluster.stop_agent().await;
+        let socket = cluster.root.join("runtime.sock");
+        crate::cri::socket::serve(&socket, cluster.runtime.clone());
+        let endpoint = format!("unix://{}", socket.display());
+        cluster.start_agent_with(Arc::new(GrpcRuntime::connect(&endpoint).unwrap()));
+        slow_down(&cluster.runtime);
+        cluster
+            .create_pod("short", json!({"containers": [{"name": "a"}]}))
+            .await;
+        let has_begun = || !cluster.calls_of(method).is_empty();
+        cluster.wait_until("the call has begun", has_begun).await;
+        cluster.delete_pod("short", Some(1)).await;
+        cluster.wait_until_gone("short").await;
+        assert!(
+            !cluster.runtime.sandbox_statuses().is_empty()
+                || !cluster.calls_of("RemovePodSandbox").is_empty(),
+            "the pod is not gone before its sandbox is made"
+        );
+        let containers = cluster.runtime.containers_named("a");
+        assert!(
+            containers
+                .iter()
+                .all(|c| c.started_at != 0 && c.finished_at != 0),
+            "nor before its container has run and ended: {containers:?}"
+        );
+        let is_clean = || {
+            cluster.runtime.sandbox_statuses().is_empty()
+                && cluster.runtime.containers_named("a").is_empty()
+        };
+        cluster.wait_until("nothing is left", is_clean).await;
+        assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_container_without_a_sandbox_is_removed_and_never_stopped() {
     let cluster = Cluster::start();

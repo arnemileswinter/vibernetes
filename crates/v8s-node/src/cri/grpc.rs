@@ -6,7 +6,7 @@ use serde::Deserialize;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
-use super::creations::Creations;
+use super::creations::{Creation, Creations};
 use super::v1::image_service_client::ImageServiceClient;
 use super::v1::runtime_service_client::RuntimeServiceClient;
 use super::{CniPlugins, ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
@@ -82,6 +82,22 @@ where
             ErrorKind::DeadlineExceeded,
             format!("runtime call exceeded its deadline of {deadline:?}"),
         )),
+    }
+}
+
+/// Makes a call that changes something. It goes on to its answer when nobody waits for it any
+/// more: containerd leaves processes behind when it is given up in the middle.
+fn to_its_end<R: Send + 'static>(
+    creation: Option<Creation>,
+    call: impl Future<Output = Result<R>> + Send + 'static,
+) -> impl Future<Output = Result<R>> + Send {
+    let call = tokio::spawn(async move {
+        let _creation = creation;
+        call.await
+    });
+    async move {
+        let answer = call.await;
+        answer.unwrap_or_else(|error| Err(RuntimeError::new(ErrorKind::Other, error.to_string())))
     }
 }
 
@@ -175,12 +191,17 @@ impl Runtime for GrpcRuntime {
         runtime_handler: String,
     ) -> Result<String> {
         let mut client = self.runtime.clone();
+        let pod_uid = config.metadata.as_ref().map_or("", |pod| &pod.uid);
+        let creation = self.creations.begin(pod_uid);
         let request = v1::RunPodSandboxRequest {
             config: Some(config),
             runtime_handler,
         };
-        let response = call(request, SANDBOX_TIMEOUT, async |r| {
-            Box::pin(client.run_pod_sandbox(r)).await
+        let response = to_its_end(Some(creation), async move {
+            call(request, SANDBOX_TIMEOUT, async |r| {
+                client.run_pod_sandbox(r).await
+            })
+            .await
         })
         .await?;
         if response.pod_sandbox_id.is_empty() {
@@ -197,8 +218,11 @@ impl Runtime for GrpcRuntime {
         let request = v1::StopPodSandboxRequest {
             pod_sandbox_id: sandbox_id.to_owned(),
         };
-        call(request, REQUEST_TIMEOUT, async |r| {
-            client.stop_pod_sandbox(r).await
+        to_its_end(None, async move {
+            call(request, REQUEST_TIMEOUT, async |r| {
+                client.stop_pod_sandbox(r).await
+            })
+            .await
         })
         .await
         .map(drop)
@@ -210,8 +234,11 @@ impl Runtime for GrpcRuntime {
         let request = v1::RemovePodSandboxRequest {
             pod_sandbox_id: sandbox_id.to_owned(),
         };
-        call(request, REQUEST_TIMEOUT, async |r| {
-            client.remove_pod_sandbox(r).await
+        to_its_end(None, async move {
+            call(request, REQUEST_TIMEOUT, async |r| {
+                client.remove_pod_sandbox(r).await
+            })
+            .await
         })
         .await
         .map(drop)
@@ -257,19 +284,14 @@ impl Runtime for GrpcRuntime {
             config: Some(config),
             sandbox_config: Some(sandbox_config),
         };
-        // containerd finishes the container whether or not the call is given up, so its end
-        // is waited for in any case.
         let creation = self.creations.begin(sandbox_id);
-        let creating = tokio::spawn(async move {
-            let _creation = creation;
+        let response = to_its_end(Some(creation), async move {
             call(request, REQUEST_TIMEOUT, async |r| {
                 client.create_container(r).await
             })
             .await
-        });
-        let response = creating
-            .await
-            .map_err(|error| RuntimeError::new(ErrorKind::Other, error.to_string()))??;
+        })
+        .await?;
         if response.container_id.is_empty() {
             return Err(RuntimeError::new(
                 ErrorKind::Other,
@@ -283,38 +305,55 @@ impl Runtime for GrpcRuntime {
         self.creations.are_under_way(sandbox_id)
     }
 
+    async fn sandboxes_are_made(&self, pod_uid: &str) {
+        self.creations.are_over(pod_uid).await;
+    }
+
     async fn start_container(&self, container_id: &str) -> Result<()> {
         let mut client = self.runtime.clone();
+        let creation = self.creations.begin(container_id);
         let request = v1::StartContainerRequest {
             container_id: container_id.to_owned(),
         };
-        call(request, REQUEST_TIMEOUT, async |r| {
-            client.start_container(r).await
+        to_its_end(Some(creation), async move {
+            call(request, REQUEST_TIMEOUT, async |r| {
+                client.start_container(r).await
+            })
+            .await
         })
         .await
         .map(drop)
     }
 
     async fn stop_container(&self, container_id: &str, grace: Duration) -> Result<()> {
+        // containerd stops nothing, and says it did, while the container is being started.
+        self.creations.are_over(container_id).await;
         let mut client = self.runtime.clone();
         let request = v1::StopContainerRequest {
             container_id: container_id.to_owned(),
             timeout: whole_seconds(grace),
         };
-        call(request, REQUEST_TIMEOUT + grace, async |r| {
-            client.stop_container(r).await
+        to_its_end(None, async move {
+            call(request, REQUEST_TIMEOUT + grace, async |r| {
+                client.stop_container(r).await
+            })
+            .await
         })
         .await
         .map(drop)
     }
 
     async fn remove_container(&self, container_id: &str) -> Result<()> {
+        self.creations.are_over(container_id).await;
         let mut client = self.runtime.clone();
         let request = v1::RemoveContainerRequest {
             container_id: container_id.to_owned(),
         };
-        call(request, REQUEST_TIMEOUT, async |r| {
-            client.remove_container(r).await
+        to_its_end(None, async move {
+            call(request, REQUEST_TIMEOUT, async |r| {
+                client.remove_container(r).await
+            })
+            .await
         })
         .await
         .map(drop)
@@ -616,11 +655,59 @@ mod tests {
         assert!(runtime.is_creating_in(&sandbox));
 
         runtime.stop_pod_sandbox(&sandbox).await.unwrap();
-        assert!(runtime.is_creating_in(&sandbox), "stopping does not wait");
+        assert!(
+            runtime.is_creating_in(&sandbox),
+            "stopping it does not wait"
+        );
         runtime.remove_pod_sandbox(&sandbox).await.unwrap();
         assert!(!runtime.is_creating_in(&sandbox));
         assert!(runtime.list_containers(None).await.unwrap().is_empty());
         assert!(runtime.list_pod_sandbox(None).await.unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_container_that_is_being_started_is_stopped_once_it_runs() {
+        let fake = FakeRuntime::new(Clock::starting_at(1_000));
+        fake.add_local_image("busybox:1");
+        fake.start_containers_in(Duration::from_millis(500));
+        let dir = std::env::temp_dir().join(format!("v8s-node-starts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("runtime.sock");
+        crate::cri::socket::serve(&socket, fake.clone());
+        let runtime = GrpcRuntime::connect(&format!("unix://{}", socket.display())).unwrap();
+        let sandbox_config = v1::PodSandboxConfig::default();
+        let sandbox = runtime
+            .run_pod_sandbox(sandbox_config.clone(), String::new())
+            .await
+            .unwrap();
+        let config = v1::ContainerConfig {
+            image: Some(v1::ImageSpec {
+                image: "busybox:1".to_owned(),
+                ..v1::ImageSpec::default()
+            }),
+            ..v1::ContainerConfig::default()
+        };
+        let id = runtime
+            .create_container(&sandbox, config, sandbox_config)
+            .await
+            .unwrap();
+        let starting = tokio::spawn({
+            let (runtime, id) = (runtime.clone(), id.clone());
+            async move { runtime.start_container(&id).await }
+        });
+        let start = format!("StartContainer {id}");
+        while !fake.calls().contains(&start) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        starting.abort();
+        assert!(starting.await.unwrap_err().is_cancelled());
+
+        runtime.stop_container(&id, Duration::ZERO).await.unwrap();
+        let status = runtime.container_status(&id).await.unwrap();
+        assert_ne!(status.started_at, 0);
+        assert_eq!(status.state, i32::from(v1::ContainerState::ContainerExited));
+        runtime.remove_container(&id).await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

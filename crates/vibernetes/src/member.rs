@@ -99,8 +99,13 @@ const LIFE: i64 = net::ADMISSION.as_secs().cast_signed();
 /// How far the clocks of two servers may be apart: a record is written to end that much
 /// earlier, so that it counts at once on a server whose clock is behind.
 const CLOCKS_APART: i64 = 60;
-/// How long a removal waits for leadership that is moving.
+/// How long a removal waits for leadership that is moving, from the request on.
 const REMOVE_PATIENCE: Duration = Duration::from_secs(30);
+/// How long a server works on one request of a control socket.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(60);
+const NO_ANSWER: &str = "the server gave no answer in time. Whether it did what was asked is \
+     unknown, and it may still do it. Look first: `vibernetes member list` shows the servers, \
+     `vibernetes node list` the node names. Then give the command again if it is still needed";
 
 pub enum Mode {
     /// Start a new cluster with this server as its only member.
@@ -1113,9 +1118,11 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
         .strip_prefix("remove ")
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
+    let asked = tokio::time::Instant::now();
+    let patience = || REMOVE_PATIENCE.saturating_sub(asked.elapsed());
     // A removal that is refused leaves the join tokens good.
     if let Err(ChangeError::Rejected(Rejected::NoMajority { silent })) =
-        cluster::may_remove(node, id, REMOVE_PATIENCE).await
+        cluster::may_remove(node, id, patience()).await
     {
         return Err(not_removed(id, &silent));
     }
@@ -1125,7 +1132,7 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
     if let Err(error) = end_admissions(store).await {
         return Err(format!("the admissions could not be ended: {error}"));
     }
-    match cluster::remove(node, id, REMOVE_PATIENCE).await {
+    match cluster::remove(node, id, patience()).await {
         // Once more: until now the removed server could write.
         Ok(()) => match end_admissions_after_removal(store).await {
             Ok(()) => Ok(format!("removed {id:016x}\n")),
@@ -1204,18 +1211,20 @@ impl ControlSocket {
         let mut stream = self.accept().await;
         let exchange = async {
             let mut request = String::new();
-            (&mut stream)
-                .take(limit)
-                .read_to_string(&mut request)
-                .await?;
-            let answer = match answer(request).await {
-                Ok(answer) => answer,
-                Err(error) => format!("error: {error}\n"),
-            };
-            stream.write_all(answer.as_bytes()).await
+            let mut limited = (&mut stream).take(limit);
+            match limited.read_to_string(&mut request).await {
+                Ok(_) => answer(request).await,
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        let answer = match tokio::time::timeout(ANSWER_PATIENCE, exchange).await {
+            Ok(Ok(answer)) => format!("ok: {answer}"),
+            Ok(Err(error)) => format!("error: {error}\n"),
+            Err(_) => format!("error: {NO_ANSWER}\n"),
         };
         // Whoever asked is gone or slow; the answer was theirs to wait for.
-        let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+        let sent = stream.write_all(answer.as_bytes());
+        let _ = tokio::time::timeout(Duration::from_secs(5), sent).await;
     }
 
     /// Sends `request` to the control socket at `path` and returns its answer.
@@ -1226,9 +1235,12 @@ impl ControlSocket {
         stream.shutdown(std::net::Shutdown::Write)?;
         let mut answer = String::new();
         stream.read_to_string(&mut answer)?;
-        match answer.strip_prefix("error: ") {
-            Some(error) => Err(error.trim().into()),
-            None => Ok(answer),
+        match (answer.strip_prefix("ok: "), answer.strip_prefix("error: ")) {
+            (Some(answer), _) => Ok(answer.to_owned()),
+            (_, Some(error)) => Err(error.trim().into()),
+            _ if answer.is_empty() => Err(NO_ANSWER.into()),
+            // From a server of an earlier version.
+            _ => Ok(answer),
         }
     }
 
@@ -1575,6 +1587,46 @@ mod tests {
     use v8s_store::Memory;
 
     use super::*;
+
+    /// What `serve` makes of one request, as whoever asked is told.
+    async fn asked<F>(name: &str, serve: impl FnOnce(ControlSocket) -> F) -> Result<String, String>
+    where
+        F: Future<Output = ()>,
+    {
+        let dir = std::env::temp_dir().join(format!("v8s-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("control/s.sock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = ControlSocket::bind(&path).unwrap();
+        let (told, heard) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let answer = ControlSocket::ask(&path, "remove 2").map_err(|e| e.to_string());
+            told.send(answer)
+        });
+        serve(socket).await;
+        let answer = heard.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_never_comes_is_no_success() {
+        let nothing = asked("nothing", |socket| async move {
+            let answer = |_| async { Ok(String::new()) };
+            socket.answer(64, answer).await;
+        });
+        assert_eq!(nothing.await, Ok(String::new()));
+        let slow = asked("slow", |socket| async move {
+            socket.answer(64, |_| std::future::pending()).await;
+        });
+        assert_eq!(slow.await, Err(NO_ANSWER.to_owned()));
+        let gone = asked("gone", |socket| async move {
+            let mut stream = socket.accept().await;
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await.unwrap();
+        });
+        assert_eq!(gone.await, Err(NO_ANSWER.to_owned()));
+    }
 
     #[tokio::test]
     async fn what_waits_to_be_written_at_a_removal_is_ended_too() {

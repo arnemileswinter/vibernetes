@@ -455,7 +455,7 @@ async fn a_claim_that_cannot_be_judged_ends_the_attempt_and_is_tried_again() {
             "device.attributes[\"none\"].size == 1",
             "no such key: size",
         ),
-        ("doubled", &*doubled, "actual cost limit exceeded"),
+        ("doubled", &*doubled, "work limit exceeded"),
         (
             "repeated",
             "device.driver.matches('(a{1000}){15}')",

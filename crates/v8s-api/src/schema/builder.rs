@@ -166,7 +166,7 @@ impl<'d> Builder<'d> {
                 }
             }
             Some(kind) => empty_node(kind),
-            None => self.node(schema)?,
+            None => self.node(self.object(schema)?)?,
         };
         self.path = outer;
         node.name = self.intern(name);
@@ -193,7 +193,7 @@ impl<'d> Builder<'d> {
             let id = self.reference(reference)?;
             return self.map_type_override(id, schema);
         }
-        let node = self.node(&Value::Object(schema.clone()))?;
+        let node = self.node(schema)?;
         if let Some(id) = self.anonymous.get(&node) {
             return Ok(*id);
         }
@@ -236,8 +236,66 @@ impl<'d> Builder<'d> {
         Ok(id)
     }
 
-    fn node(&mut self, schema: &Value) -> Result<Node> {
-        let s = self.object(schema)?;
+    /// Schemas nest, and what this function has on the stack is there once for each level.
+    /// So all that does not go into the schemas below is in functions of its own.
+    fn node(&mut self, s: &Map<String, Value>) -> Result<Node> {
+        let mut node = self.bare_node(s)?;
+        let mut extra = Extra::EMPTY;
+        if let Some(properties) = s.get("properties") {
+            self.fields(s, properties, &mut node, &mut extra)?;
+        } else {
+            self.require(s, &mut extra)?;
+        }
+        if let Some(items) = s.get("items") {
+            node.elem = self.child("items", items, &mut extra)?;
+        }
+        if let Some(additional) = s.get("additionalProperties") {
+            let id = match additional {
+                // Either way the keys are part of the schema and nothing
+                // inside their values is.
+                Value::Bool(_) => self.schema(&Value::Object(Map::new()))?,
+                schema => self.child("additionalProperties", schema, &mut extra)?,
+            };
+            if node.kind == Kind::Untyped {
+                extra.additional = id;
+            } else {
+                node.elem = id;
+            }
+        }
+        self.value_validation(s, node.kind, &mut extra)?;
+        // The built-in documents use `oneOf` only to describe types whose
+        // kind is assigned by name.
+        if self.defs.is_none() {
+            extra.all_of = self.junctor(s, "allOf")?;
+            extra.any_of = self.junctor(s, "anyOf")?;
+            extra.one_of = self.junctor(s, "oneOf")?;
+            if let Some(not) = s.get("not") {
+                self.path.push("not".to_owned());
+                extra.not = self.schema(not)?;
+                self.path.pop();
+            }
+        }
+        self.finish_node(s, node, extra)
+    }
+
+    fn finish_node(
+        &mut self,
+        s: &Map<String, Value>,
+        mut node: Node,
+        mut extra: Extra,
+    ) -> Result<Node> {
+        if let Some(unions) = s.get("x-kubernetes-unions") {
+            extra.unions = self.unions(unions)?;
+        }
+        if extra != Extra::EMPTY {
+            node.extra = len32(self.extras.len());
+            self.extras.push(extra);
+        }
+        Ok(node)
+    }
+
+    /// What a schema says of itself, without the schemas below it.
+    fn bare_node(&mut self, s: &Map<String, Value>) -> Result<Node> {
         let format = self.string(s, "format")?.unwrap_or_default();
         let ty = self.string(s, "type")?;
         let int_or_string = self.flag(s, "x-kubernetes-int-or-string")?;
@@ -258,7 +316,6 @@ impl<'d> Builder<'d> {
             Some(other) => return Err(self.error(format!("unsupported type {other:?}"))),
         };
         let mut node = empty_node(kind);
-        let mut extra = Extra::EMPTY;
 
         for (flag, key) in [
             (node_flags::NULLABLE, "nullable"),
@@ -291,65 +348,73 @@ impl<'d> Builder<'d> {
             let keys = self.strings(keys, "x-kubernetes-list-map-keys")?;
             node.keys = self.list(keys);
         }
-
-        let mut required = match s.get("required") {
-            Some(required) => self.strings(required, "required")?,
-            None => Vec::new(),
-        };
-        if let Some(properties) = s.get("properties") {
-            let properties = self.object(properties)?;
-            let mut fields = Vec::with_capacity(properties.len());
-            for (name, property) in properties {
-                self.path.push(name.clone());
-                fields.push(self.field(name, property, &mut required)?);
-                self.path.pop();
-            }
-            fields.sort_by(|a, b| self.strs[a.name.range()].cmp(&self.strs[b.name.range()]));
-            node.fields = Span {
-                start: len32(self.fields.len()),
-                len: len32(fields.len()),
-            };
-            self.fields.append(&mut fields);
-        }
-        extra.required = self.list(required);
-
-        if let Some(items) = s.get("items") {
-            node.elem = self.child("items", items, &mut extra)?;
-        }
-        if let Some(additional) = s.get("additionalProperties") {
-            let id = match additional {
-                // Either way the keys are part of the schema and nothing
-                // inside their values is.
-                Value::Bool(_) => self.schema(&Value::Object(Map::new()))?,
-                schema => self.child("additionalProperties", schema, &mut extra)?,
-            };
-            if kind == Kind::Untyped {
-                extra.additional = id;
-            } else {
-                node.elem = id;
-            }
-        }
-
-        self.value_validation(s, format, kind, &mut extra)?;
-        if extra != Extra::EMPTY {
-            node.extra = len32(self.extras.len());
-            self.extras.push(extra);
-        }
         Ok(node)
+    }
+
+    fn required<'v>(&self, s: &'v Map<String, Value>) -> Result<Vec<&'v str>> {
+        s.get("required")
+            .map_or_else(|| Ok(Vec::new()), |names| self.strings(names, "required"))
+    }
+
+    fn require(&mut self, s: &Map<String, Value>, extra: &mut Extra) -> Result<()> {
+        let required = self.required(s)?;
+        extra.required = self.list(required);
+        Ok(())
+    }
+
+    /// The required names that are not among the fields go to `extra`.
+    fn fields(
+        &mut self,
+        s: &Map<String, Value>,
+        properties: &Value,
+        node: &mut Node,
+        extra: &mut Extra,
+    ) -> Result<()> {
+        let mut required = self.required(s)?;
+        let properties = self.object(properties)?;
+        let mut fields = Vec::with_capacity(properties.len());
+        for (name, property) in properties {
+            self.path.push(name.clone());
+            let id = self.schema(property)?;
+            fields.push(self.field(name, id, property, &mut required)?);
+            self.path.pop();
+        }
+        node.fields = self.add_fields(fields);
+        extra.required = self.list(required);
+        Ok(())
+    }
+
+    fn add_fields(&mut self, mut fields: Vec<Field>) -> Span {
+        fields.sort_by(|a, b| self.strs[a.name.range()].cmp(&self.strs[b.name.range()]));
+        let span = Span {
+            start: len32(self.fields.len()),
+            len: len32(fields.len()),
+        };
+        self.fields.append(&mut fields);
+        span
     }
 
     fn child(&mut self, key: &str, schema: &Value, extra: &mut Extra) -> Result<u32> {
         self.path.push(key.to_owned());
         let id = self.schema(schema)?;
-        if let Some(default) = schema.get("default").filter(|d| !d.is_null()) {
-            extra.elem_default = self.intern(&default.to_string());
-        }
+        self.elem_default(schema, extra);
         self.path.pop();
         Ok(id)
     }
 
-    fn field(&mut self, name: &str, property: &Value, required: &mut Vec<&str>) -> Result<Field> {
-        let node = self.schema(property)?;
+    fn elem_default(&mut self, schema: &Value, extra: &mut Extra) {
+        if let Some(default) = schema.get("default").filter(|d| !d.is_null()) {
+            extra.elem_default = self.intern(&default.to_string());
+        }
+    }
+
+    fn field(
+        &mut self,
+        name: &str,
+        node: u32,
+        property: &Value,
+        required: &mut Vec<&str>,
+    ) -> Result<Field> {
         let p = self.object(property)?;
         let mut flags = 0;
         if let Some(at) = required.iter().position(|r| *r == name) {
@@ -390,10 +455,10 @@ impl<'d> Builder<'d> {
     fn value_validation(
         &mut self,
         s: &Map<String, Value>,
-        format: &str,
         kind: Kind,
         extra: &mut Extra,
     ) -> Result<()> {
+        let format = self.string(s, "format")?.unwrap_or_default();
         // The kind of a built-in type's node says these formats already.
         let said = self.defs.is_some()
             && matches!(
@@ -426,21 +491,6 @@ impl<'d> Builder<'d> {
         }
         if let Some(rules) = s.get("x-kubernetes-validations") {
             extra.validations = self.intern(&rules.to_string());
-        }
-        // The built-in documents use `oneOf` only to describe types whose
-        // kind is assigned by name.
-        if self.defs.is_none() {
-            extra.all_of = self.junctor(s, "allOf")?;
-            extra.any_of = self.junctor(s, "anyOf")?;
-            extra.one_of = self.junctor(s, "oneOf")?;
-            if let Some(not) = s.get("not") {
-                self.path.push("not".to_owned());
-                extra.not = self.schema(not)?;
-                self.path.pop();
-            }
-        }
-        if let Some(unions) = s.get("x-kubernetes-unions") {
-            extra.unions = self.unions(unions)?;
         }
         Ok(())
     }

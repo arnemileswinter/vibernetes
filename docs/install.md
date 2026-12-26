@@ -5,8 +5,8 @@ the same machine. `vibernetes agent` runs a node that joins a server.
 `vibernetes <command> --help` describes every flag.
 
 The NixOS module (`nixosModules.default` of the flake) is the tested install. On
-another distribution you set up the requirements by hand; that path is not
-tested. Moving a cluster: [Coming from k3s](from-k3s.md).
+another distribution you set up the requirements by hand; that path is tested with
+a single machine on Ubuntu 24.04. Moving a cluster: [Coming from k3s](from-k3s.md).
 
 ## Requirements
 
@@ -62,6 +62,14 @@ conf_dir = "/var/lib/vibernetes/cni/net.d"
   give it a mount namespace of its own (`ProtectSystem`, `PrivateTmp` and the like) or
   `RestrictSUIDSGID`: pod volumes would break. For a server with `--disable-agent`,
   `dist/server-only.conf` adds them.
+
+### Ubuntu 24.04
+
+Its crun 1.14.1 cannot start containers with containerd 2.4 (`unknown version
+specified`). Install the binary from
+[crun's releases](https://github.com/containers/crun/releases), 1.32 is tested, and
+set `BinaryName` to it. `containernetworking-plugins` puts the plugins in
+`/usr/lib/cni`, the package of Microsoft's repository in `/opt/cni/bin`.
 
 ### Debian 13
 

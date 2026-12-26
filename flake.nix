@@ -76,6 +76,8 @@
           # file, the commit in it.
           vibernetes-static = mkPackage pkgs.pkgsStatic true;
           default = vibernetes;
+          # Upstream conformance binaries at the Kubernetes version under test.
+          conformance-tools = pkgs.callPackage ./nix/conformance-tools.nix { };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
           # For aarch64 machines that an x86-64 one builds for, without emulation.
@@ -84,8 +86,6 @@
               cross = pkgs.pkgsCross.aarch64-multiplatform;
             in
             withCommit cross (mkPackage cross false);
-          # Upstream conformance binaries at the Kubernetes version under test.
-          conformance-tools = pkgs.callPackage ./nix/conformance-tools.nix { };
         }
       );
 

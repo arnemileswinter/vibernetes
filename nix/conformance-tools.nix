@@ -5,6 +5,17 @@
 }:
 let
   version = "1.38.0";
+  arch = stdenvNoCC.hostPlatform.go.GOARCH;
+  hashes = {
+    amd64 = {
+      test = "sha256-ief9mlVVdaxaK6mgk0dPuwlLomktQez/vheasGdIeyk=";
+      kubectl = "sha256-GSYWnnzGtNtBFX6lRPtSPvK/YQYC0mhYOeVij+qcbN0=";
+    };
+    arm64 = {
+      test = "sha256-92TKHcCh1OGQbxwpgpsgXKThItc4T9uJWIERE1AiRdE=";
+      kubectl = "sha256-Iht+F+dVaKa2X4xz6MLbU5J4TACDMouD6cgOYDgX7uA=";
+    };
+  };
 in
 stdenvNoCC.mkDerivation {
   pname = "kubernetes-conformance-tools";
@@ -13,12 +24,12 @@ stdenvNoCC.mkDerivation {
   # e2e.test, ginkgo and kubectl are static Go binaries.
   srcs = [
     (fetchurl {
-      url = "https://dl.k8s.io/v${version}/kubernetes-test-linux-amd64.tar.gz";
-      hash = "sha256-ief9mlVVdaxaK6mgk0dPuwlLomktQez/vheasGdIeyk=";
+      url = "https://dl.k8s.io/v${version}/kubernetes-test-linux-${arch}.tar.gz";
+      hash = hashes.${arch}.test;
     })
     (fetchurl {
-      url = "https://dl.k8s.io/release/v${version}/bin/linux/amd64/kubectl";
-      hash = "sha256-GSYWnnzGtNtBFX6lRPtSPvK/YQYC0mhYOeVij+qcbN0=";
+      url = "https://dl.k8s.io/release/v${version}/bin/linux/${arch}/kubectl";
+      hash = hashes.${arch}.kubectl;
     })
   ];
 
@@ -39,7 +50,10 @@ stdenvNoCC.mkDerivation {
     description = "Kubernetes ${version} e2e.test, ginkgo and kubectl";
     homepage = "https://kubernetes.io";
     license = lib.licenses.asl20;
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
   };
 }

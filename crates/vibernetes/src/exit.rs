@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+use v8s_consensus::StorageError;
 use v8s_consensus::core::RecoverError;
 use vibernetes::member::JoinFailure;
 
@@ -56,7 +57,8 @@ pub fn code(error: &Error) -> u8 {
     // Starting again changes nothing about it, and nobody waits for this server.
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
     while let Some(this) = cause {
-        if this.is::<RecoverError>() {
+        let format = matches!(this.downcast_ref(), Some(StorageError::Format { .. }));
+        if format || this.is::<RecoverError>() {
             return UNUSABLE;
         }
         cause = this.source();
@@ -112,6 +114,9 @@ mod tests {
         assert_eq!(code(&turned_away.into()), 3);
         let lacking = RecoverError::OtherState { applied: 7 };
         assert_eq!(code(&v8s_consensus::StartError::from(lacking).into()), 2);
+        let (found, supported) = (2, 3);
+        assert_eq!(code(&StorageError::Format { found, supported }.into()), 2);
+        assert_eq!(code(&StorageError::State.into()), 1);
         // What is no mistake on the command line gets no usage.
         assert_eq!(with_usage("failed".into(), "usage").to_string(), "failed");
     }

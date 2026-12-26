@@ -492,6 +492,71 @@ async fn leadership_moves_on_request_and_the_watch_follows() {
     cluster.put("a", "2").await;
 }
 
+/// Nothing says that a question was lost: with a leader that is gone, and
+/// with a connection that broke.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_question_was_lost_does_not_wait_until_it_gives_up() {
+    for comes_back in [false, true] {
+        let cluster = Cluster::new(3).await;
+        let leader = cluster.leader().await;
+        let index = cluster.put("a", "1").await;
+        cluster.settled(index).await;
+        let follower = *cluster.servers.keys().find(|id| **id != leader).unwrap();
+        let node = cluster.node(follower).clone();
+        let mut leadership = node.leadership();
+        cluster.hub.cut.lock().unwrap().insert(leader);
+        let asked = tokio::time::Instant::now();
+        let first = tokio::spawn({
+            let node = node.clone();
+            async move { node.read_barrier().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let second = tokio::spawn(async move { node.read_barrier().await });
+        if comes_back {
+            cluster.hub.cut.lock().unwrap().clear();
+        } else {
+            let another =
+                |l: &v8s_consensus::core::Leadership| l.leader.is_some_and(|now| now != leader);
+            leadership.wait_for(another).await.unwrap();
+        }
+        let known = tokio::time::Instant::now();
+        assert!(first.await.unwrap().unwrap() >= index);
+        assert!(second.await.unwrap().unwrap() >= index);
+        let waited = if comes_back { asked } else { known }.elapsed();
+        assert!(
+            waited < Duration::from_millis(1500),
+            "{comes_back} {waited:?}"
+        );
+    }
+}
+
+/// An answer can wait longer in a queue than the process that asked lives,
+/// and its successor counts its questions anew.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_an_earlier_process_confirms_no_read() {
+    let mut cluster = Cluster::new(3).await;
+    let leader = cluster.leader().await;
+    let follower = *cluster.servers.keys().find(|id| **id != leader).unwrap();
+    let (log, kv) = cluster.stop(follower).await;
+    let index = cluster.put("a", "1").await;
+    cluster.start(follower, log, kv).await;
+    let node = cluster.node(follower).clone();
+    let mut leadership = node.leadership();
+    leadership.wait_for(|l| l.leader.is_some()).await.unwrap();
+    cluster.hub.cut.lock().unwrap().insert(leader);
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move { node.read_barrier().await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for id in 1..=20 {
+        let index = Some(0);
+        node.receive(leader, Message::ReadIndexReply { id, index })
+            .await;
+    }
+    assert!(read.await.unwrap().unwrap() >= index);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_leader_that_stops_hands_over_to_a_voter_that_answers() {
     const WITHIN: Duration = Duration::from_secs(2);

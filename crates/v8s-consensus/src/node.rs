@@ -18,6 +18,7 @@ use crate::core::{
 use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::machine::{InstallError, MachineError, SnapshotSink, SnapshotSource, StateMachine};
 use crate::message::Message;
+use crate::reads::Reads;
 use crate::storage::{LogStore, StorageError};
 use crate::transport::{Reply, Transport, TransportError};
 
@@ -341,6 +342,7 @@ impl Node {
         let (failure_tx, failure_rx) = watch::channel(None);
         let stopping = Arc::new(AtomicBool::new(false));
         let request_timeout = options.request_timeout;
+        let reads = Reads::new(id, options.core.seed);
         let driver = Driver {
             raft,
             started: Instant::now(),
@@ -349,9 +351,7 @@ impl Node {
             log: log_tx,
             machine: machine_tx,
             waiters: BTreeMap::new(),
-            read_id: 0,
-            read_inflight: None,
-            read_queued: Vec::new(),
+            reads,
             read_ready: Vec::new(),
             applied,
             synced: applied,
@@ -731,10 +731,7 @@ struct Driver<T> {
     machine: mpsc::Sender<MachineJob>,
     /// Proposals by log index, with the term they were proposed in.
     waiters: BTreeMap<Index, (Term, Waiter)>,
-    read_id: u64,
-    /// The read barrier the core is confirming, and who waits for it.
-    read_inflight: Option<(u64, Instant, Vec<ReadReply>)>,
-    read_queued: Vec<ReadReply>,
+    reads: Reads<ReadReply>,
     /// Confirmed barriers waiting for the state machine to reach their index.
     read_ready: Vec<(Index, ReadReply)>,
     applied: Index,
@@ -937,20 +934,16 @@ impl<T: Transport> Driver<T> {
                 });
             }
             Effect::ReadReady { id, index } => {
-                if let Some((_, _, waiters)) = self.read_inflight.take_if(|read| read.0 == id) {
-                    self.read_ready
-                        .extend(waiters.into_iter().map(|reply| (index, reply)));
-                    self.release_reads();
-                    self.next_read(out);
-                }
+                let waiting = self.reads.answered(id).into_iter();
+                self.read_ready.extend(waiting.map(|reply| (index, reply)));
+                self.release_reads();
+                self.next_read(out);
             }
             Effect::ReadFailed { id } => {
-                if let Some((_, _, waiters)) = self.read_inflight.take_if(|read| read.0 == id) {
-                    for reply in waiters {
-                        let _ = reply.send(Err(ReadError::NoLeader));
-                    }
-                    self.next_read(out);
+                for reply in self.reads.answered(id) {
+                    let _ = reply.send(Err(ReadError::NoLeader));
                 }
+                self.next_read(out);
             }
             Effect::Leadership(leadership) => {
                 self.leadership.send_replace(leadership);
@@ -989,11 +982,11 @@ impl<T: Transport> Driver<T> {
     fn on_tick(&mut self, out: &mut Vec<Effect>) {
         let now = self.now();
         self.raft.tick(now, out);
-        if let Some((id, since, _)) = &self.read_inflight
-            && since.elapsed() > self.options.request_timeout
-        {
-            out.push(Effect::ReadFailed { id: *id });
+        let patience = self.options.request_timeout.as_millis() as u64;
+        for reply in self.reads.overdue(now, patience) {
+            let _ = reply.send(Err(ReadError::NoLeader));
         }
+        self.next_read(out);
         self.waiters.retain(|_, (_, waiter)| match waiter {
             Waiter::Propose(reply) => !reply.is_closed(),
             Waiter::Change(reply) => !reply.is_closed(),
@@ -1042,11 +1035,11 @@ impl<T: Transport> Driver<T> {
                 }
             }
             Input::Read { reply } => {
-                if self.read_queued.len() >= self.options.max_waiters {
+                if self.reads.queued() >= self.options.max_waiters {
                     let _ = reply.send(Err(ReadError::Busy));
                     return;
                 }
-                self.read_queued.push(reply);
+                self.reads.push(now, reply);
                 self.next_read(out);
             }
             Input::Change {
@@ -1115,11 +1108,9 @@ impl<T: Transport> Driver<T> {
     }
 
     fn next_read(&mut self, out: &mut Vec<Effect>) {
-        if self.read_inflight.is_none() && !self.read_queued.is_empty() {
-            self.read_id += 1;
-            let waiters = std::mem::take(&mut self.read_queued);
-            self.read_inflight = Some((self.read_id, Instant::now(), waiters));
-            self.raft.read_index(self.now(), self.read_id, out);
+        let now = self.now();
+        if let Some(id) = self.reads.next(now, self.raft.leadership()) {
+            self.raft.read_index(now, id, out);
         }
     }
 

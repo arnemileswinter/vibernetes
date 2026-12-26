@@ -15,6 +15,7 @@ use self::history::{Call, Op, linearizable};
 use crate::core::{Change, Config, Effect, Load, Raft, RecoverError, Role, Save};
 use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::message::Message;
+use crate::reads::Reads;
 use crate::storage::{LogStore, Memory};
 use crate::vouch::Word;
 
@@ -275,7 +276,8 @@ struct Node {
     sources: BTreeMap<NodeId, Bytes>,
     sink: Vec<u8>,
     proposals: BTreeMap<Index, (Term, usize)>,
-    read_ids: BTreeMap<u64, usize>,
+    /// The process's own; clients wait for it as for a server.
+    asked: Reads<usize>,
     read_waits: Vec<(Index, usize)>,
     was_leader: bool,
     /// Told to stop, and gone by then.
@@ -476,7 +478,7 @@ impl World {
                     sources: BTreeMap::new(),
                     sink: Vec::new(),
                     proposals: BTreeMap::new(),
-                    read_ids: BTreeMap::new(),
+                    asked: Reads::new(n as u64 + 1, 0),
                     read_waits: Vec::new(),
                     was_leader: false,
                     stopping: None,
@@ -808,15 +810,17 @@ impl World {
                 );
             }
             Effect::ReadReady { id, index } => {
-                if let Some(record) = self.nodes[n].read_ids.remove(&id) {
-                    self.nodes[n].read_waits.push((index, record));
-                    self.finish_reads(n);
-                }
+                let waiting = self.nodes[n].asked.answered(id).into_iter();
+                let waiting: Vec<_> = waiting.map(|record| (index, record)).collect();
+                self.nodes[n].read_waits.extend(waiting);
+                self.finish_reads(n);
+                self.ask(n);
             }
             Effect::ReadFailed { id } => {
-                if let Some(record) = self.nodes[n].read_ids.remove(&id) {
+                for record in self.nodes[n].asked.answered(id) {
                     self.finish(record, Outcome::Failed, None);
                 }
+                self.ask(n);
             }
             Effect::Leadership(_) => {}
         }
@@ -949,6 +953,15 @@ impl World {
         }
     }
 
+    fn ask(&mut self, n: usize) {
+        let now = self.clock(n);
+        let node = &mut self.nodes[n];
+        let Some(raft) = &node.raft else { return };
+        if let Some(id) = node.asked.next(now, raft.leadership()) {
+            self.with_raft(n, |raft, now, out| raft.read_index(now, id, out));
+        }
+    }
+
     fn finish_reads(&mut self, n: usize) {
         let applied = self.nodes[n].machine.applied;
         let waits = std::mem::take(&mut self.nodes[n].read_waits);
@@ -974,6 +987,7 @@ impl World {
         match event {
             Ev::Tick(n) => {
                 self.with_raft(n, Raft::tick);
+                self.ask(n);
                 self.finish_stop(n);
                 self.schedule(TICK_MS, Ev::Tick(n));
             }
@@ -1362,11 +1376,10 @@ impl World {
                 let retry = self.rng.between(5, 80);
                 return self.schedule(retry, Ev::Client(client));
             }
-            let read = self.next_read;
-            self.next_read += 1;
             self.records.push(record);
-            self.nodes[n].read_ids.insert(read, id);
-            self.with_raft(n, |raft, now, out| raft.read_index(now, read, out));
+            let now = self.clock(n);
+            self.nodes[n].asked.push(now, id);
+            self.ask(n);
         }
         self.schedule(OP_TIMEOUT_MS, Ev::Timeout(id));
     }
@@ -1420,7 +1433,8 @@ impl World {
         node.sources.clear();
         node.sink.clear();
         node.read_waits.clear();
-        node.read_ids.clear();
+        self.next_read += 1 << 32;
+        node.asked = Reads::new(node.id, self.next_read);
         node.machine_busy_until = 0;
         // Whoever waited on a proposal here never hears of it.
         let orphans: Vec<usize> = std::mem::take(&mut node.proposals)

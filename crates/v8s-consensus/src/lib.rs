@@ -10,6 +10,7 @@ mod machine;
 mod message;
 pub mod net;
 mod node;
+mod reads;
 #[cfg(test)]
 mod sim;
 pub mod snapshot;

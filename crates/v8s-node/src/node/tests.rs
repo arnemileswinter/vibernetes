@@ -41,6 +41,13 @@ struct Fixture {
     lifecycle: NodeLifecycle<FakeRuntime>,
 }
 
+impl Fixture {
+    async fn register(&mut self) -> Result<()> {
+        self.lifecycle.check.check().await;
+        self.lifecycle.register().await
+    }
+}
+
 fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
     let client = Arc::new(FakeClient::new());
     fixture_with(client.clone(), client, configure)
@@ -129,7 +136,7 @@ async fn registers_with_labels_capacity_and_conditions() {
             effect: "NoSchedule".to_owned(),
         });
     });
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let node = node(&f.client).await;
     let labels = node.metadata.labels.as_ref().unwrap();
     assert_eq!(labels["kubernetes.io/hostname"], "n1");
@@ -206,7 +213,7 @@ async fn adopts_an_existing_node_and_restores_its_labels() {
     api::create(&*f.lifecycle.client, &ResourceScope::all(NODES), &existing)
         .await
         .unwrap();
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let node = node(&f.client).await;
     let labels = node.metadata.labels.as_ref().unwrap();
     assert_eq!(labels["kubernetes.io/hostname"], "n1");
@@ -220,7 +227,7 @@ async fn adopts_an_existing_node_and_restores_its_labels() {
 async fn readiness_follows_the_runtime() {
     let mut f = fixture(|_| {});
     f.runtime.set_ready(true, false);
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let ready = condition(&node(&f.client).await, "Ready").clone();
     assert_eq!(ready.status, "False");
     assert_eq!(ready.reason.as_deref(), Some("KubeletNotReady"));
@@ -265,7 +272,7 @@ async fn readiness_follows_the_runtime() {
 #[tokio::test(start_paused = true)]
 async fn unchanged_status_is_posted_only_at_the_report_period() {
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let registered = f.client.revision();
     tokio::time::advance(Duration::from_secs(10)).await;
     f.lifecycle.check.check().await;
@@ -286,7 +293,7 @@ async fn unchanged_status_is_posted_only_at_the_report_period() {
 #[tokio::test(start_paused = true)]
 async fn a_reboot_and_a_cordon_are_told_once() {
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     f.lifecycle.sync_status().await.unwrap();
     let told = async |f: &Fixture| {
         // Lets the task that writes the events catch up.
@@ -341,7 +348,7 @@ async fn a_reboot_and_a_cordon_are_told_once() {
 #[tokio::test(start_paused = true)]
 async fn foreign_status_fields_and_conditions_survive() {
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let target = ResourceRef::cluster(NODES, "n1");
     let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
     value["status"]["volumesAttached"] = serde_json::json!([{"name": "v", "devicePath": "/d"}]);
@@ -364,7 +371,7 @@ async fn foreign_status_fields_and_conditions_survive() {
 #[tokio::test(start_paused = true)]
 async fn extended_resources_of_other_writers_survive() {
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let target = ResourceRef::cluster(NODES, "n1");
     let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
     value["status"]["capacity"]["example.com/device"] = "5".into();
@@ -401,7 +408,7 @@ async fn extended_resources_of_other_writers_survive() {
 #[tokio::test(start_paused = true)]
 async fn lease_is_created_then_renewed() {
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     f.lease.renew().await;
     let target = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
     let lease: Lease = f.client.get(&target).await.unwrap().decode().unwrap();
@@ -481,7 +488,7 @@ async fn pressures_and_shutdown_show_in_the_conditions() {
     use crate::eviction::Pressure;
 
     let mut f = fixture(|_| {});
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     let before = node(&f.client).await;
     let calm = condition(&before, "DiskPressure");
     assert_eq!(calm.status, "False");
@@ -546,7 +553,7 @@ async fn status_lists_images_runtime_handlers_and_huge_pages() {
             ..Default::default()
         }),
     }]);
-    f.lifecycle.register().await.unwrap();
+    f.register().await.unwrap();
     // A runtime that does not tell what it supports is not reported to support it.
     assert_eq!(node(&f.client).await.status.unwrap().features, None);
     f.runtime.set_runtime_features(v1::RuntimeFeatures {
@@ -965,4 +972,69 @@ async fn only_a_runtime_that_was_asked_can_fail_to_answer() {
     assert_eq!(health.runtime_error(), down);
     health.observe(&answer);
     assert_eq!(health.runtime_error(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_whose_pods_the_runtime_does_not_list_is_not_ready_after_a_while() {
+    let f = fixture(|_| {});
+    let health = f.lifecycle.health.clone();
+    let running = tokio::spawn(f.lifecycle.run());
+    let ready = async || {
+        let node = node(&f.client).await;
+        let ready = condition(&node, "Ready");
+        (ready.status.clone(), ready.message.clone().unwrap())
+    };
+    let seconds = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+    // Nobody asks for a long time, and then the answer takes long.
+    seconds(600).await;
+    health.comparing();
+    seconds(170).await;
+    assert_eq!(ready().await.0, "True");
+    health.compared(&Ok(()));
+
+    // It fails and hangs by turns.
+    for _ in 0..2 {
+        health.comparing();
+        seconds(85).await;
+        let silent = cri::RuntimeError::new(cri::ErrorKind::Unavailable, "no list");
+        health.compared::<()>(&Err(silent));
+    }
+    assert_eq!(ready().await.0, "True");
+    health.comparing();
+    seconds(25).await;
+    let (status, message) = ready().await;
+    assert_eq!(status, "False");
+    assert!(
+        message.starts_with("PLEG is not healthy: pleg was last seen active 3m")
+            && message.ends_with("s ago; threshold is 3m0s"),
+        "{message}"
+    );
+    assert!(health.not_ready().unwrap().contains("no list"));
+
+    health.compared(&Ok(()));
+    seconds(6).await;
+    assert_eq!(ready().await.0, "True");
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_node_is_registered_with_what_the_first_check_found() {
+    let f = fixture(|_| {});
+    f.runtime.set_ready(false, true);
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let node = node(&f.client).await;
+    let ready = condition(&node, "Ready");
+    assert!(
+        ready
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("RuntimeReady=false")
+    );
+    let info = node.status.as_ref().unwrap().node_info.as_ref().unwrap();
+    assert_eq!(info.container_runtime_version, "fake://1.2.3");
+    let asked = f.runtime.calls();
+    assert_eq!(asked.iter().filter(|call| *call == "Status").count(), 1);
+    running.abort();
 }

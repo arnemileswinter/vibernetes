@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use k8s_openapi::api::core::v1::{
     ContainerImage, NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, SetOnce};
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::{RUNTIME_CHECK_PERIOD, RuntimeHealth, reported_images};
@@ -27,6 +27,8 @@ pub(super) struct RuntimeCheck<R> {
     health: Arc<RuntimeHealth>,
     told: Mutex<Told>,
     turned: Notify,
+    health_checked: SetOnce<()>,
+    contents_checked: SetOnce<()>,
 }
 
 impl<R: Runtime> RuntimeCheck<R> {
@@ -36,6 +38,8 @@ impl<R: Runtime> RuntimeCheck<R> {
             health,
             told: Mutex::default(),
             turned: Notify::new(),
+            health_checked: SetOnce::new(),
+            contents_checked: SetOnce::new(),
         }
     }
 
@@ -52,6 +56,14 @@ impl<R: Runtime> RuntimeCheck<R> {
         self.turned.notified().await;
     }
 
+    /// Resolves once [`Self::keep`] has asked for everything, answered or not. Nobody else
+    /// asks: the answer to one question would hide that another one hangs.
+    pub(super) async fn checked(&self) {
+        self.health_checked.wait().await;
+        self.contents_checked.wait().await;
+    }
+
+    #[cfg(test)]
     pub(super) async fn check(&self) {
         self.check_health().await;
         self.check_contents().await;
@@ -69,6 +81,7 @@ impl<R: Runtime> RuntimeCheck<R> {
             loop {
                 health_due.tick().await;
                 self.check_health().await;
+                let _ = self.health_checked.set(());
                 let ready = self.health.is_ready();
                 if ready != was_ready {
                     was_ready = ready;
@@ -80,6 +93,7 @@ impl<R: Runtime> RuntimeCheck<R> {
             loop {
                 contents_due.tick().await;
                 self.check_contents().await;
+                let _ = self.contents_checked.set(());
             }
         };
         tokio::join!(health, contents);

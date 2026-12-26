@@ -54,7 +54,10 @@ const REPORT_PERIOD: Duration = Duration::from_secs(300);
 const RUNTIME_CHECK_PERIOD: Duration = Duration::from_secs(5);
 /// A runtime that has not answered for this long is down.
 const RUNTIME_DOWN_AFTER: Duration = Duration::from_secs(30);
-/// So is a systemd that has answered no call for this long. It starts itself anew in
+/// So long the pods may go without a comparison with what the runtime lists, however often
+/// it is tried, before the node counts as unfit for more.
+const COMPARISON_OVERDUE_AFTER: Duration = Duration::from_secs(180);
+/// Down is also a systemd that has answered no call for this long. It starts itself anew in
 /// less.
 const SYSTEMD_DOWN_AFTER: Duration = RUNTIME_DOWN_AFTER;
 const STATUS_UPDATE_RETRIES: usize = 5;
@@ -77,6 +80,10 @@ struct Health {
     asked: Option<Instant>,
     /// Why the last check got no answer, if it got none.
     unanswered: Option<String>,
+    /// When the first comparison of the pods with the runtime began that is not followed
+    /// by one that succeeded, and why the last one failed.
+    comparing_since: Option<Instant>,
+    not_compared: Option<String>,
     runtime_error: Option<String>,
     network_error: Option<String>,
 }
@@ -148,6 +155,23 @@ impl RuntimeHealth {
         health.network_error = condition_error(status, "NetworkReady", "container runtime network");
     }
 
+    /// Notes that the runtime is being asked for its pods; [`Self::compared`] takes the
+    /// outcome.
+    pub(crate) fn comparing(&self) {
+        self.lock().comparing_since.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn compared<T>(&self, listed: &cri::Result<T>) {
+        let mut health = self.lock();
+        match listed {
+            Ok(_) => {
+                health.comparing_since = None;
+                health.not_compared = None;
+            }
+            Err(error) => health.not_compared = Some(error.to_string()),
+        }
+    }
+
     pub(crate) fn runtime_error(&self) -> Option<String> {
         let health = self.lock();
         let is_overdue = |since: Instant| since.elapsed() >= RUNTIME_DOWN_AFTER;
@@ -172,6 +196,19 @@ impl RuntimeHealth {
                     let (silent_for, why) = self.slices.get()?.unanswered()?;
                     (silent_for >= SYSTEMD_DOWN_AFTER)
                         .then(|| format!("pods cannot be limited: {why}"))
+                })
+                .or_else(|| {
+                    let silent_for = health.comparing_since?.elapsed();
+                    (silent_for > COMPARISON_OVERDUE_AFTER).then(|| {
+                        let seconds = silent_for.as_secs();
+                        format!(
+                            "PLEG is not healthy: pleg was last seen active {}m{}s ago; \
+                             threshold is {}m0s",
+                            seconds / 60,
+                            seconds % 60,
+                            COMPARISON_OVERDUE_AFTER.as_secs() / 60
+                        )
+                    })
                 }),
         }
     }
@@ -194,8 +231,10 @@ impl RuntimeHealth {
     /// `None` when nothing does.
     pub(crate) fn not_ready(&self) -> Option<String> {
         let runtime = self.runtime_error().map(|error| {
-            let unanswered = self.lock().unanswered.clone();
-            unanswered.map_or(error.clone(), |why| format!("{error}: {why}"))
+            let health = self.lock();
+            let why = health.unanswered.clone();
+            why.or_else(|| health.not_compared.clone())
+                .map_or(error.clone(), |why| format!("{error}: {why}"))
         });
         let reasons: Vec<String> = runtime.into_iter().chain(self.network_error()).collect();
         (!reasons.is_empty()).then(|| reasons.join("; "))
@@ -673,7 +712,6 @@ impl<R: Runtime> NodeLifecycle<R> {
     /// # Errors
     /// The `Status` of the request that failed; the caller retries.
     pub async fn register(&mut self) -> Result<()> {
-        self.check.check().await;
         let taints: Vec<Taint> = self
             .config
             .register_with_taints
@@ -852,6 +890,7 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 
     async fn keep_status(&mut self) {
+        self.check.checked().await;
         let mut retry = Duration::from_millis(100);
         loop {
             match supervision::contained("node registration", "", self.register()).await {

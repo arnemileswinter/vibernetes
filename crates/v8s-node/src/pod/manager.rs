@@ -37,7 +37,7 @@ use super::static_pods::{self, Manifests, StaticPod};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
-use crate::cri::Runtime;
+use crate::cri::{Runtime, RuntimeError};
 use crate::events::{NORMAL, WARNING, pod_reference};
 use crate::slices::{PodSlice, SliceError, Slices, spelled};
 use crate::{supervision, sys};
@@ -1014,11 +1014,20 @@ impl<R: Runtime> PodManager<R> {
     /// runtime or the node's directories still hold although no pod claims them.
     async fn compare_with_runtime(&mut self) {
         let syncer = self.shared.syncer.clone();
-        let (Ok(sandboxes), Ok(containers)) = (
-            syncer.runtime.list_pod_sandbox(None).await,
-            syncer.runtime.list_containers(None).await,
-        ) else {
-            return;
+        let listing = async {
+            let sandboxes = syncer.runtime.list_pod_sandbox(None).await?;
+            let containers = syncer.runtime.list_containers(None).await?;
+            Ok::<_, RuntimeError>((sandboxes, containers))
+        };
+        syncer.health.comparing();
+        let listed = listing.await;
+        syncer.health.compared(&listed);
+        let (sandboxes, containers) = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(%error, "the runtime does not list its pods and containers");
+                return;
+            }
         };
         let mut seen: HashMap<String, Vec<(String, i32)>> = HashMap::new();
         for sandbox in sandboxes {

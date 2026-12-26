@@ -153,7 +153,7 @@ pub(crate) struct Syncer<R> {
     pub dra: Arc<Dra>,
     pub devices: Arc<DeviceManager>,
     pub resources: Arc<ResourceManagers>,
-    health: Arc<RuntimeHealth>,
+    pub(super) health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
     dns: DnsConfigurer,

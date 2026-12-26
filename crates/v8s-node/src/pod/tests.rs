@@ -198,6 +198,8 @@ struct Cluster {
     apparmor: bool,
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
+    /// What the running agent knows of its runtime.
+    health: Arc<RuntimeHealth>,
     /// The swap the node shares among its pods.
     swap_bytes: u64,
     identity: watch::Sender<()>,
@@ -244,6 +246,7 @@ impl Cluster {
             apparmor: true,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
+            health: Arc::default(),
             swap_bytes: 0,
             identity: watch::Sender::new(()),
             agent: JoinSet::new(),
@@ -267,6 +270,10 @@ impl Cluster {
             ephemeral_storage_bytes: 100 << 30,
             pods: 110,
         };
+        self.health = Arc::new(RuntimeHealth::with_pod_network(
+            None,
+            self.config.cluster_dns.clone(),
+        ));
         let mut syncer = Syncer::new(
             runtime.clone(),
             client,
@@ -275,10 +282,7 @@ impl Cluster {
             self.clock,
             allocatable,
             4 << 30,
-            Arc::new(RuntimeHealth::with_pod_network(
-                None,
-                self.config.cluster_dns.clone(),
-            )),
+            self.health.clone(),
             None,
             None,
         );
@@ -3639,4 +3643,30 @@ async fn image_pulled_with_a_secret_is_open_only_to_pods_that_hold_it() {
     cluster.create_pod("later", spec(false, "Never")).await;
     cluster.wait_for("later", "ready", is_ready).await;
     assert_eq!(pulls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_runtime_lists_no_pods_knows_it_is_unfit() {
+    let cluster = Cluster::start();
+    cluster.health.observe(&cluster.runtime.status().await);
+    let minutes = |minutes: u64| tokio::time::sleep(Duration::from_secs(60 * minutes));
+    minutes(10).await;
+    assert_eq!(cluster.health.not_ready(), None);
+    for method in ["ListPodSandbox", "ListContainers"] {
+        for _ in 0..150 {
+            let gone = RuntimeError::new(ErrorKind::Unavailable, "no list");
+            cluster.runtime.fail_next(method, gone);
+        }
+        minutes(2).await;
+        assert_eq!(cluster.health.not_ready(), None);
+        minutes(2).await;
+        let why = cluster.health.not_ready().unwrap();
+        assert!(
+            why.starts_with("PLEG is not healthy") && why.contains("no list"),
+            "{why}"
+        );
+        // Every failure is used up after a while, and one success is enough.
+        minutes(30).await;
+        assert_eq!(cluster.health.not_ready(), None);
+    }
 }

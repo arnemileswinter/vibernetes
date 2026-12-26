@@ -203,7 +203,7 @@ fn a_detached_object_is_linked_and_judged_anew() {
     let owned = [reference(RS, "rs", "rs-1", true)];
     let going = deleting(object("ns", "p", "pod-1", &owned), &["orphan"]);
     f.observe(POD, &going);
-    assert_eq!(f.dependents("rs-1"), ["pod-1"]);
+    assert_eq!(f.dependents("rs-1"), ["p"]);
 
     let mut effects = Vec::new();
     f.graph.detach(&Uid::new("pod-1"), &mut effects);
@@ -213,7 +213,7 @@ fn a_detached_object_is_linked_and_judged_anew() {
         f.observe(POD, &going),
         [Effect::AttemptToOrphan(Uid::new("pod-1"))]
     );
-    assert_eq!(f.dependents("rs-1"), ["pod-1"]);
+    assert_eq!(f.dependents("rs-1"), ["p"]);
 }
 
 #[test]

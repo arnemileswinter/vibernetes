@@ -70,11 +70,15 @@ A server that finds the log of another version in its data directory says so, ch
 over is a snapshot. Every step keeps the old data directories.
 
 1. With the old version, ask each server by itself for objects you know (`kubectl --server=https://<server>:6443 get
-   deployments,secrets -A`). On one that has them all, run `vibernetes snapshot save <file>`, and copy its keys as in
-   [Backup and restore](#backup-and-restore).
-2. Stop every server. Restore the snapshot with the new version in an empty data directory, as a replicated control plane,
-   and start that server.
-3. Look at the same objects again. Only when they are all there, join the other servers, each from an empty data directory.
+   deployments,secrets -A`), and choose one that has them all.
+2. Stop the other servers, one after the other with a minute between, and leave the chosen one running. Alone it takes no
+   write, so nothing is acknowledged that the snapshot would lack. What a server acknowledged in the moment it was
+   stopped may be missing: end what writes much first.
+3. On the chosen one run `vibernetes snapshot save <file>`, copy its keys as in
+   [Backup and restore](#backup-and-restore), and stop it. Restore the snapshot with the new version in an empty data
+   directory, as a replicated control plane, and start that server. Whatever is written to a server of the old version
+   after the snapshot is lost, so none of them is started again.
+4. Look at the same objects again. Only when they are all there, join the other servers, each from an empty data directory.
    Move the old directories aside and delete them when the control plane has all its servers.
 
 ## The data directory of a member is never set back

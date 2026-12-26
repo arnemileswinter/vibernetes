@@ -767,7 +767,7 @@ async fn the_oldest_keys_of_the_largest_group_give_way() {
 async fn what_gives_way_is_in_the_log() {
     let batches = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&batches);
-    let sink: LogSink = Arc::new(move |batch: &LogBatch| {
+    let sink: LogSink = Arc::new(move |_, batch: &LogBatch| {
         recorded.lock().unwrap().push(batch.clone());
     });
     let config = |log| Config {
@@ -775,8 +775,8 @@ async fn what_gives_way_is_in_the_log() {
         ..limited(Limit::Shared(100))
     };
     let leader = Store::open(Box::new(Memory::new()), config(sink)).unwrap();
-    leader.lead(true).unwrap();
-    let ignored: LogSink = Arc::new(|_| {});
+    leader.lead(Some(1)).unwrap();
+    let ignored: LogSink = Arc::new(|_, _| {});
     let follower = Store::open(Box::new(Memory::new()), config(ignored)).unwrap();
     // Each takes 25 bytes.
     let value = "x".repeat(19);
@@ -793,7 +793,7 @@ async fn what_gives_way_is_in_the_log() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         for store in [&leader, &follower] {
-            store.replay(batch.clone(), index + 1).await.unwrap();
+            store.replay(batch.clone(), at(index + 1)).await.unwrap();
         }
         leader.settle(Ok(())).unwrap();
         commit.await.unwrap().unwrap();
@@ -1159,7 +1159,7 @@ async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
     let open = || {
         let config = Config {
             sealer: Some(Arc::new(Remote(away.clone()))),
-            log: Some(Arc::new(|_: &LogBatch| {})),
+            log: Some(Arc::new(|_, _: &LogBatch| {})),
             ..sealed(1)
         };
         Store::open(Box::new(Memory::new()), config).unwrap()
@@ -1174,11 +1174,11 @@ async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
         }],
     };
     let store = open();
-    store.replay(batch(1, "plain/a", b("x")), 1).await.unwrap();
+    store.replay(batch(1, "plain/a", b("x")), at(1)).await.unwrap();
     let envelope = ToySealer { active: 1 }.seal(b"secrets/a", &b("x")).unwrap();
     let secret = batch(2, "secrets/a", envelope);
     for _ in 0..2 {
-        let refused = store.replay(secret.clone(), 2).await.unwrap_err();
+        let refused = store.replay(secret.clone(), at(2)).await.unwrap_err();
         assert!(matches!(refused, TxnError::KeyAway(_)), "{refused:?}");
         assert!(refused.to_string().contains("secrets/a"), "{refused}");
         assert_eq!(store.revision(), 1);
@@ -1186,17 +1186,17 @@ async fn what_needs_a_key_out_of_reach_changes_nothing_and_works_later() {
         assert!(!store.backend_failing());
     }
     away.store(false, Ordering::SeqCst);
-    store.replay(secret, 2).await.unwrap();
+    store.replay(secret, at(2)).await.unwrap();
     assert_eq!(store.get(b"secrets/a").unwrap().bytes, b("x"));
 
     let dump = store.dump().await.unwrap();
     away.store(true, Ordering::SeqCst);
     let late = open();
-    let refused = late.install(dump.clone(), 2).await.unwrap_err();
+    let refused = late.install(dump.clone(), at(2)).await.unwrap_err();
     assert!(matches!(refused, TxnError::KeyAway(_)), "{refused:?}");
     assert!(late.get(b"plain/a").is_none());
     away.store(false, Ordering::SeqCst);
-    late.install(dump, 2).await.unwrap();
+    late.install(dump, at(2)).await.unwrap();
     assert_eq!(late.get(b"secrets/a").unwrap().bytes, b("x"));
 }
 

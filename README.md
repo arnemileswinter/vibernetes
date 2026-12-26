@@ -14,7 +14,7 @@ before the first pod runs.
 - **Small.** The budget is 300 MB of memory for a server on 2 cores and 2 GB, and
   100 MB for an agent.
 - **Conformant.** All 467 conformance tests of Kubernetes v1.38 passed on
-  1.0.0-rc.1. The [conformance workflow](.github/workflows/conformance.yml) runs
+  1.0.0-rc.2. The [conformance workflow](.github/workflows/conformance.yml) runs
   them on every release pull request and once a week.
 - **Closed by default.** Secrets are encrypted at rest, pod traffic between nodes
   goes through WireGuard, NetworkPolicy is enforced, and the kubelet port is
@@ -139,6 +139,7 @@ Everything that is not as in upstream Kubernetes is listed in
 | Page | Content |
 | --- | --- |
 | [docs/install.md](docs/install.md) | requirements, ports, single server, agents, three servers, DNS, NetworkPolicy, data directories, uninstall |
+| [docs/from-k3s.md](docs/from-k3s.md) | coming from k3s: what to bring along, how to move, what is called what |
 | [docs/operations.md](docs/operations.md) | upgrade, backup and restore, certificates, tokens, logs, health, metrics, troubleshooting |
 | [docs/differences.md](docs/differences.md) | what differs from upstream Kubernetes |
 | [docs/architecture.md](docs/architecture.md) | design |

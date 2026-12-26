@@ -1,7 +1,39 @@
 # Differences from upstream Kubernetes
 
-The API implemented is Kubernetes v1.38. What a kubectl user or an operator
-meets that is not as in a kubeadm cluster:
+The API implemented is Kubernetes v1.38. This page lists what a kubectl
+user or an operator meets that is not as in a kubeadm cluster: first what is
+missing, then what works in another way.
+
+## Missing
+
+- No load balancer: a Service of type LoadBalancer gets a node port and no
+  external address, unless a load balancer that you install gives it one.
+- No StorageClass and no volume provisioner. CSI drivers can be installed.
+- No ingress controller.
+- No Helm controller. A directory of manifests is applied
+  ([install.md § Manifests](install.md#manifests)); the only addon that comes
+  with the server is CoreDNS.
+- No Windows nodes.
+- No alpha or beta version of a built-in API, and nothing that upstream deprecated
+  ([below](#deprecated-upstream-and-not-supported)).
+- Feature gates: none can be set. What upstream keeps behind a gate that is off
+  by default is absent, among it the CPU manager options `align-by-socket` and
+  `distribute-cpus-across-cores`, the topology manager options
+  `numa-allocation-strategy` and `numa-score-weights`, and resource managers
+  for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
+  and `memory` empty).
+- cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
+  cgroup driver are required: on another setup the node does not start.
+- No iptables or IPVS: the service proxy and NetworkPolicy use nftables.
+- No node has run on aarch64 yet. The program is built and started there.
+
+## Known problems
+
+- The first liveness or startup probe is sent as soon as a container runs, up to one
+  period earlier than upstream sends it. With a `failureThreshold` of 1 a container
+  that needs a moment is restarted; `initialDelaySeconds` prevents that.
+- A container that ignores SIGTERM can hold up the shutdown of its machine for up to
+  90 seconds after the time for pods is over.
 
 ## One binary
 
@@ -20,77 +52,41 @@ meets that is not as in a kubeadm cluster:
 
 ## Store
 
-- No etcd: the state is one redb file, replicated between servers by an
-  embedded Raft. No etcdctl, no etcd metrics. Backup is `vibernetes snapshot`.
-- The store keeps no history on disk. A watch from a resource version older
-  than the in-memory window, or from before a restart of the server, gets 410
-  and the client lists again.
-- A single server holds Events and Leases in memory and loses them at a
-  restart; replicated servers keep them on disk.
-- Events take at most 32 MiB. Above that the oldest Events of the namespace
-  that holds most are deleted before their hour is over; no Event is refused.
-  The Leases of a namespace take at most 4 MiB, a write above that gets 429.
-  The Leases of nodes have no such limit.
-- Secrets are encrypted at rest without any configuration (XChaCha20-Poly1305,
-  key in `sealing.key`). `--encryption-provider-config` takes upstream's
-  EncryptionConfiguration for other resources and other keys, with these
-  differences ([operations.md § Encryption at rest](operations.md#encryption-at-rest)):
-  - The keys of `aescbc`, `aesgcm` and `secretbox` are taken as they are, but
-    the cipher is always XChaCha20-Poly1305, under a key derived from them.
-    What upstream wrote to etcd is not read.
-  - `kms` is KMS v2. KMS v1 is refused, as upstream does without its feature
-    gate. An abstract socket (`unix:///@name`) is refused.
-  - Secrets are stored in the clear only if `identity` comes first in an entry
-    that names `secrets`; a wildcard keeps them sealed with `sealing.key`.
-  - A server that cannot open a stored value does not start, where upstream
-    serves everything else and fails the reads of that value. A changed file
-    is not taken up if it leaves a stored value unreadable.
-  - Two keys of one name and one provider must be the same key.
-- A file with a secret (the EncryptionConfiguration, a kubeconfig or scheduler
-  configuration that holds a credential or key itself, a key or token file that
-  one names) is refused if group or others can reach it, if it belongs to
-  another user or if it is in the Nix store. Every other configuration file, a
-  certificate authority, a manifest of a static pod or of an admission policy
-  and the program of an image credential provider are refused if they belong to
-  another user or if group or others can write them. Upstream takes them
-  whatever their owner and mode.
+- No etcd: the state is one redb file, replicated between servers by an embedded Raft.
+  Backup is `vibernetes snapshot`.
+- No history on disk. A watch from before the in-memory window or before a restart gets
+  410 and the client lists again.
+- A single server holds Events and Leases in memory and loses them at a restart.
+- Events take at most 32 MiB: above that the oldest go, from the namespace that holds
+  most. The Leases of a namespace take at most 4 MiB, those of nodes have no limit.
+- Secrets are always encrypted. With an EncryptionConfiguration:
+  - the cipher is XChaCha20-Poly1305 whatever the provider is called, under a key derived
+    from the one given. What upstream wrote to etcd is not read;
+  - KMS is v2 only;
+  - Secrets are stored in the clear only if `identity` comes first in an entry that names
+    `secrets`, not through a wildcard;
+  - a server that cannot open a stored value does not start; upstream fails the reads of
+    that value.
+- Files with secrets are refused if others than their owner can reach them, and other
+  configuration files if others can write them
+  ([install.md](install.md#flags-from-a-file)).
 
 ## APIs served
 
-- Every built-in group at its stable versions (`v1`, `v2`), from the vendored
-  v1.38 definitions: core, `admissionregistration.k8s.io`,
-  `apiextensions.k8s.io`, `apiregistration.k8s.io`, `apps`,
-  `authentication.k8s.io`, `authorization.k8s.io`, `autoscaling` (`v2`, `v1`),
-  `batch`, `certificates.k8s.io`, `coordination.k8s.io`, `discovery.k8s.io`,
-  `events.k8s.io`, `flowcontrol.apiserver.k8s.io`, `networking.k8s.io`,
-  `node.k8s.io`, `policy`, `rbac.authorization.k8s.io`, `resource.k8s.io`,
-  `scheduling.k8s.io`, `storage.k8s.io`, `storagemigration.k8s.io`.
-- No alpha or beta version of a built-in group is served, and no flag turns one
-  on. Groups that have only such versions (`internal.apiserver.k8s.io`,
-  `lifecycle.k8s.io`) are absent.
-- `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
-  works without metrics-server.
-- CustomResourceDefinitions, and Services behind webhooks and APIServices, are
-  held to stricter rules than upstream in these points:
-  - embedded resources are validated on status writes too;
-  - rules under the metadata of an embedded resource, other than on `name` and
-    `generateName`, are enforced;
+- Every built-in group of v1.38 at its stable versions, and no alpha or beta version. Groups
+  that have only such versions (`internal.apiserver.k8s.io`, `lifecycle.k8s.io`) are absent.
+- `metrics.k8s.io/v1beta1` is served by the API server itself.
+- CustomResourceDefinitions are held to stricter rules in these points:
+  - embedded resources are validated on status writes too, and rules under their metadata
+    are enforced;
   - validation rules on a schema node without a type are refused;
   - an array is not accepted for a string that has a format;
-  - numeric bounds are compared exactly, and a number next to an integer, such as
-    `4.00000001`, is not accepted for one;
-  - an `ExternalName` that resolves to a loopback, link-local or group address
-    is refused.
-- Aggregated APIServices are served and proxied. As upstream, namespace
-  deletion, garbage collection, quota and PodDisruptionBudgets include the
-  objects that an extension API server holds.
-- A deletion with `--cascade=orphan` waits while a built-in or custom resource
-  cannot be listed, and for up to 30 seconds while an extension API server that
-  may hold dependents cannot be asked. If that server stays away longer, the
-  owner goes, and its dependents there are deleted when the server returns.
-  Upstream lets the owner go at once, and then deletes the dependents it had
-  not seen. The event `OrphaningDelayed` on the owner names what is missing,
-  `OrphaningIncomplete` what was not looked at.
+  - numeric bounds are compared exactly, and `4.00000001` is no integer.
+- A webhook or APIService whose `ExternalName` resolves to a loopback, link-local or group
+  address is refused.
+- A deletion with `--cascade=orphan` waits while a resource cannot be listed, up to 30 seconds
+  for one of an extension API server. The events `OrphaningDelayed` and
+  `OrphaningIncomplete` say so. Upstream does not wait, and deletes dependents it had not seen.
 
 ## Deprecated upstream and not supported
 
@@ -128,70 +124,29 @@ exception for objects already stored.
 | Device health of DRA drivers in `v1alpha1` | not read; the devices are of unknown health |
 | Metrics `apiserver_admission_webhook_rejection_count`, `…_fail_open_count`, `apiserver_storage_objects`, `endpoint_slice_controller_changes` | under the names that replace them |
 
-## Not implemented
+## Limits and stricter checks
 
-- HorizontalPodAutoscaler: resource metrics come from the API server itself.
-  Custom, object and external metrics are read from `custom.metrics.k8s.io`
-  and `external.metrics.k8s.io` when an extension API server is registered for
-  them; none is shipped.
-- The admission plugins `PodGroupProtection` and
-  `AuthorizationConditionsEnforcer` can be named and do nothing. Upstream they
-  act only with the feature gates `GenericWorkload` and
-  `ConditionalAuthorization`, which are off.
-- The CEL expressions of admission policies, webhooks and CRD validation rules
-  are checked with their types when they are stored, as upstream does. One that
-  an object already holds keeps being accepted when the object is updated, and the
-  type checker has no part in loading or running it; the estimated cost of such a
-  CRD validation rule takes the smaller reading where a type is not known, so it can
-  be below upstream's. Messages leave out upstream's guesses at a misspelt name, and
-  `google.protobuf` messages cannot be constructed.
-- A CEL evaluation also ends when it does far more work than its cost says:
-  writing out, comparing or sorting lists that share their parts, or long texts
-  against large regular expressions. Upstream counts no such work and goes on. What
-  an expression builds is bounded in memory and nests at most 500 levels. In
-  admission `failurePolicy: Ignore` does not cover an evaluation that ends at one of
-  these limits: a match condition counts as true, for an authorization webhook
-  as well, and a policy refuses the request.
-- An object nests at most 127 levels deep, its `managedFields` included, and the
-  schemas of a CustomResourceDefinition at most 64. Custom resources that a webhook
-  converts nest at most 111 levels, which leaves room for what it adds.
-- Feature gates: none can be set. What upstream keeps behind a gate that is off
-  by default is absent, among it the CPU manager options `align-by-socket` and
-  `distribute-cpus-across-cores`, the topology manager options
-  `numa-allocation-strategy` and `numa-score-weights`, and resource managers
-  for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
-  and `memory` empty).
-- cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
-  cgroup driver are required: on another setup the node does not start.
-- Scheduler: without `--scheduler-config` one profile, `default-scheduler`,
-  that looks at every node of the cluster for each pod and for each search for
-  pods to evict. Pods are placed one at a time, so `filterTimeout` of
-  `DynamicResources` is the time a pod has for all nodes together, not for each.
-  A pod whose resource claims, with the requests and devices of those to
-  allocate, come to more than 4096 is not scheduled.
-- `--scheduler-config` takes the plugins and extension points that upstream's
-  default feature gates give; the plugin configuration of one that does not exist
-  is refused, not ignored.
-  `DefaultBinder` cannot be off at `bind`. Combinations with which every pod
-  would fail are refused at the start: `VolumeBinding` or `DynamicResources`
-  at `filter`, `reserve` or `preBind` without `preFilter`, and `VolumeBinding`
-  at `preBind` without `reserve`. `leaderElection`, `clientConnection`,
-  `parallelism`, `enableProfiling`, `enableContentionProfiling` and
-  `delayCacheUntilActive` have no effect, as the scheduler runs inside the
-  leading server; a warning names those that are not at their defaults.
-- Extenders of `--scheduler-config` are called over TLS 1.3 only, and always
-  verified: against `tlsConfig.caFile` or `caData`, else against the authorities
-  the system trusts. An `http://` URL and `tlsConfig.insecure` are refused at the
-  start. Upstream does not verify an extender that `enableHTTPS` is set for
-  without an authority. While a pod is placed, all extenders
-  together get 30 seconds, or the longest `httpTimeout` if that is longer. At
-  most 256 pods are being bound at a time.
-- A user who has 256 undecided CertificateSigningRequests, or 8192 in all, is
-  answered 429 on creating another; of the 8192 the oldest denied ones make way.
-  Upstream has no bound.
-- CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
-  are refused when they are created.
-- aarch64 is built and not tested in a cluster.
+- CEL: an evaluation also ends when it does far more work than its cost says, and what it
+  builds nests at most 500 levels. `failurePolicy: Ignore` does not cover that: the policy
+  refuses the request, and a match condition counts as true.
+- CEL: `google.protobuf` messages cannot be constructed.
+- An object nests at most 127 levels, the schema of a CustomResourceDefinition 64, and custom
+  resources that a webhook converts 111.
+- A user with 256 undecided CertificateSigningRequests is answered 429 on another; 8192 are
+  kept in all.
+- CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits are refused.
+
+## Scheduler
+
+- Pods are placed one at a time, and all nodes are looked at. `filterTimeout` of
+  `DynamicResources` is for all nodes together.
+- A pod whose resource claims come to more than 4096 requests and devices is not scheduled.
+- `--scheduler-config` is read strictly: the configuration of a plugin that does not exist, and
+  combinations with which every pod would fail, are refused. `leaderElection`,
+  `clientConnection`, `parallelism`, the profiling options and `delayCacheUntilActive` have no
+  effect.
+- Extenders are called over TLS 1.3 only and always verified. All together get 30 seconds for a
+  pod, or the longest `httpTimeout`.
 
 ## Admission
 
@@ -211,90 +166,57 @@ here by default, upstream only when enabled. DenyServiceExternalIPs can be named
 and changes nothing: the field is always refused. Disabling a plugin that
 protects the cluster is a warning in the log at every start.
 
+`PodGroupProtection` and `AuthorizationConditionsEnforcer` can be named and do
+nothing. Upstream they act only with the feature gates `GenericWorkload` and
+`ConditionalAuthorization`, which are off.
+
 An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
 or repeated field stops the server.
 
-## Not included
-
-- No load-balancer implementation: a Service of type LoadBalancer gets a node
-  port and no external address.
-- No StorageClass and no volume provisioner. CSI drivers can be installed.
-- No ingress controller.
-- No Helm controller. A directory of manifests is applied
-  ([install.md § Manifests](install.md#manifests)); the only addon that comes
-  with the server is CoreDNS.
-
 ## Service addresses
 
-- Only a Service in `kube-system` gets the cluster DNS address, and only when it
-  asks for it. Any other is told that the address is allocated, also when no
-  Service has it; upstream gives it to the first that asks.
-- The service proxy never answers for a load-balancer ingress address that
-  lies in a Service range or a pod range, or is the cluster IP of a Service,
-  an address of a node or an address of the API server. Of two Services that
-  ask for the same address, protocol and port the older keeps it. Each refusal
-  is an Event `AddressRefused` on the Service.
-- A load balancer may report node addresses as ingress addresses. The service
-  proxy leaves them alone, without an Event: what listens there, such as the
-  load balancer's own pods with host ports, gets the traffic. Upstream
-  programs the Service itself on them. `loadBalancerSourceRanges` is then
-  the load balancer's to apply.
+- Only a Service in `kube-system` gets the cluster DNS address, and only when it asks for it.
+- The service proxy does not answer for a load-balancer address that lies in a Service or pod
+  range or belongs to the API server. Of two Services with the same address and port the older
+  keeps it. Each refusal is an event `AddressRefused`.
+- A load balancer may report node addresses. The service proxy leaves them alone, so its own pods
+  with host ports get the traffic, and `loadBalancerSourceRanges` is for it to apply.
 
 ## Defaults that differ
 
 | Topic | Here |
 | --- | --- |
-| TLS | 1.3 only, on every listener; older clients cannot connect. ChaCha20-Poly1305 preferred; key exchange X25519MLKEM768, X25519, secp384r1 |
-| Keys and signatures | ECDSA P-384: authorities, certificates, service-account tokens (`ES384`) |
-| Service range | `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
-| Pod range | `10.42.0.0/16` |
-| Listeners | API, consensus and kubelet listen on all addresses of both IP families, as upstream's `0.0.0.0` does in effect; `--bind-address` narrows the first two. The health endpoint of the service proxy (10256) listens on loopback, upstream's on all addresses |
-| IP families | one or both, chosen by the ranges given; the `kubernetes` Service and cluster DNS have one address, in the primary family |
-| Pods to node ports | pods reach the kubelet (10250), consensus and WireGuard ports of no node; `--allow-pods-to-kubelet` opens 10250 |
-| Node ports | 30000-32767 (`--service-node-port-range`) on every address of the node, and on 127.0.0.0/8 for the node itself, TCP and UDP; not on `::1`. Upstream's nftables mode uses the primary addresses unless `--nodeport-addresses` names more, and serves loopback over TCP only. A port the servers or the node use themselves is no node port, whatever the range |
-| Service proxy | nftables only, table `v8s-proxy`; no iptables or IPVS mode |
-| Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
+| TLS | 1.3 only; older clients cannot connect |
+| Keys and signatures | ECDSA P-384, service-account tokens `ES384` |
+| Pod and Service ranges | `10.42.0.0/16`, `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
+| Pods to node ports | pods do not reach 10250; `--allow-pods-to-kubelet` opens it |
+| Kubelet port | client certificates only; `--kubelet-token-auth` adds bearer tokens |
+| Node ports | on every address of the node, but not on `::1` |
+| Service proxy | nftables only |
+| Pod traffic between nodes | always encrypted (WireGuard) |
 | NetworkPolicy | enforced without an addon |
-| Seccomp | containers without a profile run under the runtime's default profile |
-| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding; `system:masters` is all-powerful as upstream, but no credential with it is issued. Users and groups named `vibernetes:…` are the server's own: a request for a client certificate and constrained impersonation are refused for them as for `system:masters` |
-| Audit | always on: without `--audit-policy-file` level Metadata for every request, in `<data-dir>/audit.log`, a request that failed authentication included. An object above 1 MiB is left out of its event, which `audit.k8s.io/truncated` says. `--audit-log-maxsize` and `--audit-log-maxbackup` take no `0`. `responseStatus` holds the code alone |
-| Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
-| Node identity | a node name belongs to the keys of the machine that joined first; a certificate of `system:node:<name>` for another key is refused, whoever signed it, and signers issue none; `vibernetes node revoke` and `allow` change it ([security.md](security.md#node-identity)) |
-| Kubelet serving certificates | approved for the node's own names and addresses, by an authority of their own; upstream leaves them to an administrator |
-| Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
-| Health checks | `ping`, `log`, `etcd` (the store takes writes), `consensus` on a replicated server, and on `/readyz` `etcd-readiness`, `leader`, `replica` (a server that waits for a KMS service), `informer-sync` and `shutdown`; `kms-providers` with a KMS plugin. `autoregister-completion` and upstream's `poststarthook/…` are there under upstream's names for what this server does too; hooks of what it does not have, such as the identity leases of API servers, are not. The checks of the controller manager, one for each controller under its name there such as `deployment-controller`, are on `/readyz` instead of a port of their own, and fail until the controller has begun to work; upstream's always pass |
-| Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
-| Host ports | 6443, 10250, the WireGuard port, the server-to-server port, the port of `--kubelet-healthz-port` and that of the service proxy's health endpoint (10256), loopback or not, cannot be host ports of pods. `kubectl exec`, `attach` and `port-forward` reach containerd although a pod has its streaming port as host port |
-| API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
-| Resource manager state | `cpu-assignments.json`, `memory-assignments.json` and `device-plugins/device-allocations.json` under `/var/lib/kubelet`, in a format of their own; the kubelet's `cpu_manager_state`, `memory_manager_state` and `kubelet_internal_checkpoint` are neither read nor written |
-| Resource manager misconfiguration | the node starts and refuses every pod with the reason; the kubelet does not start |
-| Eviction for disk space or inodes | what the pods hold is measured anew before one is chosen, stopped containers included, and nobody is evicted while it is uncertain who comes first, for up to 2 minutes; an emptyDir with more or deeper directories than can be measured (paths over 4096 bytes, or over 2 MiB of them below level 64) counts as over every limit on it and puts its pod first within its priority; upstream goes by figures up to a minute or more old |
-| Logs | plain text, or with `--logging-format=json` JSON whose keys are `timestamp`, `level`, `target` and `fields` and not klog's; level by `--log-level` or `V8S_LOG` |
+| Seccomp | the runtime's default profile for containers that name none |
+| Admin identity | group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding. No credential with `system:masters` is issued. Users and groups named `vibernetes:…` are the server's own |
+| Audit | always on, level Metadata without a policy. An object above 1 MiB is left out of its event |
+| Node join | the hash in a token file is `sha384:`, not kubeadm's `sha256:` |
+| Node identity | a node name belongs to the machine that joined first ([security.md](security.md#node-identity)) |
+| Kubelet serving certificates | approved for the node's own name and addresses |
+| Health checks | need credentials unless `--anonymous-health-checks`. The controllers' checks are on `/readyz` and fail until the controller works |
+| Host ports | ports of the cluster itself cannot be host ports of pods |
+| Request timeout | 60 s, fixed |
+| Priority and Fairness | always on; the admin group is exempt |
+| Resource managers | state files have a format of their own. With a configuration the machine cannot honour the node starts and refuses every pod |
+| Eviction for disk space | what pods hold is measured anew first, for up to 2 minutes |
+| Logs | plain text, or JSON with other keys than klog's |
 
 ## Flags that do not exist
 
-The complete flag lists are `vibernetes server --help` and
-`vibernetes agent --help`; `--config` reads the same flags from a file.
-Upstream's own configuration files are read by `--authentication-config` and
-`--authorization-config`
-([install.md § Users and permissions from other systems](install.md#users-and-permissions-from-other-systems)),
-`--admission-control-config-file`, `--encryption-provider-config`,
-`--audit-policy-file`, `--scheduler-config` and
-`--image-credential-provider-config`. In particular there is no equivalent of:
+`vibernetes server --help` and `vibernetes agent --help` are complete. There is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
-- `--audit-log-mode`, `--audit-log-format`, `--audit-webhook-mode`,
-  `--audit-webhook-version` and the audit batching, backoff and truncation flags:
-  the webhook works in batches with upstream's default bounds, one at a time
-  ([operations.md § Logs](operations.md#logs))
-- `--etcd-servers` and every other etcd flag
+- the `--etcd-*` flags
+- the audit flags for mode, format, version, batching and truncation
 - `--authorization-mode` (use `--authorization-config`), `--anonymous-auth`
-- `-v`, `--v` (the level is `--log-level`)
-- KubeletConfiguration files, and kubelet flags other than those for labels,
-  taints, pod and process limits, eviction, image collection, container logs,
-  shutdown, swap, kernel settings, reservations and the CPU, memory and topology
-  managers
-  ([install.md § Node registration and limits](install.md#node-registration-and-limits),
-  [install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
-- kube-proxy flags, `--proxy-mode`; `--healthz-bind-address` is
-  `--proxy-healthz-bind-address`
+- `-v` (use `--log-level`)
+- KubeletConfiguration files, and kubelet flags that `--help` does not list
+- kube-proxy flags; `--healthz-bind-address` is `--proxy-healthz-bind-address`

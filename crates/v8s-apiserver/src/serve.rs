@@ -8,7 +8,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -133,8 +133,6 @@ pub struct ConnectionInfo {
     known: AtomicBool,
     /// Requests answered 401 while that was not so.
     refused: AtomicU32,
-    /// Bytes of the answers on it that wait for the client in its streams.
-    handed: Arc<AtomicUsize>,
 }
 
 /// Groups of the identities of a node: of its agent, and of its service proxy and pod
@@ -189,10 +187,6 @@ impl ConnectionInfo {
         status == http::StatusCode::UNAUTHORIZED
             && !self.known.load(Ordering::Relaxed)
             && (self.place.is_proven() || self.refused.fetch_add(1, Ordering::Relaxed) > 0)
-    }
-
-    pub(crate) fn handed(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.handed)
     }
 
     /// Ends the connection, whatever is still being sent on it.
@@ -655,7 +649,6 @@ impl<H: Handler> Connection<H> {
             place,
             known: AtomicBool::new(is_local),
             refused: AtomicU32::new(0),
-            handed: Arc::default(),
         });
         let (activity, open) = watch::channel(0);
         let activity = Activity(activity);

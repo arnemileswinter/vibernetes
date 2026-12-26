@@ -66,7 +66,7 @@ use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{Answered, Body, BoxError, ConnectionInfo, Handler, full};
 use crate::settle::settled;
 use crate::streaming::Streaming;
-use crate::unread::Held;
+use crate::unread;
 use crate::version;
 use crate::zpages::Process;
 
@@ -114,12 +114,6 @@ fn response(code: StatusCode, content_type: &'static str, body: Body) -> Respons
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    response
-}
-
-/// `response`, whose body keeps so much in memory and does not say so itself.
-fn holding(mut response: Response<Body>, bytes: usize) -> Response<Body> {
-    response.extensions_mut().insert(Held(bytes));
     response
 }
 
@@ -259,7 +253,6 @@ impl Rendering<'_> {
         let list = list
             .finish(&gvk.api_version(), &kind, &meta.to_value())
             .map_err(Status::internal_error)?;
-        let kept = held.min(HELD_LIST_BYTES) + length(&items);
         let encodings = self.encodings.clone();
         let sent = items
             .into_iter()
@@ -268,8 +261,7 @@ impl Rendering<'_> {
         let parts = std::iter::once(Ok(list.head))
             .chain(sent)
             .chain(std::iter::once(Ok(Bytes::from_static(list.tail))));
-        let response = response(StatusCode::OK, PROTOBUF, body::pulled(parts));
-        Ok(holding(response, kept))
+        Ok(response(StatusCode::OK, PROTOBUF, body::pulled(parts)))
     }
 
     /// A list that did not end with its first page. It is sent while it is read, so
@@ -308,8 +300,6 @@ impl Rendering<'_> {
         } else {
             None
         };
-        // Of the pages one is read at a time, and one part is encoded.
-        let page = length(&first);
         let mut expected = Sent::default();
         let mut ready = Some(first);
         if protobuf || cursor.is_limited() {
@@ -383,8 +373,7 @@ impl Rendering<'_> {
                 let _ = sender.send(Err(error)).await;
             }
         });
-        let response = response(StatusCode::OK, content_type, body::fed(receiver));
-        Ok(holding(response, LIST_PART_BYTES + page))
+        Ok(response(StatusCode::OK, content_type, body::fed(receiver)))
     }
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
@@ -411,9 +400,7 @@ impl Rendering<'_> {
                     parts.push(item);
                 }
                 parts.push(Bytes::from_static(b"]}\n"));
-                let kept = length(&parts);
-                let response = response(StatusCode::OK, JSON, body::parts(parts));
-                return Ok(holding(response, kept));
+                return Ok(response(StatusCode::OK, JSON, body::parts(parts)));
             }
             Transform::None => {
                 let items = items
@@ -1211,8 +1198,9 @@ impl Api {
         let mut response = result.unwrap_or_else(|status| error(&status));
         classification.stamp(response.headers_mut());
         if !limits::is_long_running(&info) {
-            let limits = &self.limits;
-            response = limits.bound_unread(&user, &classification, &connection, is_http1, response);
+            // An HTTP/1.1 connection has no other answer to go on with.
+            let connection = is_http1.then(|| connection.clone());
+            response = unread::bound(connection, response);
         }
         audited.respond(match withdrawal {
             Some(withdrawal) => response.map(|body| withdrawal.ending(body)),
@@ -1236,10 +1224,6 @@ async fn client_answered(answered: Option<&Answered>) {
 /// About the length of the parts a long list is sent in. Each is made when the client
 /// has taken the one before.
 const LIST_PART_BYTES: usize = 64 * 1024;
-
-fn length(parts: &[Bytes]) -> usize {
-    parts.iter().map(Bytes::len).sum()
-}
 
 /// How many items a protobuf list holds and how long their messages are together.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

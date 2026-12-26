@@ -730,12 +730,7 @@ kubectl top nodes
   `failurePolicy: Fail` the request is refused, with `Ignore` it goes on.
   Webhooks of other targets are not held up.
 - A request that is not long-running ends after 60 s. Its answer may take longer
-  to send, but ends when the client takes less than 64 KiB in 60 s. Answers of
-  more than 4 KiB wait for their clients in a sixteenth of the memory of the
-  server process, at least 64 MiB, of which a quarter is for the vital priority
-  levels named above. When that is full, whoever has the most in it loses the
-  answer that has waited longest, if the client has not read for a second (ten
-  for the vital levels); at twice as much, also one that is being read.
+  to send, but ends when the client takes less than 64 KiB in 60 s.
 - The server holds 512 connections of authenticated clients, 256 more of nodes
   and 64 more of programs on its own machine. For every 8 MiB of memory above
   2 GiB, that of the machine or its cgroup limit, it holds two more of

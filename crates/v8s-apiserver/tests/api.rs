@@ -1419,7 +1419,7 @@ async fn a_node_renews_its_lease_while_others_never_finish_their_bodies() {
 
 #[tokio::test]
 async fn nobody_waits_for_who_leaves_answers_unread() {
-    // The least memory for objects and for answers there is.
+    // The least memory for objects there is.
     let limits = RequestLimits::new(&limits::Config {
         max_decoded_bytes: 0,
         ..limits::Config::default()
@@ -1447,7 +1447,7 @@ async fn nobody_waits_for_who_leaves_answers_unread() {
         let bindings = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
         let bound = admin.post(bindings, &grant).await;
         assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
-        for _ in 0..12 {
+        for _ in 0..4 {
             let mut reader = server.client(Some((user, "devs"))).await;
             let accept = [("accept", PROTOBUF)];
             let answer = reader.send(Method::GET, CONFIGMAPS, &accept, "").await;

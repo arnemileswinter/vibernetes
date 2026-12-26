@@ -139,11 +139,11 @@ fn every_family_is_updated_outside_the_tests() {
 #[test]
 fn a_list_an_uncalled_function_and_a_test_do_not_count() {
     let source = r#"
-static USED: CounterVec<0> = CounterVec::new("used");
-static LISTED: CounterVec<0> = CounterVec::new("listed");
-static ANSWERED: CounterVec<0> = CounterVec::new("answered");
-static UNCALLED: GaugeVec<1> = GaugeVec::new("uncalled");
-pub(crate) static TESTED: HistogramVec<0> = HistogramVec::new("tested");
+static USED: CounterVec<0> = CounterVec::new("v8s_used");
+static LISTED: CounterVec<0> = CounterVec::new("v8s_listed");
+static ANSWERED: CounterVec<0> = CounterVec::new("v8s_answered");
+static UNCALLED: GaugeVec<1> = GaugeVec::new("v8s_uncalled");
+pub(crate) static TESTED: HistogramVec<0> = HistogramVec::new("v8s_tested");
 pub static METRICS: Group = Group(&[&USED, &LISTED, &ANSWERED, &UNCALLED, &TESTED]);
 pub fn used() {
     USED.get().inc();

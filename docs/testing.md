@@ -217,7 +217,8 @@ and ends at the first that fails:
 | `node-lost` | with the agent cut off the network, a Deployment's pod is not replaced, a StatefulSet's pod is, or a static, a DaemonSet's or a tolerating pod goes; or an old pod still runs when the agent is back |
 | `all-silent` | a pod is evicted while no node is ready |
 | `drain` | `kubectl drain` ends against a PodDisruptionBudget, or does not once the budget allows it |
-| `shutdown` | in a reboot a critical pod stops before an ordinary one, their status does not say why they ended, or the node does not run its pods again |
+| `restarted` | a restart of the agent or the server stops a container |
+| `shutdown` | in a reboot of the agent, then of the server, a pod that takes 10 s to stop does not get to its last act or finds no API then, a critical pod stops before an ordinary one, their status does not say why they ended, or the node does not run its pods again |
 
 After each step it runs `converge-check --compare-only`, if there is one beside it.
 For the pressure steps it restarts the agent with thresholds just below what the

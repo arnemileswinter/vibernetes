@@ -22,7 +22,10 @@ UNUSED = "registry.k8s.io/pause:3.9"
 MI = 1024 * 1024
 SLEEP = "sleep infinity"
 STOPS_AT_ONCE = "trap 'exit 0' TERM; sleep infinity & wait"
-STOPS_LATE = "trap 'sleep 5; exit 0' TERM; sleep infinity & wait"
+# Its last act shows whether it had its time, and whether the API was there to the end.
+LAST_ACTS = "/var/lib/eviction-check"
+SAY_API = "wget --no-check-certificate -T 3 -O - https://$KUBERNETES_SERVICE_HOST/version 2>&1"
+STOPS_LATE = f"trap 'sleep 10; {SAY_API} >/data/last; exit 0' TERM; sleep infinity & wait"
 
 kubectl = Kubectl()
 
@@ -287,18 +290,33 @@ def drain():
     ready("db", NODE)
 
 
-def shutdown():
-    """A machine that shuts down stops ordinary pods before critical ones, says so, and is back after the boot."""
-    kubectl.apply(pod("ordinary", STOPS_LATE), pod("critical", STOPS_AT_ONCE, priorityClassName="system-node-critical"))
-    ready("ordinary")
-    ready("critical")
-    boot = kubectl.get("node", NODE)["status"]["nodeInfo"]["bootID"]
+def goes_down(node):
+    """Reboots the machine and returns for how long it was down to the cluster."""
+    late, soon = f"ordinary-{node}", f"critical-{node}"
+    ordinary = pod(late, STOPS_LATE, terminationGracePeriodSeconds=20)
+    ordinary["spec"]["volumes"] = [{"name": "data", "hostPath": {"path": LAST_ACTS, "type": "DirectoryOrCreate"}}]
+    critical = pod(soon, STOPS_AT_ONCE, priorityClassName="system-node-critical")
+    for each in (ordinary, critical):
+        each["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
+    vm(node, f"rm -rf {LAST_ACTS}")
+    kubectl.apply(ordinary, critical)
+    ready(late)
+    ready(soon)
+    boot = kubectl.get("node", node)["status"]["nodeInfo"]["bootID"]
+    began = time.monotonic()
     # The connection ends with the machine.
-    run([VM, "ssh", NODE, "systemctl reboot"])
-    wait("the machine boots", lambda: kubectl.get("node", NODE)["status"]["nodeInfo"]["bootID"] != boot, 300)
-    node_ready(NODE, "True")
+    run([VM, "ssh", node, "systemctl reboot"])
+    wait(f"{node} boots", lambda: kubectl.get("node", node)["status"]["nodeInfo"]["bootID"] != boot, 300)
+    node_ready(node, "True")
+    took = time.monotonic() - began
+    said = vm(node, f"cat {LAST_ACTS}/last 2>/dev/null || true")
+    if not said:
+        raise Failed(f"{late} was killed before its last act")
+    # Any answer will do, a refusal too.
+    if "HTTP/1" not in said and "gitVersion" not in said:
+        raise Failed(f"{late} did not reach the API at its end: {said.strip()[-200:]}")
     ended = []
-    for name in ("ordinary", "critical"):
+    for name in (late, soon):
         found = get(name)
         status = found["status"]
         if (status["phase"], status.get("reason")) != ("Failed", "Terminated"):
@@ -308,9 +326,36 @@ def shutdown():
         ended.append(status["containerStatuses"][0]["state"]["terminated"]["finishedAt"])
     if ended[1] < ended[0]:
         raise Failed(f"the critical pod ended at {ended[1]}, the ordinary one at {ended[0]}")
+    journal = vm(node, f"journalctl -b -1 -u {UNIT} -o cat")
+    for bad in ("did not stop within their time", "not every pod was stopped and reported"):
+        if bad in journal:
+            raise Failed(f"the agent of {node} says: {bad}")
+    kubectl("-n", NAMESPACE, "delete", "pod", late, soon)
+    vm(node, f"rm -rf {LAST_ACTS}")
+    return f"{node} {took:.0f} s"
+
+
+def shutdown():
+    """A machine that shuts down stops ordinary pods before critical ones, says so, and is back after the boot."""
+    took = [goes_down(node) for node in (NODE, OTHER)]
     for app in ("static", "everywhere", "db"):
         ready(app, NODE)
-    kubectl("-n", NAMESPACE, "delete", "pod", "ordinary", "critical")
+    return ", ".join(took)
+
+
+def restarted():
+    """A restart of the units alone leaves the containers of every pod running, and is quick."""
+    took = []
+    for node in (NODE, OTHER):
+        of_pods = "crictl ps -q | sort"
+        before = vm(node, of_pods)
+        began = time.monotonic()
+        vm(node, f"systemctl restart {UNIT}")
+        took.append(f"{node} {time.monotonic() - began:.1f} s")
+        wait("the API answers", lambda: kubectl.get("nodes"))
+        if before != vm(node, of_pods):
+            raise Failed(f"{node} runs other containers after the restart")
+    return ", ".join(took)
 
 
 def converging(step):
@@ -356,6 +401,7 @@ STEPS = (
     node_lost,
     all_silent,
     drain,
+    restarted,
     shutdown,
 )  # fmt: skip
 main(__doc__.splitlines()[0], [converging(step) for step in STEPS], cleanup)

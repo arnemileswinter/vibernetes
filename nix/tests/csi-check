@@ -187,7 +187,7 @@ def node_restart():
 
 def expand():
     """A volume in use grows, the filesystem with it."""
-    before = int(in_pod("df -k /data | tail -n 1 | awk '{print $2}'"))
+    before = int(in_pod("df -kP /data | tail -n 1 | awk '{print $2}'"))
     kubectl(
         "-n", NAMESPACE, "patch", "pvc", "data", "-p", '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
     )
@@ -195,7 +195,7 @@ def expand():
         "the claim has 2Gi",
         lambda: kubectl.get("-n", NAMESPACE, "pvc", "data")["status"]["capacity"]["storage"] == "2Gi",
     )
-    after = int(in_pod("df -k /data | tail -n 1 | awk '{print $2}'"))
+    after = int(in_pod("df -kP /data | tail -n 1 | awk '{print $2}'"))
     if after < before * 1.8:
         raise Failed(f"the filesystem had {before} KiB and has {after}")
     expect_kept()

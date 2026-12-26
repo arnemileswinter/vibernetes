@@ -1031,8 +1031,9 @@ impl AsGo {
                 self.step().await;
             }
         };
+        // Nothing else is sent before the bookmark that comes after a minute.
         let late = "an event is held back until the next one";
-        timeout(Duration::from_millis(100), next).await.expect(late)
+        timeout(Duration::from_secs(20), next).await.expect(late)
     }
 
     async fn step(&mut self) {

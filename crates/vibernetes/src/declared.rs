@@ -67,9 +67,7 @@ pub fn remembered(store: &Store) -> Result<Vec<String>, Error> {
     let kept = store
         .range(Range {
             prefix: SEEN.as_bytes(),
-            after: None,
-            revision: None,
-            limit: 0,
+            ..Range::default()
         })
         .map_err(|error| error.to_string())?;
     let mut entries: Vec<_> = kept

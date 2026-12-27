@@ -129,6 +129,8 @@ pub struct Range<'a> {
     pub revision: Option<Revision>,
     /// Largest number of keys to return; zero for all.
     pub limit: usize,
+    /// Count the keys after the page too, which visits every one of them.
+    pub count: bool,
 }
 
 /// What the store holds, for whoever reports on it.
@@ -147,8 +149,10 @@ pub struct Page {
     pub items: Vec<KeyValue>,
     /// The revision the page was read at.
     pub revision: Revision,
-    /// Keys under the prefix after the last one returned.
-    pub remaining: u64,
+    /// Whether there are keys under the prefix after the last one returned.
+    pub more: bool,
+    /// How many, if the range asked to count them.
+    pub remaining: Option<u64>,
 }
 
 /// Takes a transaction to the server that leads the log and returns what
@@ -579,25 +583,13 @@ impl Store {
 
     pub fn range(&self, range: Range<'_>) -> Result<Page, RangeError> {
         let state = self.read();
-        let Range {
-            prefix,
-            after,
-            revision,
-            limit,
-        } = range;
-        match state.page(prefix, after, revision, limit, &self.shared.limits) {
-            Ok((items, remaining)) => Ok(Page {
-                items,
-                revision: revision.unwrap_or(state.revision),
-                remaining,
-            }),
-            Err(ReadAt::Compacted) => Err(RangeError::Compacted {
-                current: state.revision,
-            }),
-            Err(ReadAt::Future) => Err(RangeError::FutureRevision {
-                current: state.revision,
-            }),
-        }
+        let current = state.revision;
+        state
+            .page(range, &self.shared.limits)
+            .map_err(|error| match error {
+                ReadAt::Compacted => RangeError::Compacted { current },
+                ReadAt::Future => RangeError::FutureRevision { current },
+            })
     }
 
     /// Number of keys under `prefix` and the revision it was counted at.

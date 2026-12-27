@@ -90,9 +90,7 @@ async fn start_again(settings: &Settings) -> Member {
 fn tokens() -> v8s_store::Range<'static> {
     v8s_store::Range {
         prefix: b"vibernetes/join/token/",
-        after: None,
-        revision: None,
-        limit: 0,
+        ..v8s_store::Range::default()
     }
 }
 

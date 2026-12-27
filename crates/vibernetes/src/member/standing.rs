@@ -121,9 +121,7 @@ pub(super) async fn admit(
     let until = end_from(now);
     let earlier = admitting.store.range(Range {
         prefix: ADMITTED,
-        after: None,
-        revision: None,
-        limit: 0,
+        ..Range::default()
     });
     let mut ops: Vec<Op> = earlier
         .ok()?

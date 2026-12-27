@@ -379,9 +379,7 @@ impl Token {
         let kept = store
             .range(Range {
                 prefix: JOINS,
-                after: None,
-                revision: None,
-                limit: 0,
+                ..Range::default()
             })
             .map_err(|e| e.to_string())?;
         let mut ops = Vec::new();
@@ -981,9 +979,7 @@ fn readmit(net: &Net<Tls>, store: &Store) {
     let now = unix(SystemTime::now());
     let Ok(kept) = store.range(Range {
         prefix: ADMITTED,
-        after: None,
-        revision: None,
-        limit: 0,
+        ..Range::default()
     }) else {
         return;
     };

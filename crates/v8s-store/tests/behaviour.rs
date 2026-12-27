@@ -290,13 +290,14 @@ async fn pages_read_the_pinned_revision_while_writes_continue() {
         .range(Range {
             prefix: b"p/",
             limit: 7,
+            count: true,
             ..Range::default()
         })
         .unwrap();
-    assert_eq!(first.remaining, 23);
+    assert_eq!((first.more, first.remaining), (true, Some(23)));
     let mut items = first.items.clone();
 
-    let mut remaining = first.remaining;
+    let mut remaining = 23;
     let mut round = 0;
     while remaining > 0 {
         // Change keys on both sides of the cursor between pages.
@@ -320,11 +321,15 @@ async fn pages_read_the_pinned_revision_while_writes_continue() {
             after: Some(&after),
             revision: Some(first.revision),
             limit: 7,
+            count: true,
         };
         let page = store.range(range).unwrap();
         assert_eq!(page.revision, first.revision);
-        assert_eq!(page.remaining, remaining - page.items.len() as u64);
-        remaining = page.remaining;
+        remaining -= page.items.len() as u64;
+        assert_eq!(
+            (page.more, page.remaining),
+            (remaining > 0, Some(remaining))
+        );
         items.extend(page.items);
     }
     assert_eq!(items, full.items);
@@ -360,6 +365,7 @@ async fn unpinned_and_expired_revisions_are_compacted() {
         after: Some(b"p/0"),
         revision: Some(revision),
         limit: 1,
+        count: false,
     };
 
     // A complete read pins nothing.

@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Differences from upstream Kubernetes
 
 The API implemented is Kubernetes v1.38. This page lists what a kubectl

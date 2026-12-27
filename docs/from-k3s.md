@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Coming from k3s
 
 Much will look familiar: one binary, the same default ranges for pods and

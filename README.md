@@ -1,4 +1,9 @@
-# Vibernetes
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo.svg" alt="Vibernetes" width="415">
+  </picture>
+</h1>
 
 [![conformance](https://github.com/arnemileswinter/vibernetes/actions/workflows/conformance.yml/badge.svg?branch=main)](https://github.com/arnemileswinter/vibernetes/actions/workflows/conformance.yml)
 [![ci](https://github.com/arnemileswinter/vibernetes/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arnemileswinter/vibernetes/actions/workflows/ci.yml)

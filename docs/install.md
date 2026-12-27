@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Install
 
 `vibernetes server` runs a control plane and, unless told otherwise, a node on

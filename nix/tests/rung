@@ -6,6 +6,7 @@ per failed test) to an output directory. See docs/testing.md.
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -174,7 +175,8 @@ def smoke_steps(kubectl):
 def run_smoke(kubeconfig, out, log):
     kubectl = [tool("kubectl"), f"--kubeconfig={kubeconfig}", "--request-timeout=20s"]
     cases = []
-    for name, argv, stdin in smoke_steps(kubectl):
+    steps = smoke_steps(kubectl)
+    for name, argv, stdin in steps:
         log.write(f"\n$ {' '.join(argv)}\n")
         log.flush()
         result = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -189,7 +191,7 @@ def run_smoke(kubeconfig, out, log):
         + "".join(cases)
         + "</testsuite></testsuites>\n"
     )
-    return len(cases)
+    return {name for name, _, _ in steps}
 
 
 def run_ginkgo(name, kubeconfig, out, log, args, extra):
@@ -203,14 +205,15 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
     if args.json:
         common.append(f"--kube-api-content-type={JSON_CONTENT_TYPE}")
     filters = ginkgo_filters(name, args.focus)
-    expected = RUNGS[name][2]
+    selected = dry_run(name, out / "selection")
+    if len(selected) != RUNGS[name][2]:
+        sys.exit(f"rung {name} selects {len(selected)} tests, not {RUNGS[name][2]}")
     if args.focus:
         # ginkgo cannot intersect two focus expressions: the rung's own stays out, so check the selection.
-        selected = dry_run(name, out / "selection", args.focus)
-        outside = selected - dry_run(name, out / "selection")
+        whole, selected = selected, dry_run(name, out / "selection", args.focus)
+        outside = selected - whole
         if outside:
             sys.exit(f"--focus selects tests outside rung {name}: {sorted(outside)[0]}")
-        expected = len(selected)
     passes = [[tool("e2e.test")] + common + filters + ["--ginkgo.no-color"] + extra]
     if args.parallel > 1:
         # Serial tests cannot share the cluster with others: run them in a second pass.
@@ -228,7 +231,7 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
         code = subprocess.run(argv, cwd=out, stdout=log, stderr=subprocess.STDOUT).returncode
         if code != 0:
             ended.append(f"{pathlib.Path(argv[0]).name} ended with {code}")
-    return expected, ended
+    return selected, ended
 
 
 def main():
@@ -293,16 +296,21 @@ def main():
     cases = [case for junit in sorted(out.glob("*junit_*.xml")) for case in read_junit(junit)]
     # e2e.test reports suite setup and teardown as test cases of their own.
     tests = [c for c in cases if args.rung == "smoke" or TAG in c[0]]
-    passed = sum(1 for c in tests if c[1] == "passed")
+    # By name: a test that passed twice does not stand in for one that did not run.
+    names = [c[0] for c in tests if c[1] == "passed"]
+    passed = len(expected.intersection(names))
+    if sorted(names) != sorted(expected):
+        odd = sorted((collections.Counter(names) - collections.Counter(expected)).keys())
+        ended += [f"passed more than once or not selected: {name}" for name in odd[:5]]
     failed = [c for c in tests if c[1] == "failed"]
     suite = [c for c in cases if c not in tests and c[1] == "failed"]
     failures = suite + failed
     (out / "failures.txt").write_text("".join(f"{name}\t{message}\n" for name, _, message in failures))
     content_type = "n/a" if args.rung == "smoke" else ("json" if args.json else "protobuf")
-    verdict = "PASS" if passed == expected and not failures and not ended else "FAIL"
+    verdict = "PASS" if passed == len(expected) and not failures and not ended else "FAIL"
     summary = (
-        f"{verdict} rung={args.rung} server={server} content-type={content_type} expected={expected} "
-        f"passed={passed} failed={len(failed)} skipped={expected - passed - len(failed)} suite-failures={len(suite)} "
+        f"{verdict} rung={args.rung} server={server} content-type={content_type} expected={len(expected)} "
+        f"passed={passed} failed={len(failed)} skipped={len(expected) - passed - len(failed)} suite-failures={len(suite)} "
         f"seconds={int(time.monotonic() - started)} out={out}"
     )
     (out / "summary.txt").write_text(summary + "\n")

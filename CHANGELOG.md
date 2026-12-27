@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.0-rc.3](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.2...v1.0.0-rc.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** bump peak_alloc from 0.2.1 to 0.3.0 ([#5](https://github.com/arnemileswinter/vibernetes/issues/5)) ([4b78304](https://github.com/arnemileswinter/vibernetes/commit/4b78304f431aa1455c7e9291fd2e75758ac42775))
+* **node:** a container waits for the service of the API server ([#17](https://github.com/arnemileswinter/vibernetes/issues/17)) ([da0d989](https://github.com/arnemileswinter/vibernetes/commit/da0d98936961e2858945b2aab65ac5051440cb4c))
+* **node:** state files do not take the names of the kubelet's ([#18](https://github.com/arnemileswinter/vibernetes/issues/18)) ([d038f32](https://github.com/arnemileswinter/vibernetes/commit/d038f328c694346e7c4074b0d374c4b686d5b304))
+
 ## [1.0.0-rc.2](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.1...v1.0.0-rc.2) (2026-12-26)
 
 

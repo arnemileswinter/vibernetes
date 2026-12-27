@@ -188,14 +188,32 @@ because a kubelet needs `CAP_SYS_ADMIN` and containerd's socket. To keep a serve
 pods, run it with `--disable-agent`: the unit then has a read-only filesystem and next to no
 capabilities.
 
+## Checking a release
+
+A maintainer signs the tag of a release with one of these OpenPGP keys, which are in
+[`.github/release-keys.asc`](../.github/release-keys.asc) and at
+<https://github.com/arnemileswinter.gpg>:
+
+- `F48C D191 3351 3A92 47C9 E507 3108 2D27 5F6F 31F9`
+- `7C4F E9DF CEF2 4196 1008 C8DA 3D02 E7D5 7B53 5A09`
+
+The release workflow builds nothing for a tag without such a signature. Whoever can write to
+the repository can change that workflow, so check for yourself, in a clone, that the signature
+is good and from one of these keys, and that the files were built from the tag:
+
+```sh
+gpg --import .github/release-keys.asc
+git verify-tag <tag>
+gh attestation verify <file> --repo arnemileswinter/vibernetes --source-ref refs/tags/<tag>
+```
+
 ## Vulnerability response
 
 1. A report arrives through GitHub's private vulnerability reporting. A maintainer confirms it
    and sets severity and affected versions.
 2. The fix lands on `main`; for an embargoed issue it is prepared in the advisory's private fork.
-3. The maintainer merges the release pull request and signs the tag. The release workflow
-   publishes the files with attestations: `gh attestation verify <file> --repo
-   arnemileswinter/vibernetes`.
+3. The maintainer merges the release pull request and [signs the tag](#checking-a-release),
+   which publishes the files.
 4. The advisory is published with a CVE.
 
 Automated: `cargo deny` and CodeQL on every pull request, advisories every day (each becomes an
@@ -207,9 +225,9 @@ The workflows depend on these and cannot set them:
 
 - Private vulnerability reporting, Dependabot alerts and security updates, secret scanning with
   push protection. CodeQL default setup stays off, as `codeql.yml` is the advanced one.
-- Rules for `main`: squashed pull requests only, no force push, linear history, required checks
+- Rules for `main`: pull requests only, squashed or merged, no force push, required checks
   `check`, `deny`, `workflows`, `conformance-passed`, `analyze (rust)`, `analyze (actions)`.
-- Rules for tags `v*`: never moved or deleted.
+- Rules for tags `v*`: never moved or deleted. Releases are immutable.
 - Actions secret `RELEASE_PLEASE_TOKEN`: a fine-grained token with write access to contents and
   pull requests. Without it the release and nixpkgs pull requests start no checks.
 - Scheduled workflows stop after 60 days without activity in the repository; enable them again

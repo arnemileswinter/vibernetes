@@ -221,11 +221,14 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
             [tool("e2e.test")] + common + filters
             + ["--ginkgo.no-color", "--ginkgo.label-filter=Serial", "--report-prefix=serial_"] + extra,
         ]
+    ended = []
     for argv in passes:
         log.write(f"\n$ {' '.join(argv)}\n")
         log.flush()
-        subprocess.run(argv, cwd=out, stdout=log, stderr=subprocess.STDOUT)
-    return expected
+        code = subprocess.run(argv, cwd=out, stdout=log, stderr=subprocess.STDOUT).returncode
+        if code != 0:
+            ended.append(f"{pathlib.Path(argv[0]).name} ended with {code}")
+    return expected, ended
 
 
 def main():
@@ -267,6 +270,8 @@ def main():
 
     out = (args.out or state / "runs" / f"{args.rung}-{stamp}").resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if any(out.glob("*junit_*.xml")):
+        sys.exit(f"{out} holds the results of another run")
     version = subprocess.run(
         [tool("kubectl"), f"--kubeconfig={kubeconfig}", "--request-timeout=20s", "version", "-o", "json"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -281,9 +286,9 @@ def main():
     with open(out / "e2e.log", "w") as log:
         log.write(f"$ {' '.join(sys.argv)}\nserver: {server}\n")
         if args.rung == "smoke":
-            expected = run_smoke(kubeconfig, out, log)
+            expected, ended = run_smoke(kubeconfig, out, log), []
         else:
-            expected = run_ginkgo(args.rung, kubeconfig, out, log, args, extra)
+            expected, ended = run_ginkgo(args.rung, kubeconfig, out, log, args, extra)
 
     cases = [case for junit in sorted(out.glob("*junit_*.xml")) for case in read_junit(junit)]
     # e2e.test reports suite setup and teardown as test cases of their own.
@@ -294,7 +299,7 @@ def main():
     failures = suite + failed
     (out / "failures.txt").write_text("".join(f"{name}\t{message}\n" for name, _, message in failures))
     content_type = "n/a" if args.rung == "smoke" else ("json" if args.json else "protobuf")
-    verdict = "PASS" if passed == expected and not failures else "FAIL"
+    verdict = "PASS" if passed == expected and not failures and not ended else "FAIL"
     summary = (
         f"{verdict} rung={args.rung} server={server} content-type={content_type} expected={expected} "
         f"passed={passed} failed={len(failed)} skipped={expected - passed - len(failed)} suite-failures={len(suite)} "
@@ -302,6 +307,8 @@ def main():
     )
     (out / "summary.txt").write_text(summary + "\n")
     print(summary)
+    for how in ended:
+        print(f"  {how}")
     for name, _, message in failures[:20]:
         print(f"  {name}: {message[:200]}")
     return 0 if verdict == "PASS" else 1

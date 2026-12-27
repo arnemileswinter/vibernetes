@@ -20,6 +20,10 @@ concurrency:
   group: conformance-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Every flake here is pinned in flake.lock: the registry would only be one more server to need.
+  NIX_CONFIG: flake-registry =
+
 jobs:
   build:
     if: >-

@@ -11,6 +11,10 @@ concurrency:
   group: release-${{ github.ref_type }}
   cancel-in-progress: false
 
+env:
+  # Every flake here is pinned in flake.lock: the registry would only be one more server to need.
+  NIX_CONFIG: flake-registry =
+
 jobs:
   # Maintains the release pull request. A maintainer signs the tag on its merge commit;
   # the tag starts the build.

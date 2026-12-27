@@ -12,6 +12,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Every flake here is pinned in flake.lock: the registry would only be one more server to need.
+  NIX_CONFIG: flake-registry =
+
 jobs:
   # Not a check of the flake: the sandbox of a build forbids owners and setgid bits.
   tests:

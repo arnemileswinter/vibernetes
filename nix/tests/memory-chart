@@ -75,7 +75,7 @@ def draw(data, note, dark, surface, ink, muted, grid):
                    f'stroke="{surface}" stroke-width="2"/>')
     for minute in range(0, lasted // 60 + 1, step):
         at = LEFT + minute * 60 / lasted * (WIDTH - LEFT - RIGHT)
-        text(at, bottom + 20, f"{minute} min" if minute else "0", more='text-anchor="middle"')
+        text(at, bottom + 20, f"{minute} min" if minute else "0", more=f'text-anchor="{"end" if at > WIDTH - RIGHT - 20 else "middle"}"')
     return "\n".join([*out, "</svg>", ""])
 
 

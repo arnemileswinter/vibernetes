@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-api"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-apiserver"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-cel"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "cel",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-client"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-consensus"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bytes",
  "redb",
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-controllers"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bytes",
  "k8s-openapi",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-crypto"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2017,11 +2017,11 @@ dependencies = [
 
 [[package]]
 name = "v8s-heap"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 
 [[package]]
 name = "v8s-metrics"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "prometheus-client",
  "thiserror",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-node"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-proxy"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bytes",
  "rustix",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-scheduler"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bytes",
  "serde",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "v8s-store"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bytes",
  "redb",
@@ -2109,7 +2109,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vibernetes"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",

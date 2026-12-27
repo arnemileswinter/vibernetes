@@ -306,7 +306,9 @@ Never make up a token yourself, and read what a standing token means in
 
 ## Three control-plane servers
 
-An odd number of servers; three tolerate the loss of one. Each serves the API, one leads.
+An odd number of servers: three tolerate the loss of one, five the loss of two. There is no
+upper limit, but every write waits for a majority, so more than five seldom pay off. Each
+serves the API, one leads.
 
 ```sh
 vibernetes server --node-ip=192.0.2.10 --cluster-init              # the first

@@ -550,7 +550,7 @@ impl World {
             max_pending_bytes: 20_000,
             max_entry_bytes: 4096,
             snapshot_chunk_bytes: 24,
-            install_timeout_ms: 5000,
+            install_timeout_ms: 600_000,
             max_reads: 64,
             promote_lag_bytes: 2000,
             ..Config::new(id, seed)

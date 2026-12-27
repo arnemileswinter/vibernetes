@@ -26,7 +26,7 @@ first pod runs.
   goes through WireGuard, NetworkPolicy is enforced, and the kubelet port is
   closed to pods.
 - **One server or several.** State is replicated by an embedded Raft; a single
-  server can grow to three and back.
+  server can grow to three or more and back.
 - **The usual tools work.** kubectl, CSI drivers, custom resources, admission
   webhooks, Prometheus and Argo CD.
 

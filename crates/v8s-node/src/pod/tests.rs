@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,7 +30,7 @@ use super::probe::ProbeManager;
 use super::runtime_pod::POD_UID_LABEL;
 use super::sync::Syncer;
 use super::worker::{CLEARED_AT_ONCE, Shared};
-use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
+use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS, SERVICES};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, GrpcRuntime, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
@@ -63,8 +64,19 @@ pub(crate) struct Api {
 
 impl Api {
     pub(crate) fn new(clock: Clock) -> Self {
+        let inner = FakeClient::new();
+        let service = json!({"apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "kubernetes", "namespace": "default"},
+            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "port": 443}]}});
+        let scope = ResourceScope::namespaced(SERVICES, "default");
+        let options = WriteOptions::default();
+        let created = inner
+            .create(&scope, Bytes::from(service.to_string()), &options)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(created, Poll::Ready(Ok(_))));
         Self {
-            inner: FakeClient::new(),
+            inner,
             clock,
             token_requests: Mutex::new(Vec::new()),
             fail_token_requests: AtomicBool::new(false),

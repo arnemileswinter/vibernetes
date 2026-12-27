@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Clock, sys};
 
-pub(super) const FILE: &str = "dra_health_state";
+/// The agent's own file, in its root, in a format the kubelet does not know.
+pub(super) const FILE: &str = "dra-health.json";
 const DEFAULT_TIMEOUT_SECONDS: i64 = 30;
 /// Devices kept per driver; reports of further new devices are ignored.
 const MAX_DEVICES_PER_DRIVER: usize = 16384;

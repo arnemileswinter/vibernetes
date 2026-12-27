@@ -18,7 +18,9 @@ use super::resources::PodCgroup;
 use super::runtime_pod::uid;
 use crate::sys;
 
-const STATE_FILE: &str = "allocated_pods_state";
+/// The agent's own file, in its root. The kubelet's `allocated_pods_state` is another
+/// format, and a kubelet does not start with one it cannot read.
+const STATE_FILE: &str = "pod-allocations.json";
 
 /// The resources of a pod and of each of its init and regular containers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -501,7 +503,7 @@ mod tests {
             None,
             "conditions are not persisted"
         );
-        assert!(!dir.join("allocated_pods_state.tmp").exists());
+        assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
 
         allocations.retain(|uid| uid == "u1");
         assert!(allocations.has("u1"));

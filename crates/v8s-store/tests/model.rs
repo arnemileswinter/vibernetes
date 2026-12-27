@@ -220,7 +220,7 @@ async fn random_transactions_match_the_model() {
                 "seed {seed} prefix {prefix}"
             );
             assert_eq!(page.revision, model.revision);
-            assert_eq!(page.remaining, 0);
+            assert!(!page.more);
             assert_eq!(
                 store.count(prefix.as_bytes()),
                 (page.items.len() as u64, model.revision)

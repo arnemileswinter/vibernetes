@@ -991,6 +991,46 @@ async fn a_long_list_is_read_in_pages_at_one_revision() {
 }
 
 #[tokio::test]
+async fn what_remains_is_counted_at_the_revision_of_the_list() {
+    let f = fixture().await;
+    for i in 0..7 {
+        f.configmap(&format!("cm-{i}"), json!({})).await;
+    }
+    let scope = scope(&CONFIGMAPS);
+    let page = |token: Option<String>| ListOptions {
+        limit: Some(2),
+        continue_token: token,
+        ..ListOptions::default()
+    };
+    let first = f.registry.list(&scope, &page(None)).unwrap();
+    assert_eq!(first.remaining, Some(5));
+
+    // One more, and then two fewer, than the list has.
+    f.configmap("cm-7", json!({})).await;
+    let second = page(first.continue_token);
+    assert_eq!(f.registry.list(&scope, &second).unwrap().remaining, Some(3));
+    for name in ["cm-4", "cm-5", "cm-6"] {
+        let at = target(&CONFIGMAPS, name);
+        f.registry
+            .delete(&f.user, &at, &DeleteOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut cursor = f.registry.cursor(&scope, &second).unwrap();
+    assert_eq!(cursor.next_page().await.unwrap().unwrap().len(), 2);
+    assert_eq!(cursor.remaining(), Some(3));
+    cursor.rewind();
+    assert_eq!(cursor.remaining(), None);
+    cursor.next_page().await.unwrap();
+    assert_eq!(cursor.remaining(), Some(3));
+    let third = page(cursor.continue_token());
+    assert_eq!(f.registry.list(&scope, &third).unwrap().remaining, Some(1));
+
+    let now = f.registry.list(&scope, &page(None)).unwrap();
+    assert_eq!(now.remaining, Some(3));
+}
+
+#[tokio::test]
 async fn list_pages_are_consistent_and_expire() {
     let config = Config {
         snapshot_ttl: Duration::from_millis(50),

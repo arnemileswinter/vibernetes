@@ -362,9 +362,7 @@ fn all(store: &Store) -> Result<Vec<Recorded>, LookupError> {
     let page = store
         .range(Range {
             prefix: PREFIX,
-            after: None,
-            revision: None,
-            limit: 0,
+            ..Range::default()
         })
         .map_err(|error| LookupError(format!("the records of nodes: {error}")))?;
     let records = page.items.iter().filter_map(|item| {
@@ -880,9 +878,7 @@ impl NodeIdentities<'_> {
             .store()
             .range(Range {
                 prefix: PREFIX,
-                after: None,
-                revision: None,
-                limit: 0,
+                ..Range::default()
             })
             .map_err(Status::internal_error)?;
         let since = now().unix();

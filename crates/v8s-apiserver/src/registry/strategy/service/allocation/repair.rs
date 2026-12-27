@@ -313,6 +313,7 @@ async fn each(
             after: after.as_deref(),
             revision: *revision,
             limit: CHUNK,
+            count: false,
         };
         let page = registry
             .store()
@@ -323,7 +324,7 @@ async fn each(
             let name = item.key.strip_prefix(prefix).unwrap_or_default();
             read(&String::from_utf8_lossy(name), item);
         }
-        if page.remaining == 0 {
+        if !page.more {
             return Ok(());
         }
         after = page.items.last().map(|item| item.key.clone());

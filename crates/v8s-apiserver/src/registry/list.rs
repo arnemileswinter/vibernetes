@@ -80,8 +80,10 @@ pub struct Cursor {
     after: Option<Bytes>,
     revision: Option<u64>,
     taken: usize,
-    /// Keys in the store after the last one read.
-    more: u64,
+    /// The store has keys after the last one read.
+    more: bool,
+    /// How many, once a list of all objects has stopped at its limit.
+    remaining: Option<u64>,
     done: bool,
     view: Option<fn(&Bytes) -> Bytes>,
 }
@@ -136,11 +138,12 @@ impl Cursor {
             0 => PAGE,
             limit => limit.saturating_sub(self.taken).min(PAGE),
         };
-        let batch = if self.selection.is_everything() {
-            want
-        } else {
-            PAGE
-        };
+        let everything = self.selection.is_everything();
+        let batch = if everything { want } else { PAGE };
+        // To count visits all that is left, so only the last page of a limited list does,
+        // and not again after a rewind.
+        let last = self.limit > 0 && self.taken.saturating_add(want) >= self.limit;
+        let count = everything && last && self.remaining.is_none();
         let mut items = Vec::new();
         loop {
             let range = Range {
@@ -148,34 +151,34 @@ impl Cursor {
                 after: self.after.as_deref(),
                 revision: self.revision,
                 limit: batch,
+                count,
             };
             let page = store
                 .range(range)
                 .map_err(|error| unreadable(&error, self.revision, self.continued))?;
             self.revision = Some(page.revision);
-            let mut more = page.remaining;
-            let count = page.items.len();
-            for (index, item) in page.items.into_iter().enumerate() {
+            self.more = page.more;
+            self.remaining = self.remaining.or(page.remaining);
+            let mut read = page.items.into_iter();
+            for item in read.by_ref() {
                 let matches = self.selection.matches(&item.value.bytes);
                 self.after = Some(item.key);
                 if matches {
                     items.push(item.value.bytes);
                     if items.len() == want {
-                        let rest = count.saturating_sub(index + 1);
-                        more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
                         break;
                     }
                 }
             }
-            self.more = more;
-            if more == 0 || items.len() == want {
+            self.more |= read.len() > 0;
+            if !self.more || items.len() == want {
                 break;
             }
             // A selector can match nothing in a collection of any size.
             tokio::task::yield_now().await;
         }
         self.taken = self.taken.saturating_add(items.len());
-        self.done = self.more == 0 || (self.limit > 0 && self.taken >= self.limit);
+        self.done = !self.more || (self.limit > 0 && self.taken >= self.limit);
         Ok(items)
     }
 
@@ -200,7 +203,7 @@ impl Cursor {
     /// Where a list that stopped at its limit goes on, known after its last page.
     #[must_use]
     pub fn continue_token(&self) -> Option<String> {
-        let last = self.after.as_ref().filter(|_| self.done && self.more > 0)?;
+        let last = self.after.as_ref().filter(|_| self.done && self.more)?;
         let revision = i64::try_from(self.revision()).unwrap_or(i64::MAX);
         let start = String::from_utf8_lossy(self.info.relative(last));
         Some(encode_continue(revision, &start))
@@ -210,7 +213,7 @@ impl Cursor {
     /// known without reading them.
     #[must_use]
     pub fn remaining(&self) -> Option<u64> {
-        (self.done && self.more > 0 && self.selection.is_everything()).then_some(self.more)
+        self.remaining.filter(|_| self.done && self.more)
     }
 
     /// The share of the collection the list is of, if not all of it.
@@ -223,7 +226,7 @@ impl Cursor {
     pub fn rewind(&mut self) {
         self.after.clone_from(&self.start);
         self.taken = 0;
-        self.more = 0;
+        self.more = false;
         self.done = false;
     }
 }
@@ -676,7 +679,8 @@ impl Registry {
             after,
             revision: pinned,
             taken: 0,
-            more: 0,
+            more: false,
+            remaining: None,
             done: false,
             view: None,
             info,
@@ -829,33 +833,32 @@ impl Reading<'_> {
             revision: self.pinned,
             // Of the store `0` asks for everything.
             limit: if batch == usize::MAX { 0 } else { batch },
+            count: !filtered && self.limit > 0 && batch == missing,
         };
         let page = store
             .range(range)
             .map_err(|error| unreadable(&error, self.pinned, self.continued))?;
         self.list.revision = page.revision;
         self.pinned = Some(page.revision);
-        let mut more = page.remaining;
-        let count = page.items.len();
-        for (index, item) in page.items.into_iter().enumerate() {
+        let mut read = page.items.into_iter();
+        for item in read.by_ref() {
             self.after = Some(item.key.clone());
             if self.selection.matches(&item.value.bytes) {
                 self.list.items.push(item.value.bytes);
                 self.list.keys.push(item.key);
                 if self.list.items.len() == self.limit {
-                    let rest = count.saturating_sub(index + 1);
-                    more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
                     break;
                 }
             }
         }
+        let more = page.more || read.len() > 0;
         let full = self.limit > 0 && self.list.items.len() == self.limit;
-        if let (true, true, Some(last)) = (full, more > 0, &self.after) {
+        if let (true, true, Some(last)) = (full, more, &self.after) {
             let revision = i64::try_from(self.list.revision).unwrap_or(i64::MAX);
             let start = String::from_utf8_lossy(self.info.relative(last));
             self.list.continue_token = Some(encode_continue(revision, &start));
-            self.list.remaining = (!filtered).then_some(more);
+            self.list.remaining = page.remaining;
         }
-        Ok(more == 0 || full)
+        Ok(!more || full)
     }
 }

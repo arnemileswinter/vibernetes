@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use crate::{Event, KeyValue, Revision, Value};
+use crate::{Event, KeyValue, Page, Range, Revision, Value};
 
 type Index = BTreeMap<Bytes, Value>;
 /// What changed keys looked like at a snapshot's revision; `None` means absent.
@@ -229,18 +229,11 @@ impl State {
         range.take_while(|(key, _)| key.starts_with(prefix)).count() as u64
     }
 
-    /// One page of keys under `prefix` after `after`, as of `revision` (latest
-    /// if `None`), and the number of keys left after the page. The revision is
-    /// pinned when keys are left, so the next page reads the same state.
-    pub fn page(
-        &self,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        revision: Option<Revision>,
-        limit: usize,
-        limits: &Limits,
-    ) -> Result<(Vec<KeyValue>, u64), ReadAt> {
-        let revision = revision.unwrap_or(self.revision);
+    /// The page of keys that `range` asks for. The revision is pinned when keys are
+    /// left, so the next page reads the same state.
+    pub fn page(&self, range: Range<'_>, limits: &Limits) -> Result<Page, ReadAt> {
+        let prefix = range.prefix;
+        let revision = range.revision.unwrap_or(self.revision);
         if revision > self.revision {
             return Err(ReadAt::Future);
         }
@@ -266,26 +259,17 @@ impl State {
             (None, Some(overlay)) => overlay,
             (None, None) => &empty,
         };
-        let mut items = Vec::new();
-        let mut remaining = 0;
-        if let Some(bounds) = bounds(prefix, after) {
-            let merged = Merged {
+        let entries = bounds(prefix, range.after)
+            .map(|bounds| Merged {
                 live: self.index.range::<[u8], _>(bounds).peekable(),
                 past: overlay.range::<[u8], _>(bounds).peekable(),
-            };
-            for (key, value) in merged.take_while(|(key, _)| key.starts_with(prefix)) {
-                if limit == 0 || items.len() < limit {
-                    items.push(KeyValue {
-                        key: key.clone(),
-                        value: value.clone(),
-                    });
-                } else {
-                    remaining += 1;
-                }
-            }
-        }
+            })
+            .into_iter()
+            .flatten()
+            .take_while(|(key, _)| key.starts_with(prefix));
+        let page = cut(entries, revision, range.limit, range.count);
 
-        if remaining > 0 && pinned.is_none() && limits.max_snapshots > 0 {
+        if page.more && pinned.is_none() && limits.max_snapshots > 0 {
             if snapshots.len() >= limits.max_snapshots {
                 snapshots.remove(0);
             }
@@ -295,7 +279,34 @@ impl State {
                 overlay: replayed.unwrap_or_default(),
             });
         }
-        Ok((items, remaining))
+        Ok(page)
+    }
+}
+
+/// The first `limit` of `entries`, or all if that is zero. Visits one more to tell whether
+/// any are left, and the rest only to `count` them.
+fn cut<'a>(
+    mut entries: impl Iterator<Item = (&'a Bytes, &'a Value)>,
+    revision: Revision,
+    limit: usize,
+    count: bool,
+) -> Page {
+    let most = if limit == 0 { usize::MAX } else { limit };
+    let items = entries
+        .by_ref()
+        .take(most)
+        .map(|(key, value)| KeyValue {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let more = entries.next().is_some();
+    let remaining = count.then(|| u64::from(more) + entries.count() as u64);
+    Page {
+        items,
+        revision,
+        more,
+        remaining,
     }
 }
 
@@ -393,9 +404,30 @@ mod tests {
 
     /// Reads one key of three, so that the revision is pinned.
     fn readable(state: &State, revision: Revision, limits: &Limits) -> bool {
+        let range = Range {
+            prefix: b"p/",
+            revision: Some(revision),
+            limit: 1,
+            ..Range::default()
+        };
         state
-            .page(b"p/", None, Some(revision), 1, limits)
-            .is_ok_and(|(items, remaining)| items.len() == 1 && remaining > 0)
+            .page(range, limits)
+            .is_ok_and(|page| page.items.len() == 1 && page.more)
+    }
+
+    #[test]
+    fn a_page_visits_what_is_left_only_to_count_it() {
+        let state = filled(&LIMITS);
+        let visited = |limit, count| {
+            let mut visited = 0;
+            let entries = state.index.iter().inspect(|_| visited += 1);
+            let page = cut(entries, state.revision, limit, count);
+            (page.items.len(), page.more, page.remaining, visited)
+        };
+        assert_eq!(visited(1, false), (1, true, None, 2));
+        assert_eq!(visited(1, true), (1, true, Some(2), 3));
+        assert_eq!(visited(3, true), (3, false, Some(0), 3));
+        assert_eq!(visited(0, false), (3, false, None, 3));
     }
 
     /// Lets time go by, by moving all that has happened into the past.

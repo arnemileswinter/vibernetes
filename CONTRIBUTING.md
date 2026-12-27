@@ -48,6 +48,7 @@ hand.
    it becomes the one commit on `main` when the pull request is squashed.
 2. It can be merged when the checks are green. The conformance tests do not run here;
    run the rungs that concern the change ([docs/testing.md](docs/testing.md)).
+   A change to the documentation alone skips the Rust checks.
 3. release-please collects what was merged in a release pull request. All conformance
    tests run there.
 4. A maintainer merges it and signs the tag. Fixes go to `main` and into the next

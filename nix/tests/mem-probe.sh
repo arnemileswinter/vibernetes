@@ -1,13 +1,15 @@
 # Runs inside a VM (fed to sh over ssh by `vm mem`); $1 is the node name.
-# One row per process, then the whole machine: used = MemTotal - MemAvailable.
+# One row per process, with the most it ever had resident, then the whole machine:
+# used = MemTotal - MemAvailable.
 node=$1
 
 row() {
   awk -v node="$node" -v name="$1" -v pid="$2" '
     /^Rss:/ { rss = $2 }
     /^Pss:/ { pss = $2 }
-    END { printf "%-7s %-28s %7s %9.1f %9.1f\n", node, name, pid, rss / 1024, pss / 1024 }
-  ' "/proc/$2/smaps_rollup" 2>/dev/null
+    /^VmHWM:/ { peak = $2 }
+    END { printf "%-7s %-28s %7s %9.1f %9.1f %9.1f\n", node, name, pid, rss / 1024, pss / 1024, peak / 1024 }
+  ' "/proc/$2/smaps_rollup" "/proc/$2/status" 2>/dev/null
 }
 
 for name in vibernetes containerd; do

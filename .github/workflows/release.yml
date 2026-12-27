@@ -50,9 +50,21 @@ jobs:
             git push
           fi
 
+  signature:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: .github/scripts/verify-release-tag.sh "$GITHUB_REF_NAME"
+
   # Builds the files and tests them.
   conformance:
-    if: github.ref_type == 'tag'
+    needs: signature
     permissions:
       contents: read
     uses: ./.github/workflows/conformance.yml # zizmor: ignore[self-repository] actionlint does not know $/ yet

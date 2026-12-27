@@ -30,6 +30,14 @@ first pod runs.
 - **The usual tools work.** kubectl, CSI drivers, custom resources, admission
   webhooks, Prometheus and Argo CD.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/arnemileswinter/vibernetes/charts/memory-dark.svg">
+  <img src="https://raw.githubusercontent.com/arnemileswinter/vibernetes/charts/memory.svg" alt="Memory of the server and the agent during all conformance tests, each against its budget" width="640">
+</picture>
+
+The chart is drawn from the [weekly run](.github/workflows/memory-chart.yml) of the
+conformance tests.
+
 > [!NOTE]
 > Before 1.0.0, file formats and flags may change. A downgrade is not supported.
 > Vibernetes is not certified by the CNCF.

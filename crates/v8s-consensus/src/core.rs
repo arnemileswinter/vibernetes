@@ -1974,7 +1974,7 @@ impl Raft {
                     false
                 } else if offset == *sent && *last {
                     progress.flow = Flow::Snapshot(Snap::Installing {
-                        index,
+                        meta: meta.clone(),
                         total: offset,
                         since: now,
                     });
@@ -1995,9 +1995,7 @@ impl Raft {
                     true
                 }
             }
-            Flow::Snapshot(Snap::Installing {
-                index: at, total, ..
-            }) if *at == index => {
+            Flow::Snapshot(Snap::Installing { meta, total, .. }) if meta.index == index => {
                 if !done && offset == *total {
                     return;
                 }
@@ -2085,6 +2083,23 @@ impl Raft {
                     seq: lead.seq,
                 },
             );
+            // The end of the image once more: a follower that installs it does not answer,
+            // one that has it confirms, and one that started again or could not says that
+            // it has none of it.
+            if let Flow::Snapshot(Snap::Installing { meta, total, .. }) = &progress.flow {
+                Self::send(
+                    out,
+                    *to,
+                    Message::Snapshot {
+                        term: self.term,
+                        meta: meta.clone(),
+                        size: *total,
+                        offset: *total,
+                        data: Bytes::new(),
+                        done: true,
+                    },
+                );
+            }
         }
     }
 
@@ -2627,6 +2642,49 @@ mod tests {
             hint: 0,
         };
         assert_eq!(ask(at), [confirmed]);
+    }
+
+    #[test]
+    fn a_follower_says_what_became_of_an_image_except_while_it_installs_it() {
+        for ok in [false, true] {
+            let (mut raft, _) = agreed();
+            let meta = SnapshotMeta {
+                index: 20,
+                term: 2,
+                state: Digest([4; 16]),
+                origin: raft.origin,
+                terms: vec![(20, 2)],
+                membership: raft.membership.clone(),
+            };
+            let image = |offset, data| Message::Snapshot {
+                term: 2,
+                meta: meta.clone(),
+                size: 1,
+                offset,
+                data: Bytes::from_static(data),
+                done: true,
+            };
+            let ask =
+                |raft: &mut Raft| sent(raft, 20, |raft, out| raft.step(20, 2, image(1, b""), out));
+            let answer = |done| Message::SnapshotReply {
+                term: 2,
+                index: 20,
+                offset: 0,
+                done,
+            };
+            assert_eq!(ask(&mut raft), [answer(false)]);
+            sent(&mut raft, 20, |raft, out| {
+                raft.step(20, 2, image(0, b"x"), out);
+            });
+            sent(&mut raft, 20, |raft, out| {
+                raft.snapshot_written(20, true, out);
+            });
+            assert_eq!(ask(&mut raft), []);
+            sent(&mut raft, 30, |raft, out| {
+                raft.snapshot_installed(30, ok, out);
+            });
+            assert_eq!(ask(&mut raft), [answer(ok)]);
+        }
     }
 
     /// The state machine refuses an image after its sender stopped leading.

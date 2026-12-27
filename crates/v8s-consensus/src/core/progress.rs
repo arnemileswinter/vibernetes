@@ -41,7 +41,7 @@ pub(super) enum Snap {
         at: u64,
     },
     Installing {
-        index: Index,
+        meta: SnapshotMeta,
         total: u64,
         since: u64,
     },

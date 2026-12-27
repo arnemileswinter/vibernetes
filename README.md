@@ -11,16 +11,17 @@
 [![Kubernetes v1.38](https://img.shields.io/badge/Kubernetes-v1.38-326ce5?logo=kubernetes&logoColor=white)](docs/differences.md)
 [![licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 
-**Kubernetes in one small binary, written from scratch in Rust.** API server,
-datastore, controllers, scheduler, node agent, pod network and service proxy are
-one program, `vibernetes`. No etcd, and nothing to install into the cluster
-before the first pod runs.
+**A lean Kubernetes distribution in Rust.** API server, datastore, controllers,
+scheduler, node agent, pod network and service proxy are one program written from
+scratch, `vibernetes`. No etcd, and nothing to install into the cluster before the
+first pod runs.
 
 - **Small.** The budget is 300 MB of memory for a server on 2 cores and 2 GB, and
   100 MB for an agent.
-- **Conformant.** All 467 conformance tests of Kubernetes v1.38 passed on
-  1.0.0-rc.2. The [conformance workflow](.github/workflows/conformance.yml) runs
-  them on every release pull request and once a week.
+- **Conformant.** The files of a release are published once every conformance test
+  of its Kubernetes version has passed with the one for x86-64. The
+  [conformance workflow](.github/workflows/conformance.yml) also runs them once a
+  week.
 - **Closed by default.** Secrets are encrypted at rest, pod traffic between nodes
   goes through WireGuard, NetworkPolicy is enforced, and the kubelet port is
   closed to pods.
@@ -30,8 +31,8 @@ before the first pod runs.
   webhooks, Prometheus and Argo CD.
 
 > [!NOTE]
-> 1.0.0 is not out yet. Until then file formats and flags may change, and a
-> downgrade is not supported. Vibernetes has not been certified by the CNCF.
+> Before 1.0.0, file formats and flags may change. A downgrade is not supported.
+> Vibernetes is not certified by the CNCF.
 
 ## Quick start
 
@@ -84,15 +85,21 @@ Agent, with the token file at `/var/lib/vibernetes/node.token`:
 The NixOS module is the install that goes through every test; by hand, a single
 machine with Ubuntu 24.04 is tested. A machine needs systemd,
 containerd with crun, the CNI plugins and `nft`
-([requirements](docs/install.md#requirements)). Until releases have files,
-`nix build .#vibernetes-static` makes the binary. Copy it and
-[dist/vibernetes.service](dist/vibernetes.service) to every machine, there as root:
+([requirements](docs/install.md#requirements)). On every machine, as root:
 
 ```sh
-install -m 0755 vibernetes /usr/local/bin/vibernetes
+version=<tag>   # from https://github.com/arnemileswinter/vibernetes/releases
+file=vibernetes-$version-$(uname -m)-linux
+curl -fL --remote-name-all \
+  "https://github.com/arnemileswinter/vibernetes/releases/download/$version/{$file,vibernetes.service,SHA256SUMS}"
+sha256sum --check --ignore-missing SHA256SUMS
+install -m 0755 "$file" /usr/local/bin/vibernetes
 install -m 0644 vibernetes.service /etc/systemd/system/vibernetes.service
 install -d /etc/vibernetes
 ```
+
+[docs/security.md](docs/security.md#checking-a-release) says how to check who
+signed the release and where its files were built.
 
 The unit reads role and flags from `/etc/vibernetes/env`. On the server:
 
@@ -109,7 +116,8 @@ vibernetes token create --out=/root/node.token
 ```
 
 [kubectl](https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/) is not
-part of the release; use 1.37 to 1.39, distributions often have older ones.
+part of the release. It may be one minor version older or newer than the server;
+distributions often have older ones.
 
 On the agent, make the state directory with `install -d -m 0700
 /var/lib/vibernetes` and copy the token file into it, mode 0600 and owned by

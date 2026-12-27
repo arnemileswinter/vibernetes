@@ -33,7 +33,8 @@ usage: vm up [--release] [--keep] [--firewall iptables|nftables]
        vm kubeconfig [server]       fetch the admin kubeconfig, print its host path;
                                     with a server's name, one that reaches that server
        vm nodes                     the names of the machines that are up
-       vm mem                       memory of vibernetes, containerd and the VM
+       vm mem [--check]             memory of vibernetes, containerd and the VM; with
+                                    --check, fails if vibernetes was ever over its budget
        vm runtime-check             pull an image and run a pod through containerd, crun and CNI
        vm network-check             pod network, policies and service proxy on both kernels
        vm status                    whether the cluster is up
@@ -225,10 +226,24 @@ cmd_kubeconfig() {
 }
 
 cmd_mem() {
-  printf '%-7s %-28s %7s %9s %9s\n' NODE PROCESS PID RSS_MIB PSS_MIB
+  printf '%-7s %-28s %7s %9s %9s %9s\n' NODE PROCESS PID RSS_MIB PSS_MIB PEAK_MIB
+  over=0
   for node in $(nodes); do
-    vm_ssh "$node" sh -s "$node" <"$repo/nix/tests/mem-probe.sh"
+    rows=$(vm_ssh "$node" sh -s "$node" <"$repo/nix/tests/mem-probe.sh")
+    echo "$rows"
+    [ "${1:-}" = --check ] || continue
+    # In MB, as docs/architecture.md has them.
+    budget=300
+    [ "$node" = agent ] && budget=100
+    echo "$rows" | awk -v node="$node" -v budget="$budget" '
+      $2 == "vibernetes" { found = 1; peak = $6 * 1.048576; if (peak > most) most = peak }
+      END {
+        if (!found) { print node ": vibernetes does not run"; exit 1 }
+        printf "%s: %.0f of %d MB\n", node, most, budget
+        exit most > budget
+      }' || over=1
   done
+  return $over
 }
 
 cmd_runtime_check() {
@@ -277,7 +292,7 @@ case $cmd in
   ssh) [ $# -ge 1 ] || usage; vm_ssh "$@" ;;
   kubeconfig) cmd_kubeconfig "$@" ;;
   nodes) nodes ;;
-  mem) cmd_mem ;;
+  mem) cmd_mem "$@" ;;
   runtime-check) cmd_runtime_check ;;
   network-check) cmd_network_check "$@" ;;
   status) cmd_status ;;

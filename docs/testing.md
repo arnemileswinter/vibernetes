@@ -17,7 +17,7 @@ nix/tests/vm up              # --release; --keep reuses the disks; --firewall nf
 nix/tests/vm reload          # after the next build: swap the binary, restart the units
 nix/tests/vm ssh agent journalctl -u vibernetes
 nix/tests/vm kubeconfig      # prints the path of a kubeconfig that works on the host
-nix/tests/vm mem             # memory of every process that counts for the budgets
+nix/tests/vm mem             # memory of every process; --check holds vibernetes to its budget
 nix/tests/vm down
 ```
 

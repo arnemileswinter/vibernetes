@@ -211,6 +211,9 @@ jobs:
           exit $failed
         env:
           RUNGS: ${{ matrix.rungs }}
+      - name: Hold the server and the agent to their memory budgets
+        run: nix/tests/vm mem --check | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - if: always()
         run: nix/tests/vm down
       - if: always()

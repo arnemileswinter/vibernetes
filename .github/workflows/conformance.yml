@@ -11,6 +11,10 @@ on:
   schedule:
     - cron: "17 2 * * 1"
   workflow_dispatch:
+    inputs:
+      full:
+        description: All conformance tests in one cluster, as in the weekly run
+        type: boolean
   workflow_call:
 
 permissions:
@@ -171,7 +175,7 @@ jobs:
       matrix:
         binary: [release file, NixOS module]
         rungs: >-
-          ${{ fromJSON(github.event_name == 'schedule' && '["full"]' ||
+          ${{ fromJSON((github.event_name == 'schedule' || inputs.full) && '["full"]' ||
           '["scheduling admission kubectl", "apps api", "node network crd"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -203,10 +207,13 @@ jobs:
       - name: Run the conformance tests
         run: |
           kubeconfig=$(nix/tests/vm kubeconfig)
+          nix/tests/vm record results/memory &
+          recorder=$!
           failed=0
           for rung in $RUNGS; do
             nix/tests/rung "$rung" --parallel 4 --kubeconfig "$kubeconfig" --out "results/$rung" || failed=1
           done
+          kill $recorder
           cat results/*/summary.txt >> "$GITHUB_STEP_SUMMARY"
           exit $failed
         env:
@@ -225,6 +232,7 @@ jobs:
             results/*/failures.txt
             results/*/junit_*.xml
             results/*/e2e.log
+            results/memory/
 
   chaos:
     needs: build-module

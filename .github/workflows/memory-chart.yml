@@ -1,0 +1,48 @@
+name: memory-chart
+
+# Draws the memory of the weekly conformance run for the README. The branch `charts` holds
+# only the last drawing.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The conformance run to draw, if not the last weekly one that passed
+
+permissions: {}
+
+concurrency:
+  group: memory-chart
+  cancel-in-progress: false
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true # pushes below
+      - run: |
+          if [[ -z $RUN ]]; then
+            RUN=$(gh run list --workflow conformance.yml --event schedule --branch main --status success \
+              --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [[ $RUN =~ ^[0-9]+$ ]]
+          commit=$(gh run view "$RUN" --json headSha --jq .headSha)
+          gh run download "$RUN" --name "conformance-release file-full" --dir "$RUNNER_TEMP/run"
+          nix/tests/memory-chart "$RUNNER_TEMP/run/memory" --out "$RUNNER_TEMP/charts" \
+            --note "Commit ${commit::8}. Server: 2 cores, 2 GB. Agent: 1 core, 1 GB."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan charts
+          cp "$RUNNER_TEMP"/charts/*.svg .
+          git add -- *.svg
+          git commit -m "Memory during conformance run $RUN"
+          git push --force origin charts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}

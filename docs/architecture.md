@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Architecture
 
 Vibernetes is one binary that is a complete Kubernetes: API server, datastore, controllers, scheduler, node agent and service proxy. It targets Kubernetes v1.38 conformance on very small machines. Priorities, in order: conformance, security, memory, simplicity.

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="3 2 314 314" role="img" aria-label="Vibernetes">
+  <title>Vibernetes</title>
+  <g transform="translate(160 133)" fill="#093BC7">
+    <path d="M-84-110 A49 49 0 1 0-61-92 L-102-67Z"/>
+    <path transform="scale(-1 1)" d="M-84-110 A49 49 0 1 0-61-92 L-102-67Z"/>
+    <rect x="-119" y="-28" width="238" height="64" rx="20"/>
+    <path fill="#fff" d="M-30-15h16v38h-16z M14-15h16v38h-16z"/>
+    <path d="M-98 65 C-45 56-40 82 0 82 S45 56 98 65 M-65 105 C-38 103-29 121 0 121 S38 103 65 105 M-32 145 Q0 162 32 145" stroke="#093BC7" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

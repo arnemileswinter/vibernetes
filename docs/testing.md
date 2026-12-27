@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Testing
 
 Rungs 1 and 2 of the ladder in [CLAUDE.md](../CLAUDE.md#testing-ladder) are `cargo nextest` in

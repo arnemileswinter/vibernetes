@@ -1,3 +1,5 @@
+<a href="../README.md"><img src="images/icon.svg" alt="Vibernetes" width="64"></a>
+
 # Operations
 
 Paths assume the data directory `/var/lib/vibernetes`; elsewhere give every command

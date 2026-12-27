@@ -160,6 +160,17 @@ async fn service_variables_follow_service_links() {
 }
 
 #[tokio::test]
+async fn a_container_waits_for_the_service_of_the_api_server() {
+    let client = FakeClient::new();
+    for links in [None, Some(false)] {
+        let error = run(&client, &pod(links), json!({"name": "c"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, EnvError::Api(status) if status.is_not_found()));
+    }
+}
+
+#[tokio::test]
 async fn references_and_expansion() {
     let client = cluster().await;
     let container = json!({"name": "c",
@@ -320,7 +331,7 @@ async fn file_key_references_read_the_volume() {
             relabel: false,
         },
     );
-    let client = FakeClient::new();
+    let client = cluster().await;
     let var = |name: &str, path: &str, key: &str, volume: &str, optional: bool| {
         json!({"name": name, "valueFrom": {"fileKeyRef":
             {"volumeName": volume, "path": path, "key": key, "optional": optional}}})

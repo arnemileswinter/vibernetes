@@ -24,6 +24,7 @@ use v8s_node::{Agent, Clock, Config};
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
 const EVENTS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "events");
+const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
 
 async fn create(client: &FakeClient, resource: GroupVersionResource, body: Value) -> String {
     let created = client
@@ -145,6 +146,14 @@ async fn pod_runs_in_a_real_runtime() {
     );
     let running = tokio::spawn(agent.run());
 
+    create(
+        &client,
+        SERVICES,
+        json!({"apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "kubernetes", "namespace": "default"},
+            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "port": 443}]}}),
+    )
+    .await;
     create(
         &client,
         CONFIGMAPS,

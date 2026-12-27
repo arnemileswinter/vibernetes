@@ -141,14 +141,9 @@ async fn service_env(
                 source,
             })
     };
-    if !(links && pod_namespace == "default") {
-        let target = ResourceScope::namespaced(SERVICES, "default").object("kubernetes");
-        match client.get(&target).await {
-            Ok(object) => service_variables(&decode(&object)?, &mut env),
-            Err(status) if status.is_not_found() => {}
-            Err(status) => return Err(status.into()),
-        }
-    }
+    // A new cluster has nodes before it has this service: the container waits for it.
+    let target = ResourceScope::namespaced(SERVICES, "default").object("kubernetes");
+    service_variables(&decode(&client.get(&target).await?)?, &mut env);
     if links {
         let scope = ResourceScope::namespaced(SERVICES, pod_namespace);
         let mut options = ListOptions::default();

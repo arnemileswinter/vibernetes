@@ -88,6 +88,7 @@ async fn store_recovers_durable_state_from_disk() {
         volatile: vec![Volatile {
             prefix: Bytes::from("leases/"),
             limit: Limit::None,
+            on_disk: false,
         }],
         ..Config::default()
     };

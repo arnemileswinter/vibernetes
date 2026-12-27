@@ -57,6 +57,7 @@ fn limited(limit: Limit) -> Config {
         volatile: vec![Volatile {
             prefix: b("v/"),
             limit,
+            on_disk: false,
         }],
         ..Config::default()
     }
@@ -907,6 +908,121 @@ async fn restart_keeps_durable_keys_and_moves_past_every_old_revision() {
     store.shutdown().await;
     let store = Store::open(Box::new(disk), volatile()).unwrap();
     assert_eq!(store.revision(), idle);
+}
+
+/// Keys under `v/node/` in memory only, all others under `v/` on disk and within `limit`.
+fn partly_on_disk(limit: Limit) -> Config {
+    let class = |prefix, limit, on_disk| Volatile {
+        prefix: b(prefix),
+        limit,
+        on_disk,
+    };
+    Config {
+        volatile: vec![
+            class("v/node/", Limit::None, false),
+            class("v/", limit, true),
+        ],
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn a_crash_between_renewals_loses_none_of_a_class_on_disk() {
+    let disk = Faulty::default();
+    let config = || partly_on_disk(Limit::Group(100));
+    let store = Store::open(Box::new(disk.clone()), config()).unwrap();
+    let created = store
+        .commit(vec![put("v/app/l", "held by a, 0")])
+        .await
+        .unwrap();
+    store.commit(vec![put("v/app/gone", "x")]).await.unwrap();
+    store.commit(vec![delete("v/app/gone")]).await.unwrap();
+    store.commit(vec![put("v/node/n", "0")]).await.unwrap();
+    let mut renewed = created;
+    for i in 1..=5 {
+        let before = disk.applies.load(Ordering::SeqCst);
+        let renewal = Op::Put {
+            revision_at: None,
+            key: b("v/app/l"),
+            value: b(&format!("held by a, {i}")),
+            expect: Expect::ModRevision(renewed),
+            ttl: None,
+        };
+        renewed = store.commit(vec![renewal]).await.unwrap();
+        assert_eq!(disk.applies.load(Ordering::SeqCst), before + 1);
+        store
+            .commit(vec![put("v/node/n", &i.to_string())])
+            .await
+            .unwrap();
+        assert_eq!(disk.applies.load(Ordering::SeqCst), before + 1);
+    }
+    let last = store.revision();
+
+    // What the disk does not take is not acknowledged, and nobody sees it.
+    disk.fail.store(true, Ordering::SeqCst);
+    let refused = store.commit(vec![put("v/app/l", "held by b")]).await;
+    assert!(matches!(refused, Err(TxnError::Backend(_))));
+    assert_eq!(store.get(b"v/app/l").unwrap().bytes, b("held by a, 5"));
+    disk.fail.store(false, Ordering::SeqCst);
+
+    // The next store reads the disk as it is while the first was never shut down.
+    let after = Store::open(Box::new(disk.clone()), config()).unwrap();
+    assert!(after.revision() > last);
+    let lease = after.get(b"v/app/l").unwrap();
+    assert_eq!(
+        (lease.bytes, lease.create_revision, lease.mod_revision),
+        (b("held by a, 5"), created, renewed)
+    );
+    assert_eq!(after.get(b"v/node/n"), None);
+    assert_eq!(after.get(b"v/app/gone"), None);
+
+    // What was read counts towards the limit, and the holder goes on where it was.
+    let full = after
+        .commit(vec![put("v/app/m", &"x".repeat(90))])
+        .await
+        .unwrap_err();
+    assert!(matches!(full, TxnError::GroupFull));
+    let renewal = Op::Put {
+        revision_at: None,
+        key: b("v/app/l"),
+        value: b("held by a, 6"),
+        expect: Expect::ModRevision(renewed),
+        ttl: None,
+    };
+    assert!(after.commit(vec![renewal]).await.unwrap() > last);
+}
+
+#[tokio::test]
+async fn a_class_on_disk_gives_way_and_expires_after_a_restart_too() {
+    let disk = Memory::new();
+    let config = || partly_on_disk(Limit::Shared(60));
+    let store = Store::open(Box::new(disk.clone()), config()).unwrap();
+    // Each takes 25 bytes.
+    let value = "x".repeat(20);
+    for key in ["v/a/1", "v/a/2", "v/a/3"] {
+        store.commit(vec![put(key, &value)]).await.unwrap();
+    }
+    store.shutdown().await;
+
+    let store = Store::open(Box::new(disk.clone()), config()).unwrap();
+    assert_eq!(store.get(b"v/a/1"), None);
+    assert_eq!(store.count(b"v/a/").0, 2);
+    let ttl = Duration::from_millis(50);
+    store
+        .commit(vec![put_ttl("v/a/3", "short", ttl)])
+        .await
+        .unwrap();
+    store.shutdown().await;
+
+    let store = Store::open(Box::new(disk), config()).unwrap();
+    for _ in 0..200 {
+        if store.get(b"v/a/3").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.get(b"v/a/3"), None);
+    assert!(store.get(b"v/a/2").is_some());
 }
 
 #[tokio::test]

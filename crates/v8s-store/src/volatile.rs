@@ -1,4 +1,4 @@
-//! What volatile keys may take in memory.
+//! What volatile keys may take in memory, and which of them a restart forgets.
 //!
 //! Keys count together by group: the key up to its last `/`, for an object its resource and
 //! namespace.
@@ -10,12 +10,29 @@ use bytes::Bytes;
 
 use crate::{Revision, Value};
 
-/// Keys that are not worth a disk: see [`Config::volatile`](crate::Config::volatile).
+/// Keys that are bounded and may expire: see [`Config::volatile`](crate::Config::volatile).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volatile {
     /// Ends with a `/`.
     pub prefix: Bytes,
     pub limit: Limit,
+    /// Written to disk before the write is acknowledged, like a durable key. Otherwise the
+    /// keys are not worth a disk, and a store without a log forgets them at a restart.
+    pub on_disk: bool,
+}
+
+impl Volatile {
+    /// The class of `key` or of a group of keys: the first that fits.
+    #[must_use]
+    pub fn of<'a>(classes: &'a [Self], key: &[u8]) -> Option<&'a Self> {
+        classes.iter().find(|class| key.starts_with(&class.prefix))
+    }
+
+    /// Whether a store without a log forgets `key` at a restart.
+    #[must_use]
+    pub fn forgets(classes: &[Self], key: &[u8]) -> bool {
+        Self::of(classes, key).is_some_and(|class| !class.on_disk)
+    }
 }
 
 /// Bound on the summed key and value sizes of volatile keys.

@@ -14,7 +14,7 @@ once the one before serves again, then the agents.
   ahead. Nothing checks this.
 - There is no downgrade. Take a snapshot first.
 - Pods keep running while the unit restarts. A single server does not answer the API for
-  that time, and loses its Events and Leases.
+  that time, and loses its Events and the Leases of nodes, which renew them.
 - A server start restores the default RBAC objects. Put your own grants in objects of your
   own, not in `vibernetes:*`.
 

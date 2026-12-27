@@ -15,6 +15,8 @@ static CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", 
 static EVENTS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "events");
 static SECRETS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "secrets");
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
+static LEASES: GroupVersionResource =
+    GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
 static DEPLOYMENTS: GroupVersionResource =
     GroupVersionResource::from_static("apps", "v1", "deployments");
 
@@ -24,7 +26,12 @@ struct Fixture {
 }
 
 async fn fixture_with(config: Config) -> Fixture {
-    let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
+    fixture_on(Memory::new(), config).await
+}
+
+/// A server that starts on `disk`.
+async fn fixture_on(disk: Memory, config: Config) -> Fixture {
+    let store = Store::open(Box::new(disk), Registry::store_config(config)).unwrap();
     let registry = Registry::new(store);
     registry.set_admission(std::sync::Arc::new(Chain::new(vec![Step::sync(
         NamespaceLifecycle,
@@ -1537,7 +1544,60 @@ async fn patches_and_applies_record_who_manages_what() {
 }
 
 #[tokio::test]
-async fn events_and_leases_are_volatile_and_secrets_sealed() {
+async fn a_restart_keeps_who_holds_a_lease_and_forgets_the_nodes() {
+    let lease = |name: &str, holder: &str, renewed: &str| {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "holderIdentity": holder,
+                "leaseDurationSeconds": 15,
+                "acquireTime": "2026-01-01T00:00:00.000000Z",
+                "renewTime": renewed,
+            },
+        })
+    };
+    let disk = Memory::new();
+    let before = fixture_on(disk.clone(), Config::default()).await;
+    let app = target(&LEASES, "app");
+    let mut held = before
+        .create(&LEASES, lease("app", "a", "2026-01-01T00:00:00.000000Z"))
+        .await
+        .unwrap();
+    for second in 1..=3 {
+        held["spec"]["renewTime"] = json!(format!("2026-01-01T00:00:0{second}.000000Z"));
+        held = before.update(&app, &held).await.unwrap();
+    }
+    let nodes = ResourceScope::namespaced(LEASES.clone(), "kube-node-lease");
+    let node = lease("n1", "n1", "2026-01-01T00:00:00.000000Z").to_string();
+    let options = WriteOptions::default();
+    before
+        .registry
+        .create(&before.user, &nodes, node.as_bytes(), &options)
+        .await
+        .unwrap();
+    let newest = before.registry.revision();
+
+    // The first server is not told to stop.
+    let after = fixture_on(disk, Config::default()).await;
+    assert!(after.registry.revision() > newest);
+    assert_eq!(after.get(&app).unwrap(), held);
+    assert_eq!(after.get(&nodes.object("n1")).unwrap_err().code, 404);
+
+    // Nobody takes the lease for a missing one, and its holder renews it as if nothing was.
+    let taken = after
+        .create(&LEASES, lease("app", "b", "2026-01-01T00:00:04.000000Z"))
+        .await
+        .unwrap_err();
+    assert_eq!(taken.reason, Reason::AlreadyExists);
+    held["spec"]["renewTime"] = json!("2026-01-01T00:00:05.000000Z");
+    let renewed = after.update(&app, &held).await.unwrap();
+    assert_eq!(renewed["spec"], held["spec"]);
+    let stale = after.update(&app, &held).await.unwrap_err();
+    assert_eq!(stale.reason, Reason::Conflict);
+}
+
+#[tokio::test]
+async fn events_are_volatile_leases_bounded_and_secrets_sealed() {
     let f = fixture().await;
     let catalog = f.registry.catalog();
     let class = |gvr: GroupVersionResource| catalog.get(&gvr).unwrap().strategy.storage_class();
@@ -1554,23 +1614,19 @@ async fn events_and_leases_are_volatile_and_secrets_sealed() {
         StorageClass::Volatile(Limit::Shared(32 << 20))
     );
     assert_eq!(
-        class(GroupVersionResource::from_static(
-            "coordination.k8s.io",
-            "v1",
-            "leases"
-        )),
-        StorageClass::Volatile(Limit::Group(4 << 20))
+        class(LEASES.clone()),
+        StorageClass::Bounded(Limit::Group(4 << 20))
     );
     let config = Registry::store_config(Config::default());
-    let limit = |key: &str| {
-        let fits = |class: &&Volatile| key.as_bytes().starts_with(&class.prefix);
-        config.volatile.iter().find(fits).map(|class| class.limit)
+    let kept = |key: &str| {
+        let class = Volatile::of(&config.volatile, key.as_bytes()).unwrap();
+        (class.limit, class.on_disk)
     };
     let node = "/coordination.k8s.io/leases/kube-node-lease/n";
-    assert_eq!(limit(node), Some(Limit::None));
+    assert_eq!(kept(node), (Limit::None, false));
     let other = "/coordination.k8s.io/leases/kube-node-lease-2/n";
-    assert_eq!(limit(other), Some(Limit::Group(4 << 20)));
-    assert_eq!(limit("/core/events/a/n"), Some(Limit::Shared(32 << 20)));
+    assert_eq!(kept(other), (Limit::Group(4 << 20), true));
+    assert_eq!(kept("/core/events/a/n"), (Limit::Shared(32 << 20), false));
     assert_eq!(class(SECRETS.clone()), StorageClass::Sealed);
     assert_eq!(class(CONFIGMAPS.clone()), StorageClass::Durable);
     assert!(

@@ -19,6 +19,8 @@ pub enum StorageClass {
     Durable,
     /// Durable and encrypted at rest.
     Sealed,
+    /// Durable, within the limit.
+    Bounded(Limit),
     /// In memory only, within the limit; gone after a restart.
     Volatile(Limit),
 }
@@ -461,18 +463,24 @@ impl Catalog {
             .collect()
     }
 
-    /// What the built-in resources have that is volatile, for the store configuration.
+    /// What the built-in resources have that is volatile or bounded, for the store
+    /// configuration.
     #[must_use]
     pub fn volatile(&self) -> Vec<Volatile> {
         self.builtin
             .values()
             .filter_map(|versions| versions.first())
-            .filter_map(|info| match info.strategy.storage_class() {
-                StorageClass::Volatile(limit) => Some(Volatile {
+            .filter_map(|info| {
+                let (limit, on_disk) = match info.strategy.storage_class() {
+                    StorageClass::Volatile(limit) => (limit, false),
+                    StorageClass::Bounded(limit) => (limit, true),
+                    StorageClass::Durable | StorageClass::Sealed => return None,
+                };
+                Some(Volatile {
                     prefix: Bytes::copy_from_slice(info.prefix.as_bytes()),
                     limit,
-                }),
-                StorageClass::Durable | StorageClass::Sealed => None,
+                    on_disk,
+                })
             })
             .collect()
     }

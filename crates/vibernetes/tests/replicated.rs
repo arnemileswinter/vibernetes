@@ -91,6 +91,7 @@ async fn start_sealed(
         volatile: vec![Volatile {
             prefix: Bytes::from("v/"),
             limit: Limit::None,
+            on_disk: false,
         }],
         sealer: Some(sealer),
         sealed_prefixes: vec![Bytes::from("secret/")],

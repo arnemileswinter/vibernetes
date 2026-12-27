@@ -136,6 +136,7 @@ impl Registry {
             .map(|prefix| Volatile {
                 prefix: prefix.into(),
                 limit: Limit::None,
+                on_disk: false,
             })
             .into();
         config.volatile.extend(catalog.volatile());

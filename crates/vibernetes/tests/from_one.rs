@@ -42,10 +42,13 @@ impl Drop for Dir {
 }
 
 fn volatile() -> Vec<Volatile> {
-    vec![Volatile {
-        prefix: Bytes::from_static(b"v/"),
-        limit: Limit::None,
-    }]
+    [("v/", false), ("bounded/", true)]
+        .map(|(prefix, on_disk)| Volatile {
+            prefix: Bytes::from_static(prefix.as_bytes()),
+            limit: Limit::None,
+            on_disk,
+        })
+        .into()
 }
 
 fn config() -> Config {
@@ -85,6 +88,7 @@ async fn put(store: &Store, key: &str) -> u64 {
 /// Returns the revision of the last write.
 async fn fill(store: &Store, name: &str) -> u64 {
     put(store, "v/lease").await;
+    put(store, "bounded/lease").await;
     for i in 0..40 {
         put(store, &format!("things/{name}-{i:02}")).await;
     }
@@ -173,6 +177,8 @@ async fn grows(dir: &Dir, held: &[(Bytes, Value)], newest: u64) {
     let leader = started(&first).await;
     assert_eq!(kept(&leader.store), held);
     assert!(leader.store.get(b"v/lease").is_none());
+    let lease = leader.store.get(b"bounded/lease").unwrap();
+    assert_eq!(lease.bytes, "value of bounded/lease");
     assert!(leader.store.revision() > newest);
     let from_before = leader.store.watch(Bytes::new(), newest);
     assert!(matches!(from_before, Err(WatchError::Compacted { .. })));

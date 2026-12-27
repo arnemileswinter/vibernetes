@@ -21,7 +21,8 @@ use crate::{KeyValue, Revision, Value};
 /// Durability classes, sealing and the bound of every queue and cache.
 #[derive(Clone)]
 pub struct Config {
-    /// Keys under these prefixes live in memory only and are gone after a
+    /// Keys under these prefixes are bounded, may expire and, unless they are to be
+    /// [on disk](Volatile::on_disk), live in memory only and are gone after a
     /// restart; of several that fit a key, the first counts. All other keys
     /// are acknowledged once they are on disk.
     pub volatile: Vec<Volatile>,
@@ -191,9 +192,12 @@ impl Shared {
 
     /// What holds for the volatile `key` or group of keys.
     pub fn volatile_class(&self, key: &[u8]) -> Option<&Volatile> {
-        self.volatile
-            .iter()
-            .find(|class| key.starts_with(&class.prefix))
+        Volatile::of(&self.volatile, key)
+    }
+
+    /// Whether `key` lives in memory only.
+    pub fn forgets(&self, key: &[u8]) -> bool {
+        self.log.is_none() && Volatile::forgets(&self.volatile, key)
     }
 
     /// Whether `key` is under a sealed prefix.
@@ -273,11 +277,11 @@ impl Store {
         let mut deadline_of = HashMap::new();
         let now = Instant::now();
         let ceiling = backend.load(&mut |record| {
-            // Without a log, keys that became volatile since they were written are dropped.
-            let volatile = shared.is_volatile(&record.key);
-            if failed.is_some() || (volatile && !logged) {
+            // Keys that are in memory only since they were written are dropped.
+            if failed.is_some() || shared.forgets(&record.key) {
                 return;
             }
+            let volatile = shared.is_volatile(&record.key);
             let bytes = match sealer.as_deref().filter(|_| shared.is_sealed(&record.key)) {
                 Some(sealer) => match sealer.open(&record.key, &record.value) {
                     Ok(plain) => {

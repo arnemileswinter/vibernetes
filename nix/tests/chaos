@@ -1538,6 +1538,7 @@ OWN_NAMESPACES = {"lossy-link", "image-kill", "image-full-disk"}
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenarios", nargs="*", metavar="scenario", help=f"default: all of {', '.join(SCENARIOS)}")
+    parser.add_argument("--share", metavar="N/M", help="only every M-th scenario, from the N-th on")
     parser.add_argument("--binary", default=os.environ.get("VIBERNETES", "vibernetes"))
     parser.add_argument("--next-binary", help="the version servers come back as in rolling-restart")
     parser.add_argument("--out", default=os.path.join(os.environ.get("V8S_STATE", tempfile.gettempdir()), "chaos"))
@@ -1548,11 +1549,17 @@ def main():
     unknown = [s for s in args.scenarios if s not in SCENARIOS]
     if unknown:
         parser.error(f"unknown scenario {unknown[0]}")
-    if OWN_NAMESPACES & set(args.scenarios or SCENARIOS) and not os.environ.get(OWN_NETWORK):
+    scenarios = args.scenarios or list(SCENARIOS)
+    if args.share:
+        share = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", args.share)
+        if not share or int(share[1]) > int(share[2]):
+            parser.error("--share takes N/M, with N from 1 to M")
+        scenarios = scenarios[int(share[1]) - 1::int(share[2])]
+    if OWN_NAMESPACES & set(scenarios) and not os.environ.get(OWN_NETWORK):
         os.environ[OWN_NETWORK] = "1"
         os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount", sys.executable, *sys.argv])
     rows, failed = [], False
-    for name in args.scenarios or SCENARIOS:
+    for name in scenarios:
         cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary,
                           SERVERS.get(name, 3), CLOCKS.get(name), args.faketime)
         acked = lost = "-"

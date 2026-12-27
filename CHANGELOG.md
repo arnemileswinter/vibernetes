@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0-rc.4](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.3...v1.0.0-rc.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **consensus:** send the state again to a server that stopped while it installed it ([#29](https://github.com/arnemileswinter/vibernetes/issues/29)) ([4663127](https://github.com/arnemileswinter/vibernetes/commit/4663127c6e5e901b6241757ac81781d58a6dcb03))
+* **node:** keep a node ready whose API server stopped answering ([#32](https://github.com/arnemileswinter/vibernetes/issues/32)) ([4ddb07b](https://github.com/arnemileswinter/vibernetes/commit/4ddb07be1efdb7f72f8b4e91bf6f9398130a63cf))
+* **store:** count what is left of a list only where the answer shows it ([#26](https://github.com/arnemileswinter/vibernetes/issues/26)) ([7ef463e](https://github.com/arnemileswinter/vibernetes/commit/7ef463e9c94cc45b3585b496652da8d74779e79f))
+* **store:** keep who holds a Lease over a restart of a single server ([#23](https://github.com/arnemileswinter/vibernetes/issues/23)) ([9d1f0f7](https://github.com/arnemileswinter/vibernetes/commit/9d1f0f75ecb27df7b67ca4d6a85d51325d935bc5))
+
 ## [1.0.0-rc.3](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.2...v1.0.0-rc.3) (2026-12-27)
 
 

@@ -136,7 +136,7 @@ class Cluster:
         except (OSError, http.client.HTTPException):
             return False
 
-    def wait(self, what, check, patience=120.0):
+    def wait(self, what, check, patience=120.0, every=0.1):
         start = time.time()
         expected = [n for n in self.procs if self.running(n)]
         while time.time() - start < patience:
@@ -146,7 +146,7 @@ class Cluster:
                 if not self.running(n):
                     said = self.log(n).read_text(errors="replace").strip().splitlines()[-1:]
                     raise Failed(f"server {n} exited while waiting for {what}: {' '.join(said)[-200:]}")
-            time.sleep(0.1)
+            time.sleep(every)
         raise Failed(f"no {what} within {patience:.0f} s")
 
     def last(self, n, pattern):
@@ -1366,19 +1366,24 @@ class Behind:
             return max((f.st_size for f in files if f.st_mtime >= self.c.began[self.n][0]), default=0)
         return 0
 
+    def recover(self, directory):
+        """Starts the follower where it reaches nobody, and kills it once it has opened what it holds."""
+        self.c.start(self.n, directory=directory,
+                     wrap=("unshare", "--net", "sh", "-c", NETWORK_UP + ' && exec "$@"', "sh"))
+        self.c.wait("the follower to recover",
+                    lambda: self.c.last(self.n, "waiting for the control plane to have a leader"), 60)
+        time.sleep(2)
+        if not self.c.running(self.n):
+            raise Failed(f"the killed follower does not start: {self.c.log(self.n).read_text(errors='replace')[-300:]}")
+        self.c.signal(self.n, signal.SIGKILL)
+
     def holds(self):
         """Which state is on the disk of the follower, which is dead. A copy recovers where it
         reaches nobody, becomes a control plane of its own and is asked."""
         copy = self.c.root / "copy"
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(self.c.dir(self.n), copy, ignore=shutil.ignore_patterns("control", "filler"))
-        self.c.start(self.n, directory=copy, wrap=("unshare", "--net", "sh", "-c", NETWORK_UP + ' && exec "$@"', "sh"))
-        recovering = self.c.procs[self.n]
-        self.c.wait("the copy to recover", lambda: self.c.last(self.n, "waiting for the control plane to have a leader"), 60)
-        time.sleep(2)
-        if recovering.poll() is not None:
-            raise Failed(f"the killed follower does not start: {self.c.log(self.n).read_text(errors='replace')[-300:]}")
-        self.c.signal(self.n, signal.SIGKILL)
+        self.recover(copy)
         self.c.run("member", "reset", f"--data-dir={copy}", "--confirm")
         self.c.start(self.n, directory=copy)
         self.c.wait("the copy to serve", lambda: self.c.ready(self.n))
@@ -1419,7 +1424,7 @@ def image_kill(c, w):
                 follower.fall_behind()
             c.start(follower.n)
             goal = max(1, share * follower.size - 64 * 1024)
-            c.wait(f"{share:.0%} of an image", lambda: follower.staged() >= goal)
+            c.wait(f"{share:.0%} of an image", lambda: follower.staged() >= goal, every=0.005)
             time.sleep(delay)
             staged = follower.staged()
             c.signal(follower.n, signal.SIGKILL)
@@ -1450,6 +1455,8 @@ def image_full_disk(c, w):
     for what, room in (("staging", 0.4), ("installing", 1.3)):
         if notes:
             follower.fall_behind()
+        # A start gives back what the files have free, so that comes before the disk is filled.
+        follower.recover(c.dir(n))
         disk = os.statvfs(c.dir(n))
         with open(filler, "wb") as file:
             os.posix_fallocate(file.fileno(), 0, max(1, disk.f_bavail * disk.f_frsize - int(room * follower.size)))
@@ -1538,6 +1545,7 @@ OWN_NAMESPACES = {"lossy-link", "image-kill", "image-full-disk"}
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenarios", nargs="*", metavar="scenario", help=f"default: all of {', '.join(SCENARIOS)}")
+    parser.add_argument("--share", metavar="N/M", help="only every M-th scenario, from the N-th on")
     parser.add_argument("--binary", default=os.environ.get("VIBERNETES", "vibernetes"))
     parser.add_argument("--next-binary", help="the version servers come back as in rolling-restart")
     parser.add_argument("--out", default=os.path.join(os.environ.get("V8S_STATE", tempfile.gettempdir()), "chaos"))
@@ -1548,11 +1556,17 @@ def main():
     unknown = [s for s in args.scenarios if s not in SCENARIOS]
     if unknown:
         parser.error(f"unknown scenario {unknown[0]}")
-    if OWN_NAMESPACES & set(args.scenarios or SCENARIOS) and not os.environ.get(OWN_NETWORK):
+    scenarios = args.scenarios or list(SCENARIOS)
+    if args.share:
+        share = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", args.share)
+        if not share or int(share[1]) > int(share[2]):
+            parser.error("--share takes N/M, with N from 1 to M")
+        scenarios = scenarios[int(share[1]) - 1::int(share[2])]
+    if OWN_NAMESPACES & set(scenarios) and not os.environ.get(OWN_NETWORK):
         os.environ[OWN_NETWORK] = "1"
         os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount", sys.executable, *sys.argv])
     rows, failed = [], False
-    for name in args.scenarios or SCENARIOS:
+    for name in scenarios:
         cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary,
                           SERVERS.get(name, 3), CLOCKS.get(name), args.faketime)
         acked = lost = "-"

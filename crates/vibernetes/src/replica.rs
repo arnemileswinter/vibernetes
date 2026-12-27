@@ -501,9 +501,9 @@ pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
 }
 
 /// Makes what `store` holds the state a new log begins with, and returns the
-/// index that log goes on after and the name of the state there. `volatile` is what a
+/// index that log goes on after and the name of the state there. `volatile` names what a
 /// store without a log forgets when it is opened: what its file still has of
-/// them is from before.
+/// that is from before.
 ///
 /// The state gets a revision above every one the store ever handed out, so
 /// that a watch from before is told to list again. Until the log is there this
@@ -513,11 +513,8 @@ pub async fn begin(
     volatile: &[Volatile],
 ) -> Result<(Index, Digest), Box<dyn std::error::Error + Send + Sync>> {
     let mut dump = store.dump().await?;
-    dump.entries.retain(|entry| {
-        !volatile
-            .iter()
-            .any(|class| entry.key.starts_with(&class.prefix))
-    });
+    dump.entries
+        .retain(|entry| !Volatile::forgets(volatile, &entry.key));
     // Without a log a store starts one above what its file says, and the file says so only
     // after the first write.
     dump.revision = dump

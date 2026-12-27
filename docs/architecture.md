@@ -87,7 +87,7 @@ The store holds **current state and one revision counter**. It keeps no history 
 
 - Every write takes the next revision and is a compare-and-swap on the revision of the key. A transaction is one or more of them, committed atomically.
 - Recent events are in a bounded ring in memory. A watch from before the ring or before a restart gets 410 and the client lists again. A paginated list reads from a snapshot pinned at its first page.
-- Writes are `durable` (acknowledged after fsync, committed in groups by one thread) or `volatile` (bounded, with an expiry: Events and Leases). A single server keeps volatile keys in memory only, replicated servers write them to disk like all others. Expiry is a delete the leader writes, never a timer on each server.
+- Writes are `durable` (acknowledged after fsync, committed in groups by one thread) or `volatile` (Events, which expire, and the Leases of nodes). A single server keeps volatile keys in memory only, replicated servers write them to disk like all others. All other Leases are durable: a client that finds a missing Lease, or one with an old `renewTime`, may lead beside the holder. Expiry is a delete the leader writes, never a timer on each server.
 - Secrets, and what an EncryptionConfiguration names, are sealed with XChaCha20-Poly1305 before they reach the log, the disk or a snapshot. Every replica opens them for itself. A sealed value that nothing opens fails the start.
 - The write path is a log of self-contained, deterministic batches, applied strictly in order. A single server applies its own; replicated servers agree on it first. Nothing outside the store knows which of the two is in use.
 - A store error goes to the caller. The process never ends because the disk was slow.

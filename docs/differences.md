@@ -58,7 +58,8 @@ missing, then what works in another way.
   Backup is `vibernetes snapshot`.
 - No history on disk. A watch from before the in-memory window or before a restart gets
   410 and the client lists again.
-- A single server holds Events and Leases in memory and loses them at a restart.
+- A single server holds Events and the Leases in `kube-node-lease` in memory and loses them
+  at a restart.
 - Events take at most 32 MiB: above that the oldest go, from the namespace that holds
   most. The Leases of a namespace take at most 4 MiB, those of nodes have no limit.
 - Secrets are always encrypted. With an EncryptionConfiguration:

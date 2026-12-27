@@ -163,6 +163,7 @@ async fn random_transactions_match_the_model() {
             volatile: vec![Volatile {
                 prefix: Bytes::from("v/"),
                 limit: Limit::None,
+                on_disk: false,
             }],
             ..Config::default()
         };
@@ -357,6 +358,7 @@ fn replicated(sink: Option<v8s_store::LogSink>) -> Config {
         volatile: vec![Volatile {
             prefix: Bytes::from("v/"),
             limit: Limit::None,
+            on_disk: false,
         }],
         sealer: Some(Arc::new(Xor(std::sync::atomic::AtomicU8::new(1)))),
         sealed_prefixes: vec![Bytes::from("b/")],

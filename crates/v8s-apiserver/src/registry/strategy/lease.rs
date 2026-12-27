@@ -73,8 +73,10 @@ impl Strategy for Lease {
         Generation::Untracked
     }
 
+    /// On disk with every renewal: who waits for a lease to expire may compare its
+    /// `renewTime` with the clock, and would take an old one for expired after a restart.
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Volatile(Limit::Group(4 << 20))
+        StorageClass::Bounded(Limit::Group(4 << 20))
     }
 
     fn allow_create_on_update(&self) -> bool {

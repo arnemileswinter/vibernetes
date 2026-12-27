@@ -748,7 +748,7 @@ impl Writer {
                 }),
                 None => None,
             };
-            if logged || !shared.is_volatile(key) {
+            if !shared.forgets(key) {
                 let record = current
                     .as_ref()
                     .zip(change.value.as_ref())
@@ -810,7 +810,7 @@ impl Writer {
         for (event, change) in events.iter().zip(&batch.changes) {
             let volatile = shared.is_volatile(&event.key);
             // Whoever sealed the value may have another active key than this store.
-            let stale = (logged || !volatile)
+            let stale = !shared.forgets(&event.key)
                 && change
                     .value
                     .as_ref()
@@ -968,7 +968,7 @@ impl Writer {
             if index.insert(key, value).is_some() {
                 return Err("a key appears twice".into());
             }
-            Ok((logged || !volatile).then_some(Record {
+            Ok((!shared.forgets(&entry.key)).then_some(Record {
                 key: entry.key,
                 value: entry.value,
                 create_revision: entry.create_revision,
@@ -1059,11 +1059,10 @@ impl Writer {
 
     fn use_sealer(&mut self, sealer: Arc<dyn Sealer>) -> Result<usize, TxnError> {
         let shared = Arc::clone(&self.shared);
-        let logged = shared.log.is_some();
         let mut stale = BTreeSet::new();
         let mut failed = None;
         let loaded = self.backend.load(&mut |record| {
-            let dropped = !logged && shared.is_volatile(&record.key);
+            let dropped = shared.forgets(&record.key);
             if failed.is_some() || dropped || !shared.is_sealed(&record.key) {
                 return;
             }

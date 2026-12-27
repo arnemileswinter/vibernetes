@@ -1,10 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use k8s_openapi::api::core::v1::Secret;
 use v8s_api::client::Client;
 use v8s_api::ident::ResourceRef;
+use v8s_api::status::Status;
 
 use crate::api::SECRETS;
 
@@ -48,10 +49,14 @@ pub trait PresharedSecret: Send + Sync {
 /// The secret as keys of a Secret object, read over the API: `<key>` holds the secret, and
 /// during a change `<key>-next` its successor and `<key>-next-not-before` the Unix time,
 /// in decimal seconds, of the switch.
+///
+/// While no server answers, the secret is the one read last: the tunnels in the kernel use
+/// it as well, and a node whose network works is not to count as one that is not ready.
 pub struct ApiSecret {
     client: Arc<dyn Client>,
     target: ResourceRef,
     key: String,
+    last: Mutex<Option<MeshSecret>>,
 }
 
 impl ApiSecret {
@@ -61,18 +66,29 @@ impl ApiSecret {
             client,
             target: ResourceRef::namespaced(SECRETS, namespace.to_owned(), name.to_owned()),
             key: key.to_owned(),
+            last: Mutex::default(),
         }
+    }
+
+    fn last(&self) -> std::sync::MutexGuard<'_, Option<MeshSecret>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The secret read last if there was no answer; one that was refused is an error.
+    fn unread(&self, status: &Status) -> Result<MeshSecret, String> {
+        let unanswered = status.is_timeout() || status.is_service_unavailable();
+        let last = self.last().clone().filter(|_| unanswered);
+        last.ok_or_else(|| format!("reading the mesh secret: {status}"))
     }
 }
 
 impl PresharedSecret for ApiSecret {
     fn read(&self) -> Pin<Box<dyn Future<Output = Result<MeshSecret, String>> + Send + '_>> {
         Box::pin(async move {
-            let object = self
-                .client
-                .get(&self.target)
-                .await
-                .map_err(|status| format!("reading the mesh secret: {status}"))?;
+            let object = match self.client.get(&self.target).await {
+                Ok(object) => object,
+                Err(status) => return self.unread(&status),
+            };
             let secret: Secret = object
                 .decode()
                 .map_err(|_| "the mesh secret is not a Secret".to_owned())?;
@@ -98,7 +114,9 @@ impl PresharedSecret for ApiSecret {
                 }
                 None => None,
             };
-            Ok(MeshSecret { current, next })
+            let secret = MeshSecret { current, next };
+            *self.last() = Some(secret.clone());
+            Ok(secret)
         })
     }
 }
@@ -121,6 +139,10 @@ mod tests {
     }
 
     async fn secret_of(entries: &[(&str, &[u8])]) -> Result<MeshSecret, String> {
+        source_of(entries).await.read().await
+    }
+
+    async fn source_of(entries: &[(&str, &[u8])]) -> ApiSecret {
         let client = Arc::new(FakeClient::new());
         let secret = Secret {
             metadata: ObjectMeta {
@@ -145,8 +167,24 @@ mod tests {
             .await
             .unwrap();
         ApiSecret::new(client, "kube-system", "mesh", "psk")
-            .read()
-            .await
+    }
+
+    #[tokio::test]
+    async fn the_last_secret_holds_while_no_server_answers() {
+        let source = source_of(&[("psk", &[7; 32])]).await;
+        let silent = [
+            Status::timeout("no answer", 0),
+            Status::service_unavailable("no server"),
+        ];
+        assert!(silent.iter().all(|status| source.unread(status).is_err()));
+        let read = source.read().await;
+        assert!(silent.iter().all(|status| source.unread(status) == read));
+        let secrets = SECRETS.group_resource();
+        let refused = [
+            Status::forbidden(&secrets, "mesh", "revoked"),
+            Status::not_found(&secrets, "mesh"),
+        ];
+        assert!(refused.iter().all(|status| source.unread(status).is_err()));
     }
 
     #[tokio::test]

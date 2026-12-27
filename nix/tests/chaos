@@ -136,7 +136,7 @@ class Cluster:
         except (OSError, http.client.HTTPException):
             return False
 
-    def wait(self, what, check, patience=120.0):
+    def wait(self, what, check, patience=120.0, every=0.1):
         start = time.time()
         expected = [n for n in self.procs if self.running(n)]
         while time.time() - start < patience:
@@ -146,7 +146,7 @@ class Cluster:
                 if not self.running(n):
                     said = self.log(n).read_text(errors="replace").strip().splitlines()[-1:]
                     raise Failed(f"server {n} exited while waiting for {what}: {' '.join(said)[-200:]}")
-            time.sleep(0.1)
+            time.sleep(every)
         raise Failed(f"no {what} within {patience:.0f} s")
 
     def last(self, n, pattern):
@@ -1424,7 +1424,7 @@ def image_kill(c, w):
                 follower.fall_behind()
             c.start(follower.n)
             goal = max(1, share * follower.size - 64 * 1024)
-            c.wait(f"{share:.0%} of an image", lambda: follower.staged() >= goal)
+            c.wait(f"{share:.0%} of an image", lambda: follower.staged() >= goal, every=0.005)
             time.sleep(delay)
             staged = follower.staged()
             c.signal(follower.n, signal.SIGKILL)

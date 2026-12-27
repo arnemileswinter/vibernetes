@@ -18,7 +18,7 @@ k3s comes with components that you choose and install yourself here:
 | --- | --- |
 | Traefik | install an ingress controller or a Gateway API implementation |
 | ServiceLB | install a load balancer such as MetalLB, or use node ports or host ports |
-| local-path provisioner | install a CSI driver or a provisioner, and make its StorageClass the default if your claims name none |
+| local-path provisioner | install [the same provisioner](https://github.com/rancher/local-path-provisioner) from its own manifest, or a CSI driver. Make the StorageClass the default if your claims name none |
 | Helm controller (`HelmChart`, `HelmChartConfig`) | run `helm` yourself or through a tool such as Argo CD or Flux |
 | metrics-server | nothing to do: the API server answers `kubectl top` |
 | CoreDNS | nothing to do: it comes with the server |

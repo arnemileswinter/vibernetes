@@ -254,7 +254,7 @@ def main():
             print(f"{name:11} {expected:4}  {' '.join(ginkgo_filters(name))}")
         return 0
     if args.verify:
-        return verify(args.out or state / "runs" / f"verify-{stamp}")
+        return verify((args.out or state / "runs" / f"verify-{stamp}").resolve())
     if not args.rung:
         parser.error("name a rung, or pass --list or --verify")
     if args.focus and args.rung == "smoke":

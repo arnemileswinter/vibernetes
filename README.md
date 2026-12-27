@@ -76,7 +76,8 @@ Agent, with the token file at `/var/lib/vibernetes/node.token`:
 
 ### Any Linux
 
-Not tested yet; the NixOS module is the tested install. A machine needs systemd,
+The NixOS module is the install that goes through every test; by hand, a single
+machine with Ubuntu 24.04 is tested. A machine needs systemd,
 containerd with crun, the CNI plugins and `nft`
 ([requirements](docs/install.md#requirements)). Until releases have files,
 `nix build .#vibernetes-static` makes the binary. Copy it and
@@ -132,7 +133,7 @@ Everything that is not as in upstream Kubernetes is listed in
 | Conformance | the upstream suite over protobuf, on a server and an agent in virtual machines ([docs/testing.md](docs/testing.md)) |
 | Replicated control plane | `nix/tests/chaos` kills, partitions, restarts, damages and restores servers and checks every acknowledged write |
 | Consensus | a simulator with loss, reordering, crashes and membership changes checks linearizability |
-| aarch64 | built, and the control plane was started under emulation; a node has not run on ARM yet |
+| aarch64 | a server that is also a node, installed by hand on Ubuntu, passes the conformance tests of pods and volumes |
 
 ## Documentation
 

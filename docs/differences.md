@@ -25,7 +25,7 @@ missing, then what works in another way.
 - cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
   cgroup driver are required: on another setup the node does not start.
 - No iptables or IPVS: the service proxy and NetworkPolicy use nftables.
-- No node has run on aarch64 yet. The program is built and started there.
+- On aarch64 a single node is tested, not a cluster of several, and no Raspberry Pi yet.
 
 ## Known problems
 

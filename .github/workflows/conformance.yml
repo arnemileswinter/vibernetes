@@ -2,8 +2,9 @@ name: conformance
 
 # Builds the files of a release and runs every [Conformance] test of the Kubernetes version
 # in nix/conformance-tools.nix with the x86-64 one, and with the binary the NixOS module
-# installs, which also goes through the tests in machines. A release publishes the files
-# of its own run.
+# installs, which also goes through the tests in machines. The rungs of nix/tests/rung
+# share out the tests; a node on aarch64 goes through those of pods. The weekly run does all of them in one cluster. A release publishes
+# the files of its own run.
 on:
   pull_request:
     branches: [main]
@@ -59,14 +60,117 @@ jobs:
           path: release/
           if-no-files-found: error
 
-  conformance:
+  build-module:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'release-please--') &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: |
+          nix build .#vibernetes.unstamped --no-link --print-build-logs
+          nix copy .#vibernetes.unstamped --to "file://$PWD/store?compression=zstd"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store
+          path: store/
+          if-no-files-found: error
+
+  machines:
+    needs: build-module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store
+          path: store
+      - run: |
+          nix copy "$(nix eval --raw .#vibernetes.unstamped.outPath)" --from "file://$PWD/store" --no-check-sigs
+          nix build .#checks.x86_64-linux.{server-only,cluster} --no-link --max-jobs 1 --print-build-logs
+      - name: Check that every conformance test is in exactly one rung
+        run: |
+          nix build .#conformance-tools --out-link tools
+          V8S_CONFORMANCE_BIN=$PWD/tools/bin nix/tests/rung --verify --out verify
+
+  # A node installed by hand on Ubuntu, as docs/install.md has it.
+  aarch64-node:
     needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      V8S_CONFORMANCE_BIN: ${{ github.workspace }}/tools/bin
+      KUBECONFIG: ${{ github.workspace }}/kubeconfig
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64
+          path: download
+      - run: nix build .#conformance-tools --out-link tools
+      - name: Set up the requirements
+        run: |
+          sudo systemctl disable --now docker.socket docker.service
+          sudo nft flush ruleset
+          sudo apt-get update -q
+          sudo apt-get install -yq containernetworking-plugins
+          curl -fsSLo crun https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64
+          echo "728faf5ff2bea4c2c87f9e34f4b885f7b73325dd2670651df6711348d6f05a74  crun" | sha256sum -c
+          sudo install -m 0755 crun /usr/local/bin/crun
+          printf '%s\n' overlay nf_tables nf_conntrack nf_nat wireguard veth | sudo tee /etc/modules-load.d/vibernetes.conf
+          sudo systemctl restart systemd-modules-load
+          echo net.ipv4.ip_forward=1 | sudo tee /etc/sysctl.d/90-vibernetes.conf
+          sudo sysctl --system > /dev/null
+          sed -n '/^version = 3$/,/^```$/p' docs/install.md | grep -v '^```$' |
+            sed 's,/usr/bin/crun,/usr/local/bin/crun,' | sudo tee /etc/containerd/config.toml
+          sudo systemctl restart containerd
+      - name: Install vibernetes
+        run: |
+          sudo install -m 0755 download/vibernetes-*-linux /usr/local/bin/vibernetes
+          sudo install -m 0644 dist/vibernetes.service /etc/systemd/system/vibernetes.service
+          sudo install -d /etc/vibernetes
+          printf '%s\n' V8S_ROLE=server V8S_FLAGS=--data-dir=/var/lib/vibernetes | sudo tee /etc/vibernetes/env
+          sudo systemctl enable --now vibernetes
+          sudo install -m 0600 -o "$USER" /var/lib/vibernetes/admin.kubeconfig "$KUBECONFIG"
+          tools/bin/kubectl wait --for=condition=Ready node --all --timeout=60s
+          tools/bin/kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+      - name: Run the tests of pods
+        run: |
+          nix/tests/rung node --parallel 4 --out results
+          cat results/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: |
+          tools/bin/kubectl get nodes,pods -A -o wide || true
+          tools/bin/kubectl -n kube-system logs deployment/coredns --previous || true
+          mkdir -p results
+          sudo journalctl --no-pager -u vibernetes -u containerd | tail -n 5000 > results/journal.log
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aarch64-node
+          path: results/
+
+  conformance:
+    needs: [build, build-module]
     strategy:
       fail-fast: false
       matrix:
         binary: [release file, NixOS module]
+        rungs: >-
+          ${{ fromJSON(github.event_name == 'schedule' && '["full"]' ||
+          '["scheduling admission kubectl", "apps api", "node network crd"]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/binary
       V8S_CONFORMANCE_BIN: ${{ github.workspace }}/tools/bin
@@ -76,20 +180,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Make room for the machines
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
-      - if: matrix.binary == 'release file'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-x86_64
+          name: ${{ matrix.binary == 'release file' && 'release-x86_64' || 'store' }}
           path: download
       - if: matrix.binary == 'release file'
         run: install -D -m 0755 download/vibernetes-*-linux "$CARGO_TARGET_DIR/release/vibernetes"
       - if: matrix.binary == 'NixOS module'
         run: |
-          nix build .#vibernetes.unstamped --out-link build --print-build-logs
-          install -D -m 0755 build/bin/vibernetes "$CARGO_TARGET_DIR/release/vibernetes"
-          nix build .#checks.x86_64-linux.{server-only,cluster} --no-link --max-jobs 1 --print-build-logs
+          path=$(nix eval --raw .#vibernetes.unstamped.outPath)
+          nix copy "$path" --from "file://$PWD/download" --no-check-sigs
+          install -D -m 0755 "$path/bin/vibernetes" "$CARGO_TARGET_DIR/release/vibernetes"
       - run: |
           sha256sum "$CARGO_TARGET_DIR/release/vibernetes" >> "$GITHUB_STEP_SUMMARY"
           nix build .#conformance-tools --out-link tools
@@ -97,25 +198,50 @@ jobs:
         run: nix/tests/vm up --release
       - name: Run the conformance tests
         run: |
-          nix/tests/rung full --parallel 4 --kubeconfig "$(nix/tests/vm kubeconfig)" --out results
-          cat results/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          kubeconfig=$(nix/tests/vm kubeconfig)
+          failed=0
+          for rung in $RUNGS; do
+            nix/tests/rung "$rung" --parallel 4 --kubeconfig "$kubeconfig" --out "results/$rung" || failed=1
+          done
+          cat results/*/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
+        env:
+          RUNGS: ${{ matrix.rungs }}
       - if: always()
         run: nix/tests/vm down
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conformance-${{ matrix.binary }}
+          name: conformance-${{ matrix.binary }}-${{ matrix.rungs }}
           path: |
-            results/summary.txt
-            results/failures.txt
-            results/junit_*.xml
-            results/e2e.log
+            results/*/summary.txt
+            results/*/failures.txt
+            results/*/junit_*.xml
+            results/*/e2e.log
 
   # The check to require: it also has a result where the tests do not run.
   conformance-passed:
-    needs: [build, conformance]
+    needs: [build, build-module, machines, aarch64-node, conformance]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+      - if: needs.conformance.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.conformance.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: conformance-*
+          path: results
+      - name: Check that no rung was left out
+        if: needs.conformance.result == 'success'
+        run: |
+          all=$(nix/tests/rung --list | awk '$1 == "full" { print $2 }')
+          for binary in "release file" "NixOS module"; do
+            passed=$(cat results/conformance-"$binary"-*/*/summary.txt | grep -o ' passed=[0-9]*' | awk -F= '{ n += $2 } END { print n }')
+            echo "$binary: $passed of $all" | tee -a "$GITHUB_STEP_SUMMARY"
+            test "$passed" = "$all"
+          done

@@ -78,9 +78,9 @@ nix/tests/rung --verify      # every conformance test is in exactly one rung
 Results are in `$V8S_STATE/runs/`: `summary.txt`, `failures.txt`, `junit_*.xml` and `e2e.log`. The
 test programs come from `nix build .#conformance-tools`, looked for in `$V8S_CONFORMANCE_BIN`.
 
-The workflow `conformance` builds the files of a release and runs `rung full` on GitHub with the
-x86-64 one and with the binary of the NixOS module: for every release pull request, weekly on `main`
-and when started by hand. The tag of a release starts it again, and what it built is published when
+The workflow `conformance` builds the files of a release and runs every conformance test on GitHub
+with the x86-64 one and with the binary of the NixOS module: for every release pull request and when
+started by hand with the rungs spread over several clusters, weekly on `main` as `rung full` in one. The tag of a release starts it again, and what it built is published when
 every test has passed.
 
 ## Consensus

@@ -17,8 +17,22 @@ env:
   NIX_CONFIG: flake-registry =
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      docs-only: ${{ steps.scope.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        run: .github/scripts/docs-only.sh >> "$GITHUB_OUTPUT"
+
   # Not a check of the flake: the sandbox of a build forbids owners and setgid bits.
   tests:
+    needs: scope
+    if: needs.scope.outputs.docs-only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +44,8 @@ jobs:
           TMPDIR: /tmp # the runner's own is too long for the path of a socket
 
   parts:
+    needs: scope
+    if: needs.scope.outputs.docs-only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -60,11 +76,13 @@ jobs:
 
   # The one to require, whatever the parts are.
   check:
-    needs: [tests, parts]
+    needs: [scope, tests, parts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - if: needs.tests.result != 'success' || needs.parts.result != 'success'
+      - if: >-
+          needs.scope.outputs.docs-only != 'true' &&
+          (needs.tests.result != 'success' || needs.parts.result != 'success')
         run: exit 1
 
   # Advisories are checked against main by advisories.yml, so that an advisory

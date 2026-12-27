@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Draw what `vm record` wrote: the memory of the server and the agent over a run, each
+against its budget. Writes memory.svg and memory-dark.svg."""
+
+import argparse
+import pathlib
+from xml.sax.saxutils import escape
+
+WIDTH, LEFT, RIGHT = 640, 50, 16
+PANEL, TOP, GAP = 130, 66, 52
+# Name, file, budget in MB (docs/architecture.md), colour on light and on dark.
+PANELS = (
+    ("Server with its own node agent", "server", 300, "#257de0", "#338ced"),
+    ("Agent", "agent", 100, "#f47230", "#e76624"),
+)
+THEMES = {
+    "memory.svg": ("#ffffff", "#191919", "#666666", "#e6e6e6"),
+    "memory-dark.svg": ("#0d1117", "#efefef", "#9c9c9c", "#30363d"),
+}
+
+
+def read(path):
+    """The samples of a file as (second, MB, most MB so far)."""
+    rows = [line.split() for line in path.read_text().splitlines()]
+    samples = [(int(row[0]), int(row[1]) * 1024 / 1e6, int(row[2]) * 1024 / 1e6) for row in rows if len(row) == 3]
+    if len(samples) < 2:
+        raise SystemExit(f"{path}: fewer than two samples")
+    return samples
+
+
+def draw(data, note, dark, surface, ink, muted, grid):
+    began = min(samples[0][0] for samples in data)
+    lasted = max(samples[-1][0] for samples in data) - began
+    height = TOP + len(PANELS) * (PANEL + GAP)
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
+        'font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14">',
+        f'<rect width="{WIDTH}" height="{height}" rx="8" fill="{surface}"/>',
+    ]
+
+    def text(x, y, words, fill=muted, more=""):
+        out.append(f'<text x="{x:.1f}" y="{y:.1f}" fill="{fill}" {more}>{escape(words)}</text>')
+
+    def line(y, more):
+        out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{y:.1f}" y2="{y:.1f}" {more}/>')
+
+    text(16, 28, "Memory during the Kubernetes conformance tests", ink, 'font-size="18" font-weight="600"')
+    text(16, 48, note)
+    step = next(s for s in (1, 2, 5, 10, 20, 30, 60, 120) if lasted / 60 / s <= 8)
+    for i, ((name, _, budget, *colours), samples) in enumerate(zip(PANELS, data)):
+        top = TOP + 30 + i * (PANEL + GAP)
+        bottom, scale = top + PANEL - 14, (PANEL - 14) / budget
+
+        def x(second):
+            return LEFT + (second - began) / lasted * (WIDTH - LEFT - RIGHT)
+
+        def y(mb):
+            return bottom - mb * scale
+
+        peak = max(samples, key=lambda sample: sample[1])
+        most = max(sample[2] for sample in samples)
+        text(16, top - 12, f"{name}: at most {most:.0f} MB", ink, 'font-weight="600"')
+        text(WIDTH - RIGHT, top - 12, f"budget {budget} MB", more='text-anchor="end"')
+        for mb in (0, budget // 2):
+            line(y(mb), f'stroke="{grid}"')
+            text(LEFT - 8, y(mb) + 5, str(mb), more='text-anchor="end"')
+        text(LEFT - 8, y(budget) + 5, str(budget), more='text-anchor="end"')
+        line(y(budget), f'stroke="{muted}" stroke-width="1.5" stroke-dasharray="6 4"')
+        points = " ".join(f"{x(second):.1f},{y(mb):.1f}" for second, mb, _ in samples)
+        out.append(f'<polygon points="{x(samples[0][0]):.1f},{bottom} {points} {x(samples[-1][0]):.1f},{bottom}" '
+                   f'fill="{colours[dark]}" fill-opacity="0.1"/>')
+        out.append(f'<polyline points="{points}" fill="none" stroke="{colours[dark]}" stroke-width="2" '
+                   'stroke-linejoin="round" stroke-linecap="round"/>')
+        out.append(f'<circle cx="{x(peak[0]):.1f}" cy="{y(peak[1]):.1f}" r="4" fill="{colours[dark]}" '
+                   f'stroke="{surface}" stroke-width="2"/>')
+    for minute in range(0, lasted // 60 + 1, step):
+        at = LEFT + minute * 60 / lasted * (WIDTH - LEFT - RIGHT)
+        text(at, bottom + 20, f"{minute} min" if minute else "0", more='text-anchor="middle"')
+    return "\n".join([*out, "</svg>", ""])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recorded", type=pathlib.Path, help="the directory `vm record` wrote to")
+    parser.add_argument("--note", default="", help="what ran, below the title")
+    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("."))
+    args = parser.parse_args()
+    data = [read(args.recorded / file) for _, file, *_ in PANELS]
+    args.out.mkdir(parents=True, exist_ok=True)
+    for dark, (file, theme) in enumerate(THEMES.items()):
+        (args.out / file).write_text(draw(data, args.note, dark, *theme))
+
+
+if __name__ == "__main__":
+    main()

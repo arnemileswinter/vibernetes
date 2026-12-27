@@ -35,6 +35,8 @@ usage: vm up [--release] [--keep] [--firewall iptables|nftables]
        vm nodes                     the names of the machines that are up
        vm mem [--check]             memory of vibernetes, containerd and the VM; with
                                     --check, fails if vibernetes was ever over its budget
+       vm record <dir>              write the memory of vibernetes on each machine to
+                                    <dir>/<node> every 5 s, until killed (memory-chart)
        vm runtime-check             pull an image and run a pod through containerd, crun and CNI
        vm network-check             pod network, policies and service proxy on both kernels
        vm status                    whether the cluster is up
@@ -246,6 +248,21 @@ cmd_mem() {
   return $over
 }
 
+cmd_record() {
+  mkdir -p "$1"
+  trap 'kill $(jobs -p) 2>/dev/null' EXIT
+  trap exit INT TERM
+  for node in $(nodes); do
+    vm_ssh "$node" sh -s >"$1/$node" <<'PROBE' &
+while sleep 5; do
+  awk -v now="$(date +%s)" '/^VmHWM:/ { peak = $2 } /^VmRSS:/ { print now, $2, peak }' \
+    "/proc/$(pgrep -xo vibernetes)/status"
+done
+PROBE
+  done
+  wait
+}
+
 cmd_runtime_check() {
   for node in $(nodes); do
     vm_ssh "$node" sh -s <"$repo/nix/tests/runtime-check.sh"
@@ -293,6 +310,7 @@ case $cmd in
   kubeconfig) cmd_kubeconfig "$@" ;;
   nodes) nodes ;;
   mem) cmd_mem "$@" ;;
+  record) [ $# -eq 1 ] || usage; cmd_record "$1" ;;
   runtime-check) cmd_runtime_check ;;
   network-check) cmd_network_check "$@" ;;
   status) cmd_status ;;

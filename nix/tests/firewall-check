@@ -18,6 +18,8 @@ IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.53"
 UNIT = "vibernetes.service"
 # Nothing opens the first; the second is open in `rebuilt` of nix/tests/cluster.nix alone.
 CLOSED, OF_REBUILD = 8088, 8099
+# Node ports: `rebuilt` leaves the first two open to every source, TCP and UDP.
+PUBLIC_TCP, PUBLIC_UDP, LIMITED_UDP = 30069, 30078, 30079
 # On the network of the nodes, for machines that are none.
 OUTSIDE = "192.168.1.6"
 OURS = ("inet v8s-policy", "ip v8s-node", "ip v8s-proxy")
@@ -47,7 +49,7 @@ def pod(kind, node, *ports, labels=None, host_network=False):
                 {
                     "name": f"port-{port}",
                     "image": IMAGE,
-                    "args": ["netexec", f"--http-port={port}", "--udp-port=-1"],
+                    "args": ["netexec", f"--http-port={port}", f"--udp-port={port}"],
                     "readinessProbe": {"httpGet": {"path": "/hostname", "port": port}, "periodSeconds": 2},
                 }
                 for port in ports
@@ -82,6 +84,11 @@ def from_outside(node, command):
     return from_node(node, f"ip netns exec outside {command}")
 
 
+def ask_udp(address, port):
+    """What netexec answers to `clientip`: the address it saw; nothing when no answer came."""
+    return f"bash -c 'exec 3<>/dev/udp/{address}/{port}; echo -n clientip >&3; timeout 3 dd bs=64 count=1 <&3 2>/dev/null; true'"
+
+
 def unit():
     return "nftables.service" if vm(NODES[0], "nft list tables").count("inet nixos-fw") else "firewall.service"
 
@@ -109,6 +116,12 @@ def refused(what, attempt):
     said = attempt()
     if said not in ("curl 7", "curl 28"):
         raise Failed(f"{what}: got through or failed for another reason: {said[:200]!r}")
+
+
+def silent(what, attempt):
+    said = attempt()
+    if said:
+        raise Failed(f"{what}: got an answer: {said[:200]!r}")
 
 
 def blocked(url):
@@ -154,6 +167,16 @@ def workload():
         )
     objects = [
         service("web", {"app": "web"}),
+        service(
+            "public",
+            {"app": "web"},
+            externalTrafficPolicy="Local",
+            ports=[
+                {"name": "tcp", "port": 80, "targetPort": 8080, "nodePort": PUBLIC_TCP},
+                {"name": "udp", "protocol": "UDP", "port": 80, "targetPort": 8080, "nodePort": PUBLIC_UDP},
+                {"name": "limited", "protocol": "UDP", "port": 81, "targetPort": 8080, "nodePort": LIMITED_UDP},
+            ],
+        ),
         {
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
@@ -203,7 +226,7 @@ def traffic(patience=30, outside=True):
     # An answer of the API server, whatever it lets a caller without a name do.
     served = "200|401|403"
 
-    ways, walls = [], []
+    ways, walls, quiet = [], [], []
     for node in NODES:
         far = other(node)
         client = f"web-{node}"
@@ -229,17 +252,26 @@ def traffic(patience=30, outside=True):
             (f"the log of {client}", lambda name=client: str("server" in kubectl("-n", NAMESPACE, "logs", name).lower()), "True"),
         ]
         at = f"http://{address[far]}"
+        seen = rf"{re.escape(OUTSIDE)}\d:\d+"
         others = [
             (f"outside to a node port of {far}, endpoint there", f"{at}:{port[far_name]}/hostname", far_name),
             (f"outside to a node port of {far}, endpoint elsewhere", f"{at}:{port[near_name]}/hostname", near_name),
-            (f"outside with its own address at {far}", f"{at}:{port[f'local-{far}']}/clientip", rf"{re.escape(OUTSIDE)}\d:\d+"),
+            (f"outside with its own address at {far}", f"{at}:{port[f'local-{far}']}/clientip", seen),
         ]
         if far == controller:
             others.append((f"outside to the API server on {far}", f"{code} https://{address[far]}:6443/version", served))
+        limited = (f"outside over UDP to another node port of {far}", from_outside(node, ask_udp(address[far], LIMITED_UDP)))
+        ways += [
+            (f"outside to the public node port of {far}", from_outside(node, fetch(f"{at}:{PUBLIC_TCP}/clientip")), seen),
+            (f"outside over UDP to the public node port of {far}", from_outside(node, ask_udp(address[far], PUBLIC_UDP)), seen),
+        ]
         if outside:
             ways += [(what, from_outside(node, fetch(url)), answer) for what, url, answer in others]
+            ways.append((*limited, seen))
         else:
             walls += [(what, from_outside(node, blocked(url.removeprefix(code)))) for what, url, _ in others]
+            walls.append((f"outside to the kubelet port of {far}", from_outside(node, blocked(f"https://{address[far]}:10250/"))))
+            quiet.append(limited)
     for what, attempt, answer in ways:
         passes(what, attempt, answer, patience)
 
@@ -252,7 +284,9 @@ def traffic(patience=30, outside=True):
         walls.append((f"outside to the closed port of {far}", from_outside(node, blocked(f"http://{address[far]}:{CLOSED}/"))))
     for what, attempt in walls:
         refused(what, attempt)
-    return f"{len(ways)} ways pass, {len(walls)} are closed"
+    for what, attempt in quiet:
+        silent(what, attempt)
+    return f"{len(ways)} ways pass, {len(walls + quiet)} are closed"
 
 
 def first_traffic():

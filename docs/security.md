@@ -73,6 +73,10 @@ None of this is on unless [configured](install.md#users-and-permissions-from-oth
 - An authorization file replaces Node and RBAC. With `failurePolicy: NoOpinion` a webhook that
   fails passes the decision on to the next authorizer.
 - Webhooks and issuers are reached over TLS 1.3 only.
+- The bundle given for a webhook, an aggregated API or a scheduler extender (`caBundle`, or
+  the authority in its file) may hold the server's own certificate in place of its authority.
+  That certificate is then accepted from the server that holds its key, for the name called
+  and while it is valid; no other certificate of the same authority is.
 
 ## Node identity
 

@@ -9,13 +9,16 @@
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ResolvesClientCert, Resumption, WebPkiServerVerifier};
+use rustls::client::{ResolvesClientCert, Resumption, WantsClientCert, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{
     ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
 };
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, ConfigBuilder, DigitallySignedStruct, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
 use crate::alg::KeyExchange;
@@ -214,6 +217,164 @@ pub fn renewable_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots(server_trust)?)
         .with_client_cert_resolver(certificate);
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+/// Verifies a callee as a Go client does with the same bundle as its root pool: a
+/// certificate an authority of the bundle vouches for, or one that is itself in the
+/// bundle. Operators write the serving certificate of a webhook into its `caBundle`.
+#[derive(Debug)]
+struct ListedOrIssued {
+    issued: Arc<WebPkiServerVerifier>,
+    /// The SHA-256 of every certificate of the bundle.
+    listed: Vec<[u8; 32]>,
+}
+
+impl ListedOrIssued {
+    /// Checks a certificate of the bundle as far as it can be without an issuer: that it
+    /// can be read, is valid at `now`, is for `server_name` and may serve.
+    fn verify_listed(
+        end_entity: &CertificateDer<'_>,
+        server_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<(), rustls::Error> {
+        use rustls::CertificateError;
+        let certificate = webpki::EndEntityCert::try_from(end_entity)
+            .map_err(|_| CertificateError::BadEncoding)?;
+        let fields =
+            crate::der::parse_certificate(end_entity).map_err(|_| CertificateError::BadEncoding)?;
+        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        if now < fields.not_before {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if now > fields.not_after {
+            return Err(CertificateError::Expired.into());
+        }
+        certificate
+            .verify_is_valid_for_subject_name(server_name)
+            .map_err(|_| CertificateError::NotValidForName)?;
+        let serves = fields.key_purposes.is_none_or(|purposes| {
+            purposes.iter().any(|purpose| {
+                [
+                    crate::der::OID_SERVER_AUTH,
+                    crate::der::OID_ANY_EXTENDED_KEY_USAGE,
+                ]
+                .contains(purpose)
+            })
+        });
+        if !serves {
+            return Err(CertificateError::InvalidPurpose.into());
+        }
+        Ok(())
+    }
+}
+
+impl ServerCertVerifier for ListedOrIssued {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let issued = self.issued.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        if issued.is_ok() || !self.listed.contains(&crate::provider::sha256(end_entity)) {
+            return issued;
+        }
+        Self::verify_listed(end_entity, server_name, now)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.issued.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.issued.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.issued.supported_verify_schemes()
+    }
+}
+
+fn callee_builder(
+    server_trust: &TrustBundle,
+) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, TlsError> {
+    let provider = provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    // No verifier can be built over no authority; such a bundle trusts nothing.
+    if server_trust.certificates().is_empty() {
+        return Ok(builder.with_root_certificates(RootCertStore::empty()));
+    }
+    let issued =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots(server_trust)?), provider)
+            .build()?;
+    let verifier = ListedOrIssued {
+        issued,
+        listed: server_trust
+            .certificates()
+            .iter()
+            .map(|certificate| crate::provider::sha256(certificate))
+            .collect(),
+    };
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier)))
+}
+
+/// A client configuration for a server that an API object or a configuration file names
+/// together with the bundle to trust for it: a webhook, an aggregated API, an extender.
+/// As [`client_config`], and a certificate that is itself in `server_trust` is accepted
+/// from the server that holds its key, for the name asked for and while it is valid,
+/// whoever issued it.
+///
+/// # Errors
+/// When the trust bundle cannot be used.
+pub fn callee_client_config(
+    server_trust: &TrustBundle,
+    identity: Option<(Vec<CertificateDer<'static>>, &PrivateKey)>,
+) -> Result<ClientConfig, TlsError> {
+    let builder = callee_builder(server_trust)?;
+    let mut config = match identity {
+        Some((chain, key)) => {
+            builder.with_client_auth_cert(chain, PrivateKeyDer::Pkcs8(key.pkcs8().clone_key()))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+/// As [`callee_client_config`], presenting whatever `certificate` holds at the time of a
+/// handshake.
+///
+/// # Errors
+/// When the trust bundle cannot be used.
+pub fn renewable_callee_client_config(
+    server_trust: &TrustBundle,
+    certificate: Arc<ClientCertificate>,
+) -> Result<ClientConfig, TlsError> {
+    let mut config = callee_builder(server_trust)?.with_client_cert_resolver(certificate);
     config.resumption = Resumption::disabled();
     Ok(config)
 }
@@ -641,6 +802,102 @@ mod tests {
             server(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_callee_is_issued_by_an_authority_of_the_bundle_or_is_itself_in_it() {
+        use rustls::CertificateError;
+        const FOREVER: i64 = u32::MAX as i64;
+        let (authority, trust) = new_authority("serving");
+        let key = PrivateKey::generate(crate::alg::KeyType::DEFAULT).unwrap();
+        let issue = |name: &str, usage, not_before, not_after| {
+            let spec = crate::cert::LeafSpec {
+                common_name: "extension",
+                organization: None,
+                usage,
+                dns_names: &[name.to_owned()],
+                ip_addresses: &[],
+            };
+            let validity = crate::cert::Validity {
+                not_before,
+                not_after,
+            };
+            authority.issue(&spec, key.public_key(), validity).unwrap()
+        };
+        let server = crate::cert::Usage::Server;
+        let serving = |certificate: &CertificateDer<'static>, key: &PrivateKey| {
+            let key = certified_key(vec![certificate.clone()], key).unwrap();
+            server_config(&trust, Arc::new(Serving(Arc::new(key)))).unwrap()
+        };
+        let only = |certificate: &CertificateDer<'static>| {
+            TrustBundle::new([certificate.clone()]).unwrap()
+        };
+        let refused = |listed: &CertificateDer<'static>, shown: &CertificateDer<'static>| {
+            let client = callee_client_config(&only(listed), None).unwrap();
+            match handshake(client, serving(shown, &key)).unwrap_err() {
+                rustls::Error::InvalidCertificate(why) => why,
+                other => panic!("{other}"),
+            }
+        };
+
+        let leaf = issue("extension.example", server, 0, FOREVER);
+        handshake(
+            callee_client_config(&only(&leaf), None).unwrap(),
+            serving(&leaf, &key),
+        )
+        .unwrap();
+        handshake(
+            callee_client_config(&trust, None).unwrap(),
+            serving(&leaf, &key),
+        )
+        .unwrap();
+        handshake(
+            client_config(&only(&leaf), None).unwrap(),
+            serving(&leaf, &key),
+        )
+        .unwrap_err();
+
+        let sibling = issue("extension.example", server, 0, FOREVER);
+        assert_eq!(refused(&sibling, &leaf), CertificateError::UnknownIssuer);
+        let (_, other) = new_authority("other");
+        let client = callee_client_config(&other, None).unwrap();
+        handshake(client, serving(&leaf, &key)).unwrap_err();
+        let client = callee_client_config(&TrustBundle::new([]).unwrap(), None).unwrap();
+        handshake(client, serving(&leaf, &key)).unwrap_err();
+
+        let elsewhere = issue("elsewhere.example", server, 0, FOREVER);
+        assert_eq!(
+            refused(&elsewhere, &elsewhere),
+            CertificateError::NotValidForName
+        );
+        let expired = issue("extension.example", server, 0, 1000);
+        assert_eq!(refused(&expired, &expired), CertificateError::Expired);
+        let early = issue("extension.example", server, FOREVER - 1000, FOREVER);
+        assert_eq!(refused(&early, &early), CertificateError::NotValidYet);
+        let client = issue("extension.example", crate::cert::Usage::Client, 0, FOREVER);
+        assert_eq!(refused(&client, &client), CertificateError::InvalidPurpose);
+
+        // Its own issuer, as an authority or not.
+        for is_ca in [
+            rcgen::IsCa::ExplicitNoCa,
+            rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained),
+        ] {
+            let key = PrivateKey::generate(crate::alg::KeyType::DEFAULT).unwrap();
+            let pair = rcgen::KeyPair::try_from(key.pkcs8()).unwrap();
+            let mut params =
+                rcgen::CertificateParams::new(["extension.example".to_owned()]).unwrap();
+            params.is_ca = is_ca;
+            let own = params.self_signed(&pair).unwrap().der().clone();
+            let client = callee_client_config(&only(&own), None).unwrap();
+            handshake(client, serving(&own, &key)).unwrap();
+        }
+
+        let stolen = PrivateKey::generate(crate::alg::KeyType::DEFAULT).unwrap();
+        let client = callee_client_config(&only(&leaf), None).unwrap();
+        assert!(matches!(
+            handshake(client, serving(&leaf, &stolen)).unwrap_err(),
+            rustls::Error::InvalidCertificate(CertificateError::BadSignature)
+        ));
     }
 
     #[test]

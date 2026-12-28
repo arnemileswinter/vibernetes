@@ -66,6 +66,9 @@ struct Server {
     address: SocketAddr,
     /// The CA as `caBundle` carries it.
     ca_bundle: String,
+    /// The server's own certificate as a `caBundle`, and another one of the same CA.
+    own_bundle: String,
+    sibling_bundle: String,
     /// The `request` of every review received, with the path it was posted to.
     received: Arc<Mutex<Vec<(String, Value)>>>,
     /// The authorization of every review received.
@@ -94,22 +97,33 @@ impl Server {
             not_before: now() - 60,
             not_after: now() + 3600,
         };
+        Self::start_with_certificate(delay, answer, validity).await
+    }
+
+    /// As [`Server::start`], with a certificate of the server valid for `serving`.
+    async fn start_with_certificate(delay: Duration, answer: Handler, serving: Validity) -> Self {
+        let validity = Validity {
+            not_before: now() - 60,
+            not_after: now() + 3600,
+        };
         let (authority, _) =
             CertificateAuthority::generate(KeyType::DEFAULT, "webhook-ca", validity).unwrap();
         let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
-        let leaf = authority
-            .issue(
-                &LeafSpec {
-                    common_name: "hook",
-                    organization: None,
-                    usage: Usage::Server,
-                    dns_names: &["hook.default.svc".to_owned(), "localhost".to_owned()],
-                    ip_addresses: &[],
-                },
-                key.public_key(),
-                validity,
-            )
-            .unwrap();
+        let issue = |validity| {
+            let spec = LeafSpec {
+                common_name: "hook",
+                organization: None,
+                usage: Usage::Server,
+                dns_names: &["hook.default.svc".to_owned(), "localhost".to_owned()],
+                ip_addresses: &[],
+            };
+            authority.issue(&spec, key.public_key(), validity).unwrap()
+        };
+        let leaf = issue(serving);
+        let bundle = |certificate: &CertificateDer<'static>| {
+            STANDARD.encode(pem_encode("CERTIFICATE", certificate))
+        };
+        let (own_bundle, sibling_bundle) = (bundle(&leaf), bundle(&issue(validity)));
         let certificate = Arc::new(Certificate(Arc::new(
             certified_key(vec![leaf], &key).unwrap(),
         )));
@@ -204,7 +218,9 @@ impl Server {
         });
         Self {
             address,
-            ca_bundle: STANDARD.encode(pem_encode("CERTIFICATE", authority.certificate())),
+            ca_bundle: bundle(authority.certificate()),
+            own_bundle,
+            sibling_bundle,
             received,
             authorizations,
             connections,
@@ -982,6 +998,69 @@ async fn a_webhook_by_url_is_verified_against_its_bundle() {
         .unwrap();
     create_map(&f, "a").await.unwrap();
     assert_eq!(server.requests()[0].0, "/by-url");
+}
+
+/// The answer to creating a ConfigMap behind a webhook at `client_config`.
+async fn create_behind(server: &Server, client_config: Value) -> Result<Value, Status> {
+    let f = fixture(server).await;
+    let mut webhook = server.webhook("w.example.com", "/x");
+    webhook["clientConfig"] = client_config;
+    f.create(&VALIDATING, None, config("v", &[webhook]))
+        .await
+        .unwrap();
+    create_map(&f, "a").await
+}
+
+#[tokio::test]
+async fn a_bundle_that_is_the_webhooks_own_certificate_trusts_that_certificate_only() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let service = json!({"namespace": "default", "name": "hook", "path": "/x"});
+    let by_service = |bundle: &str| json!({"service": service, "caBundle": bundle});
+    let refusal = |reason: &str| format!("tls: invalid peer certificate: {reason}");
+
+    create_behind(&server, by_service(&server.own_bundle))
+        .await
+        .unwrap();
+    create_behind(&server, by_service(&server.ca_bundle))
+        .await
+        .unwrap();
+    assert_eq!(server.requests().len(), 2);
+
+    let refused = create_behind(&server, by_service(&server.sibling_bundle))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.ends_with(&refusal("UnknownIssuer")),
+        "{}",
+        refused.message
+    );
+
+    // The certificate names `localhost`, not the address.
+    let by_address = json!({
+        "url": format!("https://127.0.0.1:{}/x", server.address.port()),
+        "caBundle": server.own_bundle,
+    });
+    let refused = create_behind(&server, by_address).await.unwrap_err();
+    assert!(
+        refused.message.ends_with(&refusal("NotValidForName")),
+        "{}",
+        refused.message
+    );
+
+    let expired = Validity {
+        not_before: now() - 7200,
+        not_after: now() - 3600,
+    };
+    let server = Server::start_with_certificate(Duration::ZERO, allow(), expired).await;
+    let refused = create_behind(&server, by_service(&server.own_bundle))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.ends_with(&refusal("Expired")),
+        "{}",
+        refused.message
+    );
+    assert_eq!(server.requests(), []);
 }
 
 #[tokio::test]

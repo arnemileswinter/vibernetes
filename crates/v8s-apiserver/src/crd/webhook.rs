@@ -368,6 +368,15 @@ mod tests {
 
     /// A webhook whose certificate `issuer` signed, for `name` and the loopback address.
     async fn serve(issuer: &CertificateAuthority, name: &str) -> (SocketAddr, Reviews) {
+        let (addr, reviews, _) = serve_certified(issuer, name).await;
+        (addr, reviews)
+    }
+
+    /// As [`serve`], with the webhook's certificate as a `caBundle`.
+    async fn serve_certified(
+        issuer: &CertificateAuthority,
+        name: &str,
+    ) -> (SocketAddr, Reviews, String) {
         let spec = LeafSpec {
             common_name: "webhook",
             organization: None,
@@ -377,6 +386,7 @@ mod tests {
         };
         let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
         let certificate = issuer.issue(&spec, key.public_key(), validity()).unwrap();
+        let own = STANDARD.encode(pem_encode("CERTIFICATE", &certificate));
         let key = certified_key(vec![certificate], &key).unwrap();
         let clients = TrustBundle::new([issuer.certificate().clone()]).unwrap();
         let mut config = server_config(&clients, Arc::new(Serving(Arc::new(key)))).unwrap();
@@ -414,7 +424,7 @@ mod tests {
                 });
             }
         });
-        (addr, reviews)
+        (addr, reviews, own)
     }
 
     struct To(SocketAddr);
@@ -503,6 +513,32 @@ mod tests {
         other["webhook"]["clientConfig"]["service"]["name"] = "other".into();
         let refused = convert(&other, Arc::new(To(addr))).await.unwrap_err();
         assert_eq!(refused.code, 500);
+        assert_eq!(reviews.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bundle_may_be_the_webhooks_own_certificate() {
+        let (issuer, _) = authority();
+        let (addr, reviews, own) = serve_certified(&issuer, "hook.gears.svc").await;
+        let (_, _, sibling) = serve_certified(&issuer, "hook.gears.svc").await;
+        convert(&by_url(addr, "/convert", &own), nowhere())
+            .await
+            .unwrap();
+        assert_eq!(reviews.lock().unwrap().len(), 1);
+
+        let refused = convert(&by_url(addr, "/convert", &sibling), nowhere())
+            .await
+            .unwrap_err();
+        assert!(refused.message.contains("UnknownIssuer"), "{refused:?}");
+        let by_service = json!({"strategy": "Webhook", "webhook": {
+            "clientConfig": {
+                "service": {"namespace": "gears", "name": "other", "path": "/convert"},
+                "caBundle": own,
+            },
+            "conversionReviewVersions": ["v1"],
+        }});
+        let refused = convert(&by_service, Arc::new(To(addr))).await.unwrap_err();
+        assert!(refused.message.contains("NotValidForName"), "{refused:?}");
         assert_eq!(reviews.lock().unwrap().len(), 1);
     }
 

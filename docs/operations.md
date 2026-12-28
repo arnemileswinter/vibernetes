@@ -267,6 +267,129 @@ kubectl top nodes
 - Alert on `v8s_panics_total` and on `vibernetes_nftables_table_recoveries_total`: the second
   counts how often another program deleted the node's nftables rules.
 
+### kube-prometheus-stack
+
+The chart's kubelet monitor scrapes port 10250 of every node with the token of Prometheus'
+service account. Pods get no answer on that port and the kubelet takes no bearer tokens
+([security](security.md#what-pods-reach-on-nodes)), so the monitor has no target that is up.
+These values scrape the kubelets by way of the API server instead, with the labels the chart's
+rules and dashboards ask for:
+
+```yaml
+kubelet:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+prometheus:
+  prometheusSpec:
+    additionalScrapeConfigs:
+      - &kubelet
+        job_name: kubelet/metrics
+        metrics_path: /metrics
+        scheme: https
+        honor_labels: true
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - target_label: job
+            replacement: kubelet
+          - source_labels: [__metrics_path__]
+            target_label: metrics_path
+          - source_labels: [__address__]
+            target_label: instance
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_node_name, __metrics_path__]
+            regex: (.+);(.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy$2
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+      - <<: *kubelet
+        job_name: kubelet/metrics/cadvisor
+        metrics_path: /metrics/cadvisor
+      - <<: *kubelet
+        job_name: kubelet/metrics/probes
+        metrics_path: /metrics/probes
+      - job_name: kube-proxy/metrics
+        scheme: https
+        honor_labels: true
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - target_label: job
+            replacement: kube-proxy
+          - target_label: metrics_path
+            replacement: /metrics
+          - source_labels: [__address__]
+            target_label: instance
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            action: keep
+            regex: kubeproxy_.+|process_.+|rest_client_.+|workqueue_.+
+```
+
+Prometheus' service account needs `get` on `nodes/proxy` as well. Its name depends on the
+release name: `kubectl get serviceaccounts -n <namespace>` shows it.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-kubelet-proxy
+rules:
+  - apiGroups: [""]
+    resources: [nodes/proxy]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-kubelet-proxy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-kubelet-proxy
+subjects:
+  - kind: ServiceAccount
+    name: <service account>
+    namespace: <namespace>
+```
+
+- `get` on `nodes/proxy` is as good as root on every node: bind the role to this account alone.
+- Controllers and scheduler are in the API server's process and its `/metrics`, and there is
+  no etcd, so the chart's three monitors for them have nothing to scrape.
+- The service proxy is in the kubelet's process and its metrics, `kubeproxy_*`, are in the
+  kubelet's `/metrics`. The chart's monitor for kube-proxy finds no pod; the last job reads
+  them as `job="kube-proxy"`.
+- With `kubelet.enabled: false` the chart leaves out its Kubelet dashboard and the recording
+  rules `kubelet.rules`; its other kubelet rules and dashboards stay. With
+  `kubeProxy.enabled: false` it leaves out its Proxy dashboard and the alert `KubeProxyDown`.
+- `--allow-pods-to-kubelet` together with `--kubelet-token-auth` opens to pods the port and
+  the authentication the chart's own monitor uses, at the cost
+  [security](security.md#what-pods-reach-on-nodes) names.
+
 ## Load limits
 
 When a limit is reached, whoever uses the most is held back first: with 429 and

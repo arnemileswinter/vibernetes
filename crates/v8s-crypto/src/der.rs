@@ -27,6 +27,9 @@ const CONTEXT_3: u8 = 0xa3;
 const OID_EXTENSION_REQUEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
 pub(crate) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 pub(crate) const OID_AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x23];
+const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+pub(crate) const OID_ANY_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+pub(crate) const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const OID_ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
@@ -129,6 +132,9 @@ pub(crate) struct CertFields<'a> {
     pub(crate) authority_key_identifier: Option<&'a [u8]>,
     /// The subject alternative names; none if the extension is there but cannot be read.
     pub(crate) names: Option<GeneralNames>,
+    /// The purposes the extended key usage extension names: none without the extension,
+    /// empty if it cannot be read.
+    pub(crate) key_purposes: Option<Vec<&'a [u8]>>,
 }
 
 pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> {
@@ -152,6 +158,7 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
     let (_, key_bits) = parse_spki(spki_body)?;
     let mut authority_key_identifier = None;
     let mut names = Some(GeneralNames::default());
+    let mut key_purposes = None;
     while !tbs.is_empty() {
         let (tag, value) = tbs.any()?;
         if tag == CONTEXT_3 {
@@ -168,6 +175,13 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
                     }
                     let value = extension.expect(OCTET_STRING).ok();
                     names = value.and_then(|value| parse_general_names(value).ok());
+                } else if oid == OID_EXTENDED_KEY_USAGE {
+                    if extension.peek_tag() == Some(BOOLEAN) {
+                        extension.any()?;
+                    }
+                    let value = extension.expect(OCTET_STRING).ok();
+                    let purposes = value.and_then(|value| parse_key_purposes(value).ok());
+                    key_purposes = Some(purposes.unwrap_or_default());
                 }
             }
         }
@@ -178,6 +192,7 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
         spki,
         authority_key_identifier,
         names,
+        key_purposes,
         common_name: subject.common_name,
         organizations: subject.organizations,
         uids: subject.uids,
@@ -185,6 +200,19 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
         not_after,
         key_bits,
     })
+}
+
+fn parse_key_purposes(value: &[u8]) -> Result<Vec<&[u8]>, DerError> {
+    let mut outer = Reader::new(value);
+    let mut listed = Reader::new(outer.expect(SEQUENCE)?);
+    if !outer.is_empty() {
+        return Err(DerError::Malformed);
+    }
+    let mut purposes = Vec::new();
+    while !listed.is_empty() {
+        purposes.push(listed.expect(OID)?);
+    }
+    Ok(purposes)
 }
 
 /// The names of a `GeneralNames` value this tree acts on. Other kinds are skipped.

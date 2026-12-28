@@ -23,7 +23,9 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 use v8s_api::value::Value;
 use v8s_crypto::cert::TrustBundle;
-use v8s_crypto::tls::{ClientCertificate, TlsError, client_config, renewable_client_config};
+use v8s_crypto::tls::{
+    ClientCertificate, TlsError, callee_client_config, renewable_callee_client_config,
+};
 
 use super::BoxFuture;
 use crate::limits;
@@ -180,8 +182,8 @@ fn tls_config(
 ) -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let certificate = identity.and_then(|identity| identity.certificate.clone());
     let mut tls = match certificate {
-        Some(certificate) => renewable_client_config(trust, certificate)?,
-        None => client_config(trust, None)?,
+        Some(certificate) => renewable_callee_client_config(trust, certificate)?,
+        None => callee_client_config(trust, None)?,
     };
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(tls))

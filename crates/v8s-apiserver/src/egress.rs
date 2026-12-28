@@ -31,7 +31,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{
-    TlsError, client_config, insecure_client_config_without_server_verification,
+    TlsError, callee_client_config, insecure_client_config_without_server_verification,
 };
 
 use crate::pki::Identity;
@@ -432,6 +432,7 @@ pub enum EgressError {
 /// How the certificate of the callee is checked.
 #[derive(Debug, Clone)]
 pub enum ServerTrust {
+    /// By an authority of the bundle, or as a certificate that is itself in the bundle.
     Bundle(TrustBundle),
     /// Not at all. Only for API fields that ask for it.
     Unverified,
@@ -477,7 +478,7 @@ impl Client {
         server_name: &str,
     ) -> Result<Self, EgressError> {
         let config = match trust {
-            ServerTrust::Bundle(bundle) => client_config(bundle, identity)?,
+            ServerTrust::Bundle(bundle) => callee_client_config(bundle, identity)?,
             ServerTrust::Unverified => {
                 insecure_client_config_without_server_verification(identity)?
             }

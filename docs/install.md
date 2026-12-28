@@ -173,6 +173,15 @@ default route is taken; set it when the host has several. `--advertise-address` 
 only what clients of the API are told, and `--tls-san=<name|ip>` adds a name to the
 serving certificate.
 
+`--node-external-ip=<ip>[,<ip>]` names the addresses the machine is reached at from
+outside the cluster, IPv4, IPv6 or both, on a server and on an agent; in the NixOS
+module `nodeExternalIps`. The node reports them as `ExternalIP` in its status, where
+`kubectl get nodes -o wide` shows the first and controllers that publish node addresses
+read them. A start without the flag takes them off the node. The flag opens no port and
+changes neither the advertise address nor the names of a certificate. An address others
+cannot reach the machine at (loopback, unspecified, multicast) or one given twice is
+refused.
+
 ### Admin kubeconfig
 
 `<data-dir>/admin.kubeconfig` belongs to `cluster-admin` and ends after 90 days. The

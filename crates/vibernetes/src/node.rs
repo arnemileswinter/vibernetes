@@ -234,7 +234,8 @@ How this node registers and what it lets pods use, under the kubelet's names:
                              taint the node registers with; repeatable, also
                              --register-with-taints
   --node-external-ip=<ip>[,...]
-                             address of this machine from outside; repeatable
+                             address of this machine from outside, reported as the
+                             node's ExternalIP; repeatable, none twice
   --max-pods=<n>             pods this node takes (default 110); its share of the
                              cluster's IPv4 addresses has room for 254
   --pod-max-pids=<n>         processes per pod (default -1, not limited)

@@ -97,5 +97,10 @@ These are the same: `--cluster-cidr`, `--cluster-dns`, `--cluster-domain`,
   their own.
 - Every control-plane server holds the state in its own embedded store. There is no
   external datastore.
+- `--node-external-ip` sets the `ExternalIP` addresses of the node and nothing else. A
+  server that clients reach at that address also needs `--tls-san`, and
+  `--advertise-address` if the cluster is to use it; k3s takes both from the flag.
+  There is no `k3s.io/external-ip` annotation, and a start without the flag takes the
+  address off the node.
 
 The complete list is in [differences.md](differences.md).

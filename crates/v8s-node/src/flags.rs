@@ -194,7 +194,11 @@ impl NodeFlags {
             }
             "node-external-ip" => {
                 for item in items(value) {
-                    self.external_ips.push(external_ip(item)?);
+                    let ip = external_ip(item)?;
+                    if self.external_ips.contains(&ip) {
+                        return Err(format!("{ip} is given twice"));
+                    }
+                    self.external_ips.push(ip);
                 }
             }
             "max-pods" => self.max_pods = Some(number(value)?),
@@ -358,6 +362,32 @@ mod tests {
     }
 
     #[test]
+    fn external_addresses_add_up_in_the_order_given_and_none_twice() {
+        let config = read(&[
+            ("node-external-ip", "203.0.113.7, 2001:db8::7"),
+            ("node-external-ip", "198.51.100.7"),
+        ])
+        .unwrap();
+        let given: Vec<String> = config
+            .node_external_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(given, ["203.0.113.7", "2001:db8::7", "198.51.100.7"]);
+
+        let twice = read(&[
+            ("node-external-ip", "2001:db8::7"),
+            ("node-external-ip", "2001:db8:0::7"),
+        ])
+        .unwrap_err();
+        assert_eq!(twice, "2001:db8::7 is given twice");
+        let name = read(&[("node-external-ip", "node.example.org")]).unwrap_err();
+        assert!(name.contains("node.example.org"), "{name}");
+        let loopback = read(&[("node-external-ip", "::1")]).unwrap_err();
+        assert_eq!(loopback, "::1 is no address others reach this node at");
+    }
+
+    #[test]
     fn a_node_does_not_label_itself_with_what_others_rely_on() {
         for label in [
             "node-role.kubernetes.io/control-plane=",
@@ -413,6 +443,10 @@ mod tests {
             ("node-taint", "a=1:NoSchedule,a=2:NoSchedule"),
             ("node-external-ip", "127.0.0.1"),
             ("node-external-ip", "here"),
+            ("node-external-ip", "0.0.0.0"),
+            ("node-external-ip", "ff02::1"),
+            ("node-external-ip", "203.0.113.7/32"),
+            ("node-external-ip", "203.0.113.7,203.0.113.7"),
             ("max-pods", "-1"),
             ("allowed-unsafe-sysctls", "vm.*"),
             ("image-gc-high-threshold", "101"),

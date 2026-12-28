@@ -198,6 +198,49 @@ async fn registers_with_labels_capacity_and_conditions() {
     );
 }
 
+fn addresses(node: &Node) -> Vec<String> {
+    let addresses = node.status.as_ref().unwrap().addresses.as_ref().unwrap();
+    addresses
+        .iter()
+        .map(|a| format!("{}={}", a.type_, a.address))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_addresses_follow_the_configuration_of_each_start() {
+    let client = Arc::new(FakeClient::new());
+    let started = async |external: &[&str]| {
+        let external: Vec<IpAddr> = external.iter().map(|ip| ip.parse().unwrap()).collect();
+        let mut f = fixture_with(client.clone(), client.clone(), |config| {
+            config.node_external_ips = external;
+        });
+        f.register().await.unwrap();
+        f.lifecycle.sync_status().await.unwrap();
+        addresses(&node(&client).await)
+    };
+    let both = ["203.0.113.7", "2001:db8::7"];
+    let reported = [
+        "InternalIP=192.168.1.7",
+        "ExternalIP=203.0.113.7",
+        "ExternalIP=2001:db8::7",
+        "Hostname=n1",
+    ];
+    assert_eq!(started(&both).await, reported);
+    assert_eq!(started(&both).await, reported);
+    assert_eq!(
+        started(&["198.51.100.7"]).await,
+        [
+            "InternalIP=192.168.1.7",
+            "ExternalIP=198.51.100.7",
+            "Hostname=n1"
+        ]
+    );
+    assert_eq!(
+        started(&[]).await,
+        ["InternalIP=192.168.1.7", "Hostname=n1"]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn adopts_an_existing_node_and_restores_its_labels() {
     let mut f = fixture(|config| {

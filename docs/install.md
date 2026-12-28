@@ -105,7 +105,9 @@ than a flag:
 - **Firewall.** `openFirewall` opens the [ports](#ports) of the role, and
   `openFirewallFrom = [ "192.0.2.0/24" ]` limits them to these sources: list all nodes
   and clients. Node ports are limited by this option alone, because they are forwarded
-  before the rules of `networking.firewall` apply. `podHostPorts` are the ports of the
+  before the rules of `networking.firewall` apply. `publicNodePorts.tcp = [ 30080 ]` and
+  `publicNodePorts.udp` name the node ports that every source reaches all the same;
+  give a Service such a number as its `nodePort`. `podHostPorts` are the ports of the
   machine itself that its pods may reach.
 - **Registries.** `registries.<name>` sets mirrors, authorities and credentials:
 

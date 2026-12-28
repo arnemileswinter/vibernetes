@@ -63,10 +63,12 @@ let
       udp =
         lib.optional (runsNode && !cfg.disablePodNetwork) cfg.wireguardPort
         ++ lib.optional runsNode nodePorts;
-      drop =
-        protocol: ports:
+      rule =
+        verdict: protocol: ports:
         lib.optional (ports != [ ])
-          "${protocol} dport { ${lib.concatMapStringsSep ", " toString ports} } counter drop";
+          "${protocol} dport { ${lib.concatMapStringsSep ", " toString ports} } ${verdict}";
+      accept = rule "accept";
+      drop = rule "counter drop";
     in
     lib.concatLines (
       [
@@ -78,6 +80,8 @@ let
         "ct state established,related accept"
       ]
       ++ map (range: "${if isIpv6 range then "ip6" else "ip"} saddr ${range} accept") cfg.openFirewallFrom
+      ++ accept "tcp" cfg.publicNodePorts.tcp
+      ++ accept "udp" cfg.publicNodePorts.udp
       ++ drop "tcp" tcp
       ++ drop "udp" udp
       ++ [ "}" ]
@@ -743,6 +747,28 @@ in
       '';
     };
 
+    publicNodePorts =
+      lib.genAttrs
+        [
+          "tcp"
+          "udp"
+        ]
+        (
+          protocol:
+          lib.mkOption {
+            type = lib.types.listOf lib.types.port;
+            default = [ ];
+            example = [ 30080 ];
+            description = ''
+              Node ports that take ${lib.toUpper protocol} from every source, of IPv4 and IPv6 alike,
+              where openFirewallFrom limits the other node ports; each lies in
+              nodePortRange, and a Service gets one by naming it as its
+              nodePort. Without openFirewallFrom every node port is open to
+              every source already.
+            '';
+          }
+        );
+
     nodePortRange = lib.mkOption {
       type = lib.types.submodule {
         options = {
@@ -1019,6 +1045,12 @@ in
             ]
           );
         message = "services.vibernetes.openFirewallFrom needs openFirewall and the NixOS firewall, with its iptables or nftables backend.";
+      }
+      {
+        assertion = lib.all (port: cfg.nodePortRange.from <= port && port <= cfg.nodePortRange.to) (
+          cfg.publicNodePorts.tcp ++ cfg.publicNodePorts.udp
+        );
+        message = "services.vibernetes.publicNodePorts lie in nodePortRange; other ports of the machine are opened in networking.firewall.";
       }
       {
         assertion = !(cfg.clusterInit && cfg.join != null);

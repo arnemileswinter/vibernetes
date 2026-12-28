@@ -30,13 +30,19 @@ let
   # as an install has it, with the backend it names: iptables or nftables.
   firewall = if dev then builtins.getEnv "V8S_FIREWALL" else "iptables";
   # What nix/tests/firewall-check switches the machines to: a port more is open, and
-  # only the nodes and the host reach the cluster.
+  # only the nodes and the host reach the cluster, but for two node ports.
   rebuilt = {
     networking.firewall.allowedTCPPorts = [ 8099 ];
-    services.vibernetes.openFirewallFrom = [
-      "192.168.1.0/29"
-      "10.0.2.0/24"
-    ];
+    services.vibernetes = {
+      openFirewallFrom = [
+        "192.168.1.0/29"
+        "10.0.2.0/24"
+      ];
+      publicNodePorts = {
+        tcp = [ 30069 ];
+        udp = [ 30078 ];
+      };
+    };
   };
 
   # nix/tests/vm knows these numbers.

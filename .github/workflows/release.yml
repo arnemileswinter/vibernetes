@@ -7,17 +7,12 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: release-${{ github.ref_type }}
-  cancel-in-progress: false
-
 env:
   # Every flake here is pinned in flake.lock: the registry would only be one more server to need.
   NIX_CONFIG: flake-registry =
 
 jobs:
-  # Maintains the release pull request. A maintainer signs the tag on its merge commit;
-  # the tag starts the build.
+  # Maintains the release pull request. Its merge, signed by a maintainer, starts the build.
   # Pull requests opened with the workflow token do not start CI, so a
   # RELEASE_PLEASE_TOKEN secret (GitHub App or fine-grained token) is used
   # when it is set.
@@ -27,6 +22,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
     steps:
       - id: release
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -54,33 +52,54 @@ jobs:
             git push
           fi
 
+  # The tag to release, if any: a signed tag, or a signed commit on main that changes the version.
   signature:
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: .github/scripts/verify-release-tag.sh "$GITHUB_REF_NAME"
+      - id: release
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+            .github/scripts/verify-release-tag.sh "$tag"
+          else
+            tag=$(.github/scripts/release-commit.sh "$GITHUB_SHA")
+            [ -z "$tag" ] || .github/scripts/verify-release-commit.sh "$GITHUB_SHA" "$tag"
+          fi
+          if [ -n "$tag" ] && gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is published"
+            tag=
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   # Builds the files and tests them.
   conformance:
     needs: signature
+    if: needs.signature.outputs.tag != ''
     permissions:
       contents: read
     uses: ./.github/workflows/conformance.yml # zizmor: ignore[self-repository] actionlint does not know $/ yet
 
   publish:
-    needs: conformance
+    needs: [signature, conformance]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write # the label
       id-token: write
       attestations: write
+    env:
+      TAG: ${{ needs.signature.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,8 +111,8 @@ jobs:
           merge-multiple: true
       - name: Check that the files are of this tag
         run: |
-          test -f "release/vibernetes-$GITHUB_REF_NAME-x86_64-linux"
-          test -f "release/vibernetes-$GITHUB_REF_NAME-aarch64-linux"
+          test -f "release/vibernetes-$TAG-x86_64-linux"
+          test -f "release/vibernetes-$TAG-aarch64-linux"
           install -m 0644 dist/vibernetes.service release/
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -104,13 +123,13 @@ jobs:
       - name: Attest the SBOM of the x86-64 file
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: release/vibernetes-${{ github.ref_name }}-x86_64-linux
-          sbom-path: release/vibernetes-${{ github.ref_name }}-x86_64-linux.cdx.json
+          subject-path: release/vibernetes-${{ needs.signature.outputs.tag }}-x86_64-linux
+          sbom-path: release/vibernetes-${{ needs.signature.outputs.tag }}-x86_64-linux.cdx.json
       - name: Attest the SBOM of the aarch64 file
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: release/vibernetes-${{ github.ref_name }}-aarch64-linux
-          sbom-path: release/vibernetes-${{ github.ref_name }}-aarch64-linux.cdx.json
+          subject-path: release/vibernetes-${{ needs.signature.outputs.tag }}-aarch64-linux
+          sbom-path: release/vibernetes-${{ needs.signature.outputs.tag }}-aarch64-linux.cdx.json
       - run: |
           version=${TAG#v}
           awk -v start="## [$version]" 'index($0, "## [") == 1 { on = index($0, start) == 1 } on' CHANGELOG.md > notes.md
@@ -118,7 +137,15 @@ jobs:
           cd release
           sha256sum -- * > SHA256SUMS
           case $version in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
-          gh release create "$TAG" --verify-tag "$kind" --title "$TAG" --notes-file ../notes.md -- *
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$TAG" --verify-tag "$kind" --title "$TAG" --notes-file ../notes.md -- *
+          else
+            # An existing tag wins over --target.
+            ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" > /dev/null 2>&1 || { echo "$TAG exists" >&2; exit 1; }
+            gh release create "$TAG" --target "$GITHUB_SHA" "$kind" --title "$TAG" --notes-file ../notes.md -- *
+            [ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA" ] ||
+              { echo "$TAG is not $GITHUB_SHA" >&2; exit 1; }
+          fi
           # Without this release-please waits for the release.
           for pr in $(gh pr list --state merged --label "autorelease: pending" --json number --jq '.[].number'); do
             gh pr edit "$pr" --remove-label "autorelease: pending" --add-label "autorelease: tagged"
@@ -126,4 +153,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}

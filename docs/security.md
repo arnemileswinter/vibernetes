@@ -217,30 +217,37 @@ capabilities.
 
 ## Checking a release
 
-A maintainer signs the tag of a release with one of these OpenPGP keys, which are in
+A release hangs on a maintainer's signature on its commit: the merge of the release pull
+request, signed with one of these OpenPGP keys, which are in
 [`.github/release-keys.asc`](../.github/release-keys.asc) and at
 <https://github.com/arnemileswinter.gpg>:
 
 - `F48C D191 3351 3A92 47C9 E507 3108 2D27 5F6F 31F9`
 - `7C4F E9DF CEF2 4196 1008 C8DA 3D02 E7D5 7B53 5A09`
 
-The release workflow builds nothing for a tag without such a signature. Whoever can write to
-the repository can change that workflow, so check for yourself, in a clone, that the signature
-is good and from one of these keys, and that the files were built from the tag:
+The release workflow builds nothing for a commit without such a signature, and makes the tag
+on that commit when it publishes the files. A maintainer can also sign a tag, which is
+released the same way. Whoever can write to the repository can change that workflow, so check
+for yourself, in a clone, that the signature is good and from one of these keys, and that the
+files were built from the commit of the tag:
 
 ```sh
 gpg --import .github/release-keys.asc
-git verify-tag <tag>
-gh attestation verify <file> --repo arnemileswinter/vibernetes --source-ref refs/tags/<tag>
+git verify-commit '<tag>^{commit}'
+gh attestation verify <file> --repo arnemileswinter/vibernetes \
+  --source-digest "$(git rev-parse '<tag>^{commit}')"
 ```
+
+`git cat-file -t <tag>` prints `tag` for a tag that is signed itself; `git verify-tag <tag>`
+checks that one.
 
 ## Vulnerability response
 
 1. A report arrives through GitHub's private vulnerability reporting. A maintainer confirms it
    and sets severity and affected versions.
 2. The fix lands on `main`; for an embargoed issue it is prepared in the advisory's private fork.
-3. The maintainer merges the release pull request and [signs the tag](#checking-a-release),
-   which publishes the files.
+3. The maintainer merges the release pull request with a
+   [signed merge commit](#checking-a-release), which publishes the files.
 4. The advisory is published with a CVE.
 
 Automated: `cargo deny` and CodeQL on every pull request, advisories every day (each becomes an

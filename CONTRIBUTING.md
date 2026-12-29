@@ -51,8 +51,9 @@ hand.
    A change to the documentation alone skips the Rust checks.
 3. release-please collects what was merged in a release pull request. All conformance
    tests run there.
-4. A maintainer merges it and signs the tag. Fixes go to `main` and into the next
-   release; there are no branches for older versions.
+4. A maintainer merges it with a signed merge commit, which publishes the release.
+   Fixes go to `main` and into the next release; there are no branches for older
+   versions.
 
 No DCO sign-off or CLA is required. Contributions are licensed under Apache-2.0.
 

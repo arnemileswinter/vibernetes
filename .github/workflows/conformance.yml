@@ -20,8 +20,9 @@ on:
 permissions:
   contents: read
 
+# In a release github.workflow is the caller's name, so a run on main does not cancel it.
 concurrency:
-  group: conformance-${{ github.ref }}
+  group: conformance-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

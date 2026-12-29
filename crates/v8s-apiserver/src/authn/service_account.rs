@@ -48,7 +48,14 @@ static VALID: CounterVec<0> = CounterVec::new(
     1,
     (),
 );
-pub(crate) static METRICS: Group = Group(&[&STALE, &VALID]);
+static EXPIRED: CounterVec<0> = CounterVec::new(
+    "serviceaccount_expired_tokens_total",
+    "Cumulative service account tokens refused because they had expired",
+    [],
+    1,
+    (),
+);
+pub(crate) static METRICS: Group = Group(&[&STALE, &VALID, &EXPIRED]);
 
 /// Notes the use of a token that is to be replaced from `warn_after` on, as those projected
 /// into pods are. Returns by how many seconds it is late.
@@ -89,6 +96,16 @@ pub enum Binding {
     Node(ObjectRef),
 }
 
+/// Whom an expired token names, from its signed claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredBearer {
+    pub namespace: String,
+    pub service_account: String,
+    /// The pod the token was issued for, if it was issued for one.
+    pub pod: Option<String>,
+    pub seconds_ago: i64,
+}
+
 /// What a token is issued for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenSpec<'a> {
@@ -126,7 +143,7 @@ pub enum TokenError {
         requested: Vec<String>,
     },
     #[error("service account token has expired")]
-    Expired,
+    Expired(Box<ExpiredBearer>),
     #[error("service account token is not valid yet")]
     NotValidYet,
     #[error("service account token is issued in the future")]
@@ -447,8 +464,15 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         token: &str,
         now: i64,
     ) -> Result<(UserInfo, Option<i64>), TokenError> {
-        if claims.exp.is_some_and(|exp| now - LEEWAY > exp) {
-            return Err(TokenError::Expired);
+        if let Some(exp) = claims.exp.filter(|exp| now - LEEWAY > *exp) {
+            EXPIRED.get().inc();
+            let private = &claims.kubernetes;
+            return Err(TokenError::Expired(Box::new(ExpiredBearer {
+                namespace: private.namespace.clone(),
+                service_account: private.serviceaccount.name.clone(),
+                pod: private.pod.as_ref().map(|pod| pod.name.clone()),
+                seconds_ago: now - exp,
+            })));
         }
         if claims.nbf.is_some_and(|nbf| now + LEEWAY < nbf) {
             return Err(TokenError::NotValidYet);
@@ -1196,6 +1220,41 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_token_names_its_bearer_and_is_counted() {
+        let fixture = Fixture::new();
+        let binding = Binding::Pod {
+            pod: reference("podname", "poduid"),
+            node: None,
+        };
+        let token = fixture.token(&binding, &["api"], 0);
+        let before = EXPIRED.get().get();
+        let refused = fixture
+            .verifier(account())
+            .verify(&token, None, at(NOW + 3600 + 90))
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "service account token has expired");
+        let TokenError::Expired(bearer) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(
+            *bearer,
+            ExpiredBearer {
+                namespace: "ns".to_owned(),
+                service_account: "saname".to_owned(),
+                pod: Some("podname".to_owned()),
+                seconds_ago: 90,
+            }
+        );
+        assert!(EXPIRED.get().get() > before);
+        let rendered = v8s_metrics::render(v8s_metrics::Format::Text, &[&METRICS]);
+        assert!(
+            rendered.contains("serviceaccount_expired_tokens_total"),
+            "{rendered}"
+        );
+        assert!(!format!("{bearer:?}{rendered}").contains(&token));
+    }
+
+    #[test]
     fn time_claims() {
         let fixture = Fixture::new();
         let token = fixture.token(&Binding::None, &["api"], 0);
@@ -1206,7 +1265,10 @@ mod tests {
                 .map(|v| v.is_some())
         };
         assert!(verify(NOW + 3600 + 60).unwrap());
-        assert!(matches!(verify(NOW + 3600 + 61), Err(TokenError::Expired)));
+        assert!(matches!(
+            verify(NOW + 3600 + 61),
+            Err(TokenError::Expired(_))
+        ));
         assert!(verify(NOW - 60).unwrap());
         assert!(matches!(verify(NOW - 61), Err(TokenError::NotValidYet)));
 
@@ -1230,7 +1292,7 @@ mod tests {
         assert!(claims(serde_json::json!({"exp": 1_514_764_799.5})).unwrap());
         assert!(matches!(
             claims(serde_json::json!({"exp": NOW - 61})),
-            Err(TokenError::Expired)
+            Err(TokenError::Expired(_))
         ));
         assert!(matches!(
             claims(serde_json::json!({"iat": NOW + 61})),

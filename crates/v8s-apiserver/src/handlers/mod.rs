@@ -1023,7 +1023,19 @@ impl Api {
         let user = match authenticated {
             Ok(user) => user,
             Err(reason) => {
-                tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
+                let peer = connection.remote_addr;
+                match reason.expired_bearer() {
+                    Some(bearer) => tracing::info!(
+                        %reason,
+                        %peer,
+                        namespace = bearer.namespace,
+                        service_account = bearer.service_account,
+                        pod = bearer.pod,
+                        expired_seconds_ago = bearer.seconds_ago,
+                        "authentication failed"
+                    ),
+                    None => tracing::info!(%reason, %peer, "authentication failed"),
+                }
                 return audited.respond(error(&Status::unauthorized("Unauthorized")));
             }
         };

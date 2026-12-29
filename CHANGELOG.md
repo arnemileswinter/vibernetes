@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.0-rc.5](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.4...v1.0.0-rc.5) (2026-12-29)
+
+
+### Features
+
+* **nix:** open single node ports to every source with publicNodePorts ([#41](https://github.com/arnemileswinter/vibernetes/issues/41)) ([74b0be4](https://github.com/arnemileswinter/vibernetes/commit/74b0be4ff0f42e7f9a654878269bb6c7f840c51e))
+
+
+### Bug Fixes
+
+* **apiserver:** serve built-in objects with a status before anything reports one ([#47](https://github.com/arnemileswinter/vibernetes/issues/47)) ([551efa6](https://github.com/arnemileswinter/vibernetes/commit/551efa64a5fa0c383826509f92c9a5a7a2329205))
+* **apiserver:** trust a callee's own certificate listed in its bundle ([#42](https://github.com/arnemileswinter/vibernetes/issues/42)) ([8ba9a2b](https://github.com/arnemileswinter/vibernetes/commit/8ba9a2beddfd18d0c590a8f901b1d0996cb12621))
+* **node:** refuse an external address that is given twice ([#43](https://github.com/arnemileswinter/vibernetes/issues/43)) ([858bd18](https://github.com/arnemileswinter/vibernetes/commit/858bd1874f1d1797cf75f4b48af22ea80ac88027))
+
 ## [1.0.0-rc.4](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.3...v1.0.0-rc.4) (2026-12-27)
 
 

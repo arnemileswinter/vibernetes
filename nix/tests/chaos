@@ -32,6 +32,8 @@ import time
 # replaced within one more; a write in flight waits that long at most.
 FAILOVER_BOUND = 12.0
 PAUSE = 9.0
+# The kernel resends at 0.2 s and then after twice as long each time: 12.6 s in, the next try is 12.8 s away.
+DEAF = 14.0
 CONTROLLER_BOUND = 30.0
 READY_AGAIN_BOUND = 10.0
 SETTLE = 60.0
@@ -1271,14 +1273,15 @@ def tc(*args):
 
 
 @contextlib.contextmanager
-def peer_link(c):
-    """Yields what sets the link between the servers, and only it, to given terms of netem."""
+def peer_link(c, to=None):
+    """Yields what sets the link between the servers, and only it, to given terms of netem.
+    With `to`, only what is sent to that server."""
     link = ("dev", "lo", "parent", "1:4", "handle", "40:")
     tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", 4, "priomap", *[0] * 16)
     try:
         tc("qdisc", "add", *link, "netem", "delay", "0ms")
-        for _, peer in c.ports.values():
-            for end in ("sport", "dport"):
+        for _, peer in [c.ports[to]] if to else c.ports.values():
+            for end in ("dport",) if to else ("sport", "dport"):
                 tc("filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", end, peer, "0xffff",
                    "flowid", "1:4")
         yield lambda *terms: tc("qdisc", "change", *link, "netem", *terms)
@@ -1312,6 +1315,29 @@ def lossy_link(c, w):
     if resumed > FAILOVER_BOUND:
         raise Failed(f"writes resumed after {resumed:.1f} s, bound {FAILOVER_BOUND:.0f} s")
     return resumed, notes
+
+
+def deaf_follower(c, w):
+    """Nothing the other servers send reaches one follower, long enough for the kernel to
+    resend it only rarely; then the path is whole again and the follower is asked at once."""
+    leader = c.leaders()[0]
+    deaf = next(n for n in c.ids if n != leader)
+    with peer_link(c, to=deaf) as link:
+        w.start(watch_on=leader)
+        time.sleep(3)
+        w.pause(deaf)
+        link("loss", "100%")
+        time.sleep(DEAF)
+        link("loss", "0%")
+        mended = time.time()
+        # Asked once: the server itself waits until it knows that it is current.
+        status, _ = c.call(deaf, "GET", "/api/v1/namespaces/default/configmaps", timeout=60)
+        took = time.time() - mended
+        if status != 200:
+            raise Failed(f"server {deaf} answers a list with {status}, {took:.1f} s after it hears the others again")
+        w.include(deaf)
+        time.sleep(3)
+    return took, [f"heard nothing for {DEAF:.0f} s"]
 
 
 BULK, BULK_BYTES = 24, 900_000
@@ -1530,6 +1556,7 @@ SCENARIOS = {
     "kill-two-of-five": kill_two_of_five,
     "clock-skew": clock_skew,
     "lossy-link": lossy_link,
+    "deaf-follower": deaf_follower,
     "image-kill": image_kill,
     "image-full-disk": image_full_disk,
 }
@@ -1539,7 +1566,7 @@ SERVERS = {"kill-two-of-five": 5}
 CLOCKS = {"clock-skew": {2: "+130 x1.15", 3: "-130 x0.85"}}
 # These disturb the network or mount a disk, and get namespaces of their own for it, with
 # everything else that runs along with them.
-OWN_NAMESPACES = {"lossy-link", "image-kill", "image-full-disk"}
+OWN_NAMESPACES = {"lossy-link", "deaf-follower", "image-kill", "image-full-disk"}
 
 
 def main():

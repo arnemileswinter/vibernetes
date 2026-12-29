@@ -95,7 +95,7 @@ every test has passed.
   more. The log store is killed and damaged in `tests/crash.rs`.
 - **Real processes:** `nix/tests/chaos [scenario…] --binary <vibernetes>` runs three or five servers
   on loopback, without root or virtual machines, breaks one thing per scenario (killed leaders,
-  partitions, torn files, skewed clocks, upgrades, restores, removed servers) and fails if an
+  partitions, lost packets, torn files, skewed clocks, upgrades, restores, removed servers) and fails if an
   acknowledged write is lost, servers disagree, or a watch misses an event. `--help` lists the
   scenarios. The workflow `conformance` runs all of them, and `ha-check`.
 

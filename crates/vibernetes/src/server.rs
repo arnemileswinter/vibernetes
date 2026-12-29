@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -200,6 +200,8 @@ usage: vibernetes server [flags]
                                     the Service range), or none: pods resolve as their
                                     node does. Needs --disable-coredns then
   --coredns-image=<image>           image of the CoreDNS addon
+  --coredns-replicas=<n>            replicas of the CoreDNS addon, set back at every start
+                                    (default: one, and whoever scales it decides)
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --manifests-dir=<dir>             directory of manifests the server applies while it leads,
                                     again when they change, and whose objects it deletes
@@ -297,6 +299,7 @@ struct Options {
     logging_format: logging::Format,
     cluster_dns: Option<cluster_dns::Address>,
     coredns_image: String,
+    coredns_replicas: Option<NonZeroU32>,
     disable_coredns: bool,
     manifests_dirs: Vec<PathBuf>,
     disable_manifests: bool,
@@ -368,6 +371,7 @@ impl Options {
             logging_format: logging::Format::default(),
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
+            coredns_replicas: None,
             disable_coredns: false,
             manifests_dirs: Vec::new(),
             disable_manifests: false,
@@ -456,6 +460,7 @@ impl Options {
                 "logging-format" => options.logging_format = flag.parse()?,
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
+                "coredns-replicas" => options.coredns_replicas = Some(flag.parse()?),
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
                 "manifests-dir" => options.manifests_dirs.push(flag.value()?.into()),
                 "disable-manifests" => options.disable_manifests = flag.switch()?,
@@ -600,6 +605,11 @@ impl Options {
 
     /// What every node is told of cluster DNS, with `service_cidr` as the primary range.
     fn dns(&self, service_cidr: &Cidr) -> Result<cluster_dns::Settings, Error> {
+        if self.disable_coredns && self.coredns_replicas.is_some() {
+            return Err(
+                "--coredns-replicas is of the addon that --disable-coredns leaves out".into(),
+            );
+        }
         let address = match self.cluster_dns {
             Some(cluster_dns::Address(None)) if !self.disable_coredns => {
                 return Err("--cluster-dns=none needs --disable-coredns".into());
@@ -1244,13 +1254,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
             );
         }
     }
-    let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
-    registry.bootstrap_cluster_dns(image.is_some()).await?;
+    let addon = (!options.disable_coredns).then_some(cluster_dns::Addon {
+        image: &options.coredns_image,
+        replicas: options.coredns_replicas,
+    });
+    registry.bootstrap_cluster_dns(addon.is_some()).await?;
     registry
         .bootstrap_manifests(!options.disable_manifests)
         .await?;
     let addons = InProcess::user(registry.clone(), "vibernetes:addons");
-    cluster_dns::deploy(&addons, &dns, image).await?;
+    cluster_dns::deploy(&addons, &dns, addon).await?;
     cluster_settings::publish(&addons, &cluster_cidrs, options.disabled).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
     let chain = admission::chain(
@@ -1973,6 +1986,14 @@ mod tests {
         let none = told(&["--disable-coredns", "--cluster-dns=none"]).unwrap();
         assert_eq!((none.address, &*none.domain), (None, "cluster.local"));
         assert!(told(&["--cluster-dns=none"]).is_err());
+        let replicas = |args: &[&str]| parse(args).map(|options| options.coredns_replicas);
+        assert_eq!(replicas(&[]).unwrap(), None);
+        assert_eq!(
+            replicas(&["--coredns-replicas=2"]).unwrap(),
+            NonZeroU32::new(2)
+        );
+        assert!(replicas(&["--coredns-replicas=0"]).is_err());
+        assert!(told(&["--coredns-replicas=2", "--disable-coredns"]).is_err());
     }
 
     #[test]

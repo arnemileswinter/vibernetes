@@ -1,0 +1,100 @@
+#!/usr/bin/env -S python3 -B
+"""Cluster DNS with two replicas, on the machines of `nix/tests/vm up`.
+
+The server is started with --coredns-replicas=2. Prints one row per step and exits non-zero
+at the first that fails. See docs/testing.md.
+"""
+
+import re
+
+from harness import BUSYBOX, Failed, Kubectl, main, vm, wait
+
+NAMESPACE = "dns-check"
+DROP_IN = "/run/systemd/system/vibernetes.service.d/dns-check.conf"
+LOOKUPS = (
+    "ok=0; bad=0; while :; do "
+    "if nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; then ok=$((ok + 1)); else bad=$((bad + 1)); fi; "
+    'echo "$ok $bad" >/tmp/lookups; sleep 0.2; done'
+)
+
+kubectl = Kubectl()
+
+
+def restarted(flags):
+    """The server runs with these flags besides its own."""
+    if flags:
+        started = vm("server", "systemctl show -P ExecStart vibernetes.service")
+        argv = re.search(r"argv\[\]=(.*?) ; ignore_errors=", started).group(1)
+        unit = f"[Service]\\nExecStart=\\nExecStart={argv} {flags}\\n"
+        vm("server", f"mkdir -p {DROP_IN.rsplit('/', 1)[0]} && printf '{unit}' >{DROP_IN}")
+    else:
+        vm("server", f"rm -f {DROP_IN}")
+    vm("server", "systemctl daemon-reload && systemctl restart vibernetes.service", timeout=300)
+    kubectl("wait", "--for=condition=Ready", "nodes", "--all", "--timeout=300s", timeout=310)
+
+
+def replicas():
+    """The pods of CoreDNS that are ready, as (name, node)."""
+    pods = kubectl.get("-n", "kube-system", "pods", "-l", "k8s-app=kube-dns")["items"]
+    return [
+        (pod["metadata"]["name"], pod["spec"].get("nodeName"))
+        for pod in pods
+        if not pod["metadata"].get("deletionTimestamp")
+        and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
+    ]
+
+
+def two_on_two_nodes():
+    found = replicas()
+    if len(found) != 2 or len({node for _, node in found}) != 2:
+        raise Failed(f"ready replicas: {found}")
+    return found
+
+
+def two_replicas():
+    """With the flag there are two, on different nodes."""
+    restarted("--coredns-replicas=2")
+    found = wait("two replicas on two nodes", two_on_two_nodes, patience=300)
+    return ", ".join(f"{name} on {node}" for name, node in found)
+
+
+def lookups():
+    counted = kubectl("-n", NAMESPACE, "exec", "lookups", "--", "cat", "/tmp/lookups").split()
+    return int(counted[0]), int(counted[1])
+
+
+def answers_without_one():
+    """Names resolve all the while one replica is deleted and comes back."""
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "lookups", "namespace": NAMESPACE},
+        "spec": {
+            "terminationGracePeriodSeconds": 1,
+            "containers": [{"name": "lookups", "image": BUSYBOX, "command": ["sh", "-c", LOOKUPS]}],
+        },
+    }
+    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}, pod)
+    kubectl("-n", NAMESPACE, "wait", "--for=condition=Ready", "pod/lookups", "--timeout=180s", timeout=190)
+    wait("the first lookups", lambda: lookups()[0] >= 5)
+    before = lookups()
+    if before[1]:
+        raise Failed(f"{before[1]} lookups failed before anything was deleted")
+    node = kubectl.get("-n", NAMESPACE, "pod", "lookups")["spec"]["nodeName"]
+    # The replica on the node of the pod that asks: the other one is across the mesh.
+    gone = next(name for name, on in two_on_two_nodes() if on == node)
+    kubectl("-n", "kube-system", "delete", "pod", gone, "--wait=false")
+    wait("the replica is replaced", lambda: gone not in [name for name, _ in two_on_two_nodes()], patience=300)
+    wait("more lookups", lambda: lookups()[0] >= before[0] + 25)
+    answered, failed = lookups()
+    if failed:
+        raise Failed(f"{failed} of {answered + failed} lookups failed")
+    return f"{answered} lookups, none failed"
+
+
+def cleanup():
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=180s", timeout=190)
+    restarted("")
+
+
+main(__doc__.splitlines()[0], [two_replicas, answers_without_one], cleanup)

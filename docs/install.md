@@ -378,11 +378,21 @@ Without a majority nothing can be written; pods keep running.
 ## Cluster DNS
 
 The server deploys CoreDNS with one replica. With more than one node run two, or names
-stop resolving for about six minutes when its node dies:
+stop resolving for about six minutes when its node dies: start every server with
+`--coredns-replicas=2` (NixOS: `corednsReplicas`).
 
-```sh
-kubectl -n kube-system scale deployment coredns --replicas=2
-```
+- Replicas go to different nodes, and to different zones where there are any. One beyond
+  the number of nodes waits for a node.
+- With the flag the number is set back whenever a server starts. Without it the number is
+  whoever scales the Deployment's: `kubectl -n kube-system scale deployment coredns
+  --replicas=2` holds as well, and so does an autoscaler.
+- There is no PodDisruptionBudget: `kubectl drain` takes a replica with its node. Add one
+  if both may never be gone at once.
+- Other fields of the Deployment are yours where the server sets none: a file in
+  [Manifests](#manifests) that names the Deployment `coredns` in `kube-system` with only
+  those fields adds them, and they stay. A field the server sets itself (image, probes,
+  resources, spread) it sets back at every start, and the file sets it again right after:
+  CoreDNS restarts twice then. For such changes run your own.
 
 To run your own, start every server with `--disable-coredns` and give your Service in
 `kube-system` the address of `--cluster-dns` (`10.43.0.10`). `--cluster-dns=none` is a

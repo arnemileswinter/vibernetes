@@ -49,6 +49,7 @@ fails. All are in `nix/tests`.
 | `vm network-check` | mesh, NetworkPolicy, Services; `V8S_FAMILIES=dual` with IPv6 |
 | `firewall-check` | the same traffic behind the NixOS firewall (`vm up --firewall …`) |
 | `stream-check` | `exec`, `attach` and `port-forward` beside pods that take the same ports |
+| `dns-check` | two replicas of CoreDNS on two nodes; names resolve while one is replaced |
 | `csi-check` | a real CSI driver: provisioning, growing, reboot, deletion |
 | `monitoring-check` | Prometheus with the rules and dashboards of kube-prometheus |
 | `ha-check` | three servers: one killed, one cut off, the majority lost, one replaced (`vm up --servers 3`) |

@@ -616,6 +616,17 @@ in
       description = "Image of the CoreDNS addon, instead of the one the binary names.";
     };
 
+    corednsReplicas = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        Replicas of the CoreDNS addon, set back whenever a server starts. Unset,
+        it is one until somebody scales the Deployment. They are spread over the
+        nodes, one each: those beyond the number of nodes wait. The same on
+        every server.
+      '';
+    };
+
     admissionControlConfigFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -1086,9 +1097,10 @@ in
             && !cfg.disableAgent
             && !cfg.disableCoredns
             && cfg.corednsImage == null
+            && cfg.corednsReplicas == null
             && cfg.schedulerConfig == null
           );
-        message = "services.vibernetes: clusterInit, join, joinTokenFile, agentTokenFile, serverCaFile, advertiseAddress, tlsSans, disableAgent, disableCoredns, corednsImage and schedulerConfig are for role server.";
+        message = "services.vibernetes: clusterInit, join, joinTokenFile, agentTokenFile, serverCaFile, advertiseAddress, tlsSans, disableAgent, disableCoredns, corednsImage, corednsReplicas and schedulerConfig are for role server.";
       }
       {
         assertion = cfg.agentTokenExpires == null || cfg.agentTokenFile != null;
@@ -1379,6 +1391,7 @@ in
             ++ flag "join-token-file" cfg.joinTokenFile
             ++ lib.optional cfg.disableAgent "--disable-agent"
             ++ lib.optional cfg.disableCoredns "--disable-coredns"
+            ++ flag "coredns-replicas" cfg.corednsReplicas
             ++ flag "admission-control-config-file" cfg.admissionControlConfigFile
             ++ map (plugin: "--enable-admission-plugins=${plugin}") cfg.enableAdmissionPlugins
             ++ map (plugin: "--disable-admission-plugins=${plugin}") cfg.disableAdmissionPlugins

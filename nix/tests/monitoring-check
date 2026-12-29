@@ -40,6 +40,9 @@ EXPECTED_ALERTS = {
     "InfoInhibitor": "it fires beside every alert of severity info",
     "CPUThrottlingHigh": "the workload is throttled on purpose",
     "PrometheusNotConnectedToAlertmanagers": "no Alertmanager is deployed here",
+    "NodeHighNumberConntrackEntriesUsed": (
+        "the workload opens connections without a pause and the table has the kernel's size for a small machine"
+    ),
 }
 
 kubectl = Kubectl()

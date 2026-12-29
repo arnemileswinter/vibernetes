@@ -177,10 +177,19 @@ serving certificate.
 outside the cluster, IPv4, IPv6 or both, on a server and on an agent; in the NixOS
 module `nodeExternalIps`. The node reports them as `ExternalIP` in its status, where
 `kubectl get nodes -o wide` shows the first and controllers that publish node addresses
-read them. A start without the flag takes them off the node. The flag opens no port and
-changes neither the advertise address nor the names of a certificate. An address others
-cannot reach the machine at (loopback, unspecified, multicast) or one given twice is
-refused.
+read them. A start without the flag takes them off the node. On a server the serving
+certificate of the API holds them from the next start, so clients and joining agents can
+use `https://<external-ip>:6443` without `--tls-san`. The flag opens no port and does not
+change the advertise address. An address others cannot reach the machine at (loopback,
+unspecified, multicast) or one given twice is refused.
+
+A machine behind NAT or with a public address beside its private one gets the private
+address as `--node-ip` and the public one as `--node-external-ip`. The cluster keeps
+using the node addresses: the `kubernetes` Service leads to the advertise address,
+WireGuard between the nodes goes to each node's `--node-ip`, and the servers reach a
+node's API at it. All nodes therefore have to reach one another at their node addresses;
+for nodes that see each other only at public addresses, make that address the `--node-ip`
+of a private network that joins them.
 
 ### Admin kubeconfig
 

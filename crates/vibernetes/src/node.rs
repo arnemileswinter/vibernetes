@@ -235,7 +235,8 @@ How this node registers and what it lets pods use, under the kubelet's names:
                              --register-with-taints
   --node-external-ip=<ip>[,...]
                              address of this machine from outside, reported as the
-                             node's ExternalIP; repeatable, none twice
+                             node's ExternalIP and, on a server, held by the API's
+                             serving certificate; repeatable, none twice
   --max-pods=<n>             pods this node takes (default 110); its share of the
                              cluster's IPv4 addresses has room for 254
   --pod-max-pids=<n>         processes per pod (default -1, not limited)

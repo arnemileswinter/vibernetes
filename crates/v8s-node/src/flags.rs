@@ -233,6 +233,12 @@ impl NodeFlags {
         Ok(())
     }
 
+    /// The addresses the machine is reached at from outside the cluster.
+    #[must_use]
+    pub fn external_ips(&self) -> &[IpAddr] {
+        &self.external_ips
+    }
+
     /// Puts what was given into `config` and leaves the rest of it as it is.
     ///
     /// # Errors

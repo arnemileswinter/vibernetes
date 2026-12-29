@@ -62,7 +62,8 @@ in
       description = ''
         Addresses this machine is reached at from outside the cluster, IPv4,
         IPv6 or both. The node reports them as `ExternalIP` in its status; an
-        empty list takes them off. Opens no port.
+        empty list takes them off. On a server the serving certificate of the
+        API holds them. Opens no port.
       '';
     };
 

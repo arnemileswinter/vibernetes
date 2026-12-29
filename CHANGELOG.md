@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.0.0-rc.7](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.6...v1.0.0-rc.7) (2026-12-29)
+
+
+### Features
+
+* **apiserver:** name the bearer of an expired service account token and count it ([#56](https://github.com/arnemileswinter/vibernetes/issues/56)) ([0e41c07](https://github.com/arnemileswinter/vibernetes/commit/0e41c0786c96587e1478ff18e50cd0c5285d4d3c))
+* **bin:** put a server's external addresses in the API's serving certificate ([#51](https://github.com/arnemileswinter/vibernetes/issues/51)) ([cb326c6](https://github.com/arnemileswinter/vibernetes/commit/cb326c61d133619c0dfbba7fdc75a60cf838ffcd))
+
+
+### Bug Fixes
+
+* **apiserver:** ask clients to retry when the server finds no store leader ([#55](https://github.com/arnemileswinter/vibernetes/issues/55)) ([2ee3928](https://github.com/arnemileswinter/vibernetes/commit/2ee3928c9fec24440925dadca90b3451a955db9c))
+* **apiserver:** charge a quota in the transaction that stores the object ([#52](https://github.com/arnemileswinter/vibernetes/issues/52)) ([bcfd3ae](https://github.com/arnemileswinter/vibernetes/commit/bcfd3ae97bb50ec03de968c155b18a34fec6bb83))
+* **apiserver:** expose apiserver_resource_objects once for a resource ([#57](https://github.com/arnemileswinter/vibernetes/issues/57)) ([db92dcc](https://github.com/arnemileswinter/vibernetes/commit/db92dcc05c4dbe5d7cc90ab610947b666f351a58))
+
 ## [1.0.0-rc.6](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.5...v1.0.0-rc.6) (2026-12-29)
 
 

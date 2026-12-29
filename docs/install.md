@@ -252,7 +252,8 @@ vibernetes server --extra-client-ca-file=/etc/vibernetes/people-ca.crt
   needs the extended key usage `clientAuth`. Give the user or a group rights with RBAC.
 - Every certificate of the bundle is an authority by itself. Put in the intermediate that
   issues to people and not the root above it: then nothing else under that root counts, and
-  clients send their certificate alone.
+  clients send their certificate alone. With the root in it, clients send the intermediate
+  along, which then needs `clientAuth` itself.
 - The file is read when the server starts: restart every server after changing it.
 - It adds to the cluster's own client authority and replaces nothing. Nodes and extension
   API servers do not take these certificates.

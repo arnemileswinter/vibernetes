@@ -881,6 +881,8 @@ mod tests {
         let mut params = CertificateAuthority::params("intermediate");
         window(&mut params);
         params.use_authority_key_identifier_extension = true;
+        // What a client sends along needs the usage itself; what is in the bundle does not.
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let subject = SubjectKey::new(key.public_key()).unwrap();
         let issuer = Issuer::new(root_params(), &root_pair);
         let certificate = params.signed_by(&subject, &issuer).unwrap().der().clone();

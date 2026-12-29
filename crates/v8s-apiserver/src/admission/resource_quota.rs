@@ -10,7 +10,7 @@ use v8s_api::value::Value;
 
 pub use self::configuration::{LimitedScope, ResourceQuotaConfiguration};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request, check_readable};
-use crate::registry::{WriteOptions, system_user};
+use crate::registry::system_user;
 
 static QUOTAS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "resourcequotas");
 
@@ -82,8 +82,9 @@ pub trait QuotaEvaluator: Send + Sync {
 }
 
 /// Charges a write against every ResourceQuota of its namespace. The charge is a
-/// conditional update of the quota's status in the store, so concurrent writers and
-/// several servers see one count; nothing is counted in memory.
+/// conditional update of the quota's status in the transaction of the write itself, so
+/// concurrent writers and several servers see one count, and no quota is ever charged
+/// for an object that is not stored; nothing is counted in memory.
 pub struct ResourceQuota {
     evaluator: Arc<dyn QuotaEvaluator>,
     configuration: ResourceQuotaConfiguration,
@@ -365,7 +366,12 @@ impl ResourceQuota {
         Ok(charged)
     }
 
-    async fn evaluate(&self, request: &Request<'_>, object: &Value) -> Result<(), Status> {
+    async fn evaluate(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
         let resource = request.group_resource();
         let charge = Charge {
             resource: &resource,
@@ -404,16 +410,16 @@ impl ResourceQuota {
                     ResourceRef::namespaced(QUOTAS.clone(), request.namespace, name.as_str())
                         .subresource("status");
                 // The body carries the version that was read, so the update is conditional.
-                let written = request
+                let staged = request
                     .registry
-                    .update(
+                    .stage_update(
                         &server,
                         &target,
                         quota.to_string().as_bytes(),
-                        &WriteOptions::default(),
+                        &mut outcome.staged,
                     )
                     .await;
-                if let Err(status) = written {
+                if let Err(status) = staged {
                     lost.push(name);
                     last = Some(status);
                 }
@@ -446,7 +452,7 @@ impl AsyncPlugin for ResourceQuota {
         &'a self,
         request: &'a Request<'a>,
         object: &'a Value,
-        _outcome: &'a mut Outcome,
+        outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
         let skipped = request.namespace.is_empty()
             || !matches!(request.operation, Operation::Create | Operation::Update)
@@ -456,7 +462,11 @@ impl AsyncPlugin for ResourceQuota {
         if skipped {
             return Box::pin(std::future::ready(Ok(())));
         }
-        Box::pin(self.evaluate(request, object))
+        Box::pin(self.evaluate(request, object, outcome))
+    }
+
+    fn stages(&self) -> bool {
+        true
     }
 }
 

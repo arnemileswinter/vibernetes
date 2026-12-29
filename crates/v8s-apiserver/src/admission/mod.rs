@@ -130,7 +130,7 @@ pub use self::webhook_client::{
 };
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::metrics;
-use crate::registry::{ListOptions, Registry, UserInfo, reshape};
+use crate::registry::{ListOptions, Registry, Staged, UserInfo, reshape};
 use crate::remarks;
 use crate::settle::settled_with;
 
@@ -441,6 +441,8 @@ pub struct Outcome {
     pub(super) policies: mutating_admission_policy::Reinvocation,
     /// Set by a plugin that was asked in a phase it takes no part in.
     absent: bool,
+    /// Writes of plugins that the registry commits with the write of the request.
+    pub(crate) staged: Staged,
 }
 
 impl Outcome {
@@ -522,6 +524,12 @@ pub trait AsyncPlugin: Send + Sync {
     ) -> BoxFuture<'a, Result<(), Status>> {
         outcome.absent = true;
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Whether `validate` stages writes in the outcome. It is then asked again when one of
+    /// them loses against another writer.
+    fn stages(&self) -> bool {
+        false
     }
 }
 
@@ -662,6 +670,28 @@ impl Chain {
             let rejected = validated.is_err();
             step.count(metrics::Step::Validate, request, outcome, rejected, started);
             validated?;
+        }
+        Ok(())
+    }
+
+    /// Has the plugins that staged writes decide again, after one of the writes lost
+    /// against another writer.
+    ///
+    /// # Errors
+    /// The `Status` of the first plugin that refuses.
+    pub(crate) async fn restage(
+        &self,
+        request: &Request<'_>,
+        object: &Value,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        outcome.staged = Staged::default();
+        for step in &self.steps {
+            if let Step::Async(plugin) = step
+                && plugin.stages()
+            {
+                plugin.validate(request, object, outcome).await?;
+            }
         }
         Ok(())
     }

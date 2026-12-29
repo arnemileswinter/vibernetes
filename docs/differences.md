@@ -176,6 +176,11 @@ nothing. Upstream they act only with the feature gates `GenericWorkload` and
 An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
 or repeated field stops the server.
 
+ResourceQuota charges a quota in the transaction that stores the object. A write
+that fails after admission is not charged, and `status.used` never counts an
+object that cannot be read yet. Upstream charges first and leaves the difference
+to the next recalculation.
+
 ## Service addresses
 
 - Only a Service in `kube-system` gets the cluster DNS address, and only when it asks for it.

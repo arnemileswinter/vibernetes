@@ -244,6 +244,22 @@ impl StateMachine for Applied {
     }
 }
 
+#[tokio::test]
+async fn a_peer_that_acknowledges_nothing_is_given_up_at_both_ends() {
+    let peers = Authority::new("control-plane peers");
+    let (serving, dialling) = peers.server(1);
+    let (one, _) = channel(&serving, &dialling, &peers.trust).await;
+    let (serving, dialling) = peers.server(2);
+    let (two, two_address) = channel(&serving, &dialling, &peers.trust).await;
+    let (out, _) = one.dial(&two_address).await.unwrap();
+    let (inward, _) = two.accept().await.unwrap();
+    for tcp in [out.get_ref().0, inward.get_ref().0] {
+        // Sooner than a read gives up waiting for the leader, which is ten seconds.
+        let unacknowledged = rustix::net::sockopt::tcp_user_timeout(tcp).unwrap();
+        assert!((1..10_000).contains(&unacknowledged), "{unacknowledged} ms");
+    }
+}
+
 /// Starts the first server of a cluster, or one that was told of `known`.
 async fn server(
     peers: &Authority,

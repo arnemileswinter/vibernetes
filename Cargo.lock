@@ -1974,6 +1974,7 @@ version = "1.0.0-rc.5"
 dependencies = [
  "bytes",
  "redb",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "thiserror",

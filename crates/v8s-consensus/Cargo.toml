@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 redb.workspace = true
+rustix = { workspace = true, features = ["net"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true

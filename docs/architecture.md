@@ -107,7 +107,7 @@ Replicated servers agree on the log with Raft, in `v8s-consensus`: a pure state 
 - An entry is acknowledged once a majority holds it durably. One sync covers all that arrived meanwhile. Every record has a checksum, and a damaged log file is refused.
 - A read of current state waits until the leader has confirmed with a majority that it leads. There are no leases, so a wrong clock cannot cause a stale read.
 - Membership changes one server at a time. A new server gets the state as a learner and votes once it has caught up. A leader that is told to stop hands over first.
-- Servers talk on a port of their own over TLS 1.3, with an authority that signs nothing else. A certificate alone opens nothing: the agreed configuration pins the key of every member, and a removed id is never used again.
+- Servers talk on a port of their own over TLS 1.3, with an authority that signs nothing else. A certificate alone opens nothing: the agreed configuration pins the key of every member, and a removed id is never used again. A connection whose other end acknowledges nothing for 5 seconds is replaced, so lost packets hold a server up no longer than that once the path carries them again.
 - A join token holds the secret, the authority and the pinned keys of the members, so a new server trusts nothing on first contact. The cluster's keys go over that connection and never enter the log.
 - Messages, queues, images and handshakes are bounded, and members have places of their own among the connections. A slow disk makes a server answer "busy"; only an error of the log store or the state machine ends the process.
 

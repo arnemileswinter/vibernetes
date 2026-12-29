@@ -734,7 +734,7 @@ mod tests {
             "spec": {
                 "replicas": 5,
                 "minReadySeconds": 7,
-                "template": {"spec": {"nodeSelector": {"example.org/dns": "yes"}}},
+                "template": {"metadata": {"annotations": {"example.org/note": "kept"}}},
             },
         });
         let options = WriteOptions {
@@ -750,8 +750,8 @@ mod tests {
         assert_eq!(again["spec"]["replicas"], 2);
         assert_eq!(again["spec"]["minReadySeconds"], 7);
         assert_eq!(
-            again["spec"]["template"]["spec"]["nodeSelector"],
-            json!({"example.org/dns": "yes", "kubernetes.io/os": "linux"})
+            again["spec"]["template"]["metadata"]["annotations"],
+            json!({"example.org/note": "kept"})
         );
 
         // Without a number the field is nobody's the server speaks for.

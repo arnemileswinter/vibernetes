@@ -391,7 +391,7 @@ stop resolving for about six minutes when its node dies: start every server with
 - Other fields of the Deployment are yours where the server sets none: a file in
   [Manifests](#manifests) that names the Deployment `coredns` in `kube-system` with only
   those fields adds them, and they stay. A field the server sets itself (image, probes,
-  resources, spread) it sets back at every start, and the file sets it again right after:
+  resources, node selector, tolerations, spread) it sets back at every start, and the file sets it again right after:
   CoreDNS restarts twice then. For such changes run your own.
 
 To run your own, start every server with `--disable-coredns` and give your Service in

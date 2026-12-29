@@ -216,6 +216,18 @@ const HANDSHAKES_PER_STRANGER: usize = 4;
 /// How long a connection may take to prove who it is. Short: until then it
 /// holds a place that anybody who reaches the port can take.
 const ACCEPT: Duration = Duration::from_secs(3);
+/// How long bytes sent to a peer may stay unacknowledged before the connection is given
+/// up. Left to itself, a connection that lost packets waits out retransmission timers
+/// that have grown to minutes, long after the path carries packets again. Shorter than a
+/// read waits for the leader, so that the connection made next still answers it.
+const UNACKNOWLEDGED: Duration = Duration::from_secs(5);
+
+fn tune(tcp: &TcpStream) -> io::Result<()> {
+    tcp.set_nodelay(true)?;
+    let unacknowledged = u32::try_from(UNACKNOWLEDGED.as_millis()).unwrap_or(u32::MAX);
+    rustix::net::sockopt::set_tcp_user_timeout(tcp, unacknowledged)?;
+    Ok(())
+}
 
 type Sources = Arc<std::sync::Mutex<BTreeMap<IpAddr, usize>>>;
 
@@ -359,7 +371,7 @@ impl Tls {
                         // The policy asks for a certificate without insisting; here it is
                         // required for everything but the one question of a new server.
                         let proving = async {
-                            tcp.set_nodelay(true)?;
+                            tune(&tcp)?;
                             let mut stream = acceptor.accept(tcp).await?;
                             let asks = stream.get_ref().1.peer_certificates().is_none();
                             let request = match (asks, &enroller) {
@@ -457,7 +469,7 @@ impl Channel for Tls {
     async fn dial(&self, address: &str) -> io::Result<(Self::Stream, Peer)> {
         let name = server_name(address)?;
         let tcp = TcpStream::connect(address).await?;
-        tcp.set_nodelay(true)?;
+        tune(&tcp)?;
         let stream = self.connector.connect(name, tcp).await?;
         let peer = peer(stream.get_ref().1.peer_certificates())?;
         Ok((TlsStream::from(stream), peer))

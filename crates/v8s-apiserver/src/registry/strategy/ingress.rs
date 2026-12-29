@@ -806,7 +806,7 @@ mod tests {
             .await
             .unwrap();
         let mut object = parse(&created.object);
-        assert!(object.get("status").is_none());
+        assert_eq!(object["status"], json!({"loadBalancer": {}}));
         assert_eq!(object["metadata"]["generation"], 1);
 
         object["status"] = json!({"loadBalancer": {"ingress": [{"hostname": "1.2.3.4"}]}});

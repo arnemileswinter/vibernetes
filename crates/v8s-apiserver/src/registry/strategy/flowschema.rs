@@ -964,7 +964,7 @@ mod tests {
             .unwrap();
         let mut object: Value = serde_json::from_slice(&created.object).unwrap();
         assert_eq!(object["spec"]["matchingPrecedence"], 1000);
-        assert!(object.get("status").is_none());
+        assert_eq!(object["status"], json!({}));
 
         object["status"] = json!({"conditions": [{"type": "Dangling", "status": "False"}]});
         object["spec"]["matchingPrecedence"] = 7.into();

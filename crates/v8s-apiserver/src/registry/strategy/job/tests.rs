@@ -1641,7 +1641,7 @@ async fn create_defaults_and_generates_the_selector() {
     let job = f.create(body).await.unwrap();
     let uid = job["metadata"]["uid"].as_str().unwrap();
     assert_eq!(job["metadata"]["generation"], 1);
-    assert!(job.get("status").is_none());
+    assert_eq!(job["status"], json!({}));
     let spec = &job["spec"];
     assert_eq!(
         spec["selector"],

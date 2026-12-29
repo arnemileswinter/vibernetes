@@ -398,7 +398,7 @@ async fn create_and_update_through_the_registry() {
         .unwrap();
     let created = parse(&created.object);
     assert_eq!(created["metadata"]["generation"], 1);
-    assert!(created.get("status").is_none());
+    assert_eq!(created["status"], json!({}));
     let spec = &created["spec"];
     assert_eq!(spec["concurrencyPolicy"], "Allow");
     assert_eq!(spec["suspend"], false);

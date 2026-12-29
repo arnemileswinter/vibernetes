@@ -172,7 +172,15 @@ async fn create_update_and_status_through_the_registry() {
         .unwrap();
     let created = parse(&created.object);
     assert_eq!(created["metadata"]["generation"], 1);
-    assert!(created.get("status").is_none());
+    assert_eq!(
+        created["status"],
+        json!({
+            "disruptionsAllowed": 0,
+            "currentHealthy": 0,
+            "desiredHealthy": 0,
+            "expectedPods": 0,
+        })
+    );
 
     let both =
         json!({"metadata": {"name": "both"}, "spec": {"minAvailable": 1, "maxUnavailable": 1}});

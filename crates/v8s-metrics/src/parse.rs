@@ -164,3 +164,34 @@ pub fn missing(document: &str, expected: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+/// What a scraper refuses in a document: the series that occur more than once, each as
+/// its name and labels, and the families declared more than once, as `# TYPE <name>` or
+/// `# HELP <name>`. Lines that do not parse are skipped.
+pub fn duplicates(document: &str) -> Vec<String> {
+    let declared = document.lines().filter_map(|line| {
+        let line = line.trim();
+        let kind = ["# TYPE ", "# HELP "]
+            .into_iter()
+            .find(|kind| line.starts_with(kind))?;
+        let name = line[kind.len()..].split(' ').next()?;
+        Some(format!("{kind}{name}"))
+    });
+    let series = parse(document).filter_map(Result::ok).map(|sample| {
+        let mut labels: Vec<String> = sample
+            .labels
+            .iter()
+            .map(|(name, value)| format!("{name}={value:?}"))
+            .collect();
+        labels.sort_unstable();
+        format!("{}{{{}}}", sample.name, labels.join(","))
+    });
+    let mut seen = BTreeSet::new();
+    let mut twice = BTreeSet::new();
+    for entry in declared.chain(series) {
+        if !seen.insert(entry.clone()) {
+            twice.insert(entry);
+        }
+    }
+    twice.into_iter().collect()
+}

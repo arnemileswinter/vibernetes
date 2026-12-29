@@ -41,7 +41,7 @@ fails. All are in `nix/tests`.
 
 | Script | Shows |
 | --- | --- |
-| `node-check` | kernel log, out-of-memory kills, metrics of pods, an iSCSI volume |
+| `node-check` | kernel log, out-of-memory kills, metrics of pods, every series of every metrics endpoint once, an iSCSI volume |
 | `cgroup-check` | limits of pods and containers hold after `daemon-reload` and a resize |
 | `eviction-check` | memory, disk and process pressure, lost nodes, drain, shutdown |
 | `converge-check` | the node puts right what is broken behind its back; `--compare-only` just looks |

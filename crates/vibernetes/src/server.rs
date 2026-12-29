@@ -790,6 +790,22 @@ fn follows(leadership: Leadership) -> Result<(), String> {
     }
 }
 
+/// What the control loops, the scheduler and the server's own parts count.
+fn expose_components(metrics: &mut Endpoint) {
+    metrics.add(v8s_controllers::cronjob::metrics::METRICS);
+    metrics.add(v8s_controllers::endpointslice::metrics::METRICS);
+    metrics.add(v8s_controllers::endpointslice_mirroring::metrics::METRICS);
+    metrics.add(v8s_controllers::framework::metrics::METRICS);
+    metrics.add(v8s_controllers::hpa::monitor::METRICS);
+    metrics.add(v8s_controllers::job::metrics::METRICS);
+    metrics.add(v8s_controllers::nodeipam::metrics::METRICS);
+    metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
+    metrics.add(v8s_controllers::pv_binder::metrics::METRICS);
+    metrics.add(v8s_scheduler::metrics::METRICS);
+    metrics.add(v8s_apiserver::pki::METRICS);
+    metrics.add(v8s_apiserver::encryption::METRICS);
+}
+
 /// What `/livez`, `/readyz` and `/healthz` look at, under the names upstream tools know.
 /// Alive is a process whose store can take writes and whose consensus has not failed;
 /// ready is one that also can tell that it is up to date, knows a leader when the control
@@ -1368,18 +1384,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     });
     let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
     let mut metrics = Endpoint::new(registry.clone(), database);
-    metrics.add(v8s_controllers::cronjob::metrics::METRICS);
-    metrics.add(v8s_controllers::endpointslice::metrics::METRICS);
-    metrics.add(v8s_controllers::endpointslice_mirroring::metrics::METRICS);
-    metrics.add(v8s_controllers::framework::metrics::METRICS);
-    metrics.add(v8s_controllers::hpa::monitor::METRICS);
-    metrics.add(v8s_controllers::job::metrics::METRICS);
-    metrics.add(v8s_controllers::nodeipam::metrics::METRICS);
-    metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
-    metrics.add(v8s_controllers::pv_binder::metrics::METRICS);
-    metrics.add(v8s_scheduler::metrics::METRICS);
-    metrics.add(v8s_apiserver::pki::METRICS);
-    metrics.add(v8s_apiserver::encryption::METRICS);
+    expose_components(&mut metrics);
     // Set when the server is asked to stop: it is not ready from then on.
     let leaving = Arc::new(AtomicBool::new(false));
     let store_probe = Probe::new(store.clone());
@@ -1765,6 +1770,24 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every part of the process writes into the one document of the API server.
+    #[tokio::test]
+    async fn the_metrics_of_all_components_hold_every_series_once() {
+        let config = Registry::store_config(Config::default());
+        let store = Store::open(Box::new(Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        registry.bootstrap().await.unwrap();
+        let mut metrics = Endpoint::new(registry, None);
+        expose_components(&mut metrics);
+        let text = metrics.text("/metrics", &HealthChecks::default()).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for line in text.lines().filter(|line| !line.starts_with("# HELP")) {
+            let series = line.rsplit_once(' ').map_or(line, |(series, _)| series);
+            assert!(seen.insert(series), "twice: {series}");
+        }
+        assert!(seen.len() > 200, "{}", seen.len());
+    }
 
     #[test]
     fn a_server_that_turned_the_leader_away_says_which_and_where() {

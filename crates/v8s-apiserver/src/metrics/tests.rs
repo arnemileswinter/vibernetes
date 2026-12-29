@@ -4,7 +4,7 @@ use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, Uri};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
-use v8s_metrics::{Sample, missing, parse};
+use v8s_metrics::{Sample, duplicates, missing, parse};
 use v8s_store::{Config, Memory, Store};
 
 use super::request::{Labels, Running, Tracked};
@@ -548,4 +548,19 @@ async fn the_repair_of_service_claims_is_reported_as_upstream_reports_it() {
         ),
         Vec::<String>::new()
     );
+}
+
+/// The registry serves resources in several versions, which are one series each.
+#[tokio::test]
+async fn no_series_and_no_family_is_exposed_twice() {
+    let endpoint = Endpoint::new(registry().await, None);
+    for accept in ["text/plain", "application/openmetrics-text"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(accept));
+        for path in ["/metrics", "/metrics/slis"] {
+            let text = text(&endpoint, path, &headers).await;
+            assert!(text.contains("horizontalpodautoscalers") || path != "/metrics");
+            assert_eq!(duplicates(&text), [""; 0], "{path} as {accept}");
+        }
+    }
 }

@@ -9,6 +9,7 @@ mod request;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -495,21 +496,7 @@ impl Endpoint {
         health: &HealthChecks,
     ) -> Option<Response<Body>> {
         let accept = headers.get(ACCEPT).and_then(|accept| accept.to_str().ok());
-        let mut out = Encoder::new(Format::negotiate(accept));
-        match path {
-            "/metrics" => {
-                out.collect(&FAMILIES);
-                self.storage(&mut out);
-                crate::deprecation::collect(self.registry.catalog(), &mut out);
-                build_info(&mut out);
-                out.collect(&Process);
-                for collector in &self.collectors {
-                    out.collect(&**collector);
-                }
-            }
-            "/metrics/slis" => slis(health, &mut out),
-            _ => return None,
-        }
+        let out = self.document(path, Format::negotiate(accept), health)?;
         let content_type = out.format().content_type();
         let text = out.finish();
         let gzipped = headers
@@ -537,15 +524,40 @@ impl Endpoint {
         Some(response)
     }
 
+    /// The document of `path` as plain text; `None` when it is not a metrics path.
+    #[must_use]
+    pub fn text(&self, path: &str, health: &HealthChecks) -> Option<String> {
+        Some(self.document(path, Format::Text, health)?.finish())
+    }
+
+    fn document(&self, path: &str, format: Format, health: &HealthChecks) -> Option<Encoder> {
+        let mut out = Encoder::new(format);
+        match path {
+            "/metrics" => {
+                out.collect(&FAMILIES);
+                self.storage(&mut out);
+                crate::deprecation::collect(self.registry.catalog(), &mut out);
+                build_info(&mut out);
+                out.collect(&Process);
+                for collector in &self.collectors {
+                    out.collect(&**collector);
+                }
+            }
+            "/metrics/slis" => slis(health, &mut out),
+            _ => return None,
+        }
+        Some(out)
+    }
+
     #[expect(clippy::cast_precision_loss, reason = "the formats carry floats")]
     fn storage(&self, out: &mut Encoder) {
-        let mut counts: Vec<(GroupResource, u64)> = self
-            .registry
-            .catalog()
-            .iter()
-            .map(|info| (info.group_resource(), self.registry.object_count(&info)))
-            .collect();
-        counts.sort_unstable();
+        // The versions of a resource share its stored objects.
+        let mut counts: BTreeMap<GroupResource, u64> = BTreeMap::new();
+        for info in self.registry.catalog().iter() {
+            counts
+                .entry(info.group_resource())
+                .or_insert_with(|| self.registry.object_count(&info));
+        }
         out.family(
             "apiserver_resource_objects",
             "Number of stored objects at the time of last check split by kind.",

@@ -139,6 +139,24 @@ fn missing_families_and_wrong_labels_are_named() {
 }
 
 #[test]
+fn series_and_families_that_occur_twice_are_named() {
+    let text = "# HELP a_total A.\n# TYPE a_total counter\n\
+                a_total{x=\"1\",y=\"2\"} 1\na_total{y=\"2\",x=\"1\"} 3\na_total{x=\"2\",y=\"2\"} 1\n\
+                # TYPE a_total counter\nb 1\nb 1\n";
+    assert_eq!(
+        duplicates(text),
+        ["# TYPE a_total", "a_total{x=\"1\",y=\"2\"}", "b{}"]
+    );
+    observe();
+    for format in [Format::Text, Format::OpenMetrics] {
+        assert_eq!(
+            duplicates(&render(format, &[&REQUESTS, &DEPTH, &LATENCY])),
+            [""; 0]
+        );
+    }
+}
+
+#[test]
 fn parser_reports_the_line() {
     let errors: Vec<ParseError> =
         parse("ok 1\n# c\nbad{a=\"x} 1\n9bad 1\nno_value\nx{a=\"\\t\"} 1\nx 1 2 3\nx nope\n")

@@ -101,6 +101,7 @@ mod tests {
         let mut out = Encoder::new(Format::Text);
         collect_metrics(&mut out);
         let text = out.finish();
+        assert_eq!(v8s_metrics::duplicates(&text), [""; 0]);
         let samples: Vec<_> = v8s_metrics::parse(&text).collect::<Result<_, _>>().unwrap();
         let value = |name: &str, labels: &[(&str, &str)]| {
             samples

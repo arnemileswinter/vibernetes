@@ -15,7 +15,7 @@ mod process;
 pub use encode::{Encoder, Format, Kind, render};
 pub use family::{Collect, CounterVec, Family, GaugeVec, Group, HistogramVec, dropped_series};
 pub use metric::{Counter, Gauge, Histogram, Metric};
-pub use parse::{ParseError, Sample, missing, parse};
+pub use parse::{ParseError, Sample, duplicates, missing, parse};
 pub use process::Process;
 
 #[cfg(test)]

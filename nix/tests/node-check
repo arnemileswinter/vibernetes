@@ -221,6 +221,28 @@ def figures():
     return f"{cpu} {memory}"
 
 
+def series_once():
+    """No endpoint of the API server or of a kubelet has a series or a family twice."""
+    paths = ["/metrics", "/metrics/slis"]
+    for node in nodes():
+        paths += [f"/api/v1/nodes/{node}/proxy/metrics{part}" for part in ("", "/cadvisor", "/resource", "/probes")]
+    count = 0
+    for path in paths:
+        seen = set()
+        for line in kubectl("get", "--raw", path).splitlines():
+            if line.startswith("# HELP") or not line.strip():
+                continue
+            if line.startswith("#"):
+                series = line.rsplit(" ", 1)[0]
+            else:
+                series = line[: line.rindex("}") + 1] if "{" in line else line.split(" ")[0]
+            if series in seen:
+                raise Failed(f"{path} has twice: {series}")
+            seen.add(series)
+        count += len(seen)
+    return f"{count} series at {len(paths)} endpoints"
+
+
 def iscsi_target():
     """The server offers a disk of 256 MiB to whoever asks."""
     vm("server", f"targetcli clearconfig confirm=True && rm -f {DISK}")
@@ -265,6 +287,6 @@ def cleanup():
 
 main(
     __doc__.splitlines()[0],
-    [kernel_log, system_oom, secret_not_swapped, container_oom, figures, iscsi_target, iscsi_volume],
+    [kernel_log, system_oom, secret_not_swapped, container_oom, figures, series_once, iscsi_target, iscsi_volume],
     cleanup,
 )

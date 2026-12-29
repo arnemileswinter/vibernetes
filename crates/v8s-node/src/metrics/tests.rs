@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::BoxFuture;
-use v8s_metrics::{Sample, parse};
+use v8s_metrics::{Sample, duplicates, parse};
 
 use super::kubelet::{cgroup_operation, pod_worker, relist, runtime_operation};
 use super::pods::evicted;
@@ -550,4 +550,26 @@ async fn every_family_the_dashboards_read_is_exposed_with_the_upstream_labels() 
         checked += 1;
     }
     assert_eq!(checked, 48);
+}
+
+/// The service proxy's metrics are in the kubelet's document, as on a node.
+#[tokio::test]
+async fn no_series_and_no_family_is_exposed_twice() {
+    observe_everything().await;
+    let mut endpoints = endpoints();
+    endpoints.add_shared(Arc::new(v8s_proxy::Status::new()));
+    let pods = [Bytes::from_static(POD.as_bytes())];
+    for accept in ["text/plain", "application/openmetrics-text"] {
+        for path in [
+            "/metrics",
+            "/metrics/cadvisor",
+            "/metrics/resource",
+            "/metrics/probes",
+        ] {
+            let answer = endpoints.respond(path, Some(accept), &pods).await;
+            let text = String::from_utf8(answer.body).unwrap();
+            assert!(answer.ok && text.contains("# TYPE "), "{path}: {text}");
+            assert_eq!(duplicates(&text), [""; 0], "{path} as {accept}");
+        }
+    }
 }

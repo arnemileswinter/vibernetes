@@ -2452,3 +2452,15 @@ async fn a_custom_object_is_not_given_a_status() {
     let reported = f.update(&through_status, &updated).await.unwrap();
     assert!(reported.get("status").is_none());
 }
+
+#[test]
+fn a_server_without_a_leader_asks_the_client_to_retry() {
+    let status = store_error(&TxnError::Following);
+    assert_eq!(status.code, 503);
+    assert_eq!(status.reason, Reason::ServiceUnavailable);
+    assert_eq!(status.retry_after_seconds(), Some(1));
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["details"],
+        json!({"retryAfterSeconds": 1})
+    );
+}

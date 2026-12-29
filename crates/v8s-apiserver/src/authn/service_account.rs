@@ -1234,7 +1234,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.to_string(), "service account token has expired");
         let TokenError::Expired(bearer) = refused else {
-            panic!("{refused:?}");
+            panic!("refused for something else than its age");
         };
         assert_eq!(
             *bearer,

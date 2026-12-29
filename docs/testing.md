@@ -97,7 +97,8 @@ every test has passed.
   on loopback, without root or virtual machines, breaks one thing per scenario (killed leaders,
   partitions, lost packets, torn files, skewed clocks, upgrades, restores, removed servers) and
   fails if an acknowledged write is lost, servers disagree, or a watch misses an event. `--help`
-  lists the scenarios. The workflow `conformance` runs all of them, and `ha-check`.
+  lists the scenarios. The workflow `conformance` runs all of them, and `ha-check`,
+  `monitoring-check` and `node-check`.
 
 `.config/nextest.toml` ends a test after 5 minutes, the partition tests after 20: raise that for
 long runs.

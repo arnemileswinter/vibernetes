@@ -96,6 +96,10 @@ in
           "sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7"
           "sha256-mjzdFR8ZilPEx3NFblmC4E2EIkZTgWK7g/WIhb2C/Q4="
         )
+        (image "quay.io/prometheus/node-exporter" "v1.13.1"
+          "sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7"
+          "sha256-1R2TVcAKxHDge2zveJQLjUIplZDKri3aZmYS+lVgKN4="
+        )
         (image "registry.k8s.io/kube-state-metrics/kube-state-metrics" "v2.21.0"
           "sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47"
           "sha256-7QdWIvy7A+nlIfuRrVLFS6GxEhHDEFTrFXs4ivlfUCM="
@@ -105,7 +109,6 @@ in
       # with the memory for them, and evaluated often enough for a short run.
       values = json "check-values.json" {
         alertmanager.enabled = false;
-        nodeExporter.enabled = false;
         grafana = {
           enabled = false;
           forceDeployDashboards = true;

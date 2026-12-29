@@ -22,7 +22,6 @@ DROP_IN = "/run/systemd/system/vibernetes.service.d/monitoring-check.conf"
 # Queries without data that say nothing about Vibernetes, by what is in them.
 # Every other empty answer is a failure; do not add one without its reason.
 EXPECTED_EMPTY = {
-    r'job="node-exporter"|node_(cpu|memory|netstat)|cluster:node_cpu': "node-exporter is not deployed here",
     r"go_goroutines": "the process has no goroutines",
     r"kubelet_node_config_error|storage_operation_errors_total": "upstream has no such metric any more",
     r"kubelet_volume_stats_": "no volume of a CSI driver here; csi-check covers it",
@@ -157,7 +156,11 @@ def install():
 
 
 def rolled_out():
-    for name in (f"deployment/{RELEASE}-operator", "deployment/kps-kube-state-metrics"):
+    for name in (
+        f"deployment/{RELEASE}-operator",
+        "deployment/kps-kube-state-metrics",
+        "daemonset/kps-prometheus-node-exporter",
+    ):
         kubectl("-n", MONITORING, "rollout", "status", name, "--timeout=300s", timeout=310)
     prometheus = f"statefulset/prometheus-{RELEASE}-prometheus"
     wait("the operator makes Prometheus", lambda: kubectl("-n", MONITORING, "get", prometheus))
@@ -183,6 +186,7 @@ def targets(kubelets):
         "apiserver": servers,
         "coredns": 1,
         "kube-state-metrics": 1,
+        "node-exporter": count,
         f"{RELEASE}-operator": 1,
         # Prometheus and the reloader of its configuration.
         f"{RELEASE}-prometheus": 2,

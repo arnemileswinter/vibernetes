@@ -74,7 +74,9 @@ def answers_without_one():
             "containers": [{"name": "lookups", "image": BUSYBOX, "command": ["sh", "-c", LOOKUPS]}],
         },
     }
-    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}, pod)
+    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}})
+    wait("the namespace's service account", lambda: kubectl("-n", NAMESPACE, "get", "serviceaccount", "default"))
+    kubectl.apply(pod)
     kubectl("-n", NAMESPACE, "wait", "--for=condition=Ready", "pod/lookups", "--timeout=180s", timeout=190)
     wait("the first lookups", lambda: lookups()[0] >= 5)
     before = lookups()

@@ -23,6 +23,7 @@ DROP_IN = "/run/systemd/system/vibernetes.service.d/monitoring-check.conf"
 # Every other empty answer is a failure; do not add one without its reason.
 EXPECTED_EMPTY = {
     r"go_goroutines": "the process has no goroutines",
+    r"node_vmstat_compact_": "node-exporter leaves it out unless told otherwise",
     r"kubelet_node_config_error|storage_operation_errors_total": "upstream has no such metric any more",
     r"kubelet_volume_stats_": "no volume of a CSI driver here; csi-check covers it",
     r'code=~"[45]\.\.|kubelet_\w+_errors_total': "nothing failed",

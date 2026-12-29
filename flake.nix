@@ -1,7 +1,7 @@
 {
   description = "Vibernetes: a Kubernetes distribution in one Rust binary";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/1fbe61b5b2777efca71359c92e61e1a638760997";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/6aa7b2cef3e53e8098d6f01a7dc8f54b350f4957";
 
   outputs =
     { self, nixpkgs }:

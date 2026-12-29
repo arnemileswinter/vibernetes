@@ -26,6 +26,27 @@ The Secrets and ConfigMaps of its own pods, and, to enforce NetworkPolicy, all n
 policies, and of other nodes' pods the labels, addresses and ports. Every node holds the
 mesh's preshared key.
 
+## Service-account tokens in pods
+
+- The token a pod finds in `/var/run/secrets/kubernetes.io/serviceaccount/token` is good for
+  3607 seconds and ends earlier with its pod. The API server refuses it one minute after its
+  end at the latest.
+- The node writes a new one into the file after 80% of that time, about every 48 minutes.
+  Programs have to read the file again; client libraries do.
+- Upstream's API server gives these tokens a year by default and only notes the use of an old
+  one. Here nothing extends them, so a token copied out of a pod is worth an hour.
+- A program that reads the file once works for an hour and is then answered `401
+  Unauthorized`. The server logs `authentication failed` with the reason `service account
+  token has expired` and the `namespace`, the `service_account` and the `pod` of the token,
+  and counts it in `serviceaccount_expired_tokens_total`. Alert on that counter.
+- For such a program, in order of preference:
+  1. make it read the file for every use, where it has a setting for that;
+  2. give its pod a token with a lifetime you choose: `automountServiceAccountToken: false`
+     and a projected volume of your own at the same path, with `serviceAccountToken`
+     (`expirationSeconds` up to 2³² seconds), the ConfigMap `kube-root-ca.crt` and the
+     namespace. It still ends with the pod;
+  3. restart the pod before the hour is over.
+
 ## Identities inside the server
 
 Controllers, scheduler and the server's own parts are authorized for each call under

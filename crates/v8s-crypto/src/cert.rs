@@ -860,6 +860,58 @@ mod tests {
     }
 
     #[test]
+    fn an_intermediate_in_a_bundle_is_an_authority_by_itself() {
+        let window = |params: &mut CertificateParams| {
+            params.serial_number = Some(serial().unwrap());
+            params.not_before = timestamp(NOW - 60).unwrap();
+            params.not_after = timestamp(NOW + YEAR).unwrap();
+        };
+        let root_key = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+        let root_pair = KeyPair::try_from(root_key.pkcs8()).unwrap();
+        let root_params = || {
+            let mut params = CertificateAuthority::params("root");
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+        };
+        let mut params = root_params();
+        window(&mut params);
+        let root = params.self_signed(&root_pair).unwrap().der().clone();
+
+        let key = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+        let mut params = CertificateAuthority::params("intermediate");
+        window(&mut params);
+        params.use_authority_key_identifier_extension = true;
+        let subject = SubjectKey::new(key.public_key()).unwrap();
+        let issuer = Issuer::new(root_params(), &root_pair);
+        let certificate = params.signed_by(&subject, &issuer).unwrap().der().clone();
+        let intermediate = CertificateAuthority::new(certificate.clone(), &key).unwrap();
+
+        let client = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+        let issued = intermediate
+            .issue(&leaf(Usage::Client), client.public_key(), DAY)
+            .unwrap();
+        let alone = TrustBundle::new([certificate.clone()]).unwrap();
+        let above = TrustBundle::new([root]).unwrap();
+        alone
+            .verify(std::slice::from_ref(&issued), Usage::Client, NOW)
+            .unwrap();
+        above
+            .verify(&[issued.clone(), certificate], Usage::Client, NOW)
+            .unwrap();
+        // Without the intermediate nothing leads to the root.
+        assert!(
+            above
+                .verify(std::slice::from_ref(&issued), Usage::Client, NOW)
+                .is_err()
+        );
+        let (other, _) = authority(KeyType::EcdsaP256, "other");
+        let foreign = other
+            .issue(&leaf(Usage::Client), client.public_key(), DAY)
+            .unwrap();
+        assert!(alone.verify(&[foreign], Usage::Client, NOW).is_err());
+    }
+
+    #[test]
     fn usage_time_and_authority_are_enforced() {
         let (ca, _) = authority(KeyType::EcdsaP256, "test-ca");
         let (other, _) = authority(KeyType::EcdsaP256, "test-ca");

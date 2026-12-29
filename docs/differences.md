@@ -199,6 +199,7 @@ to the next recalculation.
 | Pod and Service ranges | `10.42.0.0/16`, `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
 | Pods to node ports | pods do not reach 10250; `--allow-pods-to-kubelet` opens it |
 | Kubelet port | client certificates only; `--kubelet-token-auth` adds bearer tokens |
+| Client certificates of another PKI | `--extra-client-ca-file` adds authorities to the cluster's own, where upstream's `--client-ca-file` replaces it. Users and groups that begin with `system:` or `vibernetes:` are refused from them; upstream takes any name from any authority of its bundle |
 | Node ports | on every address of the node, but not on `::1` |
 | Service proxy | nftables only |
 | Pod traffic between nodes | always encrypted (WireGuard) |

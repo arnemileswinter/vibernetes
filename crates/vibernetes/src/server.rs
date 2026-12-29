@@ -1156,6 +1156,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         pki.server_ca().trust(),
         pki.client_ca().trust(),
         pki.front_proxy_ca().trust(),
+        &options.access.client_authorities()?,
     )?);
 
     // Before there is a store, whose presence says that the key was made.

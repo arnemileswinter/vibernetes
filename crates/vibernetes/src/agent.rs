@@ -741,6 +741,7 @@ mod tests {
             pki.server_ca().trust(),
             pki.client_ca().trust(),
             pki.front_proxy_ca().trust(),
+            &v8s_crypto::cert::TrustBundle::new([]).unwrap(),
         )
         .unwrap();
         registry.bootstrap().await.unwrap();

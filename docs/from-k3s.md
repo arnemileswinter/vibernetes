@@ -88,6 +88,7 @@ These are the same: `--cluster-cidr`, `--cluster-dns`, `--cluster-domain`,
 | `--secrets-encryption` | always on; `--encryption-provider-config` for keys of your own |
 | `--etcd-snapshot-schedule-cron`, `--etcd-snapshot-retention`, `--etcd-snapshot-dir` | `--snapshot-schedule`, `--snapshot-retention`, `--snapshot-dir` |
 | `--etcd-s3…` | copy the files of `--snapshot-dir` yourself |
+| `--kube-apiserver-arg=client-ca-file=…` with authorities of your own added | `--extra-client-ca-file` with those authorities alone ([install.md](install.md#users-and-permissions-from-other-systems)) |
 | `--kubelet-arg`, `--kube-apiserver-arg` and the like | many upstream flags exist under their own names: `vibernetes server --help` |
 
 ## What else is different

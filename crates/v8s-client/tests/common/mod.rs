@@ -35,6 +35,7 @@ use v8s_apiserver::serve::{
 };
 use v8s_apiserver::tls::Tls;
 use v8s_client::{Config, Credentials, HttpClient, Server};
+use v8s_crypto::cert::TrustBundle;
 
 pub struct TempDir(pub PathBuf);
 
@@ -605,6 +606,7 @@ impl TestServer {
                 pki.server_ca().trust(),
                 pki.client_ca().trust(),
                 pki.front_proxy_ca().trust(),
+                &TrustBundle::new([]).unwrap(),
             )
             .unwrap(),
         );

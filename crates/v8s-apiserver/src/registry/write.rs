@@ -88,6 +88,29 @@ impl WriteOptions {
     }
 }
 
+/// Writes a plugin wants committed with the write it was asked about, in the same
+/// transaction: both happen or neither does.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Staged(Vec<StagedOp>);
+
+#[derive(Debug, Clone)]
+struct StagedOp {
+    op: Op,
+    /// The answer when another writer keeps getting there first.
+    lost: Status,
+}
+
+impl Staged {
+    fn ops(&self) -> impl Iterator<Item = Op> + '_ {
+        self.0.iter().map(|staged| staged.op.clone())
+    }
+
+    /// Why the transaction lost, if it was operation `op` of the staged ones that did.
+    fn lost(&self, op: usize) -> Option<Status> {
+        self.0.get(op).map(|staged| staged.lost.clone())
+    }
+}
+
 /// What a patch makes of an object.
 pub(super) struct Transformed {
     pub object: Value,
@@ -555,7 +578,7 @@ impl Registry {
             chain.validate(&request, &object, &mut outcome).await?;
         }
         warnings.append(&mut outcome.warnings);
-        let audit_annotations = outcome.audit_annotations;
+        let audit_annotations = std::mem::take(&mut outcome.audit_annotations);
         if !meta_str(&object, "resourceVersion").is_empty() {
             return Err(Status::bad_request(
                 "resourceVersion should not be set on objects to be created",
@@ -563,6 +586,7 @@ impl Registry {
         }
 
         // Uniqueness of a name, generated or not, rests on the store's check alone.
+        let mut lost = None;
         for attempt in 1..=GENERATE_NAME_ATTEMPTS {
             let effects = strategy.side_effects(&ctx, Some(&object), None)?;
             let stored = effects.object.as_ref().unwrap_or(&object);
@@ -598,6 +622,8 @@ impl Registry {
             };
             let mut ops = vec![put];
             ops.extend(effects.ops);
+            let own = ops.len();
+            ops.extend(outcome.staged.ops());
             limits::in_time()?;
             match self.commit(ops).await {
                 Ok(revision) => {
@@ -607,6 +633,12 @@ impl Registry {
                         warnings,
                         audit_annotations,
                     });
+                }
+                Err(TxnError::Conflict { op, .. }) if op >= own => {
+                    lost = outcome.staged.lost(op - own);
+                    if let Some(chain) = self.admission() {
+                        chain.restage(&request, &object, &mut outcome).await?;
+                    }
                 }
                 Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
@@ -619,9 +651,9 @@ impl Registry {
                 Err(error) => return Err(store_error(&error)),
             }
         }
-        Err(Status::internal_error(
-            "the object could not be created: too many concurrent writers",
-        ))
+        Err(lost.unwrap_or_else(|| {
+            Status::internal_error("the object could not be created: too many concurrent writers")
+        }))
     }
 
     /// Replaces the object, or the part of it the subresource in `target` owns, with
@@ -653,10 +685,37 @@ impl Registry {
             object: Some(object),
             again: &|| read().map(|decoded| decoded.object),
         };
-        let mut written = self.write(&info, user, target, source, options).await?;
+        let mut written = self
+            .write(&info, user, target, source, options, None)
+            .await?;
         written.warnings.extend(warnings);
         let written = served(&*info.strategy, written).await?;
         foreign_view(&*info.strategy, subresource, written)
+    }
+
+    /// Checks an update as [`Self::update`] does and, in place of committing it, adds it to
+    /// `staged`: it then happens with the write `staged` belongs to, or not at all.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub(crate) async fn stage_update(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        body: &[u8],
+        staged: &mut Staged,
+    ) -> Result<(), Status> {
+        let options = WriteOptions::default();
+        let info = self.resource_of(target)?;
+        let form = info.form(target.subresource.as_deref());
+        let read = || decode_form(&form, body, options.field_validation);
+        let source = Source::Replace {
+            object: Some(read()?.object),
+            again: &|| read().map(|decoded| decoded.object),
+        };
+        self.write(&info, user, target, source, &options, Some(staged))
+            .await
+            .map(drop)
     }
 
     /// The resource the request names, when its objects are those of another one.
@@ -765,7 +824,14 @@ impl Registry {
     ) -> Result<Written, Status> {
         let info = self.resource_of(target)?;
         let written = self
-            .write(&info, user, target, Source::Transform(transform), options)
+            .write(
+                &info,
+                user,
+                target,
+                Source::Transform(transform),
+                options,
+                None,
+            )
             .await?;
         let written = served(&*info.strategy, written).await?;
         foreign_view(&*info.strategy, target.subresource.as_deref(), written)
@@ -782,7 +848,7 @@ impl Registry {
     ) -> Result<Written, Status> {
         let info = self.resource_of(target)?;
         let written = self
-            .write(&info, user, target, Source::Amend(amendment), options)
+            .write(&info, user, target, Source::Amend(amendment), options, None)
             .await?;
         served(&*info.strategy, written).await
     }
@@ -826,6 +892,7 @@ impl Registry {
         target: &ResourceRef,
         mut source: Source<'_>,
         options: &WriteOptions,
+        mut staged: Option<&mut Staged>,
     ) -> Result<Written, Status> {
         let strategy = &*info.strategy;
         let resource = info.group_resource();
@@ -859,11 +926,14 @@ impl Registry {
             now: now(),
         };
 
+        let mut lost = None;
         for _ in 0..UPDATE_ATTEMPTS {
             let Some(current) = self.store().get(&key) else {
                 return match source {
                     Source::Replace { object, again }
-                        if strategy.allow_create_on_update() && subresource.is_none() =>
+                        if strategy.allow_create_on_update()
+                            && subresource.is_none()
+                            && staged.is_none() =>
                     {
                         let object = object.map_or_else(again, Ok)?;
                         if meta_str(&object, "name") != name {
@@ -1077,6 +1147,7 @@ impl Registry {
             }
             warnings.append(&mut outcome.warnings);
             let audit_annotations = outcome.audit_annotations;
+            let charges = outcome.staged;
 
             // Removing the last finalizer of an object that is waiting to go completes
             // its deletion.
@@ -1140,6 +1211,22 @@ impl Registry {
             };
             let mut ops = vec![op];
             ops.extend(effects.ops);
+            if let Some(staged) = staged.as_deref_mut() {
+                let lost = conflict(&resource, name);
+                let ops = ops.into_iter().map(|op| StagedOp {
+                    op,
+                    lost: lost.clone(),
+                });
+                staged.0.extend(ops.chain(charges.0));
+                return Ok(Written {
+                    object: encoding.with_revision(current.mod_revision),
+                    created: false,
+                    warnings,
+                    audit_annotations,
+                });
+            }
+            let own = ops.len();
+            ops.extend(charges.ops());
             limits::in_time()?;
             match self.commit(ops).await {
                 Ok(revision) => {
@@ -1150,6 +1237,8 @@ impl Registry {
                         audit_annotations,
                     });
                 }
+                // The plugin that staged the write decides again, by what is there now.
+                Err(TxnError::Conflict { op, .. }) if op >= own => lost = charges.lost(op - own),
                 Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if conditional => {
                     return Err(conflict(&resource, name));
@@ -1158,7 +1247,7 @@ impl Registry {
                 Err(error) => return Err(store_error(&error)),
             }
         }
-        Err(conflict(&resource, name))
+        Err(lost.unwrap_or_else(|| conflict(&resource, name)))
     }
 }
 

@@ -47,6 +47,7 @@ pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
 pub use self::strategy::{ClaimFinding, ClaimFindings, InvalidServiceNetwork, ServiceNetwork};
 pub use self::watch::{Watch, WatchEvent};
+pub(crate) use self::write::Staged;
 pub use self::write::{WriteOptions, Written};
 use crate::admission::Chain;
 

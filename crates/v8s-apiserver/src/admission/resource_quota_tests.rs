@@ -271,17 +271,77 @@ async fn concurrent_creates_never_exceed_the_quota() {
             Err(status) => assert!(status.code == 403 || status.is_conflict(), "{status:?}"),
         }
     }
-    assert!(admitted <= 5, "{admitted} admitted");
-    let charged: i64 = used(&f)["count/configmaps"]
-        .as_str()
-        .unwrap()
-        .parse()
+    assert!((1..=5).contains(&admitted), "{admitted} admitted");
+    assert_eq!(used(&f), json!({"count/configmaps": admitted.to_string()}));
+}
+
+fn version(object: &Value) -> &str {
+    object["metadata"]["resourceVersion"].as_str().unwrap()
+}
+
+fn quota(f: &Fixture) -> Value {
+    let target = ResourceRef::namespaced(QUOTAS.clone(), "default", "q");
+    serde_json::from_slice(&f.registry.get(&target).unwrap()).unwrap()
+}
+
+/// A reader that finds the charge finds the object too: the usage controller counts what
+/// is stored, and would take a charge back whose object it cannot see yet.
+#[tokio::test]
+async fn a_charge_is_committed_with_the_write_it_is_for() {
+    let f = quota_fixture(
+        json!({"count/configmaps": "3", "requests.storage": "10"}),
+        Some(json!({"count/configmaps": "0", "requests.storage": "0"})),
+    )
+    .await;
+    let created = f
+        .create(&CONFIGMAPS, Some("default"), sized("a", "4"))
+        .await
         .unwrap();
-    assert!(
-        (admitted..=5).contains(&charged),
-        "{charged} charged, {admitted} admitted"
+    assert_eq!(version(&quota(&f)), version(&created));
+
+    let grown = f
+        .update(&CONFIGMAPS, Some("default"), sized("a", "6"))
+        .await
+        .unwrap();
+    assert_ne!(version(&grown), version(&created));
+    assert_eq!(version(&quota(&f)), version(&grown));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "6"})
     );
-    assert!(admitted >= 1);
+}
+
+#[tokio::test]
+async fn a_write_that_fails_is_not_charged() {
+    let f = quota_fixture(
+        json!({"count/configmaps": "3", "requests.storage": "10"}),
+        Some(json!({"count/configmaps": "0", "requests.storage": "0"})),
+    )
+    .await;
+    let created = f
+        .create(&CONFIGMAPS, Some("default"), sized("a", "4"))
+        .await
+        .unwrap();
+    let before = quota(&f);
+
+    let exists = f
+        .create(&CONFIGMAPS, Some("default"), sized("a", "4"))
+        .await
+        .unwrap_err();
+    assert_eq!(exists.code, 409);
+    let mut stale = sized("a", "9");
+    stale["metadata"]["resourceVersion"] = "1".into();
+    let conflict = f
+        .update(&CONFIGMAPS, Some("default"), stale)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, 409);
+    // An update that changes nothing is no write, so there is nothing to charge with it.
+    let mut same = created;
+    same["metadata"]["resourceVersion"] = Value::Null;
+    f.update(&CONFIGMAPS, Some("default"), same).await.unwrap();
+
+    assert_eq!(quota(&f), before);
 }
 
 #[tokio::test]

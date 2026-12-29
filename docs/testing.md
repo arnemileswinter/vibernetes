@@ -50,7 +50,7 @@ fails. All are in `nix/tests`.
 | `firewall-check` | the same traffic behind the NixOS firewall (`vm up --firewall …`) |
 | `stream-check` | `exec`, `attach` and `port-forward` beside pods that take the same ports |
 | `csi-check` | a real CSI driver: provisioning, growing, reboot, deletion |
-| `monitoring-check` | Prometheus with the rules and dashboards of kube-prometheus |
+| `monitoring-check` | kube-prometheus-stack with the values of [operations](operations.md#kube-prometheus-stack): targets, rules, dashboards |
 | `ha-check` | three servers: one killed, one cut off, the majority lost, one replaced (`vm up --servers 3`) |
 | `aarch64-check` | part of the conformance tests on the emulated agent |
 

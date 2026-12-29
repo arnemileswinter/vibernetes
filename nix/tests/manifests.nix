@@ -59,36 +59,86 @@ in
       helm template topolvm ${chart} --namespace topolvm-system --values ${values} >$out
     '';
 
-  # rules.json and queries.json: the recording rules and the dashboard queries
-  # of kube-prometheus; kube-state-metrics.json: the role its exporter needs.
-  monitoring =
+  # kube-prometheus-stack with the values and the role of docs/operations.md, read from
+  # there. `proxy` has them as they stand; `direct` is the alternative named beside them,
+  # the chart's own kubelet monitor.
+  prometheusStack =
     let
-      upstream =
-        file: hash:
-        pkgs.fetchurl {
-          url = "https://raw.githubusercontent.com/prometheus-operator/kube-prometheus/v0.19.0/manifests/${file}.yaml";
-          inherit hash;
+      release = "kps";
+      account = "${release}-kube-prometheus-stack-prometheus";
+      namespace = "monitoring";
+      chart = pkgs.fetchurl {
+        url = "https://github.com/prometheus-community/helm-charts/releases/download/kube-prometheus-stack-96.11.2/kube-prometheus-stack-96.11.2.tgz";
+        hash = "sha256-JjfBfy1Ogn2ejbIzd8rzjxETlCHSmlns5XH9C8qxE1Q=";
+      };
+      # What the chart's pods run: the machines import them and pull nothing.
+      image =
+        imageName: finalImageTag: imageDigest: hash:
+        pkgs.dockerTools.pullImage {
+          inherit
+            imageName
+            imageDigest
+            hash
+            finalImageTag
+            ;
+          finalImageName = imageName;
         };
-      dashboards = upstream "grafana-dashboardDefinitions" "sha256-xb7Ajqj/Ncaqpn6K4w2f7mARyNslJIx/Yu1MlIbjuf0=";
-      rules = upstream "kubernetesControlPlane-prometheusRule" "sha256-pVRdq6tgwdj2PEnp2lnzvZ53No2Yq8znp49BX7nOG0M=";
-      role = upstream "kubeStateMetrics-clusterRole" "sha256-FUpYZco7zicMHYEzmnOFjo37tv3OHk7tKYbz5HlD09U=";
+      images = [
+        (image "quay.io/prometheus-operator/prometheus-operator" "v0.96.0"
+          "sha256:a723905fc35f36f63aad2cfbf2487d284fc0f5250ab64995581798a4750aabb0"
+          "sha256-tinKnSl6+kRK9Rdf25YN2qAyN8wMFRo/qhX+3xFnIG0="
+        )
+        (image "quay.io/prometheus-operator/prometheus-config-reloader" "v0.96.0"
+          "sha256:02d6d5a3370df886addab82bc6c117c7b103899964e886d919a12bdd3a775a2d"
+          "sha256-4BO8fHiWbj8+hxjo9y4tnm/fuiW6M7urlV5H6Vg3HWg="
+        )
+        (image "quay.io/prometheus/prometheus" "v3.17.0-distroless"
+          "sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7"
+          "sha256-mjzdFR8ZilPEx3NFblmC4E2EIkZTgWK7g/WIhb2C/Q4="
+        )
+        (image "registry.k8s.io/kube-state-metrics/kube-state-metrics" "v2.21.0"
+          "sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47"
+          "sha256-7QdWIvy7A+nlIfuRrVLFS6GxEhHDEFTrFXs4ivlfUCM="
+        )
+      ];
+      # Beside the documented values: only the parts the check looks at, on the machine
+      # with the memory for them, and evaluated often enough for a short run.
+      values = json "check-values.json" {
+        alertmanager.enabled = false;
+        nodeExporter.enabled = false;
+        grafana = {
+          enabled = false;
+          forceDeployDashboards = true;
+        };
+        prometheusOperator = {
+          admissionWebhooks.enabled = false;
+          tls.enabled = false;
+        };
+        prometheus.prometheusSpec = {
+          scrapeInterval = "15s";
+          evaluationInterval = "15s";
+          retention = "6h";
+          nodeSelector."kubernetes.io/hostname" = "server";
+        };
+      };
       convert = pkgs.writeText "convert.py" ''
         import json
+        import re
         import sys
 
         import yaml
 
-        dashboards, rules, role, out = sys.argv[1:]
+        step, *args = sys.argv[1:]
 
 
         def read(path):
             with open(path) as file:
-                return yaml.load(file, Loader=yaml.CSafeLoader)
+                return file.read()
 
 
-        def write(name, value):
-            with open(f"{out}/{name}.json", "w") as file:
-                json.dump(value, file)
+        def write(path, text):
+            with open(path, "w") as file:
+                file.write(text)
 
 
         def panels(given):
@@ -97,31 +147,64 @@ in
                 yield from panels(panel.get("panels"))
 
 
-        queries = []
-        for item in read(dashboards)["items"]:
-            for text in item["data"].values():
-                dashboard = json.loads(text)
-                rows = [panel for row in dashboard.get("rows", []) for panel in row["panels"]]
-                for panel in panels(dashboard.get("panels", []) + rows):
-                    for target in panel.get("targets") or []:
-                        if target.get("expr"):
-                            queries.append(
-                                {
-                                    "dashboard": dashboard["title"],
-                                    "panel": panel.get("title", ""),
-                                    "expr": target["expr"],
-                                }
-                            )
-
-        write("queries", queries)
-        write("rules", {"groups": read(rules)["spec"]["groups"]})
-        write("kube-state-metrics", read(role))
+        if step == "documented":
+            text, out = args
+            section = read(text).split("\n### kube-prometheus-stack\n")[1].split("\n## ")[0]
+            documented, role = re.findall(r"^```yaml\n(.*?)^```$", section, re.S | re.M)
+            write(f"{out}/proxy-values.yaml", documented)
+            direct = yaml.load(documented, Loader=yaml.CSafeLoader)
+            del direct["kubelet"]
+            del direct["prometheus"]["prometheusSpec"]["additionalScrapeConfigs"]
+            write(f"{out}/direct-values.json", json.dumps(direct))
+            for placeholder, name in (
+                ("<service account>", "${account}"),
+                ("<namespace>", "${namespace}"),
+            ):
+                if role.count(placeholder) != 1:
+                    sys.exit(f"the role names {placeholder} {role.count(placeholder)} times")
+                role = role.replace(placeholder, name)
+            write(f"{out}/role.yaml", role)
+        else:
+            rendered, out = args
+            queries = []
+            for item in yaml.load_all(read(rendered), Loader=yaml.CSafeLoader):
+                if not item or "grafana_dashboard" not in item["metadata"].get("labels", {}):
+                    continue
+                for text in item["data"].values():
+                    dashboard = json.loads(text)
+                    rows = [panel for row in dashboard.get("rows", []) for panel in row["panels"]]
+                    for panel in panels(dashboard.get("panels", []) + rows):
+                        for target in panel.get("targets") or []:
+                            if target.get("expr"):
+                                queries.append(
+                                    {
+                                        "dashboard": dashboard["title"],
+                                        "panel": panel.get("title", ""),
+                                        "expr": target["expr"],
+                                    }
+                                )
+            write(out, json.dumps(queries))
       '';
     in
-    pkgs.runCommand "monitoring"
-      { nativeBuildInputs = [ (pkgs.python3.withPackages (python: [ python.pyyaml ])) ]; }
+    pkgs.runCommand "prometheus-stack"
+      {
+        nativeBuildInputs = [
+          pkgs.kubernetes-helm
+          (pkgs.python3.withPackages (python: [ python.pyyaml ]))
+        ];
+      }
       ''
-        mkdir $out
-        python3 ${convert} ${dashboards} ${rules} ${role} $out
+        export HOME=$TMPDIR
+        mkdir $out chart
+        tar -xzf ${chart} -C chart
+        cat chart/kube-prometheus-stack/charts/crds/crds/*.yaml >$out/crds.yaml
+        python3 ${convert} documented ${../../docs/operations.md} $out
+        for way in proxy direct; do
+          helm template ${release} ${chart} --namespace ${namespace} --kube-version 1.38.0 \
+            --values $out/$way-values.* --values ${values} >$out/$way.yaml
+          python3 ${convert} queries $out/$way.yaml $out/$way-queries.json
+        done
+        grep -qx '  name: ${account}' $out/proxy.yaml
+        printf '%s\n' ${toString images} >$out/images
       '';
 }

@@ -522,6 +522,14 @@ impl Options {
             .unwrap_or(Ipv4Addr::LOCALHOST.into())
     }
 
+    /// The addresses of this machine the serving certificate holds.
+    fn own_addresses(&self) -> Vec<IpAddr> {
+        let mut addresses = vec![self.advertised()];
+        addresses.extend(&self.node_ips);
+        addresses.extend(self.node_flags.external_ips());
+        addresses
+    }
+
     /// The name of this machine, as the node it is or would be.
     fn own_name(&self) -> Result<String, Error> {
         match &self.node_name {
@@ -1073,8 +1081,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let dns = options.dns(&service_cidr).map_err(exit::unusable)?;
 
     let mut dns_names = Vec::new();
-    let mut ip_addresses = vec![options.advertised()];
-    ip_addresses.extend(options.node_ips.iter().copied());
+    let mut ip_addresses = options.own_addresses();
     for san in &options.tls_sans {
         match san.parse() {
             Ok(ip) => ip_addresses.push(ip),
@@ -1892,6 +1899,17 @@ mod tests {
         .unwrap();
         assert_eq!(harness.advertised(), IpAddr::from([192, 168, 1, 1]));
         assert_eq!(harness.tls_sans, ["127.0.0.1"]);
+        assert_eq!(harness.own_addresses(), [IpAddr::from([192, 168, 1, 1]); 2]);
+        let public = parse(&[
+            "--node-ip=192.168.1.1",
+            "--node-external-ip=203.0.113.7,2001:db8::7",
+        ])
+        .unwrap();
+        assert_eq!(public.advertised(), IpAddr::from([192, 168, 1, 1]));
+        assert_eq!(
+            public.own_addresses()[2..],
+            ["203.0.113.7", "2001:db8::7"].map(|ip| ip.parse::<IpAddr>().unwrap())
+        );
         assert_eq!(harness.token_file, Some(PathBuf::from("/t")));
     }
 

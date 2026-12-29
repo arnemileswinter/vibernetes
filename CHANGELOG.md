@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-rc.6](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.5...v1.0.0-rc.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **consensus:** give up a connection whose peer acknowledges nothing ([#48](https://github.com/arnemileswinter/vibernetes/issues/48)) ([51b0d5b](https://github.com/arnemileswinter/vibernetes/commit/51b0d5bbed085feb66fffa1e16f64d99a17d1cfb))
+
 ## [1.0.0-rc.5](https://github.com/arnemileswinter/vibernetes/compare/v1.0.0-rc.4...v1.0.0-rc.5) (2026-12-29)
 
 

@@ -316,6 +316,9 @@ pub(crate) fn now() -> Time {
     Time::from_unix(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
+/// What a client waits before it asks again a server that found no leader.
+const FOLLOWING_RETRY_AFTER_SECONDS: i32 = 1;
+
 fn store_error(error: &TxnError) -> Status {
     match error {
         TxnError::Overloaded => Status::too_many_requests("the server is busy, retry later", 1),
@@ -326,13 +329,16 @@ fn store_error(error: &TxnError) -> Status {
             "the objects of this kind in the namespace are at their size limit",
             1,
         ),
-        // Until writes are forwarded to the leader, the client is sent to try again; a
-        // load balancer in front of several servers then reaches the leader.
+        // Nothing of the request was applied, so a client may send it again, and a load
+        // balancer may send it to another server.
         TxnError::Following => Status {
             code: 503,
             reason: v8s_api::status::Reason::ServiceUnavailable,
             message: "this server does not lead the store; retry".to_owned(),
-            details: None,
+            details: Some(Box::new(v8s_api::status::StatusDetails {
+                retry_after_seconds: FOLLOWING_RETRY_AFTER_SECONDS,
+                ..v8s_api::status::StatusDetails::default()
+            })),
         },
         other => Status::internal_error(other),
     }

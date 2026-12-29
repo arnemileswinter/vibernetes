@@ -3719,3 +3719,33 @@ async fn apply_and_field_ownership() {
         .await;
     assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
+
+#[tokio::test]
+async fn a_server_that_cannot_confirm_it_is_current_asks_the_client_to_retry() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    server.store.barrier(Arc::new(|| {
+        Box::pin(async { Err(v8s_store::TxnError::Following) })
+    }));
+
+    for path in [
+        "/api/v1/namespaces/default",
+        "/api/v1/namespaces/default/configmaps",
+    ] {
+        let reply = admin.get(path).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(reply.headers["retry-after"], "1", "{path}");
+        let status = reply.json();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["status"], "Failure");
+        assert_eq!(status["code"], 503);
+        assert_eq!(status["reason"], "ServiceUnavailable");
+        assert_eq!(status["details"], json!({"retryAfterSeconds": 1}));
+    }
+
+    // What a client has seen was agreed on before, and is served.
+    let reply = admin
+        .get("/api/v1/namespaces/default/configmaps?resourceVersion=0")
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+}

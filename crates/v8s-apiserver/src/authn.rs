@@ -36,7 +36,7 @@ pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};
 pub use request_header::{RequestHeader, RequestHeaderConfig};
 pub use service_account::{
-    Binding, BoundKind, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,
+    Binding, BoundKind, ExpiredBearer, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,
     OPENID_CONFIGURATION_PATH, OPENID_MAX_AGE_SECONDS, ObjectRef, OpenIdMetadata,
     OpenIdMetadataError, ServiceAccountLookup, TokenError, TokenIssuer, TokenSpec, TokenVerifier,
     Verified,
@@ -106,6 +106,16 @@ pub enum AuthnError {
     Token(#[from] TokenError),
     #[error(transparent)]
     Lookup(#[from] LookupError),
+}
+
+impl AuthnError {
+    /// Whom the service account token names that was refused for its age.
+    pub fn expired_bearer(&self) -> Option<&ExpiredBearer> {
+        match self {
+            Self::Token(TokenError::Expired(bearer)) => Some(bearer),
+            _ => None,
+        }
+    }
 }
 
 pub trait Authenticator: Send + Sync {

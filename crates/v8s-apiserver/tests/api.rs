@@ -27,8 +27,9 @@ use tokio::time::timeout;
 use v8s_apiserver::admission;
 use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
 use v8s_apiserver::authn::{
-    AgentToken, AgentTokens, BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator,
-    TokenIssuer, TokenVerifier, WebhookTokenAuthenticator, WebhookTokenConfig, X509,
+    AgentToken, AgentTokens, BearerToken, Binding, Chain, JoinAttempts, ObjectRef, OpenIdMetadata,
+    TokenAuthenticator, TokenIssuer, TokenSpec, TokenVerifier, WebhookTokenAuthenticator,
+    WebhookTokenConfig, X509,
 };
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::handlers::{Api, Encodings};
@@ -3348,6 +3349,55 @@ async fn a_token_kept_in_a_secret_counts_while_the_secret_holds_it() {
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
     let refused = robot.call(Method::POST, whoami, &headers, "{}").await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_expired_service_account_token_is_refused_as_upstream_refuses_it() {
+    let server = server().await;
+    let issuer = "https://kubernetes.default.svc.cluster.local".to_owned();
+    let issuer = TokenIssuer::new(issuer, server.pki.service_account_signing_key());
+    let reference = |name: &str| ObjectRef {
+        name: name.to_owned(),
+        uid: format!("{name}-uid"),
+    };
+    let spec = TokenSpec {
+        namespace: "default",
+        service_account: &reference("robot"),
+        binding: &Binding::Pod {
+            pod: reference("robot-0"),
+            node: None,
+        },
+        audiences: &["https://kubernetes.default.svc.cluster.local".to_owned()],
+        expiration_seconds: 3607,
+        warn_after_seconds: 0,
+    };
+    let issued = SystemTime::now() - Duration::from_secs(2 * 3600);
+    let token = issuer.issue(&spec, issued).unwrap().token;
+
+    let mut robot = server.client(None).await;
+    let uri = "/api/v1/namespaces/default/configmaps?marker=expired";
+    let bearer = format!("Bearer {token}");
+    let refused = robot
+        .call(Method::GET, uri, &[("authorization", &bearer)], "")
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused.json(),
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": "Unauthorized",
+            "reason": "Unauthorized",
+            "code": 401,
+        })
+    );
+    assert!(refused.headers.get("www-authenticate").is_none());
+    let event = server.audited(uri).await;
+    assert_eq!(event["responseStatus"]["code"], 401);
+    assert!(event["user"].get("username").is_none(), "{event}");
+    assert!(!event.to_string().contains(&token), "{event}");
 }
 
 #[tokio::test]

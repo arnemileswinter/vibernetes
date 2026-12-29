@@ -466,6 +466,10 @@ replace the join tokens.
 ended or is of another cluster: `vibernetes member token`. `cannot ask <server>`: port 6444
 is closed.
 
+**A program in a pod gets `401 Unauthorized` about an hour after its start.** It read its
+service-account token once. The server's log names the pod:
+[Service-account tokens in pods](security.md#service-account-tokens-in-pods).
+
 **No DNS in pods.** Look at the CoreDNS pods. If they run on another node, UDP 51820 has to be
 open between the nodes and `wireguard` loaded. The event `ClusterCIDRMismatch` means that an
 agent has another `--cluster-cidr` than the servers.

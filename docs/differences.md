@@ -206,6 +206,7 @@ to the next recalculation.
 | Seccomp | the runtime's default profile for containers that name none |
 | Admin identity | group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding. No credential with `system:masters` is issued. Users and groups named `vibernetes:…` are the server's own |
 | Audit | always on, level Metadata without a policy. An object above 1 MiB is left out of its event |
+| Service-account tokens in pods | end when they say: an hour after the node asked for them. Upstream's default accepts them for a year (`--service-account-extend-token-expiration`). A program that reads its token file once gets `401` after an hour ([security.md](security.md#service-account-tokens-in-pods)) |
 | Node join | the hash in a token file is `sha384:`, not kubeadm's `sha256:` |
 | Node identity | a node name belongs to the machine that joined first ([security.md](security.md#node-identity)) |
 | Kubelet serving certificates | approved for the node's own name and addresses |
@@ -225,6 +226,7 @@ to the next recalculation.
 - the `--etcd-*` flags
 - the audit flags for mode, format, version, batching and truncation
 - `--authorization-mode` (use `--authorization-config`), `--anonymous-auth`
+- `--service-account-extend-token-expiration`, `--service-account-max-token-expiration`
 - `-v` (use `--log-level`)
 - KubeletConfiguration files, and kubelet flags that `--help` does not list
 - kube-proxy flags; `--healthz-bind-address` is `--proxy-healthz-bind-address`

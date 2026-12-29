@@ -311,7 +311,7 @@ async fn replica_sets_through_the_registry() {
     let created = f.create(&REPLICA_SETS, &body).await.unwrap();
     assert_eq!(created["spec"]["replicas"], 1);
     assert_eq!(created["metadata"]["generation"], 1);
-    assert!(created.get("status").is_none());
+    assert_eq!(created["status"], json!({"replicas": 0}));
     assert_eq!(
         created["spec"]["template"]["spec"]["restartPolicy"],
         "Always"

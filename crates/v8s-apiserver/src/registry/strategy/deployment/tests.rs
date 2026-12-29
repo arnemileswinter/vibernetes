@@ -236,7 +236,7 @@ async fn deployments_through_the_registry() {
     assert_eq!(spec["revisionHistoryLimit"], 10);
     assert_eq!(spec["progressDeadlineSeconds"], 600);
     assert!(spec.get("scheduling").is_none());
-    assert!(created.get("status").is_none());
+    assert_eq!(created["status"], json!({}));
     assert_eq!(created["metadata"]["generation"], 1);
     let target = ResourceRef::namespaced(DEPLOYMENTS.clone(), "default", "abc");
 

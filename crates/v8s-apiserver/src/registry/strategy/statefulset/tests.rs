@@ -466,7 +466,10 @@ async fn stateful_sets_through_the_registry() {
     let claim = &spec["volumeClaimTemplates"][0];
     assert_eq!(claim["spec"]["volumeMode"], "Filesystem");
     assert_eq!(claim["status"]["phase"], "Pending");
-    assert!(created.get("status").is_none());
+    assert_eq!(
+        created["status"],
+        json!({"replicas": 0, "availableReplicas": 0})
+    );
     let target = ResourceRef::namespaced(STATEFUL_SETS.clone(), "default", "web");
 
     let mut dotted = body.clone();

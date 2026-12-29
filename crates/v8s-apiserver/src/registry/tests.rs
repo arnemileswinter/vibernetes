@@ -396,14 +396,14 @@ async fn generation_follows_the_spec_and_status_is_isolated() {
     };
     let created = f.create(&DEPLOYMENTS, deployment(1)).await.unwrap();
     assert_eq!(created["metadata"]["generation"], 1);
-    assert!(created.get("status").is_none());
+    assert_eq!(created["status"], json!({}));
     let at = target(&DEPLOYMENTS, "d");
 
     let mut body = deployment(1);
     body["metadata"]["labels"] = json!({"a": "b"});
     let labelled = f.update(&at, &body).await.unwrap();
     assert_eq!(labelled["metadata"]["generation"], 1);
-    assert!(labelled.get("status").is_none());
+    assert_eq!(labelled["status"], json!({}));
 
     body["spec"]["replicas"] = 2.into();
     body["metadata"]["generation"] = 40.into();
@@ -2222,4 +2222,233 @@ async fn what_is_no_value_of_its_type_never_passes_for_one_that_is_not_set() {
     assert_eq!(written.warnings, [r#"unknown field "spec.HostNetwork""#]);
     let spec = &parse(&written.object)["spec"];
     assert!(spec.get("hostNetwork").is_none() && spec.get("HostNetwork").is_none());
+}
+
+fn in_group(group: &'static str, resource: &'static str) -> GroupVersionResource {
+    GroupVersionResource::from_static(group, "v1", resource)
+}
+
+/// One object of every namespaced kind whose status a client may leave out, without
+/// one, and the status upstream serves it with before anything has reported.
+fn objects_without_a_status() -> Vec<(GroupVersionResource, Value, Value)> {
+    let meta = json!({"name": "fresh"});
+    let labels = json!({"app": "fresh"});
+    let selector = json!({"matchLabels": labels});
+    let template = json!({
+        "metadata": {"labels": labels},
+        "spec": {"containers": [{"name": "c", "image": "i"}]},
+    });
+    let workload = json!({"selector": selector, "template": template});
+    let run_once = json!({"spec": {
+        "restartPolicy": "Never",
+        "containers": [{"name": "c", "image": "i"}],
+    }});
+    let mut stateful = workload.clone();
+    stateful["serviceName"] = "fresh".into();
+    let backend = json!({"service": {"name": "fresh", "port": {"number": 80}}});
+    let claim = json!({
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": "1Gi"}},
+    });
+    let of = |group, resource, spec: Value, status: Value| {
+        let object = json!({"metadata": meta, "spec": spec});
+        (in_group(group, resource), object, status)
+    };
+    vec![
+        of(
+            "batch",
+            "cronjobs",
+            json!({"schedule": "0 0 1 * *", "jobTemplate": {"spec": {"template": run_once}}}),
+            json!({}),
+        ),
+        of("batch", "jobs", json!({"template": run_once}), json!({})),
+        of("apps", "deployments", workload.clone(), json!({})),
+        of(
+            "apps",
+            "replicasets",
+            workload.clone(),
+            json!({"replicas": 0}),
+        ),
+        of(
+            "apps",
+            "statefulsets",
+            stateful,
+            json!({"replicas": 0, "availableReplicas": 0}),
+        ),
+        of(
+            "apps",
+            "daemonsets",
+            workload,
+            json!({
+                "currentNumberScheduled": 0,
+                "numberMisscheduled": 0,
+                "desiredNumberScheduled": 0,
+                "numberReady": 0,
+            }),
+        ),
+        of(
+            "",
+            "replicationcontrollers",
+            json!({"selector": labels, "template": template}),
+            json!({"replicas": 0}),
+        ),
+        of(
+            "networking.k8s.io",
+            "ingresses",
+            json!({"defaultBackend": backend}),
+            json!({"loadBalancer": {}}),
+        ),
+        of(
+            "policy",
+            "poddisruptionbudgets",
+            json!({"minAvailable": 1, "selector": selector}),
+            json!({
+                "disruptionsAllowed": 0,
+                "currentHealthy": 0,
+                "desiredHealthy": 0,
+                "expectedPods": 0,
+            }),
+        ),
+        of(
+            "",
+            "resourcequotas",
+            json!({"hard": {"pods": "1"}}),
+            json!({}),
+        ),
+        of(
+            "",
+            "services",
+            json!({"ports": [{"port": 80}], "clusterIP": "None"}),
+            json!({"loadBalancer": {}}),
+        ),
+        of(
+            "",
+            "persistentvolumeclaims",
+            claim,
+            json!({"phase": "Pending"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn an_object_is_served_with_a_status_before_anything_reports_one() {
+    let f = fixture().await;
+    let version = |object: &Value| object["metadata"]["resourceVersion"].clone();
+    for (gvr, body, status) in objects_without_a_status() {
+        let resource = gvr.resource.as_str();
+        let created = f.create(&gvr, body).await.unwrap();
+        assert_eq!(created["status"], status, "{resource}");
+        let owners = created["metadata"]["managedFields"].as_array().unwrap();
+        assert!(
+            owners
+                .iter()
+                .all(|m| m["fieldsV1"].get("f:status").is_none()),
+            "{resource}: {owners:?}"
+        );
+
+        let at = target(&gvr, "fresh");
+        assert_eq!(f.get(&at).unwrap(), created, "{resource}");
+        let list = f.registry.list(&scope(&gvr), &ListOptions::default());
+        let items = list.unwrap().items;
+        assert_eq!(items.len(), 1, "{resource}");
+        assert_eq!(parse(&items[0]), created, "{resource}");
+        let mut watch = f
+            .registry
+            .watch(&scope(&gvr), &ListOptions::default())
+            .await
+            .unwrap();
+        match watch.next().await {
+            Some(WatchEvent::Added(bytes)) => assert_eq!(parse(&bytes), created, "{resource}"),
+            _ => panic!("{resource}: the watch does not start with the object"),
+        }
+
+        // The first update completes a Job from its template, as reading one does upstream.
+        let settled = f.update(&at, &created).await.unwrap();
+        assert_eq!(settled["status"], status, "{resource}");
+        let again = f.update(&at, &settled).await.unwrap();
+        assert_eq!(version(&again), version(&settled), "{resource}");
+        let through_status = at.clone().subresource("status");
+        let reported = f.update(&through_status, &settled).await.unwrap();
+        assert_eq!(version(&reported), version(&settled), "{resource}");
+    }
+}
+
+#[tokio::test]
+async fn an_object_stored_without_a_status_gets_one_with_its_next_write() {
+    let f = fixture().await;
+    let (gvr, body, status) = objects_without_a_status().swap_remove(0);
+    let version = |object: &Value| object["metadata"]["resourceVersion"].clone();
+    let at = target(&gvr, "fresh");
+    let (f, gvr, at) = (&f, &gvr, &at);
+    let strip = |mut object: Value| async move {
+        object.as_object_mut().unwrap().remove("status");
+        let stored = encode(&object).unwrap();
+        let put = Op::Put {
+            key: f
+                .registry
+                .resource(gvr)
+                .unwrap()
+                .key(Some("default"), "fresh"),
+            value: stored.bytes.clone(),
+            revision_at: Some(stored.rv_offset),
+            expect: Expect::Any,
+            ttl: None,
+        };
+        f.registry.commit(vec![put]).await.unwrap();
+        let bare = f.get(at).unwrap();
+        assert!(bare.get("status").is_none());
+        bare
+    };
+
+    let bare = strip(f.create(gvr, body).await.unwrap()).await;
+    let written = f.update(at, &bare).await.unwrap();
+    assert_eq!(written["status"], status);
+    assert_ne!(version(&written), version(&bare));
+    let again = f.update(at, &written).await.unwrap();
+    assert_eq!(version(&again), version(&written));
+
+    let bare = strip(again).await;
+    let through_status = at.clone().subresource("status");
+    let reported = f.update(&through_status, &bare).await.unwrap();
+    assert_eq!(reported["status"], status);
+}
+
+#[tokio::test]
+async fn a_custom_object_is_not_given_a_status() {
+    let f = fixture().await;
+    let widgets = GroupVersionResource::new("example.com", "v1", "widgets");
+    let schema = v8s_api::schema::OwnedSchema::from_openapi(&json!({
+        "type": "object",
+        "properties": {
+            "spec": {"type": "object", "properties": {"size": {"type": "integer"}}},
+            "status": {"type": "object", "properties": {"seen": {"type": "integer"}}},
+        },
+    }))
+    .unwrap();
+    let info = ResourceInfo::dynamic(
+        widgets.clone(),
+        v8s_api::ident::GroupVersionKind::new("example.com", "v1", "Widget"),
+        true,
+        Arc::new(schema),
+        Arc::new(strategy::Plain),
+        &["status"],
+        &["create", "get", "update"],
+    );
+    let resource = widgets.group_resource();
+    assert!(
+        f.registry
+            .catalog()
+            .set_dynamic(&resource, vec![Arc::new(info)])
+    );
+    let body = json!({"metadata": {"name": "w"}, "spec": {"size": 1}});
+    let created = f.create(&widgets, body).await.unwrap();
+    assert!(created.get("status").is_none());
+    let at = target(&widgets, "w");
+    let mut changed = created;
+    changed["spec"]["size"] = 2.into();
+    let updated = f.update(&at, &changed).await.unwrap();
+    assert!(updated.get("status").is_none());
+    let through_status = at.subresource("status");
+    let reported = f.update(&through_status, &updated).await.unwrap();
+    assert!(reported.get("status").is_none());
 }

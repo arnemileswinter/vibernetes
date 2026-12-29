@@ -241,7 +241,15 @@ async fn daemon_sets_through_the_registry() {
         json!({"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1, "maxSurge": 0}})
     );
     assert_eq!(created["spec"]["revisionHistoryLimit"], 10);
-    assert!(created.get("status").is_none());
+    assert_eq!(
+        created["status"],
+        json!({
+            "currentNumberScheduled": 0,
+            "numberMisscheduled": 0,
+            "desiredNumberScheduled": 0,
+            "numberReady": 0,
+        })
+    );
     let target = ResourceRef::namespaced(DAEMON_SETS.clone(), "default", "agent");
 
     let mut status = created.clone();

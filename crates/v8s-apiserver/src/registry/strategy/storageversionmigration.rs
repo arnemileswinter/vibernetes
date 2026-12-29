@@ -352,7 +352,7 @@ mod tests {
             .await
             .unwrap();
         let mut object: Value = serde_json::from_slice(&created.object).unwrap();
-        assert!(object.get("status").is_none());
+        assert_eq!(object["status"], json!({}));
 
         object["status"] = body["status"].clone();
         object["spec"]["resource"]["resource"] = "statefulsets".into();

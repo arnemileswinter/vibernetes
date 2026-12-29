@@ -321,6 +321,28 @@ fn status_keeps_meta(custom: bool, group: &str, resource: &str) -> bool {
     custom || STATUS_KEEPS_META.contains(&(group, resource))
 }
 
+/// Gives an object of a built-in kind that has no status the one its kind is always
+/// served with: the fields that are serialised even when unset, and nothing reported.
+fn fill_status(info: &ResourceInfo, object: &mut Value) {
+    if info.is_custom() || !info.has_status() {
+        return;
+    }
+    let field = info.schema().and_then(|schema| schema.field("status"));
+    let Some(field) = field.filter(|field| field.default().is_some()) else {
+        return;
+    };
+    if let Some(top) = object.as_object_mut()
+        && top.get("status").is_none_or(Value::is_null)
+    {
+        top.insert("status".to_owned(), builtin_zero_object(field.schema()));
+    }
+}
+
+fn prepare_for_create(ctx: &Context<'_>, object: &mut Value) {
+    ctx.info.strategy.prepare_for_create(ctx, object);
+    fill_status(ctx.info, object);
+}
+
 fn keep_only(object: &mut Value, old: &Value, writable: &[&str]) {
     let (Some(new), Some(old)) = (object.as_object_mut(), old.as_object()) else {
         return;
@@ -393,7 +415,7 @@ impl Registry {
             alias: None,
             now: now(),
         };
-        strategy.prepare_for_create(&ctx, &mut object);
+        prepare_for_create(&ctx, &mut object);
         let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
         errors.append(strategy.validate(&ctx, &object));
         if !errors.is_empty() {
@@ -443,7 +465,7 @@ impl Registry {
                 set_meta(object, "generation", Some(1.into()));
             }
             strategy.begin(&ctx, object, None)?;
-            strategy.prepare_for_create(&ctx, object);
+            prepare_for_create(&ctx, object);
             Ok(())
         };
         prepare(&mut object)?;
@@ -500,7 +522,7 @@ impl Registry {
             let name = objectmeta::generate_name(&base)?;
             set_meta(&mut object, "name", Some(name.into()));
             // What a strategy derives from the name waits for the generated one.
-            strategy.prepare_for_create(&ctx, &mut object);
+            prepare_for_create(&ctx, &mut object);
         }
 
         let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
@@ -590,7 +612,7 @@ impl Registry {
                 Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
                     let name = objectmeta::generate_name(&base)?;
                     set_meta(&mut object, "name", Some(name.into()));
-                    strategy.prepare_for_create(&ctx, &mut object);
+                    prepare_for_create(&ctx, &mut object);
                     strategy.canonicalize(&mut object);
                 }
                 Err(TxnError::Conflict { .. }) => return Err(exists()),
@@ -959,6 +981,7 @@ impl Registry {
                 if !amend {
                     strategy.begin(&ctx, &mut object, Some(&old))?;
                     strategy.prepare_for_update(&ctx, &mut object, &old);
+                    fill_status(info, &mut object);
                 }
                 if meta_str(&object, "uid").is_empty() {
                     copy_meta(&mut object, &old, "uid");

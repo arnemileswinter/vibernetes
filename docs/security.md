@@ -87,6 +87,12 @@ None of this is on unless [configured](install.md#users-and-permissions-from-oth
 
 - A token of another issuer whose user or group starts with `system:` or `vibernetes:` is
   refused.
+- A client certificate of a further authority (`--extra-client-ca-file`) is refused the
+  same way: it names no node, no part of the control plane and no `system:masters`. Whoever
+  holds the key of such an authority can still be any other user and group, so their rights
+  are what RBAC gives those names. The server only verifies with the bundle: it signs
+  nothing with it, hands it to nobody, and `vibernetes certificate rotate-ca` leaves it alone.
+  A certificate that was withdrawn counts until it expires, so keep them short-lived.
 - While an issuer cannot be reached its last known keys stay good. To drop them at once, take
   the issuer out of the file.
 - A token webhook may name any user and group, `system:masters` too, and its answers are kept

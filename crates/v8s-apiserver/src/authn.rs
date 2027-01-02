@@ -85,6 +85,11 @@ pub enum AuthnError {
     UntrustedCertificate,
     #[error("client certificate has expired")]
     CertificateExpired,
+    #[error(
+        "client certificate of a further authority names {0:?}: only the cluster's own \
+         authority vouches for names that begin with system: or vibernetes:"
+    )]
+    ReservedName(String),
     #[error("expected 1 UID, but found multiple: {0:?}")]
     MultipleCertificateUids(Vec<String>),
     #[error("UID cannot be an empty string")]

@@ -221,6 +221,7 @@ All off unless given; several servers need the same flags and files.
 | `--oidc-issuer-url`, `--oidc-client-id`, further `--oidc-*` | one OpenID Connect issuer |
 | `--authentication-config` | an `AuthenticationConfiguration` with any number of issuers |
 | `--authentication-token-webhook-config-file` | a kubeconfig of a webhook for `v1` TokenReviews |
+| `--extra-client-ca-file` | a PEM bundle of further authorities for client certificates |
 | `--authorization-config` | an `AuthorizationConfiguration`: the authorizers and their order |
 
 ```yaml
@@ -239,6 +240,23 @@ The two configuration files are read again when they change; one that is not val
 logged and changes nothing. Replace them with `mv`, so that no half-written file is read.
 What such tokens can grant is in
 [security.md](security.md#users-and-permissions-from-other-systems).
+
+`--extra-client-ca-file` (NixOS: `extraClientCaFile`) is for people whose certificates come
+from a PKI of your own, for a day at a time for example:
+
+```sh
+vibernetes server --extra-client-ca-file=/etc/vibernetes/people-ca.crt
+```
+
+- The common name of such a certificate is the user, its organizations are the groups. It
+  needs the extended key usage `clientAuth`. Give the user or a group rights with RBAC.
+- Every certificate of the bundle is an authority by itself. Put in the intermediate that
+  issues to people and not the root above it: then nothing else under that root counts, and
+  clients send their certificate alone. With the root in it, clients send the intermediate
+  along, which then needs `clientAuth` itself.
+- The file is read when the server starts: restart every server after changing it.
+- It adds to the cluster's own client authority and replaces nothing. Nodes and extension
+  API servers do not take these certificates.
 
 ### Admission plugins
 

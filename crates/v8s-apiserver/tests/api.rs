@@ -40,7 +40,7 @@ use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
 use v8s_apiserver::registry::node_identity::{KeyRequest, KeyRole, Verdict};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
-use v8s_apiserver::tls::Tls;
+use v8s_apiserver::tls::{Tls, client_authorities};
 use v8s_apiserver::zpages::Process;
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::key_pin;
@@ -71,6 +71,8 @@ fn join_tokens() -> AgentTokens {
 struct Server {
     address: SocketAddr,
     pki: Pki,
+    /// Its client authority is one the server takes client certificates of besides its own.
+    further: Pki,
     store: Store,
     registry: Registry,
     audit: PathBuf,
@@ -132,11 +134,16 @@ async fn server_listening(
     let dir = TempDir::new();
     let pki = pki(&dir);
     let now = SystemTime::now();
+    let further_dir = TempDir::new();
+    let further = common::pki(&further_dir);
+    let bundle = further_dir.0.join("further.crt");
+    std::fs::write(&bundle, further.client_ca().trust_pem()).unwrap();
     let tls = Tls::new(
         &pki.issue_serving(now).unwrap(),
         pki.server_ca().trust(),
         pki.client_ca().trust(),
         pki.front_proxy_ca().trust(),
+        &client_authorities(&bundle).unwrap(),
     )
     .unwrap();
     let store = Store::open(backend, Registry::store_config(config)).unwrap();
@@ -214,6 +221,7 @@ async fn server_listening(
     Server {
         address,
         pki,
+        further,
         store,
         registry: served,
         audit,
@@ -369,6 +377,46 @@ impl Server {
         authority
             .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
             .unwrap()
+    }
+
+    /// Who the server says the bearer of a certificate of its further authority is, or the
+    /// status it refuses a request with; none if it does not get as far as an answer.
+    async fn further_whoami(
+        &self,
+        name: &str,
+        group: &str,
+        usage: Usage,
+        issued: SystemTime,
+    ) -> Option<Result<Value, StatusCode>> {
+        let spec = LeafSpec {
+            common_name: name,
+            organization: Some(group),
+            usage,
+            dns_names: &[],
+            ip_addresses: &[],
+        };
+        let hour = Duration::from_secs(3600);
+        let authority = self.further.client_ca();
+        let identity = authority.issue_with_key(&spec, KeyType::DEFAULT, hour, issued);
+        let config = client_config(&self.pki, Some(&identity.unwrap()), &["http/1.1"]);
+        let stream = connect(self.address, config).await.ok()?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        tokio::spawn(connection);
+        let request = Request::post("/apis/authentication.k8s.io/v1/selfsubjectreviews")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let response = sender.send_request(request).await.ok()?;
+        let status = response.status();
+        let body = response.into_body().collect().await.ok()?.to_bytes();
+        Some(if status == StatusCode::CREATED {
+            Ok(serde_json::from_slice::<Value>(&body).unwrap()["status"]["userInfo"].take())
+        } else {
+            Err(status)
+        })
     }
 
     /// A connection authenticated as `user` in `group`; anonymous without a user.
@@ -2204,6 +2252,56 @@ async fn a_long_list_is_whole_in_every_form() {
         .await
         .json();
     assert_eq!(selected["items"], json!([]));
+}
+
+#[tokio::test]
+async fn a_further_client_authority_names_users_outside_the_clusters_own_names() {
+    let server = server().await;
+    let now = SystemTime::now();
+    let client = Usage::Client;
+
+    let jane = server.further_whoami("jane", "devs", client, now).await;
+    let jane = jane.unwrap().unwrap();
+    assert_eq!(jane["username"], "jane");
+    assert_eq!(jane["groups"], json!(["devs", "system:authenticated"]));
+
+    for (name, group) in [
+        ("jane", "system:masters"),
+        ("jane", "system:nodes"),
+        ("jane", "vibernetes:cluster-admins"),
+        ("system:admin", "devs"),
+        ("system:node:n1", "devs"),
+        ("system:kube-scheduler", "devs"),
+    ] {
+        let refused = server.further_whoami(name, group, client, now).await;
+        assert_eq!(
+            refused,
+            Some(Err(StatusCode::UNAUTHORIZED)),
+            "{name} in {group}"
+        );
+    }
+
+    // One for servers, and one whose hour has passed: at the handshake or at the request.
+    let long_ago = now - Duration::from_secs(86400);
+    for (usage, issued) in [(Usage::Server, now), (client, long_ago)] {
+        let refused = server.further_whoami("jane", "devs", usage, issued).await;
+        assert!(
+            matches!(refused, None | Some(Err(StatusCode::UNAUTHORIZED))),
+            "{usage:?}: {refused:?}"
+        );
+    }
+
+    // The cluster's own authority goes on naming whom it likes.
+    let (_, status) = server
+        .first_request(Some(("admin", "system:masters")))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    let whoami = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
+    let reply = node.post(whoami, &json!({})).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
 }
 
 #[tokio::test]

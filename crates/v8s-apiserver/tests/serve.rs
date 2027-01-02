@@ -28,6 +28,7 @@ use v8s_apiserver::serve::{
 };
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;
+use v8s_crypto::cert::TrustBundle;
 
 /// Echoes what the server knows about the request and its connection.
 struct Echo {
@@ -187,6 +188,7 @@ async fn start(limits: Limits) -> Server {
             pki.server_ca().trust(),
             pki.client_ca().trust(),
             pki.front_proxy_ca().trust(),
+            &TrustBundle::new([]).unwrap(),
         )
         .unwrap(),
     );

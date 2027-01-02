@@ -75,6 +75,7 @@ let
     ++ public "authorization-config" cfg.authorizationConfig
     ++ flag "authentication-token-webhook-config-file" cfg.tokenWebhook.configFile
     ++ flag "authentication-token-webhook-cache-ttl" cfg.tokenWebhook.cacheTtl
+    ++ public "extra-client-ca-file" cfg.extraClientCaFile
     ++ lib.optional cfg.anonymousHealthChecks "--anonymous-health-checks"
     ++ flag "encryption-provider-config" cfg.encryption.configFile
     ++ lib.optional cfg.encryption.automaticReload "--encryption-provider-config-automatic-reload"
@@ -233,6 +234,18 @@ in
       };
     };
 
+    extraClientCaFile = unset types.path {
+      example = lib.literalExpression "./people-ca.crt";
+      description = ''
+        PEM bundle of further authorities whose client certificates the API
+        server accepts besides the cluster's own: the common name is the user,
+        the organizations are the groups, and none of them may begin with
+        `system:` or `vibernetes:`. Each certificate in it is an authority by
+        itself, also an intermediate. Read when the server starts; every server
+        needs the same bundle.
+      '';
+    };
+
     defaultNotReadyTolerationSeconds = unset types.ints.unsigned {
       description = "How long pods that say nothing else stay on a node that is not ready, 300 by default.";
     };
@@ -282,7 +295,7 @@ in
     assertions = [
       {
         assertion = cfg.role == "server" || flags == [ ];
-        message = "services.vibernetes: audit, authenticationConfig, oidc, authorizationConfig, tokenWebhook, anonymousHealthChecks, encryption, maxRequestsInflight, maxMutatingRequestsInflight, defaultNotReadyTolerationSeconds, defaultUnreachableTolerationSeconds, manifests and disableManifests are for role server.";
+        message = "services.vibernetes: audit, authenticationConfig, oidc, authorizationConfig, tokenWebhook, extraClientCaFile, anonymousHealthChecks, encryption, maxRequestsInflight, maxMutatingRequestsInflight, defaultNotReadyTolerationSeconds, defaultUnreachableTolerationSeconds, manifests and disableManifests are for role server.";
       }
       {
         assertion = cfg.authenticationConfig == null || oidcFlags == [ ];

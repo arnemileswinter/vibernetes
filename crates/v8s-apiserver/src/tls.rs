@@ -3,6 +3,7 @@
 //! authority that issued them. Protocol and algorithm policy come from
 //! `v8s_crypto::tls`.
 
+use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,8 +11,10 @@ use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use thiserror::Error;
 use v8s_crypto::cert::{CertError, TrustBundle, Usage, inspect, key_pin};
+use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::tls::{certified_key, server_config};
 
 use crate::pki::Identity;
@@ -22,15 +25,33 @@ pub enum TlsError {
     Policy(#[from] v8s_crypto::tls::TlsError),
     #[error("certificate: {0}")]
     Certificate(#[from] CertError),
+    #[error(transparent)]
+    File(#[from] SecretFileError),
+    #[error("{0} holds no certificate, or something that is none")]
+    NoAuthorities(String),
 }
 
-/// The authority a verified client certificate chains to. The two are never
-/// interchangeable: only cluster CA certificates name users, only front-proxy
-/// CA certificates may vouch for identity headers.
+/// The authorities of a PEM bundle of further client authorities. Each certificate in it
+/// is one by itself, also an intermediate whose issuer is not there.
+pub fn client_authorities(path: &Path) -> Result<TrustBundle, TlsError> {
+    let pem = secret::read_trusted(path)?;
+    let certificates = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+        .filter(|certificates| !certificates.is_empty())
+        .ok_or_else(|| TlsError::NoAuthorities(path.display().to_string()))?;
+    Ok(TrustBundle::new(certificates)?)
+}
+
+/// The authority a verified client certificate chains to. They are never
+/// interchangeable: only cluster CA certificates name any user, only front-proxy
+/// CA certificates may vouch for identity headers, and those of a further authority
+/// name users outside the names the cluster keeps for itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientAuthority {
     Cluster,
     FrontProxy,
+    Further,
 }
 
 /// A client certificate that passed chain verification.
@@ -94,16 +115,18 @@ pub struct Tls {
     authorities: TrustBundle,
     cluster: TrustBundle,
     front_proxy: TrustBundle,
+    further: TrustBundle,
 }
 
 impl Tls {
-    /// `authorities` signed `serving`. `cluster` and `front_proxy` are the authorities
-    /// whose client certificates are accepted; a client may also present none.
+    /// `authorities` signed `serving`. `cluster`, `front_proxy` and `further` are the
+    /// authorities whose client certificates are accepted; a client may also present none.
     pub fn new(
         serving: &Identity,
         authorities: &TrustBundle,
         cluster: &TrustBundle,
         front_proxy: &TrustBundle,
+        further: &TrustBundle,
     ) -> Result<Self, TlsError> {
         let serving = Arc::new(ServingCertificate(RwLock::new(
             ServingCertificate::certified(serving, authorities)?,
@@ -113,6 +136,7 @@ impl Tls {
                 .certificates()
                 .iter()
                 .chain(front_proxy.certificates())
+                .chain(further.certificates())
                 .cloned(),
         )?;
         let mut config = server_config(&accepted, serving.clone())?;
@@ -123,6 +147,7 @@ impl Tls {
             authorities: authorities.clone(),
             cluster: cluster.clone(),
             front_proxy: front_proxy.clone(),
+            further: further.clone(),
         })
     }
 
@@ -142,7 +167,7 @@ impl Tls {
     }
 
     /// Attributes a client certificate chain, already accepted by the
-    /// handshake, to the one authority it chains to.
+    /// handshake, to the one authority it chains to: the cluster's own before any other.
     pub fn identify(
         &self,
         chain: &[CertificateDer<'_>],
@@ -156,6 +181,8 @@ impl Tls {
             ClientAuthority::Cluster
         } else if self.front_proxy.verify(chain, Usage::Client, now).is_ok() {
             ClientAuthority::FrontProxy
+        } else if self.further.verify(chain, Usage::Client, now).is_ok() {
+            ClientAuthority::Further
         } else {
             return Ok(None);
         };

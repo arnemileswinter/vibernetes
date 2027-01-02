@@ -1,6 +1,6 @@
-//! Client certificates of the cluster authority: the common name is the
-//! user, the organizations are the groups. The certificate of a node counts only while
-//! its key is the node's.
+//! Client certificates of the cluster authority and of further ones: the common name is
+//! the user, the organizations are the groups. The certificate of a node counts only while
+//! its key is the node's. A further authority names nobody the cluster keeps for itself.
 
 use super::{Authenticator, AuthnError, CREDENTIAL_ID_KEY, Credentials, LookupError, UserInfo};
 use crate::registry::Registry;
@@ -38,14 +38,26 @@ fn node_of(common_name: &str) -> Option<(&str, KeyRole)> {
         .or(network.map(|node| (node, KeyRole::Network)))
 }
 
+/// Whether a user or group is of those only the cluster's own authority vouches for:
+/// Kubernetes' and Vibernetes' own.
+fn is_reserved(name: &str) -> bool {
+    RESERVED_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+const RESERVED_PREFIXES: [&str; 2] = ["system:", "vibernetes:"];
+
 impl<N: NodeKeys> Authenticator for X509<N> {
     fn authenticate(&self, credentials: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError> {
         let Some(certificate) = credentials.peer_certificate else {
             return Ok(None);
         };
-        if certificate.authority != ClientAuthority::Cluster {
-            return Err(AuthnError::UntrustedCertificate);
-        }
+        let further = match certificate.authority {
+            ClientAuthority::Cluster => false,
+            ClientAuthority::Further => true,
+            ClientAuthority::FrontProxy => return Err(AuthnError::UntrustedCertificate),
+        };
         // The handshake checked validity once; the connection may have outlived it.
         if certificate.is_expired(credentials.now) {
             return Err(AuthnError::CertificateExpired);
@@ -57,6 +69,13 @@ impl<N: NodeKeys> Authenticator for X509<N> {
         else {
             return Ok(None);
         };
+        if further {
+            let names =
+                std::iter::once(name).chain(certificate.organizations.iter().map(String::as_str));
+            if let Some(reserved) = names.into_iter().find(|name| is_reserved(name)) {
+                return Err(AuthnError::ReservedName(reserved.to_owned()));
+            }
+        }
         if let Some((node, role)) = node_of(name)
             && !self.nodes.holds(node, role, &certificate.key_pin)?
         {
@@ -172,6 +191,51 @@ mod tests {
         assert!(authenticate(Some(&certificate()), 1000).unwrap().is_some());
         assert!(matches!(
             authenticate(Some(&certificate()), 1001),
+            Err(AuthnError::CertificateExpired)
+        ));
+    }
+
+    #[test]
+    fn a_further_authority_names_users_but_none_the_cluster_keeps_for_itself() {
+        let further = |common_name: &str, organizations: &[&str]| {
+            authenticate(
+                Some(&PeerCertificate {
+                    authority: ClientAuthority::Further,
+                    common_name: Some(common_name.to_owned()),
+                    organizations: organizations.iter().map(|&o| o.to_owned()).collect(),
+                    ..certificate()
+                }),
+                10,
+            )
+        };
+        let user = further("jane", &["devs", "ops"]).unwrap().unwrap();
+        assert_eq!(user.name, "jane");
+        assert_eq!(user.groups, ["devs", "ops"]);
+        assert!(further("systems", &["vibernetes"]).unwrap().is_some());
+        for (name, groups, reserved) in [
+            ("system:admin", &["devs"][..], "system:admin"),
+            ("system:node:n1", &[], "system:node:n1"),
+            ("vibernetes:scheduler", &[], "vibernetes:scheduler"),
+            ("jane", &["system:masters"], "system:masters"),
+            ("jane", &["devs", "system:nodes"], "system:nodes"),
+            ("jane", &["system:authenticated"], "system:authenticated"),
+            (
+                "jane",
+                &["vibernetes:cluster-admins"],
+                "vibernetes:cluster-admins",
+            ),
+        ] {
+            assert!(
+                matches!(further(name, groups), Err(AuthnError::ReservedName(found)) if found == reserved),
+                "{name} {groups:?}"
+            );
+        }
+        let expired = PeerCertificate {
+            authority: ClientAuthority::Further,
+            ..certificate()
+        };
+        assert!(matches!(
+            authenticate(Some(&expired), 1001),
             Err(AuthnError::CertificateExpired)
         ));
     }

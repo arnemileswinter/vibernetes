@@ -15,6 +15,8 @@ use v8s_apiserver::authn::{
 use v8s_apiserver::authz::configuration::{AuthorizationConfig, ConfigError};
 use v8s_apiserver::egress::Outside;
 use v8s_apiserver::registry::Registry;
+use v8s_apiserver::tls::{self, TlsError};
+use v8s_crypto::cert::TrustBundle;
 use vibernetes::supervise;
 
 use crate::flags::{Flag, FlagError};
@@ -37,6 +39,7 @@ pub struct Access {
     authorization_config: Option<PathBuf>,
     token_webhook: Option<PathBuf>,
     token_webhook_cache_ttl: Option<Duration>,
+    extra_client_ca_file: Option<PathBuf>,
 }
 
 /// The usage text of these flags.
@@ -61,7 +64,11 @@ flags for authentication and authorization by other systems:
                                     kubeconfig of a webhook that authenticates tokens;
                                     it is sent v1 TokenReviews
   --authentication-token-webhook-cache-ttl=<duration>
-                                    how long its answers hold (default 2m)";
+                                    how long its answers hold (default 2m)
+  --extra-client-ca-file=<file>     PEM bundle of further authorities whose client
+                                    certificates name users and groups, none that begin
+                                    with system: or vibernetes:; read at start
+                                    (default: only the cluster's own)";
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(120);
 
@@ -80,6 +87,7 @@ impl Access {
         "authorization-config",
         "authentication-token-webhook-config-file",
         "authentication-token-webhook-cache-ttl",
+        "extra-client-ca-file",
     ];
 
     /// Takes one of the flags [`Self::FLAGS`] names.
@@ -109,9 +117,18 @@ impl Access {
                 let ttl: time::Duration = flag.parse()?;
                 self.token_webhook_cache_ttl = Some(ttl.to_std().unwrap_or_default());
             }
+            "extra-client-ca-file" => self.extra_client_ca_file = Some(flag.value()?.into()),
             _ => return Err(flag.unknown()),
         }
         Ok(())
+    }
+
+    /// The authorities besides the cluster's own whose client certificates name users.
+    pub fn client_authorities(&self) -> Result<TrustBundle, TlsError> {
+        match &self.extra_client_ca_file {
+            Some(path) => tls::client_authorities(path),
+            None => Ok(TrustBundle::new([])?),
+        }
     }
 
     /// Puts the configured authorizers in place, now and whenever their file changes.

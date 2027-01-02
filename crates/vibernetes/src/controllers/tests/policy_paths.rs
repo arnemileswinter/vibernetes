@@ -755,7 +755,11 @@ impl Paths<'_> {
             },
         );
         for first in [true, false] {
-            cluster_dns::deploy(&addons, &dns, Some("registry.example/coredns:1"))
+            let addon = cluster_dns::Addon {
+                image: "registry.example/coredns:1",
+                replicas: std::num::NonZeroU32::new(2),
+            };
+            cluster_dns::deploy(&addons, &dns, Some(addon))
                 .await
                 .unwrap();
             let ttl = token::DEFAULT_TTL;

@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -39,6 +40,14 @@ pub struct Settings {
     /// `None` when the cluster has no DNS: its pods resolve as their node does.
     pub address: Option<IpAddr>,
     pub domain: String,
+}
+
+/// The CoreDNS the server deploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addon<'a> {
+    pub image: &'a str,
+    /// `None` leaves the number to whoever scales the Deployment.
+    pub replicas: Option<NonZeroU32>,
 }
 
 /// What `--cluster-dns` takes: an address, or `none` for a cluster without DNS.
@@ -147,11 +156,12 @@ fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
 }
 
 /// CoreDNS as kubeadm deploys it, but with its replicas spread evenly over the nodes, and
-/// over the zones where that is possible. The number of replicas is left to whoever
-/// scales the Deployment: without that it is one.
-fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
+/// over the zones where that is possible. Without a number of replicas it is left to
+/// whoever scales the Deployment, and one at first.
+fn coredns(settings: &Settings, addon: Addon<'_>) -> Vec<(ResourceRef, Value)> {
+    let image = addon.image;
     let labels = json!({"k8s-app": "kube-dns"});
-    let deployment = json!({
+    let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": {"name": "coredns", "namespace": NAMESPACE, "labels": labels},
@@ -231,6 +241,9 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
             },
         },
     });
+    if let Some(replicas) = addon.replicas {
+        deployment["spec"]["replicas"] = json!(replicas);
+    }
     let service = json!({
         "apiVersion": "v1",
         "kind": "Service",
@@ -283,7 +296,7 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
     ]
 }
 
-/// Applies the node settings and, with an `image`, CoreDNS. Safe to repeat: every start
+/// Applies the node settings and, with an `addon`, CoreDNS. Safe to repeat: every start
 /// brings the applied fields back and leaves all others alone.
 ///
 /// # Errors
@@ -291,12 +304,12 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
 pub async fn deploy(
     client: &dyn Client,
     settings: &Settings,
-    image: Option<&str>,
+    addon: Option<Addon<'_>>,
 ) -> Result<(), Error> {
     let mut objects = node_settings(settings);
-    if let Some(image) = image {
+    if let Some(addon) = addon {
         objects.extend(priority_classes());
-        objects.extend(coredns(settings, image));
+        objects.extend(coredns(settings, addon));
     }
     let options = WriteOptions {
         field_manager: Some(MANAGER.to_owned()),
@@ -467,6 +480,10 @@ mod tests {
 
     use super::*;
 
+    fn addon(image: &str, replicas: Option<NonZeroU32>) -> Addon<'_> {
+        Addon { image, replicas }
+    }
+
     fn settings() -> Settings {
         Settings {
             address: Some("10.43.0.10".parse().unwrap()),
@@ -595,7 +612,7 @@ mod tests {
     fn coredns_serves_the_cluster_domain_at_the_fixed_address() {
         let mut settings = settings();
         settings.domain = "example.internal".to_owned();
-        let objects = coredns(&settings, "registry.example/coredns:v9");
+        let objects = coredns(&settings, addon("registry.example/coredns:v9", None));
         let find = |resource: &str| {
             let found = objects
                 .iter()
@@ -665,9 +682,8 @@ mod tests {
         let target = ResourceRef::namespaced(deployments, NAMESPACE, "coredns");
         let read = async || -> Value { client.get(&target).await.unwrap().decode().unwrap() };
 
-        deploy(&client, &settings(), Some("registry.example/coredns:v1"))
-            .await
-            .unwrap();
+        let first = addon("registry.example/coredns:v1", None);
+        deploy(&client, &settings(), Some(first)).await.unwrap();
         assert_eq!(read().await["spec"]["replicas"], 1);
 
         let scaled = Patch {
@@ -683,15 +699,72 @@ mod tests {
             )
             .await
             .unwrap();
-        deploy(&client, &settings(), Some("registry.example/coredns:v2"))
-            .await
-            .unwrap();
+        let second = addon("registry.example/coredns:v2", None);
+        deploy(&client, &settings(), Some(second)).await.unwrap();
         let upgraded = read().await;
         assert_eq!(upgraded["spec"]["replicas"], 3);
         assert_eq!(
             upgraded["spec"]["template"]["spec"]["containers"][0]["image"],
             "registry.example/coredns:v2"
         );
+    }
+
+    #[tokio::test]
+    async fn a_given_number_of_replicas_is_set_back_and_other_fields_stay_their_owners() {
+        let config = Registry::store_config(Config::default());
+        let registry = Registry::new(Store::open(Box::new(Memory::new()), config).unwrap());
+        let network = ServiceNetwork::new(&["10.43.0.0/16"], 30000..=32767).unwrap();
+        registry.set_service_network(network);
+        registry.bootstrap().await.unwrap();
+        registry.bootstrap_cluster_dns(true).await.unwrap();
+        let client = InProcess::new(registry.clone(), "system:test");
+        let deployments = GroupVersionResource::from_static("apps", "v1", "deployments");
+        let target = ResourceRef::namespaced(deployments, NAMESPACE, "coredns");
+        let read = async || -> Value { client.get(&target).await.unwrap().decode().unwrap() };
+        let two = addon("registry.example/coredns:v1", NonZeroU32::new(2));
+
+        deploy(&client, &settings(), Some(two)).await.unwrap();
+        assert_eq!(read().await["spec"]["replicas"], 2);
+
+        // What a file in the manifests directory sets beside the server's fields.
+        let theirs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "coredns", "namespace": NAMESPACE},
+            "spec": {
+                "replicas": 5,
+                "minReadySeconds": 7,
+                "template": {"metadata": {"annotations": {"example.org/note": "kept"}}},
+            },
+        });
+        let options = WriteOptions {
+            field_manager: Some("vibernetes-manifests".to_owned()),
+            ..WriteOptions::default()
+        };
+        let patch = Patch::apply(Bytes::from(theirs.to_string()), true);
+        client.patch(&target, patch, &options).await.unwrap();
+        assert_eq!(read().await["spec"]["replicas"], 5);
+
+        deploy(&client, &settings(), Some(two)).await.unwrap();
+        let again = read().await;
+        assert_eq!(again["spec"]["replicas"], 2);
+        assert_eq!(again["spec"]["minReadySeconds"], 7);
+        assert_eq!(
+            again["spec"]["template"]["metadata"]["annotations"],
+            json!({"example.org/note": "kept"})
+        );
+
+        // Without a number the field is nobody's the server speaks for.
+        let none = addon("registry.example/coredns:v1", None);
+        deploy(&client, &settings(), Some(none)).await.unwrap();
+        let managers = read().await["metadata"]["managedFields"].clone();
+        let ours = managers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["manager"] == MANAGER)
+            .unwrap();
+        assert!(ours["fieldsV1"]["f:spec"].get("f:replicas").is_none());
     }
 
     #[test]

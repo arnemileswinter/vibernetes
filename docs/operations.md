@@ -261,8 +261,7 @@ kubectl top nodes
 - Kubelet metrics are at `/api/v1/nodes/<node>/proxy/metrics`, `…/metrics/cadvisor`,
   `…/metrics/resource` and `…/metrics/probes`. That needs `get` on `nodes/proxy`, which is as
   good as root on every node: give it to Prometheus alone. The alternative is
-  `--allow-pods-to-kubelet`. `nix/tests/monitoring-check` has a configuration that fits the
-  common dashboards.
+  `--allow-pods-to-kubelet`. Both are below.
 - `kubectl top` and the HorizontalPodAutoscaler need no metrics-server.
 - Alert on `v8s_panics_total` and on `vibernetes_nftables_table_recoveries_total`: the second
   counts how often another program deleted the node's nftables rules.
@@ -386,9 +385,13 @@ subjects:
 - With `kubelet.enabled: false` the chart leaves out its Kubelet dashboard and the recording
   rules `kubelet.rules`; its other kubelet rules and dashboards stay. With
   `kubeProxy.enabled: false` it leaves out its Proxy dashboard and the alert `KubeProxyDown`.
-- `--allow-pods-to-kubelet` together with `--kubelet-token-auth` opens to pods the port and
-  the authentication the chart's own monitor uses, at the cost
-  [security](security.md#what-pods-reach-on-nodes) names.
+- The alternative is the chart's own monitor: start every node with `--allow-pods-to-kubelet`
+  and `--kubelet-token-auth`, leave `kubelet` and `additionalScrapeConfigs` out of the values
+  and do without the role. That opens to pods the port and the authentication the monitor
+  uses, at the cost [security](security.md#what-pods-reach-on-nodes) names. The Kubelet
+  dashboard and `kubelet.rules` are then there, and `kubeproxy_*` is under `job="kubelet"`.
+- `nix/tests/monitoring-check` installs the chart both ways, with the values and the role as
+  they stand here.
 
 ## Load limits
 

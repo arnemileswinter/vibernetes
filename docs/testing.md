@@ -50,7 +50,7 @@ fails. All are in `nix/tests`.
 | `firewall-check` | the same traffic behind the NixOS firewall (`vm up --firewall …`) |
 | `stream-check` | `exec`, `attach` and `port-forward` beside pods that take the same ports |
 | `csi-check` | a real CSI driver: provisioning, growing, reboot, deletion |
-| `monitoring-check` | Prometheus with the rules and dashboards of kube-prometheus |
+| `monitoring-check` | kube-prometheus-stack with the values of [operations](operations.md#kube-prometheus-stack): targets, rules, dashboards |
 | `ha-check` | three servers: one killed, one cut off, the majority lost, one replaced (`vm up --servers 3`) |
 | `aarch64-check` | part of the conformance tests on the emulated agent |
 
@@ -97,7 +97,8 @@ every test has passed.
   on loopback, without root or virtual machines, breaks one thing per scenario (killed leaders,
   partitions, lost packets, torn files, skewed clocks, upgrades, restores, removed servers) and
   fails if an acknowledged write is lost, servers disagree, or a watch misses an event. `--help`
-  lists the scenarios. The workflow `conformance` runs all of them, and `ha-check`.
+  lists the scenarios. The workflow `conformance` runs all of them, and `ha-check`,
+  `monitoring-check` and `node-check`.
 
 `.config/nextest.toml` ends a test after 5 minutes, the partition tests after 20: raise that for
 long runs.
